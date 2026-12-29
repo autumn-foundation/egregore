@@ -105,7 +105,7 @@ const COPIES: [&str; 9] = [
     "borrow",
 ];
 
-pub(super) fn text<'s>(node: Node<'_>, source: &'s str) -> &'s str {
+pub(in crate::query) fn text<'s>(node: Node<'_>, source: &'s str) -> &'s str {
     source.get(node.byte_range()).unwrap_or_default()
 }
 
@@ -152,27 +152,11 @@ impl Spellings {
         self.paths.entry(name).or_default().insert(path);
     }
 
-    /// Calls among the tokens of a macro: a name in front of a `(`. Of a
-    /// receiver only the last token is read.
     fn read_tokens(&mut self, tree: Node<'_>, source: &str) {
-        let mut cursor = tree.walk();
-        let tokens: Vec<&str> = tree
-            .children(&mut cursor)
-            .map(|token| text(token, source))
-            .collect();
-        for (at, pair) in tokens.windows(2).enumerate() {
-            let is_name = pair[0].starts_with(|c: char| c.is_alphabetic() || c == '_');
-            if !is_name || !pair[1].starts_with('(') {
-                continue;
-            }
-            let mut start = at;
-            while start >= 2 && tokens[start - 1] == "::" {
-                start -= 2;
-            }
-            if start >= 2 && tokens[start - 1] == "." {
-                self.add_method(pair[0], tokens[start - 2]);
-            } else {
-                self.add_path(tokens[start..=at].concat());
+        for call in token_calls(tree, source) {
+            match call.receiver {
+                Some(receiver) => self.add_method(call.name, receiver),
+                None => self.add_path(call.path),
             }
         }
     }
@@ -192,6 +176,44 @@ impl Spellings {
     }
 }
 
+/// A call among the tokens of a macro.
+pub(in crate::query) struct TokenCall<'s> {
+    /// The callee as written, without its receiver.
+    pub(in crate::query) path: String,
+    /// Its last name.
+    pub(in crate::query) name: &'s str,
+    /// The last token of the receiver of a method call.
+    pub(in crate::query) receiver: Option<&'s str>,
+}
+
+/// Calls among the direct children of a `token_tree`: a name in front of a
+/// `(`.
+pub(in crate::query) fn token_calls<'s>(tree: Node<'_>, source: &'s str) -> Vec<TokenCall<'s>> {
+    let mut cursor = tree.walk();
+    let tokens: Vec<&str> = tree
+        .children(&mut cursor)
+        .map(|token| text(token, source))
+        .collect();
+    let mut calls = Vec::new();
+    for (at, pair) in tokens.windows(2).enumerate() {
+        let is_name = pair[0].starts_with(|c: char| c.is_alphabetic() || c == '_');
+        if !is_name || !pair[1].starts_with('(') {
+            continue;
+        }
+        let mut start = at;
+        while start >= 2 && tokens[start - 1] == "::" {
+            start -= 2;
+        }
+        let receiver = (start >= 2 && tokens[start - 1] == ".").then(|| tokens[start - 2]);
+        calls.push(TokenCall {
+            path: tokens[start..=at].concat(),
+            name: pair[0],
+            receiver,
+        });
+    }
+    calls
+}
+
 /// The named children that are code.
 fn parts(node: Node<'_>) -> Vec<Node<'_>> {
     let mut cursor = node.walk();
@@ -201,7 +223,7 @@ fn parts(node: Node<'_>) -> Vec<Node<'_>> {
 }
 
 /// A method call: its receiver, name and arguments.
-pub(super) fn method_call<'t, 's>(
+pub(in crate::query) fn method_call<'t, 's>(
     node: Node<'t>,
     source: &'s str,
 ) -> Option<(Node<'t>, &'s str, Vec<Node<'t>>)> {
@@ -220,7 +242,7 @@ pub(super) fn method_call<'t, 's>(
 }
 
 /// What a call calls, without its turbofish.
-pub(super) fn callee(call: Node<'_>) -> Option<Node<'_>> {
+pub(in crate::query) fn callee(call: Node<'_>) -> Option<Node<'_>> {
     let function = call.child_by_field_name("function")?;
     if function.kind() == "generic_function" {
         function.child_by_field_name("function")

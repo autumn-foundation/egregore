@@ -21,6 +21,7 @@ macro_rules! text_line {
 mod advisories;
 mod advisory_paths;
 mod as_of;
+mod async_blocking;
 mod at;
 mod audit;
 mod belief_timeline;
@@ -199,6 +200,7 @@ mod similar;
 pub(crate) use advisories::*;
 pub(crate) use advisory_paths::*;
 pub(crate) use as_of::*;
+pub(crate) use async_blocking::*;
 pub(crate) use at::*;
 pub(crate) use audit::*;
 pub(crate) use belief_timeline::*;
@@ -2843,6 +2845,26 @@ pub(crate) enum QuerySubcommand {
         #[arg(long, default_value = "json")]
         format: OutputFormat,
     },
+    /// List the calls in async Rust code that block the executor thread: a
+    /// synchronous sleep, a wait for a child process, a socket, a file or a
+    /// nested `block_on`, in the async code itself or any number of synchronous
+    /// calls below it. Each row is one call to move to `spawn_blocking`, with
+    /// the shortest call chain to the API that blocks. Calls that already run
+    /// in `spawn_blocking`, `block_in_place` or a thread are counted, not
+    /// listed.
+    ///
+    /// `--entry <name>` reads one synchronous function as if it ran on an async
+    /// worker: can async code call it? `--also KIND=PATH` names the blocking
+    /// entry points of a dependency. HEAD-anchored over a scan-history store. Rows are leads: how long a call
+    /// blocks is not in the source. Read-only and byte-identical across runs.
+    /// Documented in `docs/cli/async-blocking.md`.
+    ///
+    /// Exit codes: 0 answer; 1 out-of-range bound, malformed `--also`, or an
+    /// `--entry` name that several functions share; 2 typed absence: no Rust
+    /// function in scope (`no_rust_functions`), `--under` matches none
+    /// (`scope_not_found`), `--entry` names none (`no_match`), no async code
+    /// (`no_async_code`), or nothing to list (`no_blocking_calls`).
+    AsyncBlocking(AsyncBlockingArgs),
     /// List the Rust functions that throw away the error of a file, process or
     /// socket operation: `let _ = save(..)`, `.ok()`, `unwrap_or_default()`,
     /// `Err(_) => {}` and the like. The call graph says what the failed call
@@ -10064,7 +10086,7 @@ impl PrintText for ConflictsResponse<'_> {
 /// keeps the full rebuild. An allow-list: a new lane reads every commit
 /// until it is added here with an equivalence test
 /// (`tests/integration/history_head_view.rs`).
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines)] // a flat allow-list, one arm per lane
 fn head_view_eligible(subcommand: &QuerySubcommand) -> bool {
     use QuerySubcommand as Q;
     match subcommand {
@@ -10159,6 +10181,7 @@ fn head_view_eligible(subcommand: &QuerySubcommand) -> bool {
         | Q::Orient { .. }
         | Q::DeprecatedSymbols { .. }
         | Q::BlindSpots { .. }
+        | Q::AsyncBlocking(_)
         | Q::DroppedErrors(_)
         | Q::Effects { .. }
         | Q::CallHabits { .. }
@@ -11382,6 +11405,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 format,
             )
         }
+        QuerySubcommand::AsyncBlocking(args) => query_async_blocking_cmd(&args),
         QuerySubcommand::DroppedErrors(args) => query_dropped_errors_cmd(&args),
         QuerySubcommand::TestHazards {
             graph,

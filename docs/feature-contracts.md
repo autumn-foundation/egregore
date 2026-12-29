@@ -2548,6 +2548,26 @@ function reaches over resolved `CALLS` (shared walk with `panic-reach`), with ho
 (`disclaimer`): methods on existing handles, macros, function values, dynamic dispatch, FFI and
 dependencies are out of scope. See `docs/cli/effects.md`.
 
+### `eg query async-blocking`
+
+`eg query async-blocking` lists the calls in async Rust code (an `async fn`, block or closure, or a
+hand-written `poll`) that block the thread they run on. It parses each stored body and gives every
+call a thread: an async worker, the caller's, one that may block (a closure handed to
+`spawn_blocking`, `block_in_place`, `thread::spawn`, or to a function of the repository that does
+so), or unknown. From each call on a worker it follows resolved `CALLS` through synchronous functions
+to the nearest API of a closed catalog (`kind`, worst first: `block_on`, `sleep`, `process`,
+`network`, `fs_write`, `fs_read`; `--also KIND=PATH` adds a dependency's). One row is one callee in one
+context, with `hop`, `witness`, `path_resolution`, `reached_kinds` and `site_count`. The walk stops at
+async functions, which have rows of their own. Everything else is counted: `offloaded_call_count`,
+`unjudged_call_count`, `unproven_call_count`, `unread_macro_count`, `depth_capped_call_count`,
+`test_row_count` (unless `--include-tests`) and `unreadable_function_count`. `--entry <name | record
+ID>` reads one function alone, as if it ran on a worker. HEAD-anchored over history (head-view
+eligible, ADR 0015). Exit 0 answer; 1 `invalid_limit` / `invalid_also` / `ambiguous_symbol` / bad
+`--repo`; 2 `no_rust_functions` / `scope_not_found` / `no_match` (`--entry` names nothing) /
+`no_async_code` / `no_blocking_calls`. Leads, never proof (`disclaimer`): how long a call blocks is
+not in the source, and synchronous functions that a framework calls from async code are seen only with
+`--entry`. See `docs/cli/async-blocking.md`.
+
 ### `eg query dropped-errors`
 
 `eg query dropped-errors` lists the places where a Rust function throws away the error of a file,
