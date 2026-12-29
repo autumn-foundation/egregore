@@ -293,6 +293,19 @@ fn a_long_history_comes_in_parts_and_can_be_cut() {
 }
 
 #[test]
+fn the_last_commit_of_a_run_can_pass_the_memory_limit_too() {
+    let mut index = start(&[]);
+    commit(&index.repo, "pub fn greet() {}\n");
+    index.restart_with(&["--feed-max-rss-mib", "1"]);
+    let over = index.feed_code();
+    assert_eq!(over["error_code"], "feed_memory_exceeded", "{over}");
+    // It kept the commit, so the next run has nothing to write.
+    let next = index.feed_code();
+    assert_eq!(next["state"], "done", "{next}");
+    assert_eq!(next["records_sent"], 0, "{next}");
+}
+
+#[test]
 fn every_data_feed_writes_and_a_bad_batch_names_its_line() {
     let index = start(&[]);
     let run = r#"{"format":"littleguy-run/1","agent":"vesper","session":"chat-42","run":"4bf92f3577b34da6a3ce929d0e0e4736","trigger":"chat","started_at":"2026-12-07T10:00:00Z","finished_at":"2026-12-07T10:01:30Z","outcome":"ok","tools":[],"error_kinds":[]}"#;
@@ -467,6 +480,15 @@ fn what_agents_said_comes_along_from_an_old_store() {
     let query = json!({ "text": "MATCH (n:Symbol) RETURN n.name" });
     assert_eq!(index.call("query", &query)["rows"], json!([]));
 
+    // The links fail once, after the code is in the store. The next feed has no
+    // new code, and gives the claim its link all the same.
+    let reports = index
+        .repo
+        .with_file_name("store.feeds/old-store/reports.jsonl");
+    let aside = reports.with_extension("aside");
+    std::fs::rename(&reports, &aside).unwrap();
+    assert_eq!(index.feed_code()["state"], "done");
+    std::fs::rename(&aside, &reports).unwrap();
     assert_eq!(index.feed_code()["state"], "done");
     let seen = |index: &Index| {
         let context = index.call("symbol_context", &json!({ "symbol_name": "greet" }));

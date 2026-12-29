@@ -85,7 +85,7 @@ code. The code feed reads the code again from Git.
   The code and GitHub feeds answer `feed_busy` until it ends.
 - An ID of an old record still finds its report, and the ID of an old symbol finds
   the symbol.
-- A report whose code is not in the new store yet gets its link after the code
+- A report whose code is not in the new store yet gets its link after a code
   feed that brings the code, for 14 days.
 - A report that a feed has already given a newer state stays as it is.
 - Kinds that have no place in the new store yet, such as an `Artifact`, are not

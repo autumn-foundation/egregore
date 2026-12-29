@@ -1287,14 +1287,18 @@ fn feed_engine(
                 && most_commits.is_none_or(|most| written < most)
         })
         .map_err(|error| FeedFailure::from(error.to_string()))?;
+    let new = versions(&replayed.receipt);
+    // The replay asks before each further commit, so not after the last one. A
+    // run that wrote nothing has no commit to blame, and does not fail.
+    if starved.is_none() && new > 0 {
+        starved = engine_memory(limits);
+    }
     if let Some(failure) = starved {
         return Err(failure);
     }
-    let new = versions(&replayed.receipt);
-    // The code is there, whatever comes of the links.
-    if new > 0
-        && let Err(failure) = link_copied(config, engine)
-    {
+    // The code is there, whatever comes of the links. A run with no new code
+    // tries them too, since the run that brought the code can have failed here.
+    if let Err(failure) = link_copied(config, engine) {
         eprintln!("eg serve: {}", failure.message);
     }
     let left = u64::try_from(replayed.left).unwrap_or(u64::MAX);
