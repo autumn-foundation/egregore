@@ -1,7 +1,7 @@
 # The extractor of the new store
 
 Step 2 of ADR [the-database-is-the-engine](../adr/the-database-is-the-engine.md),
-in `crates/egregore-extract`. It reads the code of a repository into
+in `src/engine/extract`. It reads the code of a repository into
 [the new store](store.md). **Nothing in `eg` uses it yet.**
 
 The parsers and the rules that resolve calls are those of `eg scan`. The
@@ -31,7 +31,7 @@ only what the resolver needs. So no graph of the repository is ever in memory.
 secret in a source, a signature or a doc, as `eg scan` does, and
 `Ingest.redacted` counts them. There is no `--raw-literals` here.
 
-`egregore_store::pack` reads and writes the packed values. Sites count from the
+`engine::store::pack` reads and writes the packed values. Sites count from the
 start of the symbol that has the edge, so code that only moves changes no edge.
 The links of the file itself, such as its imports, count from the first line.
 
@@ -106,7 +106,7 @@ On 2026-12-28, 4 cores:
 | egregore | 40 | 73 s | 11 s | 447 MB |
 
 ```powershell
-cargo run --release -p egregore-extract --example replay -- <dir> [newest]
+cargo run --release --example engine_replay -- <dir> [newest]
 ```
 
 ## The comparison with `eg scan`
@@ -137,5 +137,5 @@ store on a machine with 16 GB.
 To compare another repository:
 
 ```powershell
-cargo run --release -p egregore-extract --example parity -- <dir>
+cargo run --release --example engine_parity -- <dir>
 ```

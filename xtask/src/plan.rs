@@ -115,40 +115,24 @@ pub fn xtask_self_test_args() -> Vec<String> {
     strings(&["test", "--package", "xtask", LOCKED])
 }
 
-/// The tests of the new store, its extractor and its tools (ADR
-/// `the-database-is-the-engine`). They are not default members, so the test
-/// matrix does not run them.
-pub fn store_test_args() -> Vec<String> {
-    strings(&[
-        "test",
-        "--package",
-        "egregore-store",
-        "--package",
-        "egregore-extract",
-        "--package",
-        "egregore-tools",
-        LOCKED,
-    ])
-}
-
 /// The memory and open-time budget of the new store on a scan of this
 /// repository, in release mode: a debug build would gate the compiler settings.
 pub fn store_budget_args() -> Vec<String> {
-    example_args("egregore-extract", "budget", &[])
+    example_args("engine_budget", &[])
 }
 
 /// Compares what the new store has of this repository with `eg scan`.
 pub fn store_parity_args() -> Vec<String> {
-    example_args("egregore-extract", "parity", &["--", "."])
+    example_args("engine_parity", &["--", "."])
 }
 
 /// The memory and the time of the answers of the new tools on this repository.
 pub fn store_tools_args() -> Vec<String> {
-    example_args("egregore-tools", "tools_budget", &[])
+    example_args("engine_tools_budget", &[])
 }
 
-fn example_args(package: &str, example: &str, extra: &[&str]) -> Vec<String> {
-    let mut args = strings(&["run", "--release", "--package", package]);
+fn example_args(example: &str, extra: &[&str]) -> Vec<String> {
+    let mut args = strings(&["run", "--release"]);
     args.extend(strings(&["--example", example, LOCKED]));
     args.extend(strings(extra));
     args
@@ -325,7 +309,6 @@ mod tests {
         let calls = [
             clippy_args(),
             xtask_self_test_args(),
-            store_test_args(),
             store_budget_args(),
             store_parity_args(),
             store_tools_args(),

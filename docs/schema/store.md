@@ -1,14 +1,14 @@
 # The new store
 
 The store of ADR [the-database-is-the-engine](../adr/the-database-is-the-engine.md),
-in `crates/egregore-store`. **Nothing in `eg` uses it yet.** [The
+in `src/engine/store`. **Nothing in `eg` uses it yet.** [The
 extractor](extractor.md) writes code to it, the feeds write
 [reports](reports.md), and [the tools](tools.md) read both. Until step 5, `--data-dir` means a store
 of the old layout ([schema-versioning.md](schema-versioning.md)).
 
 ## What it holds
 
-`crates/egregore-store/src/schema.rs` is the list: each label, its properties,
+`src/engine/store/schema.rs` is the list: each label, its properties,
 their types and indexes, and which labels an edge can join. A write of anything
 else is an error.
 
@@ -82,7 +82,7 @@ of the old layout, so the two never mix.
 
 ## The budget
 
-`cargo xtask store` runs the tests, then [scans](extractor.md) this repository
+`cargo xtask store` [scans](extractor.md) this repository
 and opens the store in a new process. CI fails past these limits:
 
 | | Limit | Measured 2026-12-27, 4 cores | Old layout, same size |

@@ -1,7 +1,7 @@
 # The tools on the new store
 
 Steps 3 and 4 of ADR [the-database-is-the-engine](../adr/the-database-is-the-engine.md),
-in `crates/egregore-tools`. **Nothing in `eg` uses them yet.** `eg serve` answers
+in `src/engine/tools`. **Nothing in `eg` uses them yet.** `eg serve` answers
 as [mcp.md](mcp.md) says until step 5.
 
 `symbol_context`, `symbol_at`, `blast_radius`, `browse_nodes`, `node_neighbors`,
@@ -174,14 +174,14 @@ A new tool. An agent asks its own question in Cypher or AQL.
 
 ## The checks
 
-- `cargo xtask store` runs the tests, then asks each tool about 200 symbols of
+- `cargo xtask store` asks each tool about 200 symbols of
   this repository, next to 2,000 tasks, 6,000 claims, 500 kinds of error and
   84,000 span hours. It fails past 600 MB or 2 s for an answer.
 - A test compares each tool with a scan of a small repository. To compare
   another one:
 
 ```powershell
-cargo run --release -p egregore-tools --example compare -- 60 <dir>
+cargo run --release --example engine_compare -- 60 <dir>
 ```
 
 The files and symbols that a range changed are compared with `eg scan-history
