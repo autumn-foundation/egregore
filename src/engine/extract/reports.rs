@@ -123,6 +123,7 @@ fn write_records(
         store,
         around: Around::of(records, repo),
         dangling,
+        copies: copied.is_some(),
         open: Group::default(),
         later: (Joined::new(), None),
         hours: BTreeMap::new(),
@@ -461,6 +462,8 @@ struct Writer<'a> {
     store: &'a Store,
     around: Around<'a>,
     dangling: Dangling,
+    /// Whether the records are those of an old store.
+    copies: bool,
     open: Group,
     /// The links to a node of a later transaction, and the latest time of a
     /// report that has one.
@@ -548,7 +551,8 @@ impl Writer<'_> {
     }
 
     /// Writes the hours. A service can send an hour in several parts, so each
-    /// part adds to what the store has.
+    /// part adds to what the store has. A feed can have sent newer numbers than
+    /// an old store has, so a copy adds only the kinds of span that are not there.
     fn write_hours(&mut self) -> Result<(), ExtractError> {
         let mut hours = std::mem::take(&mut self.hours).into_iter().peekable();
         while let Some((_, first)) = hours.peek() {
@@ -567,6 +571,10 @@ impl Writer<'_> {
                         path: node.to_string(),
                         source,
                     })?;
+                    if self.copies {
+                        std::mem::swap(&mut spans, &mut hour.spans);
+                    }
+                    // The second one wins.
                     spans.append(&mut hour.spans);
                     let sum = |of: fn(&Hour) -> u64| {
                         whole(spans.values().map(of).fold(0, u64::saturating_add))

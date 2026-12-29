@@ -367,6 +367,24 @@ fn a_copy_of_an_old_store_leaves_a_newer_state_alone() {
 }
 
 #[test]
+fn a_copied_hour_leaves_the_spans_that_a_feed_sent() {
+    let (_dir, store) = open();
+    let newer = SPAN
+        .replace("\"count\":51", "\"count\":60")
+        .replace("[10,40]", "[10,49]");
+    feeds::spans(&store, Some("acme/app"), &newer).unwrap();
+    let other = SPAN.replace("execute_tool {name}", "chat");
+    let old = [SPAN, &other].join("\n");
+    let old = import_span_rollups(&old, &pick_repository_id("acme/app")).unwrap();
+    copy_reports(&store, old.records(), &Copied::All).unwrap();
+    let (_, said) = one(&store, NodeLabel::SpanHour, "service", "littleguy");
+    let spans = hour_of(&said);
+    let counts: BTreeSet<u64> = spans.values().map(|hour| hour.count).collect();
+    // The feed has the last word on its span, and the old store adds the other.
+    assert_eq!(counts, BTreeSet::from([51, 60]));
+}
+
+#[test]
 fn a_copied_deletion_leaves_what_a_feed_said_later() {
     let old = project(&[HEADER, &task("open", "2026-09-16T05:30:00Z")]);
     let new = project(&[HEADER, &task("closed_completed", "2026-09-19T05:30:00Z")]);
