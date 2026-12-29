@@ -114,6 +114,8 @@ pub fn write_reports(
                 Some(Place::None) => {
                     *writer.done.no_place.entry(kind.as_str()).or_default() += 1;
                 }
+                // The batch says something else about it later, or deletes it.
+                Some(Place::Hour) if last.get(key::of_record(id)) != Some(&position) => {}
                 Some(Place::Hour) => writer.hour(record)?,
                 Some(Place::Part) | None => {}
             },
@@ -506,6 +508,14 @@ impl Writer<'_> {
         let Some(first) = nodes.values().map(|(time, _)| *time).min() else {
             return Ok(());
         };
+        // A later state of a report says all of its links again.
+        self.later.0.retain(|edge, _| {
+            let report = match edge.label {
+                EdgeLabel::Contains => &edge.target,
+                _ => &edge.source,
+            };
+            !nodes.contains_key(report)
+        });
         let mentions = mentions.into_iter().map(|edge| (edge, Properties::new()));
         let mut joined: Joined = mentions.collect();
         for link in links {

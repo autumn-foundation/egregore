@@ -77,3 +77,7 @@ same data in hours of a service.
 
 An hour can come in several parts. Each part adds its kinds of span, and one that
 comes again replaces its numbers.
+
+A batch can delete an hour of a kind of span that it also has. A deletion that
+comes in a later batch finds nothing, because the row has no ID of its own. No feed
+sends one.

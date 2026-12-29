@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::TcpListener;
 
-use aletheia_egregore::feed_formats::pick_repository_id;
+use aletheia_egregore::feed_formats::{import_span_rollups, pick_repository_id};
 use aletheia_egregore::github::import::ImportOptions;
 use aletheia_egregore::github::state::State;
 use aletheia_egregore::ir::GraphRecord;
@@ -367,6 +367,61 @@ fn a_deletion_counts_after_a_report_of_the_same_batch() {
     write_reports(&store, &records, None, Dangling::LeaveOut).unwrap();
     let node = find(&store, &id).unwrap().unwrap();
     assert!(live_or_none(&store, &node).is_some());
+}
+
+/// The records of a project file with these lines.
+fn project(lines: &[&str]) -> Vec<GraphRecord> {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("demo.jsonl");
+    std::fs::write(&path, lines.join("\n")).unwrap();
+    let read = import_local_tasks(&path, dir.path(), &local_project::ImportOptions::default());
+    read.unwrap().graph.records().to_vec()
+}
+
+#[test]
+fn a_state_takes_back_a_link_that_waits_for_its_other_end() {
+    let task_of = |lines: &[&str]| -> GraphRecord {
+        let records = project(lines);
+        let task = |record: &&GraphRecord| record.node_kind_name() == Some("Task");
+        records.iter().find(task).unwrap().clone()
+    };
+    let old = task("open", "2026-09-16T05:30:00Z");
+    let new = task("in_progress", "2026-09-17T05:30:00Z");
+    let other = old.replace("\"fix\"", "\"other\"");
+    let (new, other) = (task_of(&[HEADER, &new]), task_of(&[HEADER, &other]));
+    // The first state names a task that comes later in the batch.
+    let mut old = serde_json::to_value(task_of(&[HEADER, &old])).unwrap();
+    old["evidence_links"] = serde_json::json!([{
+        "target_record_id": other.id(), "target_domain": "project",
+        "relation": "MENTIONS", "confidence": "1.0",
+    }]);
+    let old = GraphRecord::from_json_str(&old.to_string()).unwrap();
+    for (records, links) in [
+        (vec![old.clone(), other.clone()], 1),
+        (vec![old, new.clone(), other], 0),
+    ] {
+        let (_dir, store) = open();
+        write_reports(&store, &records, None, Dangling::LeaveOut).unwrap();
+        let node = find(&store, new.id()).unwrap().unwrap();
+        assert_eq!(store.links(&node).unwrap().len(), links);
+    }
+}
+
+#[test]
+fn an_hour_that_its_batch_deletes_is_not_written() {
+    let graph = import_span_rollups(SPAN, "").unwrap();
+    let mut records = graph.records().to_vec();
+    let bucket = |record: &&GraphRecord| record.node_kind_name() == Some("SpanBucket");
+    let id = records.iter().find(bucket).unwrap().id();
+    let gone = format!(
+        r#"{{"record_type":"tombstone","id":"log:v1:gone","schema_version":1,"deleted_id":"{id}","summary":"removed"}}"#
+    );
+    records.push(GraphRecord::from_json_str(&gone).unwrap());
+    let (_dir, store) = open();
+    write_reports(&store, &records, None, Dangling::LeaveOut).unwrap();
+    let service = Value::from("littleguy");
+    let hours = store.with(NodeLabel::SpanHour, "service", &service);
+    assert_eq!(hours.unwrap(), []);
 }
 
 #[test]
