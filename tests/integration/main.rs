@@ -273,6 +273,7 @@ mod semantic_relevance;
 mod semantic_relevance_gate;
 mod semantic_tx_as_of;
 mod serve;
+mod serve_engine;
 mod serve_feed;
 mod served_history;
 mod session_retrospective;

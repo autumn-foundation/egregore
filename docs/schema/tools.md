@@ -1,8 +1,9 @@
 # The tools on the new store
 
 Steps 3 and 4 of ADR [the-database-is-the-engine](../adr/the-database-is-the-engine.md),
-in `crates/egregore-tools`. **Nothing in `eg` uses them yet.** `eg serve` answers
-as [mcp.md](mcp.md) says until step 5.
+in `src/engine/tools`. `eg serve --engine` answers with them
+([serve.md](../cli/serve.md#one-service---engine)). `eg mcp`, and `eg serve`
+without that flag, answer as [mcp.md](mcp.md) says.
 
 `symbol_context`, `symbol_at`, `blast_radius`, `browse_nodes`, `node_neighbors`,
 `search_code` and `query` read the code in [the new store](store.md).
@@ -101,7 +102,9 @@ node counts as a tombstone.
 
 **`browse_nodes`, `node_neighbors`**: risk marks, spans and candidates are not
 nodes of the old kinds, so the counts of kinds differ. Rows sort by label, then
-by key.
+by key. Deleted code has `status: "deleted"`, also code that only a plain scan
+wrote. Its links are those that it had at its end. A live node shows its live
+links only: a call that was removed while both ends stayed is not there.
 
 **`search_code`**: the same texts get a vector, so the ranking is the same. The
 vectors follow the store by the time of each symbol: only what changed is made
@@ -174,14 +177,14 @@ A new tool. An agent asks its own question in Cypher or AQL.
 
 ## The checks
 
-- `cargo xtask store` runs the tests, then asks each tool about 200 symbols of
+- `cargo xtask store` asks each tool about 200 symbols of
   this repository, next to 2,000 tasks, 6,000 claims, 500 kinds of error and
   84,000 span hours. It fails past 600 MB or 2 s for an answer.
 - A test compares each tool with a scan of a small repository. To compare
   another one:
 
 ```powershell
-cargo run --release -p egregore-tools --example compare -- 60 <dir>
+cargo run --release --example engine_compare -- 60 <dir>
 ```
 
 The files and symbols that a range changed are compared with `eg scan-history

@@ -95,6 +95,7 @@ dependencies = [
  "libc",
  "memchr",
  "predicates",
+ "proptest",
  "protobuf",
  "rand 0.8.6",
  "rmcp",
@@ -1733,45 +1734,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1a8bfa975b1aec2145850fcaa1c6fe269a16578c44705a532ae3edc92b8881c7"
 dependencies = [
  "cipher",
-]
-
-[[package]]
-name = "egregore-extract"
-version = "0.0.0"
-dependencies = [
- "aletheia-egregore",
- "blake3",
- "chrono",
- "egregore-store",
- "serde_json",
- "tempfile",
- "thiserror 2.0.18",
- "tikv-jemallocator",
-]
-
-[[package]]
-name = "egregore-store"
-version = "0.0.0"
-dependencies = [
- "aletheiadb",
- "proptest",
- "tempfile",
- "thiserror 2.0.18",
-]
-
-[[package]]
-name = "egregore-tools"
-version = "0.0.0"
-dependencies = [
- "aletheia-egregore",
- "blake3",
- "chrono",
- "egregore-extract",
- "egregore-store",
- "serde_json",
- "tempfile",
- "thiserror 2.0.18",
- "tikv-jemallocator",
 ]
 
 [[package]]
@@ -4551,7 +4513,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

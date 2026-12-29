@@ -92,7 +92,8 @@ The tier of every response field is recorded in the per-tool tables below.
 
 ## 4 — Tools
 
-Ten tools are read-only. Three are write tools: `record_observation`
+Eleven tools are read-only, and one of them, `query` (§4.15), exists only under
+`eg serve --engine`. Three are write tools: `record_observation`
 (§4.6), `record_failure` (§4.10) and `record_decision` (§4.11). All tool *inputs* are JSON objects; every tool accepts `data_dir`
 (default `.egregore`) to locate the store. The read tools additionally accept
 `repo_path` for the working tree the freshness verdict is computed against
@@ -730,6 +731,46 @@ Runtime tab of zerg. The answer is the JSON of `eg query hot-paths`
 **Errors**: `no_spans`, `unknown_revision`, `invalid_limit`, `invalid_hours`,
 `malformed_range`, `invalid_sort`, `unknown_repository_selector`,
 `ambiguous_repository_selector`, plus the daemon codes.
+
+---
+
+### 4.15 `query`
+
+A question that the agent writes, in Cypher or AQL. Only `eg serve --engine`
+lists it. [tools.md](tools.md) has its limits and what the store holds.
+
+**Inputs**
+
+| Parameter | Type | Required | Notes |
+|---|---|---|---|
+| `text` | string | no | The query. Without it and `cursor`, the answer says what the store holds |
+| `language` | string | no | `cypher` (default) or `aql` |
+| `parameters` | object | no | Values of `$name` in a Cypher query: texts, whole numbers and flags |
+| `cursor` | string | no | The `cursor` of the page before |
+| `limit` | integer | no | Rows of a page; default 100, at most 1,000 |
+
+**Success response of a query**
+
+| Field | Type | Tier | Notes |
+|---|---|---|---|
+| `ok` | `true` | stable | |
+| `rows` | array | stable | One object per row, named after the columns |
+| `cursor` | string or null | stable | Null on the last page |
+| `store_changed` | boolean | stable | A write came since the query started |
+| `disclaimer` | string | stable | |
+
+**Success response without a query**
+
+| Field | Type | Tier | Notes |
+|---|---|---|---|
+| `ok` | `true` | stable | |
+| `nodes`, `links` | object | provisional | Each label with its properties, their types and indexes |
+| `notes` | array | provisional | What to know before a query |
+
+It has no `freshness`: a row can be about anything in the store.
+
+**Errors**: `query_unavailable` (a server without `--engine`), and the codes of
+[tools.md](tools.md).
 
 ---
 

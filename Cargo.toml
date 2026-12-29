@@ -1,15 +1,8 @@
 # `xtask` holds the CI and release tasks (`cargo xtask --help`, ADR 0010).
-# `crates/egregore-store` is the store of ADR `the-database-is-the-engine`;
-# `crates/egregore-extract` writes code to it, with the parsers of the root
-# package. `cargo xtask store` tests both. The root package stays the only default member,
-# so a bare `cargo build` or `cargo test` at the root still builds Egregore alone.
+# The root package stays the only default member, so a bare `cargo build` or
+# `cargo test` at the root still builds Egregore alone.
 [workspace]
-members = [
-    "crates/egregore-extract",
-    "crates/egregore-store",
-    "crates/egregore-tools",
-    "xtask",
-]
+members = ["xtask"]
 default-members = ["."]
 # Fixture and corpus crates are standalone packages that tests and audits run
 # `cargo` on in place; they must not inherit this workspace.
@@ -36,6 +29,30 @@ path = "src/main.rs"
 name = "eg"
 path = "src/bin/eg.rs"
 
+[[test]]
+name = "engine"
+path = "tests/engine/main.rs"
+
+[[example]]
+name = "engine_budget"
+required-features = ["embedded-aletheiadb"]
+
+[[example]]
+name = "engine_compare"
+required-features = ["embedded-aletheiadb"]
+
+[[example]]
+name = "engine_parity"
+required-features = ["embedded-aletheiadb"]
+
+[[example]]
+name = "engine_replay"
+required-features = ["embedded-aletheiadb"]
+
+[[example]]
+name = "engine_tools_budget"
+required-features = ["embedded-aletheiadb"]
+
 [[example]]
 name = "gen_mcp_schemas"
 required-features = ["embedded-aletheiadb"]
@@ -48,6 +65,7 @@ embedded-aletheiadb = [
     "aletheiadb/semantic-temporal",
     "aletheiadb/semantic-diagnostics",
     "aletheiadb/encryption",
+    "aletheiadb/cypher",
     "dep:rmcp",
     "dep:tokio",
     "dep:http",
@@ -154,6 +172,7 @@ tikv-jemallocator = { version = "0.6", features = ["background_threads"] }
 [dev-dependencies]
 assert_cmd = "2.1.2"
 predicates = "3.1.4"
+proptest = { version = "1", default-features = false, features = ["std"] }
 tempfile = "3.27.0"
 # Direct store access for the integration-test fixtures (issue #486). Only the
 # test crate sees this, so the raw-write helpers it enables can never be reached

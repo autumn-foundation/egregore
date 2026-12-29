@@ -1906,9 +1906,24 @@ pub(crate) enum Commands {
     /// The store and working tree are pinned. A write needs the
     /// `Egregore-Author: agent=<name>; session=<id>` header. `/health`
     /// answers without a token. Requires a running local daemon for the
-    /// store. Documented in `docs/cli/serve.md`.
+    /// store, or `--engine`. Documented in `docs/cli/serve.md`.
     #[cfg(feature = "embedded-aletheiadb")]
     Serve {
+        /// Open the store in this process, in the new layout, and run without
+        /// a daemon. `--data-dir` names a new directory or one that `--engine`
+        /// made; a store of the daemon is refused.
+        #[arg(long)]
+        engine: bool,
+        /// Make a vector for each function and type, so that `search_code`
+        /// answers. With `--engine` only: a daemon has its own `--embed`.
+        #[cfg(feature = "embeddings")]
+        #[arg(long, requires = "engine")]
+        embed: bool,
+        /// Copy the reports of an old store once: decisions, failures,
+        /// observations and all else that is not code. The old store is only
+        /// read. With `--engine` only.
+        #[arg(long, requires = "engine", value_name = "DATA_DIR")]
+        copy_from: Option<PathBuf>,
         /// `AletheiaDB` data directory (default: `.egregore`).
         #[arg(long, default_value = ".egregore")]
         data_dir: PathBuf,
@@ -8780,6 +8795,10 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
         } => crate::mcp::run_stdio_with_repo_path(&data_dir, repo_path.as_deref()),
         #[cfg(feature = "embedded-aletheiadb")]
         Commands::Serve {
+            engine,
+            #[cfg(feature = "embeddings")]
+            embed,
+            copy_from,
             data_dir,
             listen,
             repo_path,
@@ -8793,6 +8812,13 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             feed_step_commits,
             feed_max_steps,
         } => crate::serve::run_serve(&crate::serve::ServeConfig {
+            owner: match engine {
+                false => crate::serve::StoreOwner::Daemon,
+                #[cfg(feature = "embeddings")]
+                true if embed => crate::serve::StoreOwner::EngineWithVectors,
+                true => crate::serve::StoreOwner::Engine,
+            },
+            copy_from,
             feeds_dir: feeds_dir.unwrap_or_else(|| crate::serve::default_feeds_dir(&data_dir)),
             data_dir,
             repo_path: repo_path.unwrap_or_else(crate::serve::default_repo_path),

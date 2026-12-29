@@ -1,7 +1,7 @@
 //! The answers of the evidence tools over a slice of records.
 //!
 //! These rules need no store and no server, so every reader that can bring
-//! records uses the same ones: the MCP server and `crates/egregore-tools`.
+//! records uses the same ones: the MCP server and `src/engine/tools`.
 
 use schemars::JsonSchema;
 use serde::Deserialize;

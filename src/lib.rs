@@ -48,6 +48,9 @@ pub mod embeddings;
 /// Encrypted local store mode (issue #54).
 #[cfg(feature = "embedded-aletheiadb")]
 pub mod encrypted_store;
+/// The store, the extractor and the tools that use `AletheiaDB` as the engine.
+#[cfg(feature = "embedded-aletheiadb")]
+pub mod engine;
 /// Error and result types.
 pub mod error;
 /// Typed evidence write workflows for observations, command evidence, artifacts, and verification.
@@ -193,6 +196,8 @@ pub mod semantic_confidence;
 pub mod semantic_eval;
 #[cfg(feature = "embedded-aletheiadb")]
 pub mod serve;
+#[cfg(feature = "embedded-aletheiadb")]
+pub mod serve_copy;
 #[cfg(feature = "embedded-aletheiadb")]
 pub mod serve_data;
 #[cfg(feature = "embedded-aletheiadb")]

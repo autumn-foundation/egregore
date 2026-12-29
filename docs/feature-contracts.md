@@ -3537,6 +3537,12 @@ its stop and the reason to stderr as `service_start`, `service_stopping` and
 `service_stop`, and the start line says how the last run ended (`last_run`:
 `none`, `clean`, `failed`, `unclean` with `last_phase` and `same_boot`, or
 `unknown`). See "Stops and starts in the log" in `docs/cli/serve.md`.
+`eg serve --engine` needs no daemon: it opens a store of the new layout itself
+(`src/engine/service.rs`), the feeds write to it and every tool asks it, also
+`query`, which takes Cypher or AQL. It refuses a store of the daemon. `--embed`
+(with `--engine` only) makes the vectors of `search_code`. The GitHub token of a
+request goes to the API base of that request only, and a token of the host never
+does. See "One service" in `docs/cli/serve.md` and `docs/schema/tools.md`.
 `GET /v1/records` streams its answer from a compressed copy, so a read of a
 store of 765,000 records peaks at 5.5 GiB over both processes, where it was
 killed past 13 GiB. Over a daemon without their verbs, `browse_nodes` and

@@ -2,12 +2,12 @@
 
 Step 4 of ADR [the-database-is-the-engine](../adr/the-database-is-the-engine.md).
 A report is what a person, an agent or a running program says: a task, a review,
-a check, a claim, a post, an error or a span. `crates/egregore-extract` writes
-them to [the new store](store.md). **Nothing in `eg` uses this yet.**
+a check, a claim, a post, an error or a span. `src/engine/extract` writes
+them to [the new store](store.md). The feeds of `eg serve --engine` do that.
 
 ## The feeds
 
-`egregore_extract::feeds` has one function per feed. Each one keeps the format
+`engine::extract::feeds` has one function per feed. Each one keeps the format
 and the rules of the feed that `eg serve` has today, so a bad line fails the
 whole batch and nothing is written.
 
