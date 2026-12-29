@@ -27,7 +27,7 @@ class it found, and checked it by hand with `git log`.
 
 The graph already holds both halves: `near-clones` finds the twins at HEAD,
 and a `scan-history` store holds every commit's body of each twin. This lane
-joins them. For every near-clone pair at the newest indexed commit, it walks
+joins them. For every near-clone pair at the current commit, it walks
 the commits where both twins existed and sorts each body change into a
 **co-edit** (both twins changed in the same commit, the fix was carried over)
 or a **lone edit** (one twin changed, the other did not). Pairs with lone
@@ -39,8 +39,11 @@ made them differ.
 
 1. **Corpus.** Every Rust `Symbol` with `symbol_kind` `function` or `method`
    in `--repo` scope that has a snapshot at its repository's **anchor**: the
-   newest indexed commit (highest topological rank, SHA-ascending tie-break;
-   the anchor `hotspots`, `recency` and `churn` use, never wall-clock time).
+   stamped HEAD when it is indexed, else the newest indexed commit (the anchor
+   `hotspots`, `recency` and `churn` use, never wall-clock time). Only the
+   anchor and its ancestors are read; `off_line_commit_count` on the anchor
+   says how many indexed commits do not lead to it
+   ([two lines of one repository](corpus-modes.md#two-lines-of-one-repository)).
    `--under` filters on the anchor path. A symbol deleted before the anchor
    is not live and never pairs (history replay writes no tombstone for a
    deletion between commits). An active tombstone removes a symbol.

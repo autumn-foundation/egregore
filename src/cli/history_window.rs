@@ -247,6 +247,15 @@ pub(crate) fn text() -> Option<String> {
     Some(out)
 }
 
+/// The end of a history lane's anchor line in text: how many indexed commits
+/// do not lead to that anchor. Empty when there are none.
+pub(crate) fn off_line_note(off_line_commit_count: usize) -> String {
+    match off_line_commit_count {
+        0 => String::new(),
+        count => format!(" ({count} indexed commit(s) not on its line, not counted)"),
+    }
+}
+
 /// Prints [`text`] on stdout, or nothing without a window flag.
 pub(crate) fn print_text() {
     if let Some(text) = text() {

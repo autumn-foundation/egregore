@@ -1222,3 +1222,37 @@ fn git_output<const N: usize>(repo: &Path, args: [&str; N]) -> String {
         .trim()
         .to_owned()
 }
+
+/// Issue #795: with no indexed HEAD, a longer line from an older window must
+/// not become the anchor.
+#[test]
+fn ownership_without_an_indexed_head_anchors_at_the_newest_line() {
+    let alice = ("Alice Dev", "alice@example.com");
+    let records = vec![
+        commit("a1sha0000", &[], T1, alice.0, alice.1),
+        commit("a2sha0000", &["a1sha0000"], T2, alice.0, alice.1),
+        commit("a3sha0000", &["a2sha0000"], T3, alice.0, alice.1),
+        // A later window: its parent was never replayed.
+        commit(
+            "b9sha0000",
+            &["b8sha0000"],
+            T5,
+            "Bob Dev",
+            "bob@example.com",
+        ),
+        file_snapshot("src/old.rs", "a3sha0000", T3),
+        change("src/old.rs", "A", "a3sha0000", T3),
+        file_snapshot("src/new.rs", "b9sha0000", T5),
+        change("src/new.rs", "A", "b9sha0000", T5),
+    ];
+
+    let map = ownership_map(&records, &options()).expect("head view should resolve");
+
+    assert_eq!(map.anchors[0].commit_sha, "b9sha0000");
+    assert!(
+        map.files
+            .iter()
+            .map(|f| f.repo_relative_path)
+            .eq(["src/new.rs"])
+    );
+}

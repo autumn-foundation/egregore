@@ -49,9 +49,12 @@ complexity score):
   a hotspot getting worse while it churns.
 - `last_change_commit`: the newest commit that changed the body.
 
-The **anchor** is the newest indexed commit per repository (highest
-topological rank, SHA-ascending tie-break), the same anchor
-[`recency`](recency.md) and [`churn`](churn.md) use. Never wall-clock time.
+The **anchor** is the current commit per repository: the stamped HEAD when it is
+indexed, else the newest indexed commit. [`recency`](recency.md) and
+[`churn`](churn.md) use the same one. Never wall-clock time. Only the anchor and
+its ancestors count; `off_line_commit_count` on the anchor says how many indexed
+commits do not lead to it
+([two lines of one repository](corpus-modes.md#two-lines-of-one-repository)).
 
 ## Which symbols rank
 

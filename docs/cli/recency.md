@@ -8,9 +8,10 @@ Every row is a stable, citable graph handle an agent can pivot on with
 `eg query lifeline`, `eg query change-impact`, `eg query locate`, or
 `eg query subsystem` — something raw `git log` shell-mining cannot offer.
 
-> **Dormancy is measured against the newest indexed commit, never wall-clock
-> "now".** The reference point is the newest indexed commit per repository
-> (highest topological rank, SHA-ascending tie-break) — the same anchor
+> **Dormancy is measured against the current commit, never wall-clock
+> "now".** The reference point is the stamped HEAD of each repository when it is
+> indexed, else its newest indexed commit
+> ([the anchor rule](corpus-modes.md#two-lines-of-one-repository)) — the same anchor
 > `eg query churn` uses for its `last_commit`. A symbol last changed *at* the
 > anchor commit has dormancy `0`. This keeps the ranking deterministic and
 > reproducible across replays: two runs over identical history are byte-for-byte
@@ -35,7 +36,7 @@ eg query recency --graph history.graph.jsonl --limit 10 --format text
 |----------|----------|-------------|
 | `--graph <PATH>` | one of | Graph JSONL produced by `eg scan-history`. |
 | `--data-dir <DIR>` | one of | Embedded `AletheiaDB` store populated by `eg ingest --adapter embedded` from a `scan-history` graph. Providing both `--graph` and `--data-dir` is an error. |
-| `--repo <SELECTOR>` | no | Restrict the ranking to one repository (see [Repository scope](query.md#repository-scope---repo-issue-67)). Unknown or ambiguous selectors exit `1` with the standard machine-readable stderr diagnostic. Each repository is anchored on its own newest indexed commit — no cross-repository bleed. |
+| `--repo <SELECTOR>` | no | Restrict the ranking to one repository (see [Repository scope](query.md#repository-scope---repo-issue-67)). Unknown or ambiguous selectors exit `1` with the standard machine-readable stderr diagnostic. Each repository is anchored on its own current commit — no cross-repository bleed. |
 | `--limit N` | no | Maximum ranked symbols returned. **Default `50`, maximum `500`.** Values outside `1..=500` are rejected with an `invalid_limit` diagnostic on stderr and exit `1`. |
 | `--format` | no | `json` (default) or `text`. |
 
@@ -46,6 +47,9 @@ eg query recency --graph history.graph.jsonl --limit 10 --format text
   the `eg query lifeline` (#96/#215) change-detection mechanics. Commits where a
   snapshot exists but the body is unchanged are not "changes" and do not reset
   dormancy.
+- Only the anchor and its ancestors count. A change on a line that a force push
+  abandoned is not a change here, and code that only that line has never ranks
+  ([two lines of one repository](corpus-modes.md#two-lines-of-one-repository)).
 - Every derivation is keyed on the `Symbol` node's stable record ID (ADR-0004
   identity), **never by name**, so same-name symbols never collapse into one row.
 - Only live (non-tombstoned) symbols can rank. A symbol deleted from the current
@@ -85,7 +89,7 @@ dormancy_days    = dormancy_seconds / 86_400   (whole days)
 ```
 
 Both endpoints are parsed as UTC instants (`chrono` RFC 3339), never compared as
-raw strings, and the anchor is the owning repository's newest indexed commit.
+raw strings, and the anchor is the owning repository's current commit.
 
 ## Ordering (deterministic)
 
@@ -107,7 +111,7 @@ the one-JSON-object-per-line contract of [`query.md`](query.md):
 {"ok":true,"result":{
   "ranking_basis":"least_recent_last_change",
   "tie_break":"dormancy_seconds_desc,last_change_commit_rank_asc,repo_relative_path_asc,record_id_asc",
-  "dormancy_basis":"measured against the newest indexed commit per repository, never wall-clock",
+  "dormancy_basis":"measured against the current commit per repository (the stamped HEAD when indexed, else the newest indexed commit), never wall-clock",
   "limit":50,
   "total_symbol_count":2,
   "returned_symbol_count":2,
@@ -125,12 +129,12 @@ the one-JSON-object-per-line contract of [`query.md`](query.md):
 |-------|------|-------------|
 | `ranking_basis` | string | Always `"least_recent_last_change"`. |
 | `tie_break` | string | The documented stable tie-break chain. |
-| `dormancy_basis` | string | States dormancy is measured against the newest indexed commit per repository, never wall-clock. |
+| `dormancy_basis` | string | States dormancy is measured against the current commit per repository, never wall-clock. |
 | `limit` | number | The limit applied to the ranking. |
 | `total_symbol_count` | number | Ranked symbols before truncation. |
 | `returned_symbol_count` | number | Symbols returned after truncation. |
 | `truncated` | boolean | Completeness signal: whether `--limit` cut the ranking. Never silent. |
-| `anchors` | array | The newest-indexed-commit anchor(s) dormancy was measured against — one per repository scope, sorted by repository record ID, each with `commit_sha` and `valid_time`. |
+| `anchors` | array | The current-commit anchor(s) dormancy was measured against — one per repository scope, sorted by repository record ID, each with `commit_sha` and `valid_time`, and with `off_line_commit_count` when indexed commits do not lead to the anchor. |
 | `symbols[]` | array | Ranked rows, most dormant first. |
 
 ### Row fields
