@@ -337,6 +337,8 @@ silently picks one; `unresolved` targets a `Diagnostic` carrying the redacted
 frame text, never an invented symbol; `path_only` targets the `File` node.
 Frames into stdlib/deps are classified `external` in a per-signature tally and
 mint no edge. Accepts `--data-dir` and `--at`/`--as-of` (mutually exclusive).
+The output ingests into the `scan-history` store it was resolved in (#766): the
+edge has no commit, and the store links it to the newest version of the target.
 Frames are non-identity. A binding proves the frame NAMES the symbol, never that
 the symbol is at fault. Deterministic and byte-stable; raw log text never enters
 the graph. See `docs/cli/resolve-frames.md`.
@@ -876,7 +878,7 @@ Honest limits: names that a function binds with `let`, a parameter or `const go 
 still match a same-named definition, and so does an `fn go(` inside a macro's
 arguments. A real call is still matched by name alone here, so it can link the
 file's last definition of that name. No record shape changed, so `SCHEMA_VERSION`
-is unchanged; `CACHE_SCHEMA_VERSION` went 49 → 50. Tests:
+is unchanged; `CACHE_SCHEMA_VERSION` went 50 → 51. Tests:
 `tests/integration/declared_names.rs`.
 
 ### Attribute-macro route registration (#445)
@@ -1392,8 +1394,8 @@ reads `agent_observation` for any agent claim whatever its evidence), the daemon
 `symbol_context` / `task_evidence` tools (the primary agentic consumption path).
 All three transports call the SAME derivation, so the RULE cannot drift; the one
 caveat is that CLI lanes derive over their corpus-filtered slice while the daemon's
-cross-domain verbs have no corpus selector (`observations_for_symbol` reads the
-HEAD-anchored corpus, the CLI default). Records already carry a `domain` namespace (#3), but `domain` is WHERE a
+`observations_for_symbol` has no corpus selector (it reads the HEAD-anchored
+corpus, the CLI default). Records already carry a `domain` namespace (#3), but `domain` is WHERE a
 record lives, not HOW MUCH it should be trusted: an `agent_memory` Observation
 may be an unverified guess, a guess backed by a passing verification record, or
 one since contradicted — all three sit in one domain, and an answer that mixes
@@ -1994,6 +1996,21 @@ store snapshot as the records: one store copy and one engine open per answer
 finds a refresh-retired symbol too. See the "Deleted symbols stay searchable"
 section of `docs/cli/query.md`.
 
+### The explorer over a history store (#796)
+
+`browse_nodes` and `node_neighbors` show the version at `HEAD` of each node.
+Code that `HEAD` no longer has keeps its row, with its last version,
+`status: "deleted"` and `blast_radius: false`. An edge of the code that `HEAD`
+no longer has, such as a removed call, is there too, after the live edges, with
+`status: "deleted"`. `total`, `kinds`, `domains`, `counts` and `labels` include
+deleted rows, and `deleted_counts` says how many edges of a node are deleted.
+Commits, changes and every record outside the code graph are always `live`, and
+so are the edges to them. The head cut is the one of the other lanes
+(`current_view`, `head_anchored_view`). It runs over the nodes that an answer
+shows, so the count over the whole store still decodes no record. Where two
+repositories share a commit, each node follows the `HEAD` of its own. A test
+compares the rows and edges with a plain scan of `HEAD`.
+
 ### Daemon reads of a history store (#638)
 
 The daemon answers unpinned verbs from the head view of a `scan-history` store
@@ -2028,6 +2045,24 @@ rows as a `status: "deleted"` row with the same `deletion` object, `--all-histor
 for the every-version union, `--at-head` to make the default explicit, and
 `corpus_mode` disclosed on every row. Identical on `--graph` and `--data-dir`.
 See `docs/cli/query.md` § `eg query symbols`.
+
+### Task answers HEAD-anchor the code they cite (#767)
+
+`eg query task`, the daemon verb `criteria_for_task` and the MCP tool
+`task_evidence` used to list every stored commit version of a cited record in
+`source_facts` (one function gave 11 rows over 11 commits), and deleted code as
+if live. They now list each cited record once at HEAD, then each one that the
+current code no longer has as a `status: "deleted"` row with the `deletion`
+object of `eg query symbol`, for files, modules and imports too. A link to code
+that `eg refresh` retired is such a row and no longer an `unresolved` link over
+`--data-dir` and in `criteria_for_task`; `task_evidence` reads a part of the
+store without the retired nodes, so there it stays `unresolved`. `eg query task`
+gains `--at-head` / `--all-history` (`params.all_history` on the verb), reads
+the head view by default, and discloses its corpus. The rows come from
+`query::task_code_facts` on every transport. A `criteria_for_task` call with
+`as_of.valid_time` still lists every version up to that instant, and reports no
+`corpus_mode`. Tests: `tests/integration/task_corpus.rs`. See
+`docs/cli/task-queries.md`.
 
 ### `eg query lifeline` (#96, #215)
 
@@ -2552,7 +2587,9 @@ process or socket operation. It parses each stored body and reads a closed list 
 `effects` lane: it is a cataloged API (`hop: 0`), or a function whose resolved `CALLS` reach one
 (`hop`, `witness`, `path_resolution`). `effect` is the worst one reached, in answer order `fs_write`,
 `process`, `network`, `fs_read`, `fs_remove` (removals, most often cleanup). A shape that an `Option` fits too is a row only when the API or the
-callee's signature says `Result`. Everything else is counted: `no_known_effect_count`,
+callee's signature says `Result`; there, a call of an `async fn` or an async runtime API without its
+own `.await` only drops a future that never ran, which is no dropped error and is not counted (#782).
+Everything else is counted: `no_known_effect_count`,
 `unjudged_count` (the failure path may report: a macro, a call with arguments, a named state),
 `test_drop_count` (unless `--include-tests`) and `unreadable_function_count`. `--from <name | record
 ID>` keeps the functions one function reaches. HEAD-anchored over history (head-view eligible, ADR
@@ -2586,8 +2623,11 @@ child process does are out of scope. See `docs/cli/test-hazards.md`.
 Tree-sitter; a collection's type comes from an annotation, a constructor, a struct field or the
 return type behind a resolved `CALLS` edge (`type_basis`), read through the file's imports. Each
 iteration is `exposed` (`collected`, `appended`, `written`, `first_match`, `tie_break`, `position`,
-`float_sum`), `unclear` (`passed_on`, `loop_effect`, `maybe_sorted`, `tie_break`; a row only with
-`--include-unclear`) or settled (counted). A list the same function sorts later on every path is settled. A
+`float_sum`), `unclear` (`passed_on`, `loop_effect`, `heap_order`, `maybe_sorted`, `tie_break`,
+`first_match`, `float_sum`; a row only with `--include-unclear`) or settled (counted). Settled is an
+allow-list: a step or a shape the lane does not know is `unclear` (#744). `retain` and `extract_if`
+count as iterations, their closures included. A list the same function sorts later on every path is
+settled, and so is a local `BinaryHeap` drained in order. A
 collection with its own hasher argument is left out; one no import proves is counted in
 `unproven_site_count`; test code in `test_site_count` unless `--include-tests`. Rows cite the
 function's span and a `site_ordinal`, with `site_span_absent_reason`, because stored bodies keep no
@@ -3480,8 +3520,7 @@ its stop and the reason to stderr as `service_start`, `service_stopping` and
 `GET /v1/records` streams its answer from a compressed copy, so a read of a
 store of 765,000 records peaks at 5.5 GiB over both processes, where it was
 killed past 13 GiB. Over a daemon without their verbs, `browse_nodes` and
-`node_neighbors` read it into a slim copy (`src/slim_records.rs`), which `eg serve` holds in 0.3 GiB where the
-whole records take 1.5 GiB; the answers are the same. See "Memory of a large
+`node_neighbors` read it on each call and keep nothing. See "Memory of a large
 store" in `docs/cli/serve.md`.
 `eg serve` and `eg mcp` run each tool call on the blocking thread pool,
 at most four at once (`MAX_CONCURRENT_TOOL_CALLS`), so a slow call never
@@ -3521,9 +3560,20 @@ The daemon answers `symbol_context`, `task_evidence`, `failure_history`,
 `blast_radius` itself (ADR 0024): it walks the stored edges from what the call names, reads only the
 records that the answer can need, and runs the same renderer over them, so the
 answer is the one a full read gives. A store in which two repositories share a
-commit is read whole. One read of more than 50,000 records runs at a time.
+commit is read whole, except for the two tools of the explorer. One read of more than 50,000 records runs at a time.
 What the freshness stamp reads is kept until the next write, so a burst of
-`search_code` calls reads it once.
+`search_code` calls reads it once. `symbol_context` and `failure_history` read
+the corpus that `eg query context` and `eg query failures` read by default, one
+version per live ID at `HEAD` (issue #756).
+
+A handle to deleted code is a miss in `eg query context`, `eg query failures`
+and those two tools, and the refusal says so: `error.deleted` has one row per
+deleted record with its last path, span and commit, `status: "deleted"` and the
+`deletion` object of `eg query symbol`. It covers symbols, files (`failures`)
+and code that `eg refresh` retired, by name, path, record ID or `file:span`
+candidate. The codes and exit codes are as before. `--all-history` marks
+nothing, and an evicted repository is never named. The rows come from
+`query::deleted_code_of_handle`. Tests: `tests/integration/mcp_head_view.rs`.
 
 `eg write decision` (and the MCP `record_decision` tool) records a
 live-authored `Decision` (decision, rationale, scope, confidence, evidence

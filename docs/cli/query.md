@@ -28,7 +28,7 @@ eg query similar <HANDLE> --data-dir <DIR>  [--limit N] [--format json|text]
 eg query implementors <TRAIT> --graph <PATH>   [--at <COMMIT>] [--as-of <INSTANT>] [--repo <SELECTOR>] [--format json|text]
 eg query implementors <TRAIT> --data-dir <DIR> [--at <COMMIT>] [--as-of <INSTANT>] [--repo <SELECTOR>] [--format json|text]
 eg query context  <NAME>  --graph <PATH>    [--repo-path <DIR>] [--max-records N] [--candidate <RECORD_ID|FILE:SPAN>] [--max-tokens N | --max-bytes N]
-eg query task     <HANDLE> --graph <PATH>
+eg query task     <HANDLE> --graph <PATH> [--at-head | --all-history]
 eg query task-ready       --graph <PATH>    [--format json|text]
 eg query task-ready       --data-dir <DIR>  [--format json|text]
 eg query task-overlap     --graph <PATH>    [--format json|text] [--status <LIST>]
@@ -573,6 +573,18 @@ ingested store, no project config. See [query-lanes.md](query-lanes.md).
 | `2` | No match found. A single-line message is written to stderr. Stdout is empty. (Exception: `eg query resolve` reports a dangling handle as a structured `dangling_handle` JSON envelope on stdout — see the read-back citation contract below.) |
 | `141` | Stdout's reader closed early (`eg query … \| head`). Nothing is written to stderr; the rows the reader took were already printed. Applies to every `eg`/`egregore` command (`src/broken_pipe.rs`). |
 
+### Deleted code on `no_match` (#756)
+
+`eg query context` and `eg query failures` answer about the code at `HEAD`, so
+a handle to deleted code exits `2`. The error object then also carries
+`deleted`: one row per deleted record with its last `repo_relative_path`,
+`span` and `git_commit`, `"status": "deleted"`, and the `deletion` object of
+`eg query symbol` (`basis`, and `deleted_in_commit` when a commit removed it).
+A moved file reads the same way: the old path was deleted by the commit that
+moved it. No `deleted` field means that the store never held such code. With
+`--all-history` the old versions are the answer, so nothing is marked. The MCP
+tools `symbol_context` and `failure_history` add the same rows.
+
 ### Bare-name suggestions on `no_match` (Wayfinder)
 
 Stored symbol names are qualified: Rust symbols carry their module path
@@ -1081,6 +1093,7 @@ See [`freshness.md`](freshness.md) for the standalone store-level report.
 
 `eg query symbol` and `eg query file` return an `extraction_completeness` signal (`complete` / `partial`) in their JSON output format.
 - `complete`: The queried file or symbol scope contains zero `Diagnostic` markers (unparsed macro blocks or syntax errors).
+  A file whose syntax tree holds an error has one `syntax_error` marker (issue #777), for example a file with merge-conflict markers; see [diagnostics.md](diagnostics.md).
 - `partial`: The scope contains at least one active `Diagnostic` marker, indicating that code extraction may have been incomplete, and some symbols or elements within this scope might be missing from the index.
 
 For `eg query file <file>`, if the completeness is `partial`, the output also includes a `diagnostics` array enumerating the active diagnostic markers within that file (each containing `record_id`, `repo_relative_path`, and `span`). The array is on the first printed row.

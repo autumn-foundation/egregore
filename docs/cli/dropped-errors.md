@@ -96,6 +96,14 @@ environment variable is an answer, not a failure, so `env` is no effect here.
 `unwrap_or(..)`, `unwrap_or_default()` and `map_or(..)` fit other types too, so
 there the API or the return type in the callee's signature must say `Result`.
 
+A call that gives a future needs its own `.await` as well. `let _ = save(p);` on
+an `async fn` drops the future: the write never ran, so there is no error to
+lose, and the statement is neither a row nor counted. A repository function
+counts as one by its stored signature (`async fn`), and a `tokio::` or
+`async_std::` API by what it is: `Command::spawn` and `UnixListener::bind` of
+tokio, for example, run at once and need no `.await`. Clippy's
+`let_underscore_future` finds the dropped futures themselves.
+
 The graph keeps one edge per callee, not per call. So when a function writes
 calls of one name in several ways (`a::save()` and `b::save()`, or `x.save()` and
 `y.save()`), an edge to one `save` proves nothing about the others. Such a call is
@@ -166,6 +174,7 @@ errors. The lane does not see:
 - `let _ = writeln!(..)` and everything else inside a macro;
 - whether the callee hands on the error of the effect it reaches, or fails for
   another reason;
+- an operation that never ran because its future was dropped;
 - errors that `map_err(|_| ..)` replaces with another error;
 - trait-object and generic dispatch, function values and dependencies;
 - languages other than Rust.

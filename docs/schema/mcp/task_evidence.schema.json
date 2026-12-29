@@ -519,6 +519,14 @@
       },
       "type": "array"
     },
+    "corpus_mode": {
+      "description": "The corpus that `source_facts` was read from.",
+      "enum": [
+        "head_anchored",
+        "single_snapshot"
+      ],
+      "type": "string"
+    },
     "decisions": {
       "items": {
         "additionalProperties": true,
@@ -1371,6 +1379,40 @@
       "items": {
         "additionalProperties": true,
         "properties": {
+          "deletion": {
+            "additionalProperties": true,
+            "description": "How the record was deleted. Present with `status`.",
+            "properties": {
+              "basis": {
+                "enum": [
+                  "commit",
+                  "refresh",
+                  "absent_at_head"
+                ],
+                "type": "string"
+              },
+              "deleted_at": {
+                "type": "string"
+              },
+              "deleted_in_commit": {
+                "type": "string"
+              },
+              "note": {
+                "type": "string"
+              },
+              "scanned_head_commit": {
+                "type": "string"
+              },
+              "tombstone_record_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "basis",
+              "note"
+            ],
+            "type": "object"
+          },
           "git_commit": {
             "type": [
               "string",
@@ -1439,6 +1481,10 @@
               "object",
               "null"
             ]
+          },
+          "status": {
+            "const": "deleted",
+            "description": "Present only when the current code no longer has the record."
           },
           "symbol_kind": {
             "type": [

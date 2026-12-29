@@ -122,7 +122,7 @@ old to support `--all-history` is refused with exit 1, never answered at HEAD.
 
 | Category | Lanes | Corpus behavior |
 | --- | --- | --- |
-| **Flipped + flagged** | `deps`, `transitive-callers`, `transitive-callees`, `path`, `who-imports`, `change-impact`, `cycles`, `evidence-path`, `context`, `subsystem`, `symbol`, `symbols`, `file`, `failures`, `unsafe-sites`, `unwrap-expect`, `debt-markers` | New default `head_anchored`; `--all-history` opts into `union`; `--at-head` forces head. |
+| **Flipped + flagged** | `deps`, `transitive-callers`, `transitive-callees`, `path`, `who-imports`, `change-impact`, `cycles`, `evidence-path`, `context`, `subsystem`, `task`, `symbol`, `symbols`, `file`, `failures`, `unsafe-sites`, `unwrap-expect`, `debt-markers` | New default `head_anchored`; `--all-history` opts into `union`; `--at-head` forces head. |
 | **Head-anchored (already)** | `public-api`, `unreferenced`, `at`, `locate`, `who` (who-changed), `undocumented`, `verification-coverage` | HEAD-anchor by default; disclose `head_anchored` (or `single_snapshot`); `--at`/`--as-of` pin a commit. |
 | **History-analysis (union by design)** | `churn`, `coupling`, `lifeline`, `deltas`, `public-api-deltas`, `ownership`, `recency`, `changes` | Union by design; disclose `union`. No corpus flags. |
 
@@ -139,6 +139,10 @@ Issue #585 flipped `symbols` (the partial-name finder) the same way: it listed
 every commit version of every symbol, deleted ones as if live. It now lists one
 HEAD row per live symbol plus a `status: "deleted"` row per removed match, like
 `symbol`, and gains the flag pair.
+Issue #767 flipped `task`: its `source_facts` listed every commit version of
+each cited record, deleted ones as if live. It now lists one HEAD row per live
+record plus a `status: "deleted"` row per removed one, and gains the flag pair,
+also with `--daemon`. The flags change `source_facts` only.
 `symbol`, `symbols` and `file` disclose the corpus per NDJSON row rather than on an envelope
 (`file` stamps rows only over a store that carries commit history); the
 inventory lanes that already offered `--at` keep it as `commit_pinned` and reject

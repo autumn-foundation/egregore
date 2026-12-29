@@ -4,9 +4,8 @@
 //! record of a store and read a few fields of it. A [`GraphRecord`] is as wide
 //! as its widest node, so a reader that keeps one per record pays for fields
 //! that those passes never touch. They take a [`RecordShape`] instead: a
-//! `GraphRecord` has one, and so does a smaller copy of it
-//! ([`SlimRecords`](crate::slim_records::SlimRecords)). One rule then answers
-//! for both.
+//! `GraphRecord` has one, and so does what a pass borrows from the engine. One
+//! rule then answers for both.
 
 use crate::ir::{
     EdgeLabel, GraphRecord, NodeKind, RepositoryIdentityPayload, SourceSnapshotPayload,
@@ -50,8 +49,7 @@ pub struct NodeShape<'a> {
     pub title: Option<&'a str>,
     /// Language-specific symbol category.
     pub symbol_kind: Option<&'a str>,
-    /// Human-readable summary. A slim record may cut it past
-    /// [`ROW_SUMMARY_MAX_CHARS`](crate::explore::ROW_SUMMARY_MAX_CHARS).
+    /// Human-readable summary.
     pub summary: &'a str,
     /// The first and last line of the span, one-based.
     pub lines: Option<(usize, usize)>,

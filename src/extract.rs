@@ -16,6 +16,8 @@ use crate::languages::Language;
 use crate::languages::cross_file::FileFacts;
 use crate::{SourceFileScanOutcome, code_graph_producer, scan_source_bytes_records};
 
+pub use crate::languages::common::SYNTAX_ERROR;
+
 /// The version of this crate, for the origin of what it reads.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

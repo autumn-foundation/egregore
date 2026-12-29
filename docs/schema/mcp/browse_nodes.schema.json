@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": true,
-  "description": "One page of the live nodes of the store that match a text, kind, domain and repository, with facet counts (the zerg index explorer).",
+  "description": "One page of the nodes of the store that match a text, kind, domain and repository, with facet counts (the zerg index explorer).",
   "properties": {
     "disclaimer": {
       "type": "string"
@@ -181,6 +181,13 @@
               "null"
             ]
           },
+          "status": {
+            "enum": [
+              "live",
+              "deleted"
+            ],
+            "type": "string"
+          },
           "summary": {
             "type": "string"
           },
@@ -195,6 +202,7 @@
           "domain",
           "summary",
           "versions",
+          "status",
           "blast_radius"
         ],
         "type": "object"

@@ -40,7 +40,8 @@ use std::path::Path;
 
 use aletheia_egregore::crate_attribution::{CrateAttributionIndex, ManifestPackageFact};
 use aletheia_egregore::extract::{
-    ReadSource, language_of, parser_versions, read_source, repository_name, settle_coverage,
+    ReadSource, SYNTAX_ERROR, language_of, parser_versions, read_source, repository_name,
+    settle_coverage,
 };
 use aletheia_egregore::fs::{ScanCoverageTally, discover_source_files_with_coverage};
 use aletheia_egregore::identity::{
@@ -345,6 +346,12 @@ impl<'s> Extractor<'s> {
             .iter()
             .map(|(path, reason)| format!("{reason} {path}"))
             .collect();
+        problems.extend(
+            self.parsed
+                .iter()
+                .filter(|(_, parsed)| parsed.syntax_error)
+                .map(|(path, _)| format!("{SYNTAX_ERROR} {path}")),
+        );
         let manifests = self.manifests(snapshot, &attribution, &mut problems)?;
         let mut indexed: BTreeSet<&str> = self.parsed.keys().map(String::as_str).collect();
         for (path, wants) in manifests {

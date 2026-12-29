@@ -256,5 +256,7 @@ ordered by store write-order) resolves those.
 ## Out of scope for this slice
 
 Adding non-Rust/Python/TypeScript/Go parsers, `.gitignore`-semantics changes, and
-per-file partial-parse coverage are out of scope: this is file-level
-indexed/skipped accounting only.
+per-file partial-parse counts are out of scope: `ScanCoverage` is file-level
+indexed/skipped accounting only. A file that parses with syntax errors counts as
+indexed. It has a `syntax_error` marker instead, which `eg query diagnostics`
+lists and which makes its `extraction_completeness` `partial` (issue #777).

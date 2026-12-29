@@ -33,7 +33,9 @@ directions, and by label.
    the vector nodes, the code that those records name, and the frame of the
    store (repositories, files, commits, history markers).
 3. **A store in which two repositories share a commit is read whole.** The edges
-   of the whole store tell their records apart.
+   of the whole store tell their records apart. The explorer (last point) is the
+   exception: it reads the containers of each node that it shows, up to the
+   repository, and those tell whose version it is.
 4. **One large read at a time.** A read of more than 50,000 record IDs waits
    for the one before it, without a hold on the store, so writes go on. A small
    read never waits. A widely called file reaches 400,000 edges and takes 1.5 GB
@@ -72,7 +74,9 @@ directions, and by label.
    A `repo` filter needs the owner of every node, so it also reads the
    containment edges. `node_neighbors` reads the node, its edges and the far
    ends. The fleet writes every few minutes, so nearly every page of the
-   explorer paid for a whole read before.
+   explorer paid for a whole read before. A row shows the version at `HEAD`, or
+   the last version of deleted code with `status: "deleted"` (#796). The counts
+   include deleted code, so they need no head view of the store.
 
 Still over a full read: `symbol_at` with `tx_as_of`, for which the daemon rebuilds every commit. On the
 store below that ran a machine with 16 GB out of memory. It needs its own

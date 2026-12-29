@@ -101,11 +101,36 @@ const fn edge_label_kept(label: EdgeLabel) -> bool {
     matches!(label, EdgeLabel::Contains | EdgeLabel::Defines)
 }
 
+/// What a `scan-history` replay says with a kind of record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplayRole {
+    /// A part of the code at a commit. When `HEAD` lacks it, it is deleted.
+    Code,
+    /// The repository, or its history. A later commit does not end it.
+    History,
+    /// A replay does not write it.
+    NotReplayed,
+}
+
+/// Whether a node of this kind and domain is code, which a commit can delete.
+pub(crate) fn is_code_node(kind: NodeKind, domain: Option<&str>) -> bool {
+    is_replay_owned_node(kind, domain) && node_role(kind) == ReplayRole::Code
+}
+
+/// Whether an edge with this label is a part of the code, which a commit can
+/// remove.
+pub(crate) fn is_code_edge(label: EdgeLabel) -> bool {
+    edge_role(label) == ReplayRole::Code
+}
+
 /// Node kinds a `scan-history` replay writes.
-const fn is_replay_node_kind(kind: NodeKind) -> bool {
+fn is_replay_node_kind(kind: NodeKind) -> bool {
+    node_role(kind) != ReplayRole::NotReplayed
+}
+
+const fn node_role(kind: NodeKind) -> ReplayRole {
     match kind {
-        NodeKind::Repository
-        | NodeKind::File
+        NodeKind::File
         | NodeKind::Module
         | NodeKind::Symbol
         | NodeKind::Import
@@ -114,12 +139,13 @@ const fn is_replay_node_kind(kind: NodeKind) -> bool {
         | NodeKind::DebtMarker
         | NodeKind::UnsafeSite
         | NodeKind::LintSuppression
-        | NodeKind::DependencyDeclaration
+        | NodeKind::DependencyDeclaration => ReplayRole::Code,
+        NodeKind::Repository
         | NodeKind::ScanCoverage
         | NodeKind::HistoryReplayWindow
         | NodeKind::HistoryReplayTip
         | NodeKind::Commit
-        | NodeKind::Change => true,
+        | NodeKind::Change => ReplayRole::History,
         NodeKind::SemanticDrift
         | NodeKind::EmbeddingModel
         | NodeKind::EmbeddingVector
@@ -173,12 +199,16 @@ const fn is_replay_node_kind(kind: NodeKind) -> bool {
         | NodeKind::NamingDecision
         | NodeKind::Constraint
         | NodeKind::RetirementReceipt
-        | NodeKind::ReinstatementReceipt => false,
+        | NodeKind::ReinstatementReceipt => ReplayRole::NotReplayed,
     }
 }
 
 /// Edge labels a `scan-history` replay writes.
-const fn is_replay_edge_label(label: EdgeLabel) -> bool {
+fn is_replay_edge_label(label: EdgeLabel) -> bool {
+    edge_role(label) != ReplayRole::NotReplayed
+}
+
+const fn edge_role(label: EdgeLabel) -> ReplayRole {
     match label {
         EdgeLabel::Contains
         | EdgeLabel::Defines
@@ -187,10 +217,9 @@ const fn is_replay_edge_label(label: EdgeLabel) -> bool {
         | EdgeLabel::Calls
         | EdgeLabel::Implements
         | EdgeLabel::Mentions
-        | EdgeLabel::ChangedIn
-        | EdgeLabel::ParentOf
         | EdgeLabel::Constructs
-        | EdgeLabel::RegistersRoute => true,
+        | EdgeLabel::RegistersRoute => ReplayRole::Code,
+        EdgeLabel::ChangedIn | EdgeLabel::ParentOf => ReplayRole::History,
         EdgeLabel::DriftsFrom
         | EdgeLabel::DriftsPrior
         | EdgeLabel::MeasuredBy
@@ -229,7 +258,7 @@ const fn is_replay_edge_label(label: EdgeLabel) -> bool {
         | EdgeLabel::CapturedFrom
         | EdgeLabel::Aggregates
         | EdgeLabel::FrameResolvesTo
-        | EdgeLabel::EmittedDuring => false,
+        | EdgeLabel::EmittedDuring => ReplayRole::NotReplayed,
     }
 }
 

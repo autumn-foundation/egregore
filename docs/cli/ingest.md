@@ -444,6 +444,12 @@ same observation therefore stores the same graph whether it went through
   newest by `(valid_time, observed_at, git_commit)`, as the daemon routes it.
   `eg write` has no commit flag, so this is how a CLI observation about a
   symbol with history gets its edge.
+- An edge record in the batch that names no commit, of any domain but the code
+  graph (a `FRAME_RESOLVES_TO` edge of `eg resolve-frames`, a `TOUCHES_FILE`
+  edge of `eg import github`, an edge of `eg link-evidence`), is linked to the
+  newest version of its target and is stored with no commit (issue #766). A
+  code-graph edge with no commit to a target held only at several commits is
+  refused.
 - Triple-only links (no `target_record_id`) get no edge at ingest: they name
   no record, and only the daemon resolves the triple against the store.
 - Only `agent_memory:v1:` and `verification:v1:` nodes carry evidence links;

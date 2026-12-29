@@ -53,7 +53,8 @@ The links of the file itself, such as its imports, count from the first line.
   same code again writes nothing, also from a new process.
 - A write that changes something adds one `Ingest` node, and sets `head`, `dirty`
   and `ingested` of the `Repo`. A new problem, such as a file that no parser can
-  read, is a change too.
+  read, is a change too. A file with a syntax error is read and is a problem as
+  well (`syntax_error <path>`), because symbols of it can be missing.
 - A write of the commit that the store already has, with no dirty tree before or
   now, is a [correction](store.md#how-a-write-works). The code is the same, so
   only the extractor can differ. It is true from one microsecond after the last

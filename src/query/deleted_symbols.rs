@@ -26,7 +26,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use super::{RepositoryIndex, symbol_lifeline};
+use super::{RepositoryIndex, lifeline::code_lifeline};
 use crate::ir::{GraphRecord, NodeKind};
 
 /// How a deleted symbol left the current code.
@@ -93,7 +93,8 @@ pub struct SymbolDeletion {
     pub note: &'static str,
 }
 
-/// A deleted symbol: its last recorded version plus the deletion marker.
+/// A deleted symbol, or another deleted code node: its last recorded version
+/// plus the deletion marker.
 #[derive(Debug, Clone)]
 pub struct DeletedSymbol<'r> {
     /// The last recorded version of the symbol.
@@ -136,6 +137,23 @@ pub fn deleted_symbols_matching<'r>(
     index: &RepositoryIndex,
     committed: bool,
 ) -> Vec<DeletedSymbol<'r>> {
+    let wanted = |kind: NodeKind, _: &str, name: Option<&str>| {
+        kind == NodeKind::Symbol && name.is_some_and(&matches)
+    };
+    deleted_code_matching(records, retired_nodes, wanted, index, committed)
+}
+
+/// Every deleted code node whose kind, record ID and name satisfy `wanted`,
+/// one per record ID.
+///
+/// The form of [`deleted_symbols_matching`] for any kind of code node.
+pub(super) fn deleted_code_matching<'r>(
+    records: &'r [GraphRecord],
+    retired_nodes: &'r [GraphRecord],
+    wanted: impl Fn(NodeKind, &str, Option<&str>) -> bool,
+    index: &RepositoryIndex,
+    committed: bool,
+) -> Vec<DeletedSymbol<'r>> {
     let evicted = crate::repo_evict::active_eviction_tombstoned_ids(records);
     let retired = super::as_of::worktree_retired_code_ids(records);
     let off_head: HashSet<String> = if committed {
@@ -170,7 +188,7 @@ pub fn deleted_symbols_matching<'r>(
     > = BTreeMap::new();
     for (i, record) in records.iter().chain(retired_nodes).enumerate() {
         let GraphRecord::Node {
-            kind: NodeKind::Symbol,
+            kind,
             id,
             name: node_name,
             temporal,
@@ -180,7 +198,7 @@ pub fn deleted_symbols_matching<'r>(
         else {
             continue;
         };
-        if !node_name.as_deref().is_some_and(&matches) || evicted.contains(id.as_str()) {
+        if !wanted(*kind, id, node_name.as_deref()) || evicted.contains(id.as_str()) {
             continue;
         }
         if !retired.contains(id.as_str()) && !off_head.contains(id.as_str()) {
@@ -217,7 +235,7 @@ pub fn deleted_symbols_matching<'r>(
                 note: DeletionBasis::Refresh.note(),
             };
             let deletion = if !retired.contains(id) {
-                committed_deletion(records, id, index)
+                committed_deletion(records, record, index)
             } else if committed && !committed_at_head.contains(id) {
                 // A refresh that also caught history up (ADR 0012) replayed
                 // the removing commit: name it, as a fresh `eg init` would.
@@ -225,7 +243,7 @@ pub fn deleted_symbols_matching<'r>(
                 // a merge after a side branch removed it) left only the
                 // working tree, and a removal no commit records stays
                 // `refresh`.
-                Some(committed_deletion(records, id, index))
+                Some(committed_deletion(records, record, index))
                     .filter(|d| d.basis == DeletionBasis::Commit)
                     .unwrap_or_else(refresh)
             } else {
@@ -253,14 +271,19 @@ fn scanned_head(
     head.map(str::to_owned)
 }
 
-/// The removing commit of a symbol absent at HEAD, from the lifeline's last
+/// The removing commit of a code node absent at HEAD, from the lifeline's last
 /// event — `absent_at_head` when that event is not a removal.
 fn committed_deletion(
     records: &[GraphRecord],
-    id: &str,
+    record: &GraphRecord,
     index: &RepositoryIndex,
 ) -> SymbolDeletion {
-    let removal = symbol_lifeline(records, id, index.owner_of(id))
+    let kind = match record {
+        GraphRecord::Node { kind, .. } => *kind,
+        GraphRecord::Edge { .. } | GraphRecord::Tombstone { .. } => NodeKind::Symbol,
+    };
+    let id = record.id();
+    let removal = code_lifeline(records, index, kind, id, index.owner_of(id))
         .ok()
         .and_then(|events| events.into_iter().last())
         .filter(|event| event.event_type == super::LifelineEventKind::Removed);

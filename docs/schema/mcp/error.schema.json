@@ -21,6 +21,88 @@
         "commit_prefix": {
           "type": "string"
         },
+        "deleted": {
+          "items": {
+            "additionalProperties": true,
+            "properties": {
+              "deletion": {
+                "additionalProperties": true,
+                "description": "How the record was deleted. Present with `status`.",
+                "properties": {
+                  "basis": {
+                    "enum": [
+                      "commit",
+                      "refresh",
+                      "absent_at_head"
+                    ],
+                    "type": "string"
+                  },
+                  "deleted_at": {
+                    "type": "string"
+                  },
+                  "deleted_in_commit": {
+                    "type": "string"
+                  },
+                  "note": {
+                    "type": "string"
+                  },
+                  "scanned_head_commit": {
+                    "type": "string"
+                  },
+                  "tombstone_record_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "basis",
+                  "note"
+                ],
+                "type": "object"
+              },
+              "git_commit": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "type": "string"
+              },
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "record_id": {
+                "type": "string"
+              },
+              "repo_relative_path": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "span": {
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "status": {
+                "const": "deleted"
+              }
+            },
+            "required": [
+              "record_id",
+              "kind",
+              "status",
+              "deletion"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
         "diagnostics": {
           "items": {
             "properties": {

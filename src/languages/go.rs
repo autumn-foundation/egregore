@@ -11,7 +11,8 @@ use crate::{
     languages::common::{
         Declarations, SymbolBody, add_graph_edge, collapse_whitespace, descendant_kinds,
         emit_reference_edges, identifier_text, next_symbol_ordinal, node_name,
-        normalize_c_like_code, path_segments, reference_text_by_trigger, repeatable_node_id, span,
+        normalize_c_like_code, path_segments, record_syntax_errors, reference_text_by_trigger,
+        repeatable_node_id, span,
     },
 };
 
@@ -87,7 +88,9 @@ pub fn extract_file_source(
             extractor.emit_reference_edges();
             Ok(())
         },
-    )
+    )?;
+    record_syntax_errors(&tree, file, file_id, repository_id, "go", graph);
+    Ok(())
 }
 
 /// A deferred embedding relationship, resolved to an `Implements` edge after the
