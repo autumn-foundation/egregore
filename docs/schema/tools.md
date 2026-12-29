@@ -39,12 +39,16 @@ An answer keeps the fields of [mcp.md](mcp.md) §4. These are the differences:
 - `direct_callers` and `direct_callees` have proven calls only. A call that the
   resolver could not decide is in `possible_callers` or `possible_callees`, with
   `resolution: "ambiguous"` and `choices`, the number of symbols that it can
-  mean. The fewest choices come first. The walk does not go on from a guess. In
+  mean. The walk does not go on from a guess. In
   this repository, about 95% of the places in the old lists were guesses, and
   they pushed proven callers out.
 - A Rust call that only its text shows is a guess too, with `resolution:
   "text_match"`. It links a function to any `new` of its file. Python, TypeScript
   and Go have no resolver, so there the walk follows these calls.
+- `possible_callers` has the likeliest callers first. The field `evidence` of a
+  row says why it has its place: see [The order of the possible
+  callers](#the-order-of-the-possible-callers). `possible_callees` has the fewest
+  choices first, which says little about which guess is true.
 - `outside_names` lists what the code calls outside the repository.
 - `site_lines` has the lines of each call or use.
 - `tests` has proven paths first, and then tests that reach the code through one
@@ -67,6 +71,45 @@ by key.
 **`search_code`**: the same texts get a vector, so the ranking is the same. The
 vectors follow the store by the time of each symbol: only what changed is made
 again. The store decides whether a match is live.
+
+## The order of the possible callers
+
+The owner of a method is its type, or the trait that declares it. The owner of a
+function is its module. `evidence` is the first of these that holds:
+
+| `evidence` | Meaning |
+|---|---|
+| `caller_names_owner` | The source of the caller names the owner |
+| `same_file` | The caller is in the file of the target |
+| `file_names_owner` | Other code of the caller's file, or an import there, names the owner |
+| `same_crate` | The caller has the same `Cargo.toml` as the target |
+| `name_only` | Only the name of the call fits |
+
+Then the fewest choices come first, then the path. For a file or a module, a
+caller has its best guess about any symbol in it. The order drops nothing, and
+no evidence is a proof: a true caller can be `name_only`.
+
+[Issue 800](https://github.com/autumn-foundation/egregore/issues/800) measured
+this against rust-analyzer on 1,664 symbols of six Rust repositories with more
+than 20 possible callers. The number is the part of the true callers in the first
+20 rows, of those that fit there:
+
+| Repository | By choices and path | By evidence |
+|---|---:|---:|
+| egregore | 0.332 | 0.809 |
+| toml | 0.448 | 0.884 |
+| regex | 0.460 | 0.883 |
+| jiff | 0.411 | 0.795 |
+| clap | 0.676 | 0.856 |
+| h2 | 0.689 | 0.814 |
+| Mean | 0.503 | 0.840 |
+
+- The evidence comes from the source and the imports in the store. The store has
+  no comments, so a name in a comment does not count.
+- An owner is only a name. Another type with the same name counts too.
+- The answer reads the source of each caller. On 2026-12-28 the slowest symbol of
+  this repository took 0.2 s and the slowest file 0.5 s, against 0.06 s and
+  0.3 s by choices and path.
 
 ## `query`
 
@@ -115,7 +158,7 @@ in 60 names for each of the other tools.
 
 | This repository | Mean | Slowest | Today |
 |---|---:|---:|---:|
-| `blast_radius` | 4 ms | 114 ms | 5 to 6 s |
+| `blast_radius` | 4 ms | 143 ms | 5 to 6 s |
 | `symbol_context`, `symbol_at`, `node_neighbors` | 1 ms | 3 ms | |
 | `browse_nodes` | 55 ms | 75 ms | |
 | Memory after the questions | | 388 MB | 1,593 MB |
