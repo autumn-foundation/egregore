@@ -184,6 +184,7 @@ pub(crate) fn tell_deleted_code(
 }
 
 /// Whether `payload` refuses a handle and names no deleted code.
+#[cfg(feature = "embedded-aletheiadb")]
 pub(crate) fn is_bare_miss(payload: &Value) -> bool {
     let error = &payload["error"];
     matches!(error["code"].as_str(), Some("no_match" | "stale_handle"))

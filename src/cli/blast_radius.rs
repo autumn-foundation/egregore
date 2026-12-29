@@ -33,6 +33,7 @@ pub(crate) fn parse_range(range: &str) -> Option<(&str, &str)> {
 
 /// The record IDs that the radius of `base..head` starts from; none when the
 /// range or `repo` does not resolve.
+#[cfg(feature = "embedded-aletheiadb")]
 pub(crate) fn range_anchors(
     records: &[GraphRecord],
     base: &str,
