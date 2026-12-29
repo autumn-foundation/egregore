@@ -66,7 +66,7 @@ An answer keeps the fields of [mcp.md](mcp.md) §4. These are the differences:
 - An error has its `severity` and `text`. Its code is found when somebody asks, so
   no `resolve-frames` has to run first.
 - Spans come with the busiest first. Their window ends with the last hour in the
-  store.
+  store. Spans also count when the code of their repository is not in the store.
 - `edge_record_id` of an error is its link to the place in the backtrace.
 - `drift_history` and `policy` are empty. Step 6 brings what they need.
 

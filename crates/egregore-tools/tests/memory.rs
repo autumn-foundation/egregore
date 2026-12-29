@@ -7,8 +7,8 @@ use egregore_store::{
     EdgeLabel, EdgeRef, Found, NodeLabel, NodeRef, Store, ValidTime, Value as Stored,
 };
 use egregore_tools::{
-    Author, Decision, Evidence, Failure, Observation, record_decision, record_failure,
-    record_observation,
+    Author, BrowseQuery, Decision, Evidence, Failure, Observation, browse_nodes, record_decision,
+    record_failure, record_observation,
 };
 use serde_json::{Value, json};
 
@@ -312,4 +312,17 @@ fn a_failure_is_on_code_and_for_a_task() {
         ..claim
     };
     assert_eq!(error(&ask(kind)), ("invalid_field", "failure_kind"));
+}
+
+#[test]
+fn browse_finds_a_task_by_its_title() {
+    let demo = Demo::new();
+    let query = BrowseQuery {
+        text: Some("fix the LOOP"),
+        ..BrowseQuery::default()
+    };
+    let answer = browse_nodes(&demo.store, &query).unwrap();
+    assert_eq!(answer["total"], 1, "{answer}");
+    assert_eq!(answer["nodes"][0]["kind"], "Task");
+    assert_eq!(answer["nodes"][0]["name"], "Fix the loop");
 }

@@ -237,6 +237,8 @@ fn title(entry: &Entry) -> Option<&str> {
     match entry.label {
         NodeLabel::Commit => stored.text("summary").or_else(|| stored.text("sha")),
         NodeLabel::Ingest => stored.text("tool"),
+        // An issue, a pull request or a local task has a title.
+        NodeLabel::Task => stored.text("title"),
         _ => stored.text("name"),
     }
 }

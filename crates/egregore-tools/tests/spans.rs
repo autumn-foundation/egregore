@@ -295,3 +295,26 @@ fn a_deleted_kind_of_span_has_no_row() {
     demo.delete("stays");
     demo.same(&asked());
 }
+
+#[test]
+fn old_spans_with_no_code_here_are_found() {
+    let mut demo = Demo::new();
+    let code = json!({ "path": "src/main.rs", "line": 1 });
+    let old = span("old", None, &code, "2026-01-01T00:00:00Z", 1);
+    demo.add(Some("acme/unscanned"), &[old]);
+    let elsewhere = json!({ "path": "docs/guide.md", "line": 1 });
+    let new = span("new", None, &elsewhere, "2026-12-01T00:00:00Z", 1);
+    demo.add(None, &[new]);
+    let asked = |under: &str| HotPathsArgs {
+        under: Some(under.to_owned()),
+        ..asked()
+    };
+    let answer = hot_paths(&demo.store, &asked("src/")).unwrap();
+    assert_eq!(
+        answer["diagnostics"],
+        json!(["no_rows_in_window"]),
+        "{answer}"
+    );
+    let answer = hot_paths(&demo.store, &asked("nowhere/")).unwrap();
+    assert_eq!(answer["error"]["code"], "no_spans", "{answer}");
+}

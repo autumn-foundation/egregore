@@ -169,18 +169,26 @@ fn older(
     scope: Option<&Entry>,
     options: &HotPathsOptions<'_>,
 ) -> Result<Option<Entry>, ToolError> {
-    let every = view.repos().iter().map(Entry::key);
-    // The spans of a service whose code is not here have no repository.
-    let every = every.chain([""]);
-    let repos: Vec<&str> = scope.map_or_else(|| every.collect(), |repo| vec![repo.key()]);
-    for repo in repos {
-        let with = [("repo", Stored::from(repo))];
+    let asked = |span: &Entry| within(span, scope, options);
+    if let Some(repo) = scope {
+        let with = [("repo", Stored::from(repo.key()))];
         let found = questions::SPANS_OF.ask(view.store, &with)?;
-        if let Some(span) = found.into_iter().find(|span| within(span, scope, options)) {
+        return Ok(found.into_iter().find(asked));
+    }
+    // Spans can come before the code of their repository, so the
+    // repositories of the store do not lead to all of them. The keys do.
+    let mut after = String::new();
+    loop {
+        let with = [("after", Stored::from(after.as_str()))];
+        let found = questions::page(NodeLabel::SpanSignature).ask(view.store, &with)?;
+        let Some(last) = found.last() else {
+            return Ok(None);
+        };
+        last.key().clone_into(&mut after);
+        if let Some(span) = found.into_iter().find(asked) {
             return Ok(Some(span));
         }
     }
-    Ok(None)
 }
 
 fn number(entry: &Entry, name: &str) -> u64 {
