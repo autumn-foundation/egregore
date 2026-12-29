@@ -269,11 +269,11 @@ pub(crate) fn query_symbol_as_of(
             // chosen identity's versions — stamp what the selection narrowed.
             let candidates = count_as_of_candidates(records, name, as_of, record.id());
             let completeness = RowCompleteness::single_winner(candidates);
-            let deleted = current_deleted_ids(records);
+            let diagnostics = FileDiagnostics::build(records, index, &current_deleted_ids(records));
             let mut symbol_results: Vec<SymbolResult<'_>> = results
                 .iter()
                 .filter_map(|r| {
-                    let mut result = symbol_result(r, name, index, records, &deleted)?;
+                    let mut result = symbol_result(r, name, index, &diagnostics)?;
                     // `--as-of` is a temporal lane (issue #181): stamp the
                     // valid-time axis the selector resolved.
                     stamp_valid_time(&mut result, r);

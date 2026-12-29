@@ -82,6 +82,27 @@ pub const fn next_time(asked: i64, now: i64, before: Option<i64>) -> i64 {
     // mirror-end next_time
 }
 
+/// The time from which a version is true, when the batch can be a correction.
+///
+/// A correction says that the last version was read badly, not that something
+/// changed. So a key that stays keeps the time of its last version.
+#[must_use]
+pub const fn version_time(
+    corrects: bool,
+    stored: Stored,
+    wanted: Wanted,
+    asked: i64,
+    now: i64,
+    before: Option<i64>,
+) -> i64 {
+    // mirror-begin version_time
+    match (corrects, stored, wanted, before) {
+        (true, Stored::Live, Wanted::Present, Some(last)) => last,
+        _ => next_time(asked, now, before),
+    }
+    // mirror-end version_time
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,6 +124,16 @@ mod tests {
     fn a_future_time_counts_as_now() {
         assert_eq!(next_time(50, 10, None), 10);
         assert_eq!(next_time(50, 10, Some(10)), 11);
+    }
+
+    #[test]
+    fn only_a_correction_of_what_stays_keeps_its_time() {
+        let time =
+            |corrects, stored, wanted| version_time(corrects, stored, wanted, 9, 10, Some(5));
+        assert_eq!(time(true, Stored::Live, Wanted::Present), 5);
+        assert_eq!(time(false, Stored::Live, Wanted::Present), 9);
+        assert_eq!(time(true, Stored::Live, Wanted::Gone), 9);
+        assert_eq!(time(true, Stored::Deleted, Wanted::Present), 9);
     }
 
     #[test]

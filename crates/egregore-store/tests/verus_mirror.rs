@@ -33,6 +33,7 @@ fn bodies(path: &str) -> BTreeMap<String, Vec<String>> {
 #[test]
 fn the_proved_rule_is_the_rule_of_the_store() {
     let rule = bodies("src/rule.rs");
-    assert_eq!(rule.keys().collect::<Vec<_>>(), ["choose", "next_time"]);
+    let names: Vec<_> = rule.keys().collect();
+    assert_eq!(names, ["choose", "next_time", "version_time"]);
     assert_eq!(rule, bodies("../../formal/verus/src/write_rule.rs"));
 }

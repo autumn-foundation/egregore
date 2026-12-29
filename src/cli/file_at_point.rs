@@ -101,14 +101,13 @@ pub(crate) fn query_file(
             && selected_repo.is_none_or(|repo| index.owner_of(id) == Some(repo))
     });
 
-    let (completeness, diags) = get_file_diagnostics(records, path, &deleted);
+    let diagnostics = FileDiagnostics::build(records, index, &deleted);
     let mut results: Vec<SymbolResult<'_>> = Vec::new();
     // Same-path rows excluded by the repository scope: counted and surfaced
     // through a diagnostic only — never mixed into the result set (issue #67).
     let mut excluded_rows: usize = 0;
     let mut excluded_repos: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
 
-    let mut is_first = true;
     for (index_in_records, r) in records.iter().enumerate() {
         if head_anchored
             && latest_by_id
@@ -183,13 +182,9 @@ pub(crate) fn query_file(
             repository_id,
             repository: repository_id.and_then(|repo| index.display_of(repo)),
             freshness: None,
-            extraction_completeness: completeness,
-            diagnostics: if is_first {
-                is_first = false;
-                diags.clone()
-            } else {
-                None
-            },
+            extraction_completeness: diagnostics.completeness(Some(path), repository_id),
+            // Listed below, once the rows are in their printed order.
+            diagnostics: None,
             corpus_mode: None,
             corpus_mode_source: None,
             corpus_disclaimer: None,
@@ -255,6 +250,14 @@ pub(crate) fn query_file(
         };
         if !seen.insert((result.repository_id, attribution)) {
             result.crate_attribution = None;
+        }
+    }
+    // The markers of a file ride the first printed row of its repository. An
+    // unscoped answer can hold the same path from several (issue #783).
+    let mut listed: std::collections::BTreeSet<Option<&str>> = std::collections::BTreeSet::new();
+    for result in &mut results {
+        if listed.insert(result.repository_id) {
+            result.diagnostics = diagnostics.listed(path, result.repository_id);
         }
     }
     stamp_freshness(&mut results, freshness_code);

@@ -110,6 +110,7 @@ mod clone_divergence;
 mod dropped_errors;
 mod effects;
 mod hidden_coupling;
+mod history_abandoned_line;
 #[cfg(feature = "embedded-aletheiadb")]
 mod history_reappearing_edge;
 mod history_safety;

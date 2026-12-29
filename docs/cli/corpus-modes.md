@@ -55,6 +55,28 @@ commits (issue #779). Code that only the other branch has is not live at HEAD:
 `eg query symbol` returns it as a `status: "deleted"` row with the
 `absent_at_head` basis.
 
+#### Two lines of one repository
+
+A store can hold two lines of one repository: a history from before and after a
+force push, or two replayed windows with a gap between them. `recency`,
+`churn`, `hotspots` and `clone-divergence` read one line of each repository
+(issue #795), as `ownership` does:
+
+- The **anchor** is the stamped HEAD when the read holds that commit, else the
+  newest indexed commit as defined above. The length of a line never decides.
+- Only the anchor and its indexed ancestors count. Changes on another line are
+  not counted, and code that only another line has is not ranked.
+- A window before a gap is left out too. The commits that would connect it to
+  HEAD are not in the store, so nothing tells it from an abandoned line.
+  Replay the missing commits to have it counted.
+- The answer says what it left out: `off_line_commit_count` on the repository's
+  `anchors[]` entry (`commit_ranges[]` in `churn`), and a note on the anchor
+  line in text. The field is absent when every indexed commit is on the line.
+
+`--max-commits` and `--commits-since` pick commits by date from every line. When
+such a window holds no HEAD commit, the anchor is the newest commit in the
+window.
+
 ### `corpus_mode_source` values
 
 | Value | Meaning |

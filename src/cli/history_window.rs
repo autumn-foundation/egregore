@@ -247,6 +247,15 @@ pub(crate) fn text() -> Option<String> {
     Some(out)
 }
 
+/// The end of a history lane's anchor line in text: how many indexed commits
+/// do not lead to that anchor. Empty when there are none.
+pub(crate) fn off_line_note(off_line_commit_count: usize) -> String {
+    match off_line_commit_count {
+        0 => String::new(),
+        count => format!(" ({count} indexed commit(s) not on its line, not counted)"),
+    }
+}
+
 /// Prints [`text`] on stdout, or nothing without a window flag.
 pub(crate) fn print_text() {
     if let Some(text) = text() {
@@ -355,6 +364,7 @@ pub(crate) fn resolve_history_read(
         }
         return Ok(HistoryRead {
             view: HistoryView::Head,
+            names_commits: false,
             budget: usize::MAX,
             window: None,
             over_budget_advice: "",
@@ -378,6 +388,7 @@ pub(crate) fn resolve_history_read(
         .or_else(|| window.as_ref().map(|(_, _, commits)| commits.clone()))
         .unwrap_or(CommitFilter::All);
     let targeted = targeted.is_some();
+    let names_commits = selector.is_some();
     let window = window.map(|(flag, value, commits)| WindowCheck {
         commits,
         flag,
@@ -391,6 +402,7 @@ pub(crate) fn resolve_history_read(
             commits,
             classes: lane_classes(subcommand),
         }),
+        names_commits,
         budget,
         window,
         over_budget_advice,

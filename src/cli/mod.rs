@@ -61,6 +61,8 @@ mod deps;
 mod diagnostics;
 #[cfg(all(test, feature = "embeddings"))]
 mod doc_command_drift;
+#[cfg(all(test, feature = "embeddings"))]
+mod doc_surface_map;
 mod doctor;
 mod drift;
 mod drift_reach;
@@ -1490,7 +1492,7 @@ pub(crate) enum Commands {
     },
     /// Import a Claude Code transcript JSONL into agent-memory JSONL.
     ///
-    /// Documented in `docs/cli/claude-code-import.md`.
+    /// Documented in `docs/cli/agent-sessions.md`.
     ImportClaudeCode {
         /// Path to the Claude Code session transcript JSONL file.
         transcript_path: PathBuf,
@@ -6162,7 +6164,8 @@ pub(crate) enum QuerySubcommand {
     /// dormancy-triage signal. Each row carries the stable `Symbol` record ID
     /// and name, the repo-relative path and span, the last-change commit SHA
     /// and its valid time, and a dormancy span (seconds and whole days)
-    /// measured against the **newest indexed commit per repository**, never
+    /// measured against the **current commit per repository** (the stamped
+    /// HEAD when it is indexed, else the newest indexed commit), never
     /// wall-clock "now". Only live (non-tombstoned) symbols with an
     /// attributable last change can rank.
     ///
@@ -6204,9 +6207,9 @@ pub(crate) enum QuerySubcommand {
     /// callable scores `change_count x complexity`: the commits whose
     /// recorded body differs from every parent snapshot (introductions are
     /// not changes; a merge that keeps one side's body is not a second
-    /// change), times its complexity at the newest indexed commit. Rows also
+    /// change), times its complexity at the current commit. Rows also
     /// carry the complexity the symbol was introduced with and the growth
-    /// since. Unchanged code and code deleted before the newest indexed
+    /// since. Unchanged code and code deleted before the current
     /// commit never rank. Answers are leads, not proof.
     ///
     /// Ordering is byte-stable: score descending, then change count, then
@@ -8860,13 +8863,6 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
 // Query output types
 // ---------------------------------------------------------------------------
 
-#[derive(Serialize, Clone, Eq, PartialEq, Debug)]
-pub(crate) struct DiagnosticRef<'a> {
-    record_id: &'a str,
-    repo_relative_path: &'a str,
-    span: SourceSpan,
-}
-
 #[derive(Serialize)]
 pub(crate) struct SymbolResult<'a> {
     record_id: &'a str,
@@ -9151,38 +9147,6 @@ pub(crate) fn stamp_symbol_corpus(
     }
 }
 
-pub(crate) fn get_file_diagnostics<'a>(
-    records: &'a [GraphRecord],
-    file_path: &str,
-    deleted: &std::collections::BTreeSet<&str>,
-) -> (&'static str, Option<Vec<DiagnosticRef<'a>>>) {
-    let mut diagnostics = Vec::new();
-    for r in records {
-        if let GraphRecord::Node {
-            id,
-            kind: NodeKind::Diagnostic,
-            repo_relative_path: Some(path),
-            span: Some(span),
-            ..
-        } = r
-            && path == file_path
-            && !deleted.contains(id.as_str())
-        {
-            diagnostics.push(DiagnosticRef {
-                record_id: id.as_str(),
-                repo_relative_path: path.as_str(),
-                span: *span,
-            });
-        }
-    }
-    if diagnostics.is_empty() {
-        ("complete", None)
-    } else {
-        diagnostics.sort_by_key(|d| (d.span.start_line, d.record_id));
-        ("partial", Some(diagnostics))
-    }
-}
-
 #[derive(Serialize)]
 pub(crate) struct DriftResult<'a> {
     record_id: &'a str,
@@ -9358,6 +9322,7 @@ pub(crate) struct ContextSourceFact<'a> {
 /// Per AC3 from issue #38, every observation must include `record_id`,
 /// `provenance_handle` (or `agent_id`/`session_id`), `observed_at`,
 /// `confidence`, and the evidence links.
+use crate::query::marker_owner::{DiagnosticRef, FileDiagnostics};
 use crate::query::{
     ContextDecision, ContextLinkedItem, ContextObservation, context_decision, context_linked_item,
     context_observation,

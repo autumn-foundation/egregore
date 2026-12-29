@@ -76,6 +76,7 @@ impl fmt::Display for EdgeRef {
 #[derive(Debug, Clone)]
 pub struct Batch {
     pub(crate) at: ValidTime,
+    pub(crate) corrects: bool,
     /// `None` for a node that must be gone.
     pub(crate) nodes: BTreeMap<NodeRef, Option<Properties>>,
     /// `None` for an edge that must be gone.
@@ -96,9 +97,24 @@ impl Batch {
     pub const fn new(at: ValidTime) -> Self {
         Self {
             at,
+            corrects: false,
             nodes: BTreeMap::new(),
             edges: BTreeMap::new(),
         }
+    }
+
+    /// This batch says better what the last one said, and nothing changed in
+    /// the world. A better parser that reads the same commit again does this.
+    ///
+    /// A node or edge with other content keeps its time, so it does not look
+    /// changed. What it said before stays in the database, at the time when it
+    /// was written, and [`Store::history`](crate::Store::history) leaves it
+    /// out. A node or edge that was missing, or that should not be there,
+    /// starts or ends at the time of the batch.
+    #[must_use]
+    pub const fn correcting(mut self) -> Self {
+        self.corrects = true;
+        self
     }
 
     /// The node is there, with exactly these properties.
