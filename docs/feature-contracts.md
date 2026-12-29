@@ -3529,8 +3529,9 @@ and `/health`" and "Reads between writes" in `docs/cli/serve.md`.
 The daemon holds its store lock for a full read at most once between two
 writes: `GET /v1/records` and the query verbs share a snapshot kept under
 `store_generation`. A write no longer reads the whole store: semantic
-validation reads it only for a semantic drift node, every evidence link
-and retraction of a batch shares one read, the shared-store check finds
+validation reads it only for a semantic drift node, an evidence link by
+record ID reads only the versions of its target and the commits, every other
+evidence link and retraction of a batch shares one read, the shared-store check finds
 `Repository` nodes through the label index and non-codegraph edges through
 the edge index, and the index persist is deferred to a quiet queue (2 s),
 at most 30 s, and daemon stop, once one write in 40 (at most 20,000) is not
