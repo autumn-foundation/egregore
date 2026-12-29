@@ -1672,18 +1672,21 @@ fn unscoped_orient_keeps_each_repository_its_own_tree_in_any_order() {
         let mut merged = String::new();
         for scan in order.map(|i| &scans[i]) {
             merged.push_str(&fs::read_to_string(scan).expect("read scan"));
-            eg().arg("ingest")
-                .arg(scan)
-                .args(["--adapter", "embedded", "--no-index", "--data-dir"])
-                .arg(&store)
-                .assert()
-                .success();
+            if cfg!(feature = "embedded-aletheiadb") {
+                eg().arg("ingest")
+                    .arg(scan)
+                    .args(["--adapter", "embedded", "--no-index", "--data-dir"])
+                    .arg(&store)
+                    .assert()
+                    .success();
+            }
         }
         fs::write(&graph, merged).expect("write merged graph");
-        for source in [
-            ["--graph".as_ref(), graph.as_os_str()],
-            ["--data-dir".as_ref(), store.as_os_str()],
-        ] {
+        let mut sources = vec![["--graph".as_ref(), graph.as_os_str()]];
+        if cfg!(feature = "embedded-aletheiadb") {
+            sources.push(["--data-dir".as_ref(), store.as_os_str()]);
+        }
+        for source in sources {
             answers.push((orient(&source, &[]), orient(&source, &["--format", "text"])));
         }
     }
