@@ -7,7 +7,7 @@
 //!
 //! Numbers are LEB128. A signed one is zigzag encoded first.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use thiserror::Error;
 
@@ -175,10 +175,7 @@ pub fn pack_marks(marks: impl IntoIterator<Item = (Span, Mark)>) -> Vec<u8> {
             } => {
                 out.0.push(4 | u8::from(justified) | (u8::from(inner) << 1));
                 out.text(&scope);
-                out.number(lints.len() as u64);
-                for lint in &lints {
-                    out.text(lint);
-                }
+                out.texts(&lints);
             }
             Mark::Debt { category, note } => {
                 out.0.push(3);
@@ -214,10 +211,9 @@ pub fn unpack_marks(marks: &[u8]) -> Result<Vec<(Span, Mark)>, PackError> {
             },
             kind @ 4..=7 => {
                 let scope = input.text()?;
-                let count = input.number()?;
                 Mark::Lint {
                     scope,
-                    lints: (0..count).map(|_| input.text()).collect::<Result<_, _>>()?,
+                    lints: input.texts()?,
                     justified: kind & 1 != 0,
                     inner: kind & 2 != 0,
                 }
@@ -225,6 +221,102 @@ pub fn unpack_marks(marks: &[u8]) -> Result<Vec<(Span, Mark)>, PackError> {
             _ => return Err(PackError::Damaged),
         };
         found.push((span, mark));
+    }
+    Ok(found)
+}
+
+/// Packs moments, as microseconds from the start of their hour. It sorts them.
+#[must_use]
+pub fn pack_moments(moments: impl IntoIterator<Item = u64>) -> Vec<u8> {
+    let mut moments: Vec<u64> = moments.into_iter().collect();
+    moments.sort_unstable();
+    let mut packed = Writer::default();
+    let mut last = 0;
+    for moment in moments {
+        packed.number(moment - last);
+        last = moment;
+    }
+    packed.0
+}
+
+/// Reads what [`pack_moments`] wrote.
+///
+/// # Errors
+///
+/// When the data is damaged.
+pub fn unpack_moments(packed: &[u8]) -> Result<Vec<u64>, PackError> {
+    let mut packed = Reader(packed);
+    let mut moments = Vec::new();
+    let mut last = 0_u64;
+    while !packed.0.is_empty() {
+        last = last
+            .checked_add(packed.number()?)
+            .ok_or(PackError::Damaged)?;
+        moments.push(last);
+    }
+    Ok(moments)
+}
+
+/// What the spans of one kind say about one hour.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Hour {
+    /// How many there were.
+    pub count: u64,
+    /// How many of them failed.
+    pub errors: u64,
+    /// The kinds of error.
+    pub error_kinds: Vec<String>,
+    /// Half of the spans took at most this many microseconds.
+    pub p50_us: u64,
+    /// 95 of 100 spans took at most this many microseconds.
+    pub p95_us: u64,
+    /// The longest span, in microseconds.
+    pub max_us: u64,
+    /// The steps of the histogram: which one, and how many spans it has.
+    pub histogram: Vec<(u8, u64)>,
+    /// The IDs of some of the traces.
+    pub exemplars: Vec<String>,
+    /// The agents that had the spans.
+    pub agents: Vec<String>,
+}
+
+/// Packs an hour of a service: the key of each kind of span, and what it says.
+#[must_use]
+pub fn pack_spans(spans: &BTreeMap<String, Hour>) -> Vec<u8> {
+    let mut out = Writer::default();
+    for (key, hour) in spans {
+        let mut said = Writer::default();
+        said.hour(hour);
+        out.text(key);
+        // With its length, so that a reader can step over it.
+        out.number(said.0.len() as u64);
+        out.0.extend_from_slice(&said.0);
+    }
+    out.0
+}
+
+/// Reads what [`pack_spans`] wrote, for the keys that are `wanted`.
+///
+/// # Errors
+///
+/// When the data is damaged.
+pub fn unpack_spans(
+    packed: &[u8],
+    wanted: impl Fn(&str) -> bool,
+) -> Result<BTreeMap<String, Hour>, PackError> {
+    let mut input = Reader(packed);
+    let mut found = BTreeMap::new();
+    while !input.0.is_empty() {
+        let key = std::str::from_utf8(input.part()?).map_err(|_| PackError::Damaged)?;
+        let mut said = Reader(input.part()?);
+        if !wanted(key) {
+            continue;
+        }
+        let hour = said.hour()?;
+        if !said.0.is_empty() {
+            return Err(PackError::Damaged);
+        }
+        found.insert(key.to_owned(), hour);
     }
     Ok(found)
 }
@@ -263,6 +355,33 @@ impl Writer {
         self.0.extend_from_slice(text.as_bytes());
     }
 
+    fn texts(&mut self, texts: &[String]) {
+        self.number(texts.len() as u64);
+        for text in texts {
+            self.text(text);
+        }
+    }
+
+    fn hour(&mut self, hour: &Hour) {
+        for number in [
+            hour.count,
+            hour.errors,
+            hour.p50_us,
+            hour.p95_us,
+            hour.max_us,
+            hour.histogram.len() as u64,
+        ] {
+            self.number(number);
+        }
+        for (step, count) in &hour.histogram {
+            self.0.push(*step);
+            self.number(*count);
+        }
+        for texts in [&hour.error_kinds, &hour.exemplars, &hour.agents] {
+            self.texts(texts);
+        }
+    }
+
     fn span(&mut self, span: Span) {
         self.number(span.start_line);
         self.number(span.start_byte);
@@ -285,7 +404,7 @@ impl Writer {
 
 struct Reader<'a>(&'a [u8]);
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
     fn byte(&mut self) -> Result<u8, PackError> {
         let (byte, rest) = self.0.split_first().ok_or(PackError::Damaged)?;
         self.0 = rest;
@@ -320,11 +439,41 @@ impl Reader<'_> {
         Ok(u64::from_le_bytes(*tag))
     }
 
-    fn text(&mut self) -> Result<String, PackError> {
+    /// The bytes after their length.
+    fn part(&mut self) -> Result<&'a [u8], PackError> {
         let length = usize::try_from(self.number()?).map_err(|_| PackError::Damaged)?;
-        let (text, rest) = self.0.split_at_checked(length).ok_or(PackError::Damaged)?;
+        let (part, rest) = self.0.split_at_checked(length).ok_or(PackError::Damaged)?;
         self.0 = rest;
-        String::from_utf8(text.to_vec()).map_err(|_| PackError::Damaged)
+        Ok(part)
+    }
+
+    fn text(&mut self) -> Result<String, PackError> {
+        String::from_utf8(self.part()?.to_vec()).map_err(|_| PackError::Damaged)
+    }
+
+    fn texts(&mut self) -> Result<Vec<String>, PackError> {
+        let count = self.number()?;
+        (0..count).map(|_| self.text()).collect()
+    }
+
+    fn hour(&mut self) -> Result<Hour, PackError> {
+        let (count, errors) = (self.number()?, self.number()?);
+        let (p50_us, p95_us, max_us) = (self.number()?, self.number()?, self.number()?);
+        let steps = self.number()?;
+        let histogram = (0..steps)
+            .map(|_| Ok((self.byte()?, self.number()?)))
+            .collect::<Result<_, _>>()?;
+        Ok(Hour {
+            count,
+            errors,
+            p50_us,
+            p95_us,
+            max_us,
+            histogram,
+            error_kinds: self.texts()?,
+            exemplars: self.texts()?,
+            agents: self.texts()?,
+        })
     }
 
     fn span(&mut self) -> Result<Span, PackError> {

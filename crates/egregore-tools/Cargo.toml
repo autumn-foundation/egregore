@@ -12,13 +12,14 @@ repository = "https://github.com/autumn-foundation/egregore"
 
 [dependencies]
 aletheia-egregore = { path = "../..", default-features = false }
+blake3 = "1.8.3"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+egregore-extract = { path = "../egregore-extract" }
 egregore-store = { path = "../egregore-store" }
 serde_json = "1"
 thiserror = "2.0.18"
 
 [dev-dependencies]
-egregore-extract = { path = "../egregore-extract" }
 tempfile = "3.27.0"
 
 # The budget measures memory with the allocator of `eg` (ADR 0022).

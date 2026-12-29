@@ -437,30 +437,7 @@ fn send_plan(
 /// Returns `invalid_project` when the first line is not a header with a
 /// slug of 1 to 64 of `a-z`, `0-9`, `-`, `_` and `.`.
 pub fn project_slug(body: &str) -> Result<String, DataError> {
-    let refused = DataError::BadRequest("invalid_project");
-    let first = body
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .ok_or_else(|| refused.clone())?;
-    let header: serde_json::Value = serde_json::from_str(first).map_err(|_| refused.clone())?;
-    if header.get("kind").and_then(serde_json::Value::as_str) != Some("header") {
-        return Err(refused);
-    }
-    let slug = header
-        .get("project_slug")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
-    let ok = (1..=64).contains(&slug.len())
-        && slug != "."
-        && slug != ".."
-        && slug.bytes().all(|b| {
-            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
-        });
-    if ok {
-        Ok(slug.to_owned())
-    } else {
-        Err(refused)
-    }
+    crate::local_project::header_slug(body).ok_or(DataError::BadRequest("invalid_project"))
 }
 
 /// The agent named by `agent=<name>` in a query string.

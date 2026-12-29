@@ -276,16 +276,7 @@ fn commit_moment(
 ) -> Result<handle::Found<Moment>, ToolError> {
     let prefix = row::cut(&prefix.to_ascii_lowercase(), 64);
     let words = format!("at commit `{prefix}`");
-    let found = if prefix.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        // No SHA has a `g`, so this is the end of the range.
-        let with = [
-            ("from", Stored::from(prefix.as_str())),
-            ("to", Stored::from(format!("{prefix}g"))),
-        ];
-        questions::COMMITS_FROM.ask(view.store, &with)?
-    } else {
-        Vec::new()
-    };
+    let found = commits(view.store, &prefix)?;
     match &found[..] {
         [commit] => Ok(Ok(Moment {
             at: ValidTime::from_micros(commit.stored.integer("time").unwrap_or_default()),
@@ -308,4 +299,16 @@ fn commit_moment(
             )))
         }
     }
+}
+
+/// The commits whose SHA starts with `prefix`, in any repository.
+pub fn commits(store: &Store, prefix: &str) -> Result<Vec<Entry>, ToolError> {
+    let prefix = prefix.to_ascii_lowercase();
+    if prefix.is_empty() || !prefix.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Ok(Vec::new());
+    }
+    // No SHA has a `g`, so this is the end of the range.
+    let end = Stored::from(format!("{prefix}g"));
+    let with = [("from", Stored::from(prefix)), ("to", end)];
+    Ok(questions::COMMITS_FROM.ask(store, &with)?)
 }

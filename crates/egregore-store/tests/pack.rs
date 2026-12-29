@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use egregore_store::pack::{
-    Mark, PackError, Span, find_line, pack_lines, pack_marks, pack_sites, unpack_marks,
-    unpack_sites,
+    Hour, Mark, PackError, Span, find_line, pack_lines, pack_marks, pack_moments, pack_sites,
+    pack_spans, unpack_marks, unpack_moments, unpack_sites, unpack_spans,
 };
 use proptest::prelude::*;
 
@@ -51,7 +51,41 @@ fn mark() -> impl Strategy<Value = Mark> {
     ]
 }
 
+fn hour() -> impl Strategy<Value = Hour> {
+    let texts = || proptest::collection::vec(".{0,12}", 0..4);
+    let steps = proptest::collection::vec(any::<(u8, u64)>(), 0..8);
+    (any::<[u64; 5]>(), steps, texts(), texts(), texts()).prop_map(
+        |([count, errors, p50_us, p95_us, max_us], histogram, error_kinds, exemplars, agents)| {
+            Hour {
+                count,
+                errors,
+                error_kinds,
+                p50_us,
+                p95_us,
+                max_us,
+                histogram,
+                exemplars,
+                agents,
+            }
+        },
+    )
+}
+
 proptest! {
+    #[test]
+    fn the_spans_of_an_hour_come_back(
+        spans in proptest::collection::btree_map("[0-9a-f]{0,32}", hour(), 1..6)
+    ) {
+        let mut packed = pack_spans(&spans);
+        prop_assert_eq!(unpack_spans(&packed, |_| true), Ok(spans.clone()));
+        for (key, hour) in &spans {
+            let one = BTreeMap::from([(key.clone(), hour.clone())]);
+            prop_assert_eq!(unpack_spans(&packed, |found| found == key), Ok(one));
+        }
+        packed.pop();
+        prop_assert_eq!(unpack_spans(&packed, |_| true), Err(PackError::Damaged));
+    }
+
     #[test]
     fn each_symbol_of_a_file_is_found(
         symbols in proptest::collection::btree_map("[0-9a-f]{32}", span(), 0..20)
@@ -84,6 +118,15 @@ proptest! {
     }
 
     #[test]
+    fn moments_come_back_in_order(
+        mut moments in proptest::collection::vec(0..3_600_000_000_u64, 0..20)
+    ) {
+        let packed = pack_moments(moments.clone());
+        moments.sort_unstable();
+        prop_assert_eq!(unpack_moments(&packed), Ok(moments));
+    }
+
+    #[test]
     fn data_that_nothing_wrote_never_panics(
         bytes in proptest::collection::vec(any::<u8>(), 0..60),
         start in span(),
@@ -91,6 +134,8 @@ proptest! {
         let _ = find_line(&bytes, "key");
         let _ = unpack_sites(start, &bytes);
         let _ = unpack_marks(&bytes);
+        let _ = unpack_moments(&bytes);
+        let _ = unpack_spans(&bytes, |_| true);
     }
 }
 

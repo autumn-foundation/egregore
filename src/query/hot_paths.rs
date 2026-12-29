@@ -65,6 +65,28 @@ pub struct HotPathsOptions<'q> {
     pub range: Option<(&'q str, &'q str)>,
 }
 
+impl HotPathsOptions<'_> {
+    /// Whether the numbers and the range can be answered.
+    ///
+    /// # Errors
+    ///
+    /// When a number is out of bounds, or the range is not two revisions.
+    pub fn check(&self) -> Result<(), HotPathsError> {
+        if !(1..=HOT_PATHS_MAX_LIMIT).contains(&self.limit) {
+            return Err(HotPathsError::InvalidLimit);
+        }
+        match self.range {
+            None if !(1..=HOT_PATHS_MAX_HOURS).contains(&self.hours) => {
+                Err(HotPathsError::InvalidHours)
+            }
+            Some((base, head)) if !(is_revision(base) && is_revision(head)) => {
+                Err(HotPathsError::MalformedRange)
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 /// Why `hot-paths` gave no answer.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, thiserror::Error)]
 #[serde(tag = "code", rename_all = "snake_case")]
@@ -205,20 +227,27 @@ pub fn hot_paths(
     records: &[GraphRecord],
     options: &HotPathsOptions<'_>,
 ) -> Result<HotPaths, HotPathsError> {
-    if !(1..=HOT_PATHS_MAX_LIMIT).contains(&options.limit) {
-        return Err(HotPathsError::InvalidLimit);
-    }
-    if options.range.is_none() && !(1..=HOT_PATHS_MAX_HOURS).contains(&options.hours) {
-        return Err(HotPathsError::InvalidHours);
-    }
-    if let Some((base, head)) = options.range
-        && !(is_revision(base) && is_revision(head))
-    {
-        return Err(HotPathsError::MalformedRange);
-    }
+    options.check()?;
+    hot_paths_of(
+        &SpanBuckets::build(records),
+        resolve_spans(records),
+        options,
+    )
+}
 
-    let buckets = SpanBuckets::build(records);
-    let resolutions: Vec<SpanResolution<'_>> = resolve_spans(records)
+/// [`hot_paths`] over spans that the caller resolved, in the order of their
+/// IDs, and their buckets. The newest hour of `buckets` ends the window.
+///
+/// # Errors
+///
+/// As [`hot_paths`].
+pub fn hot_paths_of(
+    buckets: &SpanBuckets<'_>,
+    resolutions: Vec<SpanResolution<'_>>,
+    options: &HotPathsOptions<'_>,
+) -> Result<HotPaths, HotPathsError> {
+    options.check()?;
+    let resolutions: Vec<SpanResolution<'_>> = resolutions
         .into_iter()
         .filter(|resolution| in_scope(resolution, options))
         .collect();

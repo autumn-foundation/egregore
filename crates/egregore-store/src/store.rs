@@ -8,7 +8,7 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use aletheiadb::config::durable_config_for_data_dir;
 use aletheiadb::{
@@ -88,6 +88,14 @@ impl Tally {
     #[must_use]
     pub const fn versions(&self) -> usize {
         self.created + self.updated + self.deleted
+    }
+
+    /// Adds what another write did.
+    pub const fn add(&mut self, other: Self) {
+        self.created += other.created;
+        self.updated += other.updated;
+        self.deleted += other.deleted;
+        self.unchanged += other.unchanged;
     }
 }
 
@@ -181,8 +189,31 @@ impl Store {
     /// property, the batch needs more than 50,000 writes, or the database
     /// refuses. Then nothing is written.
     pub fn apply(&self, batch: &Batch) -> Result<Receipt, StoreError> {
+        let _writer = self.lock();
+        self.write(batch)
+    }
+
+    /// Makes a batch from what the store says, and applies it. No other write
+    /// comes between the two, so `make` can add to what it reads. It must not
+    /// write.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::apply`], and when `make` fails.
+    pub fn apply_from<E: From<StoreError>>(
+        &self,
+        make: impl FnOnce() -> Result<Batch, E>,
+    ) -> Result<Receipt, E> {
+        let _writer = self.lock();
+        Ok(self.write(&make()?)?)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ()> {
         // The lock guards no data, so a panic in another write breaks nothing.
-        let _writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        self.writer.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(&self, batch: &Batch) -> Result<Receipt, StoreError> {
         let plan = plan::Plan::new(self, batch, ValidTime::now())?;
         let writes = plan.receipt.nodes.versions() + plan.receipt.edges.versions();
         if writes > MOST_WRITES {

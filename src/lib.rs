@@ -52,6 +52,8 @@ pub mod encrypted_store;
 pub mod error;
 /// Typed evidence write workflows for observations, command evidence, artifacts, and verification.
 pub mod evidence;
+/// The answers of the evidence tools over a slice of records.
+pub mod evidence_answers;
 /// Evidence-link freshness verdicts for agent observations (issue #85).
 pub mod evidence_freshness;
 /// Store-wide cross-domain evidence-link integrity audit (issue #217).

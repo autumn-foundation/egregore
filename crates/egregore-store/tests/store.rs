@@ -357,6 +357,51 @@ fn a_change_of_an_end_does_not_move_a_late_edge() {
 }
 
 #[test]
+fn a_report_stays_with_the_code_that_goes() {
+    let (_dir, store) = pair();
+    let failure = NodeRef::new(NodeLabel::Failure, "f");
+    let about = EdgeRef::new(failure.clone(), EdgeLabel::About, symbol("a"));
+    let relation = Properties::from([("relation", Value::from("FAILED_ON"))]);
+    let mut batch = Batch::new(at(20));
+    batch
+        .put(
+            failure.clone(),
+            Properties::from([("time", Value::from(20))]),
+        )
+        .unwrap();
+    batch.link(about.clone(), relation.clone()).unwrap();
+    store.apply(&batch).unwrap();
+
+    // The code goes and comes back. Nobody gives the edge again.
+    remove(&store, 30, "a");
+    assert_eq!(store.edge(&about).unwrap(), Some(relation.clone()));
+    put(&store, 40, "a", "back");
+    assert_eq!(store.edge(&about).unwrap(), Some(relation.clone()));
+
+    // A report can name code that is deleted already, but not unknown code.
+    remove(&store, 50, "b");
+    let mut batch = Batch::new(at(60));
+    let second = EdgeRef::new(failure.clone(), EdgeLabel::About, symbol("b"));
+    batch.link(second.clone(), relation.clone()).unwrap();
+    store.apply(&batch).unwrap();
+    assert_eq!(store.edge(&second).unwrap(), Some(relation.clone()));
+    let mut batch = Batch::new(at(60));
+    let third = EdgeRef::new(failure.clone(), EdgeLabel::About, symbol("nowhere"));
+    batch.link(third, relation).unwrap();
+    assert!(matches!(
+        store.apply(&batch),
+        Err(StoreError::MissingEnd { .. })
+    ));
+
+    // The edges of a report go with the report.
+    let mut batch = Batch::new(at(70));
+    batch.remove(failure).unwrap();
+    store.apply(&batch).unwrap();
+    assert_eq!(store.edge(&about).unwrap(), None);
+    assert_eq!(store.edge(&second).unwrap(), None);
+}
+
+#[test]
 fn one_batch_can_unlink_an_edge_and_remove_its_end() {
     let (_dir, store) = pair();
     let mut batch = Batch::new(at(10));
@@ -745,4 +790,31 @@ mod reading {
             Err(StoreError::WrongAnswer(_))
         ));
     }
+}
+
+#[test]
+fn a_batch_can_hold_reports_of_many_moments() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let mut batch = Batch::new(at(10));
+    batch.put(symbol("a"), content("a", "one")).unwrap();
+    batch.put(symbol("b"), content("b", "one")).unwrap();
+    batch.date(symbol("b"), at(20));
+    batch.link(calls("a", "b"), Properties::new()).unwrap();
+    store.apply(&batch).unwrap();
+    let there = |name, seconds| {
+        let found = store.get_at(&symbol(name), at(seconds)).unwrap();
+        doc(found).is_some()
+    };
+    assert!(there("a", 10) && !there("b", 19) && there("b", 20));
+    let call = |seconds| store.edge_at(&calls("a", "b"), at(seconds)).unwrap();
+    assert_eq!((call(19), call(20)), (None, Some(Properties::new())));
+
+    // A node that goes takes its edges at its own time.
+    let mut batch = Batch::new(at(30));
+    batch.put(symbol("a"), content("a", "two")).unwrap();
+    batch.remove(symbol("b")).unwrap();
+    batch.date(symbol("b"), at(40));
+    store.apply(&batch).unwrap();
+    assert_eq!((call(39), call(40)), (Some(Properties::new()), None));
 }

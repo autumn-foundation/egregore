@@ -4,6 +4,7 @@
 //! CLI and the MCP tool cannot disagree on a field. It never prints and never
 //! exits: it returns the JSON envelope and the exit code the CLI uses.
 
+use crate::evidence_answers::{diagnostic_row, failure_rows, node_handle, span_window};
 use serde_json::{Value, json};
 
 use super::change_impact::impact_lead_json;
@@ -32,6 +33,7 @@ pub(crate) fn parse_range(range: &str) -> Option<(&str, &str)> {
 
 /// The record IDs that the radius of `base..head` starts from; none when the
 /// range or `repo` does not resolve.
+#[cfg(feature = "embedded-aletheiadb")]
 pub(crate) fn range_anchors(
     records: &[GraphRecord],
     base: &str,
@@ -237,47 +239,6 @@ fn range_payload(
     (payload, 0)
 }
 
-fn node_handle(record: &GraphRecord) -> Value {
-    let GraphRecord::Node {
-        id,
-        kind,
-        name,
-        repo_relative_path,
-        span,
-        ..
-    } = record
-    else {
-        return json!({ "record_id": record.id() });
-    };
-    let mut row = json!({ "record_id": id, "kind": kind.as_str() });
-    if let Some(name) = name {
-        row["name"] = json!(name);
-    }
-    if let Some(path) = repo_relative_path {
-        row["repo_relative_path"] = json!(path);
-    }
-    if let Some(span) = span {
-        row["span"] = json!(span);
-    }
-    row
-}
-
-fn failure_rows(attempts: &[query::FailureAttempt<'_>]) -> Vec<Value> {
-    attempts
-        .iter()
-        .map(|attempt| {
-            let mut row = node_handle(attempt.item.record);
-            row["relation"] = json!(attempt.item.relation);
-            row["resolution_status"] = json!(attempt.status.as_str());
-            row["matched_target"] = json!(attempt.matched_target);
-            if let Some(resolved_by) = attempt.resolved_by {
-                row["resolved_by"] = json!(resolved_by);
-            }
-            row
-        })
-        .collect()
-}
-
 #[allow(clippy::too_many_lines)]
 fn render(records: &[GraphRecord], radius: &query::BlastRadius<'_>, depth: usize) -> Value {
     let leads = |group: &[query::ImpactLead<'_>]| -> Vec<Value> {
@@ -356,15 +317,7 @@ fn render(records: &[GraphRecord], radius: &query::BlastRadius<'_>, depth: usize
         .diagnostics
         .iter()
         .chain(&failures.diagnostics)
-        .map(|d| {
-            json!({
-                "code": d.code,
-                "source_record_id": d.source_record_id,
-                "target_handle": d.target_handle,
-                "relation": d.relation,
-                "target_domain": d.target_domain,
-            })
-        })
+        .map(diagnostic_row)
         .collect();
     diagnostics.sort_by_key(Value::to_string);
     diagnostics.dedup();
@@ -439,20 +392,11 @@ fn span_row(radius: &query::BlastRadius<'_>, hit: &query::BlastSpan<'_>) -> Valu
     row["basis"] = json!(hit.basis.as_str());
     row["at_commit"] = json!(hit.at_commit);
     row["trust_class"] = json!("runtime_observation");
-    let window = &hit.window;
-    row["window"] = json!({
-        "end_hour": radius
-            .span_window_end
-            .map(|end| end.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
-        "hours": radius.span_window_hours,
-        "buckets": window.buckets,
-        "count": window.count,
-        "errors": window.errors,
-        "error_rate": query::rate_string(window.errors, window.count),
-        "p95_us_at_most": window.p95_at_most_us(),
-        "max_us": window.max_us,
-        "note": query::SPAN_PERCENTILE_NOTE,
-    });
+    row["window"] = span_window(
+        &hit.window,
+        radius.span_window_end,
+        radius.span_window_hours,
+    );
     row
 }
 

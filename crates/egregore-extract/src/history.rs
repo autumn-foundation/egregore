@@ -15,12 +15,14 @@ use egregore_store::{Found, NodeLabel, NodeRef, Properties, ValidTime, Value};
 
 use crate::error::ExtractError;
 use crate::git::{self, Commit, Contents, Listing, Manifests};
-use crate::{Extractor, Report, Repository, Snapshot, key, write};
+use crate::write::{self, LastWrite};
+use crate::{Extractor, Report, Repository, Snapshot, key};
 
 /// What a replay did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Replayed {
-    /// The commits that it wrote.
+    /// The commits that it wrote. A branch that went back to a commit of the
+    /// store writes none, and `last` says what changed.
     pub written: usize,
     /// The commits that it left for the next call, because it had to stop.
     pub left: usize,
@@ -71,15 +73,37 @@ impl Extractor<'_> {
     ) -> Result<Replayed, ExtractError> {
         let mut commits = git::commits(root, newest)?;
         let mut start = self.first_unknown(&commits)?;
-        if start == 0 && self.has_code()? {
+        let last_write = write::last_write(self.store, &self.repository)?;
+        if let Some(last_write) = last_write.as_ref().filter(|_| start == 0) {
             // The last commit of the store can be older than the window.
             if newest.is_some() {
                 commits = git::commits(root, None)?;
                 start = self.first_unknown(&commits)?;
             }
             if start == 0 {
-                start = commits.len().saturating_sub(1);
+                // The first commit can have stopped half way, and then the
+                // store has its code and not its node.
+                let stopped = last_write.head.as_ref().filter(|_| !last_write.whole);
+                start = stopped
+                    .and_then(|head| commits.iter().position(|commit| commit.sha == *head))
+                    .unwrap_or_else(|| commits.len().saturating_sub(1));
             }
+        }
+        if let Some(head) = commits.last().filter(|_| start == commits.len()) {
+            let same = |last: &LastWrite| {
+                last.whole && last.clean && last.head.as_ref() == Some(&head.sha)
+            };
+            let last = if last_write.as_ref().is_some_and(same) {
+                None
+            } else {
+                // The branch went back to a commit that the store has. Its node
+                // stays as it is, because its time is the first time.
+                Some(self.write_tree_of(root, head)?)
+            };
+            return Ok(Replayed {
+                last,
+                ..Replayed::default()
+            });
         }
         let commits = commits.split_off(start);
         let mut replayed = Replayed {
@@ -144,9 +168,12 @@ impl Extractor<'_> {
         Ok(0)
     }
 
-    fn has_code(&self) -> Result<bool, ExtractError> {
-        let repo = self.store.get(&self.repository.node())?;
-        Ok(repo.and_then(Found::live).is_some())
+    fn write_tree_of(&mut self, root: &Path, commit: &Commit) -> Result<Report, ExtractError> {
+        let files = git::listing(root, &commit.sha)?;
+        let mut tree = CommittedTree::open(root)?;
+        self.correct(root, &mut tree)?;
+        let snapshot = tree.read(self, &commit.sha, &files)?;
+        self.write(&snapshot, ValidTime::from_seconds(commit.time))
     }
 
     fn point(

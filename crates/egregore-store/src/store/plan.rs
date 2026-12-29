@@ -1,6 +1,6 @@
 //! From a batch to the writes that it needs.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use aletheiadb::{
     EdgeId, NodeId, PropertyMap, PropertyMapBuilder, TimeRange, Timestamp, WriteOps as _,
@@ -90,18 +90,20 @@ impl Plan {
             out: HashMap::new(),
             ended: HashMap::new(),
         };
-        let mut ended = BTreeSet::new();
+        let mut ended = Ended::new();
         for (node, wanted) in &batch.nodes {
-            plan.node(&mut seen, &mut ended, node, wanted.as_ref(), now)?;
+            let asked = batch.times.get(node).copied();
+            plan.node(&mut seen, &mut ended, (node, asked), wanted.as_ref(), now)?;
         }
         for (edge, wanted) in &batch.edges {
-            plan.edge(&mut seen, &mut ended, edge, wanted.as_ref(), now)?;
+            let asked = batch.edge_time(edge);
+            plan.edge(&mut seen, &mut ended, (edge, asked), wanted.as_ref(), now)?;
         }
         plan.receipt.edges.deleted = ended.len();
-        for id in ended {
+        for (id, at) in ended {
             // The end is not part of the life of the edge, so an edge can end
             // when its last version starts.
-            let at = plan.at.max(last_life(store, id)?.start());
+            let at = at.max(last_life(store, id)?.start());
             plan.ended_edges.push((id, at));
         }
         Ok(plan)
@@ -110,8 +112,8 @@ impl Plan {
     fn node<'a>(
         &mut self,
         seen: &mut Seen<'a>,
-        ended: &mut BTreeSet<EdgeId>,
-        node: &'a NodeRef,
+        ended: &mut Ended,
+        (node, asked): (&'a NodeRef, Option<ValidTime>),
         wanted: Option<&Properties>,
         now: ValidTime,
     ) -> Result<(), StoreError> {
@@ -150,7 +152,8 @@ impl Plan {
             (Some(before), Some(wanted)) => equal(wanted, &before.properties, 3),
             _ => false,
         };
-        let at = self.time(stored, wanted_state(wanted), now, since);
+        let asked = asked.map_or_else(|| self.at.wallclock(), ValidTime::micros);
+        let at = self.time(stored, wanted_state(wanted), (asked, now), since);
         let action = choose(stored, wanted_state(wanted), same);
         count(&mut self.receipt.nodes, action);
         match (action, id, wanted) {
@@ -179,8 +182,15 @@ impl Plan {
                         .push((id, node.label.name(), properties, at.stamp()));
                 }
                 // An edge at a deleted node would answer it as live.
-                ended.extend(db.get_outgoing_edges(id));
-                ended.extend(db.get_incoming_edges(id));
+                let mut edges = db.get_outgoing_edges(id);
+                for label in EdgeLabel::ALL {
+                    if !label.outlives_target() {
+                        edges.extend(db.get_incoming_edges_with_label(id, label.name()));
+                    }
+                }
+                for edge in edges {
+                    end_edge(ended, edge, at.stamp());
+                }
             }
             _ => {}
         }
@@ -205,13 +215,17 @@ impl Plan {
     fn edge<'a>(
         &mut self,
         seen: &mut Seen<'a>,
-        ended: &mut BTreeSet<EdgeId>,
-        edge: &'a EdgeRef,
+        ended: &mut Ended,
+        (edge, asked): (&'a EdgeRef, ValidTime),
         wanted: Option<&Properties>,
         now: ValidTime,
     ) -> Result<(), StoreError> {
+        let asked = ValidTime::from_micros(next_time(asked.micros(), now.micros(), None)).stamp();
         let source = seen.end(&edge.source)?;
-        let target = seen.end(&edge.target)?;
+        let target = match seen.end(&edge.target)? {
+            None if edge.label.outlives_target() => seen.any_end(&edge.target)?,
+            live => live,
+        };
         let id = match (source, target) {
             (
                 Some(LiveEnd {
@@ -247,7 +261,7 @@ impl Plan {
                 };
                 let source = source.ok_or_else(|| missing(&edge.source))?;
                 let target = target.ok_or_else(|| missing(&edge.target))?;
-                let from = self.at.max(source.from).max(target.from);
+                let from = asked.max(source.from).max(target.from);
                 let (source, target) = (source.end, target.end);
                 let at = match (source, target) {
                     (End::Stored(source), End::Stored(target)) => {
@@ -264,11 +278,11 @@ impl Plan {
                 });
             }
             (Action::Update, Some(id), Some(wanted)) => {
-                let at = self.edge_time(seen.store, id, now)?;
+                let at = self.edge_time(seen.store, id, (asked.wallclock(), now))?;
                 self.changed_edges.push((id, map(wanted).build(), at));
             }
             (Action::Delete, Some(id), _) => {
-                ended.insert(id);
+                end_edge(ended, id, asked);
             }
             _ => {}
         }
@@ -281,10 +295,10 @@ impl Plan {
         &self,
         store: &Store,
         id: EdgeId,
-        now: ValidTime,
+        asked_and_now: (i64, ValidTime),
     ) -> Result<Timestamp, StoreError> {
         let before = Some(last_life(store, id)?.start().wallclock());
-        let at = self.time(Stored::Live, Wanted::Present, now, before);
+        let at = self.time(Stored::Live, Wanted::Present, asked_and_now, before);
         Ok(at.stamp())
     }
 
@@ -293,10 +307,9 @@ impl Plan {
         &self,
         stored: Stored,
         wanted: Wanted,
-        now: ValidTime,
+        (asked, now): (i64, ValidTime),
         before: Option<i64>,
     ) -> ValidTime {
-        let asked = self.at.wallclock();
         let at = version_time(self.corrects, stored, wanted, asked, now.micros(), before);
         ValidTime::from_micros(at)
     }
@@ -358,6 +371,24 @@ impl<'a> Seen<'a> {
         };
         self.ends.insert(node, end);
         Ok(end)
+    }
+
+    /// A node that is deleted, or that the batch removes. An edge can join it
+    /// from its first version on.
+    fn any_end(&self, node: &NodeRef) -> Result<Option<LiveEnd>, StoreError> {
+        let Some(id) = self.store.id(node)? else {
+            return Ok(None);
+        };
+        let history = self.store.db.get_node_history(id)?;
+        let first = history.versions.first();
+        let first = first.map(|version| state(node, &version.properties));
+        let from = first
+            .transpose()?
+            .map_or(self.at, |(since, _)| since.stamp());
+        Ok(Some(LiveEnd {
+            end: End::Stored(id),
+            from: from.max(self.at),
+        }))
     }
 
     fn edge(
@@ -433,6 +464,15 @@ impl<'a> Seen<'a> {
             past = ended(free);
         }
     }
+}
+
+/// The edges that end, and when.
+type Ended = BTreeMap<EdgeId, Timestamp>;
+
+/// An edge ends when the first of its ends goes.
+fn end_edge(ended: &mut Ended, id: EdgeId, at: Timestamp) {
+    let end = ended.entry(id).or_insert(at);
+    *end = at.min(*end);
 }
 
 /// The time in which the last version of an edge is true.

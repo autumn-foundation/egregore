@@ -25,10 +25,12 @@
 //! ```
 
 mod error;
+pub mod feeds;
 mod git;
 mod history;
 mod key;
 mod parsed;
+mod reports;
 mod wants;
 mod write;
 
@@ -57,6 +59,7 @@ use egregore_store::{
 
 pub use error::ExtractError;
 pub use history::Replayed;
+pub use reports::{Dangling, Reported, Unlinked, find, write_reports};
 
 use parsed::Parsed;
 use wants::{Tree, Wants, package, whole};

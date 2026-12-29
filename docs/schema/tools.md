@@ -1,13 +1,16 @@
-# The code tools on the new store
+# The tools on the new store
 
-Step 3 of ADR [the-database-is-the-engine](../adr/the-database-is-the-engine.md),
+Steps 3 and 4 of ADR [the-database-is-the-engine](../adr/the-database-is-the-engine.md),
 in `crates/egregore-tools`. **Nothing in `eg` uses them yet.** `eg serve` answers
 as [mcp.md](mcp.md) says until step 5.
 
 `symbol_context`, `symbol_at`, `blast_radius`, `browse_nodes`, `node_neighbors`,
-`search_code` and `query` read [the new store](store.md). Each tool runs a few
-fixed queries and follows links from what they find. No tool loads the code to
-filter it.
+`search_code` and `query` read the code in [the new store](store.md).
+`failure_history`, `task_evidence` and `hot_paths` read the
+[reports](reports.md), and `record_observation`, `record_decision` and
+`record_failure` write them. `inspect_store` and `store_freshness` are about the
+store itself. Each tool runs a few fixed queries and follows links from what they
+find. No tool loads the code to filter it.
 
 ## The queries
 
@@ -56,11 +59,43 @@ An answer keeps the fields of [mcp.md](mcp.md) §4. These are the differences:
 - A list has at most 200 rows. `counts` has the totals.
 - A `range` reads the files that its commits list, at both ends, and no others.
   A merge counts as one commit. Today its second parent counts too.
-- The sections `project`, `history` and `runtime` are empty until step 4 brings
-  their data.
+- Tasks, attempts, errors and spans come from the whole radius. A group has at
+  most 200 rows, and `truncations` says when it has more. `counts` has the totals.
+- A task also comes in through a link that an observation itself gives. Today only
+  the links with a record of their own count.
+- An error has its `severity` and `text`. Its code is found when somebody asks, so
+  no `resolve-frames` has to run first.
+- Spans come with the busiest first. Their window ends with the last hour in the
+  store. Spans also count when the code of their repository is not in the store.
+- `edge_record_id` of an error is its link to the place in the backtrace.
+- `drift_history` and `policy` are empty. Step 6 brings what they need.
 
-**`symbol_context`**: the same source facts. The sections of agents and people
-are empty until step 4.
+**`symbol_context`**: the same source facts and the same sections, with the
+differences above.
+
+**`failure_history`, `task_evidence`**
+
+- A check has one source, its artifact. There is no `source_handle` next to it.
+- There is no `stdout_hash` and no `protected`. Step 6 brings protected artifacts.
+- A criterion is shown by its ID, without a name.
+- A link outside is shown as the ID of its task.
+- An old record ID of an agent or of a session finds nothing, because they are
+  not nodes. A local task is found by its handle and its own URL, not by that of
+  another link.
+- An unknown `Label:key` answers `no_match`.
+
+**`hot_paths`**: the same rows and numbers.
+
+**`record_observation`, `record_decision`, `record_failure`**: the rules and the
+redaction are those of [write-decision](../cli/write-decision.md) and `eg write`.
+A claim names nodes that the store has. When one is not there, nothing is
+written.
+
+**`inspect_store`**: the counts are by the labels of the new store. A deleted
+node counts as a tombstone.
+
+**`store_freshness`**: the same verdict. A repository with no commit reads as
+`no_git`, and the verdict is still unknown.
 
 **`symbol_at`**: a `commit` is one of the default branch.
 
@@ -140,7 +175,8 @@ A new tool. An agent asks its own question in Cypher or AQL.
 ## The checks
 
 - `cargo xtask store` runs the tests, then asks each tool about 200 symbols of
-  this repository. It fails past 500 MB or 2 s for an answer.
+  this repository, next to 2,000 tasks, 6,000 claims, 500 kinds of error and
+  84,000 span hours. It fails past 600 MB or 2 s for an answer.
 - A test compares each tool with a scan of a small repository. To compare
   another one:
 
@@ -156,9 +192,14 @@ On 2026-12-28 there was no difference but those above in 200 answers of
 `blast_radius` for each of egregore, littleguy and zerg and 184 for mercer, and
 in 60 names for each of the other tools.
 
-| This repository | Mean | Slowest | Today |
+| This repository, with the reports | Mean | Slowest | Today |
 |---|---:|---:|---:|
-| `blast_radius` | 4 ms | 143 ms | 5 to 6 s |
-| `symbol_context`, `symbol_at`, `node_neighbors` | 1 ms | 3 ms | |
-| `browse_nodes` | 55 ms | 75 ms | |
-| Memory after the questions | | 388 MB | 1,593 MB |
+| `blast_radius` | 29 ms | 217 ms | 5 to 6 s |
+| `symbol_context`, `symbol_at`, `node_neighbors` | 1 ms | 30 ms | |
+| `browse_nodes` | 72 ms | 102 ms | |
+| `failure_history`, `task_evidence` | 1 ms | 20 ms | |
+| `hot_paths` | 362 ms | 455 ms | |
+| `inspect_store` | 61 ms | 61 ms | |
+| Memory after the questions | | 544 MB | 1,593 MB for the code alone |
+
+The code alone takes 388 MB.

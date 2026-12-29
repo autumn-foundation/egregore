@@ -2,7 +2,8 @@
 
 The store of ADR [the-database-is-the-engine](../adr/the-database-is-the-engine.md),
 in `crates/egregore-store`. **Nothing in `eg` uses it yet.** [The
-extractor](extractor.md) writes code to it and [the tools](tools.md) read it. Until step 5, `--data-dir` means a store
+extractor](extractor.md) writes code to it, the feeds write
+[reports](reports.md), and [the tools](tools.md) read both. Until step 5, `--data-dir` means a store
 of the old layout ([schema-versioning.md](schema-versioning.md)).
 
 ## What it holds
@@ -34,7 +35,7 @@ A `Batch` says what must be there and what must be gone, from one moment.
 | Live, same content | Content | None |
 | Live, other content | Content | A version |
 | Deleted | Content | A version, on the same node |
-| Live | Gone | A version with `live: false`. Its edges end |
+| Live | Gone | A version with `live: false`. Its edges end, but not the `ABOUT` of a report on it |
 | Nothing, or deleted | Gone | None |
 
 This table is `rule::choose`, and Verus proves what follows from it
@@ -55,6 +56,10 @@ This table is `rule::choose`, and Verus proves what follows from it
   whose date is not later takes the time of the commit before it and one
   microsecond. Then a read of any moment is exact.
 - When a node comes back, its edges must be given again.
+- A batch can give a node its own date (`Batch::date`), so reports of many moments
+  go in one transaction.
+- `Store::apply_from` makes a batch from what the store says. No other write comes
+  between the read and the write.
 - One batch needs at most 50,000 writes, the limit of one AletheiaDB
   transaction. A larger one is an error, and nothing is written.
 

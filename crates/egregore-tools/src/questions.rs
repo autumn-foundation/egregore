@@ -120,6 +120,126 @@ pub const EVERY_COMMIT_FROM: Question = Question {
     reads: Reads::Index("sha"),
 };
 
+/// The task at a handle, such as `owner/repo#12`.
+pub const TASK_AT: Question = Question {
+    text: "MATCH (t:Task) WHERE t.handle = $handle RETURN t",
+    parameters: &[("handle", Sample::Text)],
+    reads: Reads::Index("handle"),
+};
+
+/// The task at an address.
+pub const TASK_WITH_URL: Question = Question {
+    text: "MATCH (t:Task) WHERE t.url = $url RETURN t",
+    parameters: &[("url", Sample::Text)],
+    reads: Reads::Index("url"),
+};
+
+/// The issues and pull requests with a number, one or more of each repository.
+pub const TASKS_NUMBERED: Question = Question {
+    text: "MATCH (t:Task) WHERE t.number = $number RETURN t",
+    parameters: &[("number", Sample::Integer)],
+    reads: Reads::Index("number"),
+};
+
+/// What a source said that can be an attempt: failures and checks, by the
+/// source, the hash of the source and the session.
+pub const ATTEMPTS_OF: [Question; 6] = [
+    Question {
+        text: "MATCH (n:Failure) WHERE n.source = $from RETURN n",
+        parameters: &[("from", Sample::Text)],
+        reads: Reads::Index("source"),
+    },
+    Question {
+        text: "MATCH (n:Failure) WHERE n.source_hash = $from RETURN n",
+        parameters: &[("from", Sample::Text)],
+        reads: Reads::Index("source_hash"),
+    },
+    Question {
+        text: "MATCH (n:Failure) WHERE n.session = $from RETURN n",
+        parameters: &[("from", Sample::Text)],
+        reads: Reads::Index("session"),
+    },
+    Question {
+        text: "MATCH (n:Check) WHERE n.source = $from RETURN n",
+        parameters: &[("from", Sample::Text)],
+        reads: Reads::Index("source"),
+    },
+    Question {
+        text: "MATCH (n:Check) WHERE n.source_hash = $from RETURN n",
+        parameters: &[("from", Sample::Text)],
+        reads: Reads::Index("source_hash"),
+    },
+    Question {
+        text: "MATCH (n:Check) WHERE n.session = $from RETURN n",
+        parameters: &[("from", Sample::Text)],
+        reads: Reads::Index("session"),
+    },
+];
+
+/// The newest hour of spans.
+pub const LAST_SPAN_HOUR: Question = Question {
+    text: "MATCH (h:SpanHour) WHERE h.time >= $from RETURN h ORDER BY h.time DESC LIMIT 1",
+    parameters: &[("from", Sample::Integer)],
+    reads: Reads::Index("time"),
+};
+
+/// The hours of spans from a time on. They grow with the services that run,
+/// not with the code.
+pub const SPAN_HOURS_FROM: Question = Question {
+    text: "MATCH (h:SpanHour) WHERE h.time >= $from RETURN h",
+    parameters: &[("from", Sample::Integer)],
+    reads: Reads::Index("time"),
+};
+
+/// The hours of the spans of a revision.
+pub const SPAN_HOURS_OF: Question = Question {
+    text: "MATCH (h:SpanHour) WHERE h.revision = $revision RETURN h",
+    parameters: &[("revision", Sample::Text)],
+    reads: Reads::Index("revision"),
+};
+
+/// The services that had spans in one hour.
+pub const SPAN_HOURS_AT: Question = Question {
+    text: "MATCH (h:SpanHour) WHERE h.time = $time RETURN h",
+    parameters: &[("time", Sample::Integer)],
+    reads: Reads::Index("time"),
+};
+
+/// The spans of a repository.
+pub const SPANS_OF: Question = Question {
+    text: "MATCH (s:SpanSignature) WHERE s.repo = $repo RETURN s",
+    parameters: &[("repo", Sample::Text)],
+    reads: Reads::Index("repo"),
+};
+
+/// The kinds of span in a file, by its path in its repository.
+pub const SPANS_IN: Question = Question {
+    text: "MATCH (s:SpanSignature) WHERE s.file = $file RETURN s",
+    parameters: &[("file", Sample::Text)],
+    reads: Reads::Index("file"),
+};
+
+/// The kinds of span of a function.
+pub const SPANS_NAMED: Question = Question {
+    text: "MATCH (s:SpanSignature) WHERE s.function = $function RETURN s",
+    parameters: &[("function", Sample::Text)],
+    reads: Reads::Index("function"),
+};
+
+/// The places of backtraces in a file, by its path in its repository.
+pub const FRAMES_IN: Question = Question {
+    text: "MATCH (f:Frame) WHERE f.file = $file RETURN f",
+    parameters: &[("file", Sample::Text)],
+    reads: Reads::Index("file"),
+};
+
+/// The places of backtraces in a function.
+pub const FRAMES_NAMED: Question = Question {
+    text: "MATCH (f:Frame) WHERE f.function = $function RETURN f",
+    parameters: &[("function", Sample::Text)],
+    reads: Reads::Index("function"),
+};
+
 /// The questions about any label. Cypher takes no label as a parameter, so
 /// each label has its own text.
 macro_rules! of_each_label {
@@ -131,6 +251,22 @@ macro_rules! of_each_label {
                 $(NodeLabel::$label => concat!(
                     "MATCH (n:", stringify!($label),
                     ") WHERE n.key > $after RETURN n ORDER BY n.key LIMIT 201",
+                ),)+
+            };
+            Question {
+                text,
+                parameters: &[("after", Sample::Text)],
+                reads: Reads::Index("key"),
+            }
+        }
+
+        /// One node of a label, deleted or not: whether there is any.
+        #[must_use]
+        pub const fn any(label: NodeLabel) -> Question {
+            let text = match label {
+                $(NodeLabel::$label => concat!(
+                    "MATCH (n:", stringify!($label),
+                    ") WHERE n.key > $after RETURN n ORDER BY n.key LIMIT 1",
                 ),)+
             };
             Question {
@@ -186,13 +322,19 @@ of_each_label!(
     Commit,
     Ingest,
     Task,
+    Criterion,
+    Review,
+    Check,
     Run,
     Decision,
     Failure,
     Observation,
     Post,
     ErrorSignature,
+    Frame,
+    ErrorHour,
     SpanSignature,
+    SpanHour,
 );
 
 /// Every fixed query.
@@ -208,9 +350,22 @@ pub fn all() -> Vec<Question> {
         SYMBOLS_IN,
         COMMITS_FROM,
         EVERY_COMMIT_FROM,
+        TASK_AT,
+        TASK_WITH_URL,
+        TASKS_NUMBERED,
+        LAST_SPAN_HOUR,
+        SPAN_HOURS_FROM,
+        SPAN_HOURS_OF,
+        SPAN_HOURS_AT,
+        SPANS_OF,
+        SPANS_IN,
+        SPANS_NAMED,
+        FRAMES_IN,
+        FRAMES_NAMED,
     ];
+    all.extend(ATTEMPTS_OF);
     for label in NodeLabel::ALL {
-        all.extend([page(label), count(label), every(label)]);
+        all.extend([page(label), any(label), count(label), every(label)]);
     }
     all
 }

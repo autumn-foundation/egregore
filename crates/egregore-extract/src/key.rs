@@ -25,6 +25,14 @@ pub fn of_parts(label: NodeLabel, parts: &[&str]) -> String {
     key
 }
 
+/// A name for a text, from its content.
+pub fn of_text(text: &str) -> String {
+    let mut name = blake3::hash(text.as_bytes()).to_hex().to_string();
+    // Records of `eg` name the source of a log this way.
+    name.truncate(LENGTH / 2);
+    name
+}
+
 /// The node of `label` that stands for a record.
 pub fn node(label: NodeLabel, id: &str) -> NodeRef {
     NodeRef::new(label, of_record(id))

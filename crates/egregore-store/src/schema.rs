@@ -43,8 +43,15 @@ pub enum NodeLabel {
     Commit,
     /// One run of the extractor or of a feed, with its tool and version.
     Ingest,
-    /// A task that an agent works on.
+    /// A task: an issue, a pull request, or one from a project file.
     Task,
+    /// One thing that must be true before a task is done.
+    Criterion,
+    /// A review or a comment on a task, or a change of the state of a review.
+    Review,
+    /// A command, a test run or another check, and how it ended. It is
+    /// evidence. What an agent says is not.
+    Check,
     /// One run of an agent.
     Run,
     /// A decision that an agent or a person made.
@@ -57,15 +64,23 @@ pub enum NodeLabel {
     Post,
     /// One kind of error in the logs.
     ErrorSignature,
+    /// A place in the code that a backtrace names, shared by each error with
+    /// it.
+    Frame,
+    /// How often one kind of error came in one hour of one log.
+    ErrorHour,
     /// One kind of span in the traces.
     SpanSignature,
+    /// How one kind of span ran in one hour.
+    SpanHour,
 }
 
 /// The label of an edge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EdgeLabel {
-    /// A repository holds a file, a file or a symbol holds a symbol, and a
-    /// manifest holds a dependency.
+    /// A repository holds a file, a file or a symbol holds a symbol, a
+    /// manifest holds a dependency, a task holds a criterion, and a signature
+    /// holds its hours.
     Contains,
     /// A proven call.
     Calls,
@@ -84,7 +99,7 @@ pub enum EdgeLabel {
     Implements,
     /// Text names a symbol. The text of an import names each symbol of the
     /// repository with a name that it brings in, because no rule says which
-    /// one it means.
+    /// one it means. An error names the places of its backtrace.
     Mentions,
     /// Code makes a value of a type.
     Constructs,
@@ -92,6 +107,9 @@ pub enum EdgeLabel {
     RegistersRoute,
     /// A commit is the parent of a commit.
     ParentOf,
+    /// A report is about code, a task or another report. Its `relation` says
+    /// how. It stays when the code that it is about is deleted.
+    About,
 }
 
 /// The type of a property.
@@ -148,6 +166,15 @@ const fn plain(name: &'static str, kind: Kind) -> Property {
         name,
         kind,
         index: Index::None,
+        fixed: false,
+    }
+}
+
+const fn indexed(name: &'static str, kind: Kind, index: Index) -> Property {
+    Property {
+        name,
+        kind,
+        index,
         fixed: false,
     }
 }
@@ -209,12 +236,7 @@ const SYMBOL: &[Property] = &[
     // The code without its layout and comments.
     plain("source", Kind::Text),
     plain("body_hash", Kind::Text),
-    Property {
-        name: "complexity",
-        kind: Kind::Integer,
-        index: Index::Ordered,
-        fixed: false,
-    },
+    indexed("complexity", Kind::Integer, Index::Ordered),
 ];
 
 const CANDIDATES: &[Property] = &[
@@ -288,11 +310,210 @@ const INGEST: &[Property] = &[
     plain("redacted", Kind::Text),
 ];
 
-// Step 4 of the ADR adds the properties that each report needs.
-const REPORT: &[Property] = &[
+const TASK: &[Property] = &[
+    // `owner/repo#12`, or `path.jsonl:id` of a project file.
+    indexed("handle", Kind::Text, Index::Ordered),
+    // The number of an issue or a pull request.
+    indexed("number", Kind::Integer, Index::Equal),
+    indexed("url", Kind::Text, Index::Equal),
+    // `issue`, `pull_request` or `local`.
+    plain("kind", Kind::Text),
+    indexed("status", Kind::Text, Index::Equal),
+    indexed("updated", Kind::Integer, Index::Ordered),
+    plain("title", Kind::Text),
+    plain("text", Kind::Text),
+    plain("priority", Kind::Text),
+    plain("author", Kind::Text),
+    plain("milestone", Kind::Text),
+    plain("assignees", Kind::Text),
+    plain("labels", Kind::Text),
+    // `url` for each other link.
+    plain("links", Kind::Text),
+    // Of a pull request.
+    plain("head_sha", Kind::Text),
+    plain("head_ref", Kind::Text),
+    plain("base_ref", Kind::Text),
+    plain("merge_commit", Kind::Text),
+    plain("merged", Kind::Integer),
+    plain("draft", Kind::Flag),
+    // Who should review it.
+    plain("reviewers", Kind::Text),
+];
+
+const CRITERION: &[Property] = &[
+    plain("ordinal", Kind::Integer),
+    plain("text", Kind::Text),
+    plain("status", Kind::Text),
+    plain("updated", Kind::Integer),
+    plain("links", Kind::Text),
+];
+
+const REVIEW: &[Property] = &[
+    indexed("time", Kind::Integer, Index::Ordered),
+    // `issue_comment`, `pr_review`, `pr_review_comment`, or the change of a
+    // review, such as `review_dismissed`.
+    plain("kind", Kind::Text),
+    // What the reviewer decided, such as `approved`.
+    plain("state", Kind::Text),
+    plain("author", Kind::Text),
+    // Who should review, or whose review it was.
+    plain("reviewer", Kind::Text),
+    plain("text", Kind::Text),
+    plain("url", Kind::Text),
+    plain("commit", Kind::Text),
+    // The file that it is on, in its repository.
+    plain("file", Kind::Text),
+    plain("first_line", Kind::Integer),
+    plain("last_line", Kind::Integer),
+];
+
+const CHECK: &[Property] = &[
+    fixed("time", Kind::Integer, Index::Ordered),
+    plain("kind", Kind::Text),
+    // `pass`, `fail`, `error`, `timeout` or another word of the check.
+    plain("status", Kind::Text),
+    plain("exit_code", Kind::Integer),
+    // How good a proof it is, such as `exact_match`.
+    plain("quality", Kind::Text),
+    plain("text", Kind::Text),
+    plain("author", Kind::Text),
+    plain("author_kind", Kind::Text),
+    indexed("session", Kind::Text, Index::Equal),
+    indexed("source", Kind::Text, Index::Equal),
+    indexed("source_hash", Kind::Text, Index::Equal),
+];
+
+const RUN: &[Property] = &[
+    fixed("time", Kind::Integer, Index::Ordered),
+    plain("finished", Kind::Integer),
+    plain("author", Kind::Text),
+    plain("author_kind", Kind::Text),
+    indexed("session", Kind::Text, Index::Equal),
+    // `chat`, `tick`, `wake` or `other`.
+    plain("trigger", Kind::Text),
+    plain("outcome", Kind::Text),
+    // `calls errors tool` for each tool.
+    plain("tools", Kind::Text),
+    plain("error_kinds", Kind::Text),
+    indexed("source", Kind::Text, Index::Equal),
+    indexed("source_hash", Kind::Text, Index::Equal),
+];
+
+// A decision, a failure and an observation are claims of their author.
+const DECISION: &[Property] = &[
     fixed("time", Kind::Integer, Index::Ordered),
     plain("author", Kind::Text),
+    plain("author_kind", Kind::Text),
+    indexed("session", Kind::Text, Index::Equal),
     plain("text", Kind::Text),
+    plain("rationale", Kind::Text),
+    // What it is for: a repository, a module or a task.
+    plain("scope", Kind::Text),
+    plain("confidence", Kind::Text),
+    indexed("source", Kind::Text, Index::Equal),
+    indexed("source_hash", Kind::Text, Index::Equal),
+];
+
+const FAILURE: &[Property] = &[
+    fixed("time", Kind::Integer, Index::Ordered),
+    plain("author", Kind::Text),
+    plain("author_kind", Kind::Text),
+    indexed("session", Kind::Text, Index::Equal),
+    // Such as `command_failure`.
+    plain("kind", Kind::Text),
+    plain("text", Kind::Text),
+    plain("exit_code", Kind::Integer),
+    plain("confidence", Kind::Text),
+    indexed("source", Kind::Text, Index::Equal),
+    indexed("source_hash", Kind::Text, Index::Equal),
+];
+
+const OBSERVATION: &[Property] = &[
+    fixed("time", Kind::Integer, Index::Ordered),
+    plain("author", Kind::Text),
+    plain("author_kind", Kind::Text),
+    indexed("session", Kind::Text, Index::Equal),
+    plain("text", Kind::Text),
+    plain("confidence", Kind::Text),
+    indexed("source", Kind::Text, Index::Equal),
+    indexed("source_hash", Kind::Text, Index::Equal),
+];
+
+const POST: &[Property] = &[
+    fixed("time", Kind::Integer, Index::Ordered),
+    plain("author", Kind::Text),
+    // `board/thread`.
+    fixed("thread", Kind::Text, Index::Equal),
+    fixed("post", Kind::Text, Index::None),
+    plain("text", Kind::Text),
+];
+
+const ERROR_SIGNATURE: &[Property] = &[
+    // The repository of the log. That of an agent is `littleguy/<agent>`.
+    fixed("repo", Kind::Text, Index::Equal),
+    fixed("severity", Kind::Text, Index::None),
+    // The line, with a marker for each part that changes.
+    plain("text", Kind::Text),
+    // `line path module` for each frame, outermost last. `-` for what the log
+    // does not say. Those in the code are `Frame` nodes too.
+    plain("frames", Kind::Text),
+];
+
+// A place that is not in a library. Its code is found when a question asks,
+// because a log can come before the code.
+const FRAME: &[Property] = &[
+    // The path in its repository. The log does not say which one that is.
+    indexed("file", Kind::Text, Index::Equal),
+    plain("line", Kind::Integer),
+    // The last part of `module`.
+    indexed("function", Kind::Text, Index::Equal),
+    plain("module", Kind::Text),
+];
+
+const ERROR_HOUR: &[Property] = &[
+    fixed("time", Kind::Integer, Index::Ordered),
+    // The log. A log that is sent twice counts once.
+    fixed("source", Kind::Text, Index::None),
+    plain("count", Kind::Integer),
+    // When each one came, in microseconds after `time`.
+    plain("times", Kind::Bytes),
+];
+
+const SPAN_SIGNATURE: &[Property] = &[
+    // The repository of the code, or nothing when no code feed has it.
+    fixed("repo", Kind::Text, Index::Equal),
+    fixed("service", Kind::Text, Index::None),
+    fixed("name", Kind::Text, Index::None),
+    indexed("revision", Kind::Text, Index::Equal),
+    // Where the code is: a path in the repository with a line, or a function.
+    indexed("file", Kind::Text, Index::Equal),
+    plain("line", Kind::Integer),
+    // The last part of `module`.
+    indexed("function", Kind::Text, Index::Equal),
+    plain("module", Kind::Text),
+];
+
+// One hour of one revision of a service, with every kind of span in it. A node
+// for each kind and hour takes about 4 KB, and there are thousands each day.
+const SPAN_HOUR: &[Property] = &[
+    fixed("time", Kind::Integer, Index::Ordered),
+    // As on the signatures.
+    fixed("repo", Kind::Text, Index::None),
+    fixed("service", Kind::Text, Index::None),
+    indexed("revision", Kind::Text, Index::Equal),
+    // Over every kind of span.
+    plain("count", Kind::Integer),
+    plain("errors", Kind::Integer),
+    // By the key of its signature, what each kind of span says.
+    plain("spans", Kind::Bytes),
+];
+
+const ABOUT: &[Property] = &[
+    // Each relation, such as `FAILED_ON`.
+    plain("relation", Kind::Text),
+    // The commit whose code the report is about, where it says so.
+    plain("commit", Kind::Text),
+    plain("confidence", Kind::Text),
 ];
 
 /// The places where the source uses the target, packed. They count from the
@@ -316,7 +537,7 @@ const CONSTRUCTS: &[Property] = &[
 
 impl NodeLabel {
     /// Every label.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 23] = [
         Self::Repo,
         Self::File,
         Self::Symbol,
@@ -327,13 +548,19 @@ impl NodeLabel {
         Self::Commit,
         Self::Ingest,
         Self::Task,
+        Self::Criterion,
+        Self::Review,
+        Self::Check,
         Self::Run,
         Self::Decision,
         Self::Failure,
         Self::Observation,
         Self::Post,
         Self::ErrorSignature,
+        Self::Frame,
+        Self::ErrorHour,
         Self::SpanSignature,
+        Self::SpanHour,
     ];
 
     /// The name of the label in a query.
@@ -350,13 +577,19 @@ impl NodeLabel {
             Self::Commit => "Commit",
             Self::Ingest => "Ingest",
             Self::Task => "Task",
+            Self::Criterion => "Criterion",
+            Self::Review => "Review",
+            Self::Check => "Check",
             Self::Run => "Run",
             Self::Decision => "Decision",
             Self::Failure => "Failure",
             Self::Observation => "Observation",
             Self::Post => "Post",
             Self::ErrorSignature => "ErrorSignature",
+            Self::Frame => "Frame",
+            Self::ErrorHour => "ErrorHour",
             Self::SpanSignature => "SpanSignature",
+            Self::SpanHour => "SpanHour",
         }
     }
 
@@ -379,21 +612,27 @@ impl NodeLabel {
             Self::Dependency => DEPENDENCY,
             Self::Commit => COMMIT,
             Self::Ingest => INGEST,
-            Self::Task
-            | Self::Run
-            | Self::Decision
-            | Self::Failure
-            | Self::Observation
-            | Self::Post
-            | Self::ErrorSignature
-            | Self::SpanSignature => REPORT,
+            Self::Task => TASK,
+            Self::Criterion => CRITERION,
+            Self::Review => REVIEW,
+            Self::Check => CHECK,
+            Self::Run => RUN,
+            Self::Decision => DECISION,
+            Self::Failure => FAILURE,
+            Self::Observation => OBSERVATION,
+            Self::Post => POST,
+            Self::ErrorSignature => ERROR_SIGNATURE,
+            Self::Frame => FRAME,
+            Self::ErrorHour => ERROR_HOUR,
+            Self::SpanSignature => SPAN_SIGNATURE,
+            Self::SpanHour => SPAN_HOUR,
         }
     }
 }
 
 impl EdgeLabel {
     /// Every label.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Contains,
         Self::Calls,
         Self::MayCall,
@@ -406,6 +645,7 @@ impl EdgeLabel {
         Self::Constructs,
         Self::RegistersRoute,
         Self::ParentOf,
+        Self::About,
     ];
 
     /// The name of the label in a query.
@@ -424,6 +664,7 @@ impl EdgeLabel {
             Self::Constructs => "CONSTRUCTS",
             Self::RegistersRoute => "REGISTERS_ROUTE",
             Self::ParentOf => "PARENT_OF",
+            Self::About => "ABOUT",
         }
     }
 
@@ -445,6 +686,7 @@ impl EdgeLabel {
             | Self::RegistersRoute => SITES,
             Self::Imports => IMPORTS,
             Self::Constructs => CONSTRUCTS,
+            Self::About => ABOUT,
             Self::Contains | Self::Candidate | Self::Implements | Self::ParentOf => &[],
         }
     }
@@ -452,11 +694,19 @@ impl EdgeLabel {
     /// Whether an edge with this label can go from `source` to `target`.
     #[must_use]
     pub const fn joins(self, source: NodeLabel, target: NodeLabel) -> bool {
-        use NodeLabel::{Candidates, Commit, Dependency, File, Import, Outside, Repo, Symbol};
+        use NodeLabel::{
+            Candidates, Check, Commit, Criterion, Decision, Dependency, ErrorHour, ErrorSignature,
+            Failure, File, Frame, Import, Observation, Outside, Post, Repo, Review, Run, Symbol,
+            Task,
+        };
         match self {
             Self::Contains => matches!(
                 (source, target),
-                (Repo, File) | (File | Symbol, Symbol) | (File, Dependency)
+                (Repo, File)
+                    | (File | Symbol, Symbol)
+                    | (File, Dependency)
+                    | (Task, Criterion)
+                    | (ErrorSignature, ErrorHour)
             ),
             Self::MayCall => matches!((source, target), (File | Symbol, Candidates)),
             Self::Candidate => matches!((source, target), (Candidates, Symbol)),
@@ -464,14 +714,51 @@ impl EdgeLabel {
             Self::Imports => {
                 matches!((source, target), (File | Symbol, Import | File | Symbol))
             }
-            Self::Mentions => matches!((source, target), (File | Symbol | Import, Symbol)),
+            Self::Mentions => matches!(
+                (source, target),
+                (File | Symbol | Import, Symbol) | (ErrorSignature, Frame)
+            ),
             Self::Calls
             | Self::References
             | Self::Implements
             | Self::Constructs
             | Self::RegistersRoute => matches!((source, target), (File | Symbol, Symbol)),
             Self::ParentOf => matches!((source, target), (Commit, Commit)),
+            Self::About => {
+                matches!(
+                    source,
+                    Task | Criterion
+                        | Review
+                        | Check
+                        | Run
+                        | Decision
+                        | Failure
+                        | Observation
+                        | Post
+                ) && matches!(
+                    target,
+                    File | Symbol
+                        | Commit
+                        | Task
+                        | Criterion
+                        | Review
+                        | Check
+                        | Run
+                        | Decision
+                        | Failure
+                        | Observation
+                        | Post
+                )
+            }
         }
+    }
+
+    /// Whether an edge with this label can end at a deleted node. What a report
+    /// says about code stays true when the code goes, and the extractor cannot
+    /// give the edge again when the code comes back.
+    #[must_use]
+    pub const fn outlives_target(self) -> bool {
+        matches!(self, Self::About)
     }
 }
 

@@ -15,6 +15,8 @@
 //!
 //! Documented in `docs/cli/freshness.md` and `docs/schema/source-snapshot.md`.
 
+use std::path::Path;
+
 use crate::ir::{NodeKind, SnapshotHead, SourceSnapshotPayload};
 use crate::record_shape::{NodeShape, RecordShape, Shape};
 
@@ -45,6 +47,26 @@ impl Freshness {
             Self::StaleHead => "stale_head",
             Self::StaleDirty => "stale_dirty",
             Self::Unknown => "unknown",
+        }
+    }
+
+    /// The human-oriented explanation of the verdict.
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::Fresh => "store matches the current working tree (HEAD unchanged, tree clean)",
+            Self::StaleHead => {
+                "current HEAD differs from the stored snapshot; queried file/span handles may be \
+                 invalid — re-scan before citing them"
+            }
+            Self::StaleDirty => {
+                "working tree has uncommitted changes relative to the stored snapshot; queried \
+                 file/span handles may be invalid — re-scan before citing them"
+            }
+            Self::Unknown => {
+                "store predates snapshot stamping or no Git context exists; freshness cannot be \
+                 determined"
+            }
         }
     }
 
@@ -86,6 +108,14 @@ pub fn classify(
         // A `no_git` / `unborn_head` head on either side cannot be commit-compared.
         _ => Freshness::Unknown,
     }
+}
+
+/// The state of a working tree, without the stores that `eg` keeps inside it.
+/// Read-only.
+#[must_use]
+pub fn probe(repo_path: &Path) -> (SnapshotHead, bool) {
+    let exclusions = crate::cli::store_exclusions_including_egregore(repo_path, &[]);
+    crate::identity::working_tree_snapshot_excluding(repo_path, &exclusions)
 }
 
 /// Finds the source snapshot a store recorded for the given repository ID.
