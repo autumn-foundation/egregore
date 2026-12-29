@@ -2774,7 +2774,8 @@ mod secret_anchor_gate_tests {
         ANCHOR_API_BEARER, ANCHOR_API_HTTP, ANCHOR_API_PREFIX, ANCHOR_CLOUD, ANCHOR_DATABASE_URL,
         ANCHOR_EMAIL, ANCHOR_ENV, ANCHOR_SESSION, ANCHOR_SSH, ANCHOR_WEBHOOK,
         CREDENTIAL_QUERY_KEYS, detect_secret, detect_secret_span, detect_secret_span_ungated,
-        detect_secret_ungated, is_username_byte, redact_code_text, secret_anchors,
+        detect_secret_ungated, is_username_byte, redact_code_text, redact_secret_spans,
+        redact_value, secret_anchors,
     };
 
     /// Fragments that build texts near every detector's edge: each anchor,
@@ -3022,6 +3023,62 @@ mod secret_anchor_gate_tests {
             assert_ne!(redacted, text, "{text:?}");
             assert!(counts.values().sum::<usize>() >= 1, "{text:?}");
         }
+    }
+
+    /// Names of ordinary code. Each one holds `sk_`, `rk_` or `sk-` at the end
+    /// of a word, and at least 20 token characters after it.
+    #[test]
+    fn a_word_that_ends_like_a_key_prefix_is_not_an_api_token() {
+        for text in [
+            "task_priority_queue_store",
+            "crate::task_render_control_chars::tests",
+            "tests/integration/task_render_control_chars.rs",
+            "network_request_timeout_is_reported",
+            "a_benchmark_reports_utf8_and_sha256_rates",
+            "see docs/risk-based-review-checklist-2026.md",
+            "fork_event.ForkSessionStartEvent.event_id",
+            "test_task_sets_main_name_MP_MAIN_FILE",
+            "disk__usage__of__every__volume",
+        ] {
+            assert_eq!(detect_secret(text), None, "{text:?}");
+            assert_eq!(detect_secret_span(text), None, "{text:?}");
+            assert_eq!(redact_value(text), text);
+            assert_eq!(redact_secret_spans(text), (text.to_owned(), 0));
+        }
+    }
+
+    /// A key stays a secret after a word, after an escape, and behind a name in
+    /// the same run of token characters. The keys are generated in the shapes
+    /// that providers issue.
+    #[test]
+    fn a_key_after_a_word_is_still_an_api_token() {
+        const BASE62: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        const HEX: &[u8] = b"0123456789abcdef";
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        for _ in 0..5_000 {
+            for (prefix, alphabet, len) in [
+                ("sk_live_", BASE62, 24),
+                ("rk_test_", BASE62, 24),
+                ("sk-proj-", BASE62, 48),
+                ("sk-", BASE62, 48),
+                ("sk_", HEX, 32),
+            ] {
+                let mut key = prefix.to_owned();
+                for _ in 0..len {
+                    let pick = usize::try_from(next(&mut state) >> 8).unwrap_or(0) % alphabet.len();
+                    key.push(char::from(alphabet[pick]));
+                }
+                for before in ["", "key: ", "my", "\\n", "task_", "task_priority_queue_"] {
+                    let text = format!("{before}{key} rest");
+                    assert!(detect_secret(&text).is_some(), "{text:?}");
+                    let (masked, _) = redact_secret_spans(&text);
+                    assert!(!masked.contains(&key[prefix.len()..]), "{text:?}");
+                }
+            }
+        }
+        // An escape is not a word, so a key of plain words after it is masked.
+        let plain = r#"{"text":"a\nsk-correct-horse-battery-staple"}"#;
+        assert!(detect_secret(plain).is_some(), "{plain:?}");
     }
 
     /// The anchors written out as plain substring tests, one per bit: the
