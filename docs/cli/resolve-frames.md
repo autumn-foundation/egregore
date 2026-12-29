@@ -111,6 +111,15 @@ signature ID. Raw log payload text never enters the output — frame text is the
 scan-time redaction-normalized form, and the `unresolved` `Diagnostic` carries
 only that redaction-safe text.
 
+## Writing the output back
+
+`eg ingest <OUT.jsonl> --adapter embedded --data-dir <DIR>` puts the bindings
+into a store, also into the `scan-history` store they were resolved in
+(issue #766). An edge has no commit: it names the symbol or the file, not one
+version of it. So it stays in the answers when HEAD moves on, and the store
+links it to the newest version it holds. The commit that the frame was
+resolved at is `target_git_commit` on the evidence link of the signature.
+
 ## Exit codes
 
 - `0` — resolution completed (including an all-external or empty-frame run).

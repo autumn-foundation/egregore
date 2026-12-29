@@ -136,6 +136,11 @@ optional fields (present only on this edge kind):
 Each edge is mirrored by an `EvidenceLink` (relation `FRAME_RESOLVES_TO`) on the
 source `ErrorSignature` node; the two representations agree at write time.
 
+The edge carries no `temporal`: it names the target record, not one version of
+it. A store that holds the target at several commits links the edge to the
+newest one (issue #766). The link's `target_git_commit` is the commit of the
+version that the frame was matched against.
+
 ### `EMITTED_DURING` edge fields (issue #323)
 
 An `EMITTED_DURING` edge runs `ErrorSignature` → an agent run / command and
