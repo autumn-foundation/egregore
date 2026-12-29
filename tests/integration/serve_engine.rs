@@ -139,6 +139,11 @@ impl Index {
     fn feed(&self, path: &str, key: &str, body: &Value) -> Value {
         let (status, answer) = self.ask("POST", path, None, &body.to_string());
         assert_eq!(status, 202, "{answer}");
+        self.wait(key)
+    }
+
+    /// Waits until a run ends, and answers its status.
+    fn wait(&self, key: &str) -> Value {
         let end = Instant::now() + Duration::from_mins(1);
         loop {
             let (_, status) = self.ask("GET", "/feed/status", None, "");
@@ -160,12 +165,16 @@ impl Index {
     }
 
     fn restart(&mut self) {
+        self.restart_with(&[]);
+    }
+
+    fn restart_with(&mut self, extra: &[&str]) {
         // SIGTERM, as a Sprite stops a service.
         let id = self.serve.id().to_string();
         let killed = Command::new("kill").arg(&id).status().unwrap();
         assert!(killed.success());
         assert!(self.serve.wait().unwrap().success());
-        (self.serve, self.base) = serve(&self.data_dir, &[]);
+        (self.serve, self.base) = serve(&self.data_dir, extra);
     }
 }
 
@@ -393,4 +402,85 @@ fn a_store_of_the_daemon_is_not_taken() {
         .unwrap();
     assert!(!output.status.success());
     assert!(!output.stderr.is_empty());
+}
+
+/// Runs `eg` to its end.
+fn eg(args: &[&str]) {
+    let done = Command::new(cargo_bin("eg")).args(args).output().unwrap();
+    let said = String::from_utf8_lossy(&done.stderr);
+    assert!(done.status.success(), "{args:?}: {said}");
+}
+
+/// The first record of a file of records whose JSON has `text`.
+fn record_with(file: &Path, text: &str) -> Value {
+    let lines = std::fs::read_to_string(file).unwrap();
+    let line = lines.lines().find(|line| line.contains(text)).unwrap();
+    serde_json::from_str(line).unwrap()
+}
+
+#[test]
+fn what_agents_said_comes_along_from_an_old_store() {
+    let mut index = start(&[]);
+    commit(&index.repo, "pub fn greet() {}\n");
+    let dir = index.data_dir.parent().unwrap().to_owned();
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+    let (old, code, claim) = (path("old"), path("code.jsonl"), path("claim.jsonl"));
+    let repo = index.repo.to_str().unwrap().to_owned();
+    eg(&[
+        "scan",
+        &repo,
+        "--repo-id-override",
+        "acme/demo",
+        "--out",
+        &code,
+    ]);
+    let greet = record_with(Path::new(&code), "\"name\":\"greet\"");
+    let greet = greet["id"].as_str().unwrap();
+    eg(&[
+        "write",
+        "observation",
+        "--agent-id",
+        "scout",
+        "--session-id",
+        "s1",
+        "--observed-at",
+        "2026-01-02T03:04:05Z",
+        "--source-handle",
+        "chat:1",
+        "--text",
+        "It greets nobody",
+        "--evidence-target",
+        greet,
+        "--out",
+        &claim,
+    ]);
+    let id = record_with(Path::new(&claim), "\"kind\":\"Observation\"")["id"].clone();
+    for file in [&code, &claim] {
+        eg(&["ingest", file, "--adapter", "embedded", "--data-dir", &old]);
+    }
+
+    index.restart_with(&["--copy-from", &old]);
+    let copied = index.wait("old-store");
+    assert_eq!(copied["state"], "done", "{copied}");
+    assert!(copied["records_sent"].as_u64().unwrap() > 0, "{copied}");
+    // The code of the old store stays there.
+    let query = json!({ "text": "MATCH (n:Symbol) RETURN n.name" });
+    assert_eq!(index.call("query", &query)["rows"], json!([]));
+
+    assert_eq!(index.feed_code()["state"], "done");
+    let seen = |index: &Index| {
+        let context = index.call("symbol_context", &json!({ "symbol_name": "greet" }));
+        let claims = context["observations"].as_array().unwrap().clone();
+        assert_eq!(claims.len(), 1, "{context}");
+        assert!(claims[0].to_string().contains("It greets nobody"));
+        // An ID that somebody kept from the old store still finds it.
+        let answer = index.call("node_neighbors", &json!({ "id": id }));
+        assert_eq!(answer["node"]["kind"], "Observation", "{answer}");
+        assert_eq!(answer["node"]["versions"], 1, "{answer}");
+    };
+    seen(&index);
+    // The next start has nothing to copy, also when the old store is gone.
+    index.restart_with(&["--copy-from", &old]);
+    assert_eq!(index.wait("old-store")["records_sent"], 0);
+    seen(&index);
 }

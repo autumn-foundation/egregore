@@ -85,6 +85,8 @@ pub enum StoreOwner {
 pub struct ServeConfig {
     /// Who has the store open.
     pub owner: StoreOwner,
+    /// An old store whose reports come along. For the engine only.
+    pub copy_from: Option<PathBuf>,
     /// The store every call reads and writes.
     pub data_dir: PathBuf,
     /// The working tree freshness verdicts read.
@@ -514,6 +516,9 @@ async fn serve(
     };
     let data = Arc::new(DataFeeds::new(feed_config.clone()));
     let feeds = Arc::new(Feeds::new(feed_config));
+    if let Some(old) = &config.copy_from {
+        feeds.start_copy(old.clone());
+    }
     // `open` counts the live connections: each one holds a clone, and
     // `closed` ends when the last one drops. `stop` tells each to finish.
     let (open, mut closed) = tokio::sync::mpsc::channel::<()>(1);

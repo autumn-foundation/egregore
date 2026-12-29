@@ -57,7 +57,7 @@ use crate::redaction::RedactionTally;
 
 pub use error::ExtractError;
 pub use history::Replayed;
-pub use reports::{Dangling, Reported, Unlinked, find, write_reports};
+pub use reports::{Copied, Dangling, Reported, Unlinked, copy_reports, find, write_reports};
 
 use parsed::Parsed;
 use wants::{Tree, Wants, package, whole};

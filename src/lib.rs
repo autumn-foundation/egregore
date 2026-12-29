@@ -197,6 +197,8 @@ pub mod semantic_eval;
 #[cfg(feature = "embedded-aletheiadb")]
 pub mod serve;
 #[cfg(feature = "embedded-aletheiadb")]
+pub mod serve_copy;
+#[cfg(feature = "embedded-aletheiadb")]
 pub mod serve_data;
 #[cfg(feature = "embedded-aletheiadb")]
 pub mod serve_feed;

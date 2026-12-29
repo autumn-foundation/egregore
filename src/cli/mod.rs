@@ -1919,6 +1919,11 @@ pub(crate) enum Commands {
         #[cfg(feature = "embeddings")]
         #[arg(long, requires = "engine")]
         embed: bool,
+        /// Copy the reports of an old store once: decisions, failures,
+        /// observations and all else that is not code. The old store is only
+        /// read. With `--engine` only.
+        #[arg(long, requires = "engine", value_name = "DATA_DIR")]
+        copy_from: Option<PathBuf>,
         /// `AletheiaDB` data directory (default: `.egregore`).
         #[arg(long, default_value = ".egregore")]
         data_dir: PathBuf,
@@ -8793,6 +8798,7 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             engine,
             #[cfg(feature = "embeddings")]
             embed,
+            copy_from,
             data_dir,
             listen,
             repo_path,
@@ -8812,6 +8818,7 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
                 true if embed => crate::serve::StoreOwner::EngineWithVectors,
                 true => crate::serve::StoreOwner::Engine,
             },
+            copy_from,
             feeds_dir: feeds_dir.unwrap_or_else(|| crate::serve::default_feeds_dir(&data_dir)),
             data_dir,
             repo_path: repo_path.unwrap_or_else(crate::serve::default_repo_path),

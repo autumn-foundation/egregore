@@ -60,6 +60,7 @@ use crate::engine::service::{Engine, versions};
 use crate::github::import::ImportOptions;
 use crate::github::state::State;
 use crate::records_cache::RecordsCache;
+use crate::serve_copy::{copy_old_store, link_copied};
 use crate::sprite_task::{self, Keeper};
 
 /// The path that starts a code feed run.
@@ -592,6 +593,24 @@ impl Feeds {
         })
     }
 
+    /// Starts the copy of the reports of an old store. Its status is under
+    /// `old-store`. No feed runs meanwhile, so none writes a newer state of
+    /// something that the copy then writes too.
+    pub fn start_copy(self: &Arc<Self>, old: PathBuf) -> Started {
+        self.spawn("old-store".to_owned(), move |config| {
+            let sent = match &config.engine {
+                Some(engine) => copy_old_store(config, engine, &old)?,
+                None => 0,
+            };
+            Ok(FeedOutcome {
+                head: String::new(),
+                sent,
+                window: None,
+                progress: None,
+            })
+        })
+    }
+
     /// Runs `job` on its own thread when no other feed runs, and keeps its
     /// outcome under `key`.
     fn spawn<F>(self: &Arc<Self>, key: String, job: F) -> Started
@@ -703,7 +722,7 @@ fn run(command: &mut Command, what: &str) -> Result<String, String> {
 /// `limits.max_rss_bytes` or runs past `limits.timeout` (issue #533).
 ///
 /// Its output is drained on threads, so a full pipe never stalls it.
-fn run_bounded(
+pub(crate) fn run_bounded(
     command: &mut Command,
     what: &str,
     limits: &FeedLimits,
@@ -1271,6 +1290,13 @@ fn feed_engine(
     if let Some(failure) = starved {
         return Err(failure);
     }
+    let new = versions(&replayed.receipt);
+    // The code is there, whatever comes of the links.
+    if new > 0
+        && let Err(failure) = link_copied(config, engine)
+    {
+        eprintln!("eg serve: {}", failure.message);
+    }
     let left = u64::try_from(replayed.left).unwrap_or(u64::MAX);
     // The commits of a run are those of the first-parent chain, so the last
     // one that it wrote is that many parents back.
@@ -1289,7 +1315,7 @@ fn feed_engine(
     };
     Ok(FeedOutcome {
         head,
-        sent: versions(&replayed.receipt),
+        sent: new,
         window: history.window,
         progress: (left > 0).then(|| HistoryProgress {
             replayed_commits: history.total_commits.saturating_sub(left),

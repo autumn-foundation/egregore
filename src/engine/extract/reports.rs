@@ -81,6 +81,43 @@ pub fn write_reports(
     repo: Option<&str>,
     dangling: Dangling,
 ) -> Result<Reported, ExtractError> {
+    write_records(store, records, repo, dangling, None)
+}
+
+/// Which records of an old store [`copy_reports`] writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Copied {
+    /// All of them.
+    All,
+    /// Only these. They are the ones that missed a link.
+    Only(BTreeSet<NodeRef>),
+}
+
+/// Writes the reports of an export of an old store.
+///
+/// It leaves a report alone that a feed has given a later content. It counts a
+/// record that misses what its label needs with those that have no place,
+/// because nobody can send it again better.
+///
+/// # Errors
+///
+/// When the store refuses. Earlier transactions stay, and the same call again
+/// adds the rest.
+pub fn copy_reports(
+    store: &Store,
+    records: &[GraphRecord],
+    copied: &Copied,
+) -> Result<Reported, ExtractError> {
+    write_records(store, records, None, Dangling::LeaveOut, Some(copied))
+}
+
+fn write_records(
+    store: &Store,
+    records: &[GraphRecord],
+    repo: Option<&str>,
+    dangling: Dangling,
+    copied: Option<&Copied>,
+) -> Result<Reported, ExtractError> {
     let mut writer = Writer {
         store,
         around: Around::of(records, repo),
@@ -96,7 +133,19 @@ pub fn write_reports(
             GraphRecord::Node { id, kind, .. } => match place_of(record) {
                 Some(Place::Node(label)) => {
                     let node = key::node(label, id);
-                    let (time, properties) = writer.around.content(label, record)?;
+                    if matches!(copied, Some(Copied::Only(only)) if !only.contains(&node)) {
+                        continue;
+                    }
+                    let (time, properties) = match writer.around.content(label, record) {
+                        Err(ExtractError::NoTime(_)) if copied.is_some() => {
+                            writer.no_place(*kind);
+                            continue;
+                        }
+                        content => content?,
+                    };
+                    if copied.is_some() && says_more(store, &node, time, &properties)? {
+                        continue;
+                    }
                     let is_last = last.get(key::of_record(id)) == Some(&position);
                     if !is_last && was_so(store, &node, time, &properties)? {
                         continue;
@@ -112,13 +161,22 @@ pub fn write_reports(
                     writer.open.nodes.insert(node, (time, Some(properties)));
                 }
                 Some(Place::None) => {
-                    *writer.done.no_place.entry(kind.as_str()).or_default() += 1;
+                    writer.no_place(*kind);
                 }
                 // The batch says something else about it later, or deletes it.
                 Some(Place::Hour) if last.get(key::of_record(id)) != Some(&position) => {}
-                Some(Place::Hour) => writer.hour(record)?,
+                // An hour misses no link, and a feed can have newer numbers of it.
+                Some(Place::Hour) if matches!(copied, Some(Copied::Only(_))) => {}
+                Some(Place::Hour) => match writer.hour(record) {
+                    Err(ExtractError::NoTime(_) | ExtractError::NoSpan(_)) if copied.is_some() => {
+                        writer.no_place(*kind);
+                    }
+                    done => done?,
+                },
                 Some(Place::Part) | None => {}
             },
+            // They were written with all the others.
+            GraphRecord::Tombstone { .. } if matches!(copied, Some(Copied::Only(_))) => {}
             GraphRecord::Tombstone { deleted_id, .. } => {
                 let labels = report_labels(deleted_id);
                 if labels.iter().any(|label| {
@@ -170,6 +228,21 @@ fn was_so(
     }
     let mut history = store.history(node)?.into_iter().filter_map(Found::live);
     Ok(history.any(|version| version.since >= time && version.properties == *properties))
+}
+
+/// Whether the store has another content of the node from a later time.
+fn says_more(
+    store: &Store,
+    node: &NodeRef,
+    time: ValidTime,
+    properties: &Properties,
+) -> Result<bool, ExtractError> {
+    Ok(match store.get(node)? {
+        None => false,
+        Some(Found::Live(version)) => version.since > time && version.properties != *properties,
+        // It was taken back.
+        Some(_) => true,
+    })
 }
 
 /// The node that a record ID of `eg`, or `Label:key`, names. It can be
@@ -389,6 +462,10 @@ struct Writer<'a> {
 }
 
 impl Writer<'_> {
+    fn no_place(&mut self, kind: NodeKind) {
+        *self.done.no_place.entry(kind.as_str()).or_default() += 1;
+    }
+
     /// Adds the places in the code that an error names.
     fn frames(&mut self, error: &NodeRef, record: &GraphRecord, time: ValidTime) {
         for frame in frames_of(record).filter(|frame| !is_external(frame)) {

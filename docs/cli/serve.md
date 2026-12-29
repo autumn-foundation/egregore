@@ -68,6 +68,32 @@ the differences:
   the stop. A process that is killed loses no write: the next start reads the
   log after the last save, which takes longer.
 
+### The reports of an old store: `--copy-from`
+
+```sh
+eg serve --engine --data-dir /data/index --copy-from /data/.egregore
+```
+
+No feed can send again what an agent recorded with `record_decision`,
+`record_failure` or `record_observation`. With `--copy-from` the first start
+copies it from a store of the old layout, with every other record that is not
+code. The code feed reads the code again from Git.
+
+- The old store is only read, through `eg export`, and stays where it is. Stop its
+  daemon first, or a report that it takes later is not copied.
+- The copy runs beside the server. `GET /feed/status` has it under `old-store`.
+  The code and GitHub feeds answer `feed_busy` until it ends.
+- An ID of an old record still finds its report, and the ID of an old symbol finds
+  the symbol.
+- A report whose code is not in the new store yet gets its link after the code
+  feed that brings the code, for 14 days.
+- A report that a feed has already given a newer state stays as it is.
+- Kinds that have no place in the new store yet, such as an `Artifact`, are not
+  copied. The log names them with their counts. Keep the old store until step 6 of
+  the ADR brings them.
+- A copy that failed is tried again at the next start. One that is done never runs
+  again, so the flag can stay. A path that is not there copies nothing.
+
 ## Slow calls and `/health`
 
 Every tool is sync code that waits on the daemon, and a read can take
