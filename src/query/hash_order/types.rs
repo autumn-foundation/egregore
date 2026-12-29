@@ -47,8 +47,13 @@ pub(super) enum Class {
     UnprovenHash,
     /// Keeps the order items arrive in: `Vec`, `String`, `VecDeque`, a slice.
     Sequence,
-    /// Sets its own order: the B-trees and `BinaryHeap`.
+    /// Sets its own order: the B-trees.
     Sorted,
+    /// `BinaryHeap`: gives its items out from the greatest down, but holds
+    /// them in an order that depends on the one they arrived in.
+    Heap,
+    /// An integer, whose sum is the same in every order.
+    Integer,
     /// `f32` or `f64`, whose sum depends on the order of its terms.
     Float,
     /// `Result` or `Option`: collecting into one collects into its first
@@ -178,7 +183,11 @@ impl<'a, 'g> TypeReader<'a, 'g> {
                 || ty(Class::Other, String::new(), Vec::new()),
                 |inner| self.read(inner, source, file),
             ),
-            "array_type" => ty(Class::Sequence, "[]".to_owned(), Vec::new()),
+            "array_type" => {
+                let element = node.child_by_field_name("element");
+                let args = element.map(|element| self.read(element, source, file));
+                ty(Class::Sequence, "[]".to_owned(), args.into_iter().collect())
+            }
             "tuple_type" => {
                 let mut cursor = node.walk();
                 let parts = node
@@ -412,7 +421,10 @@ fn class_of_name(name: &str) -> Class {
     match name {
         "Vec" | "VecDeque" | "LinkedList" | "String" | "SmallVec" | "ArrayVec" | "IndexMap"
         | "IndexSet" => Class::Sequence,
-        "BTreeMap" | "BTreeSet" | "BinaryHeap" => Class::Sorted,
+        "BTreeMap" | "BTreeSet" => Class::Sorted,
+        "BinaryHeap" => Class::Heap,
+        "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128"
+        | "usize" => Class::Integer,
         "f32" | "f64" => Class::Float,
         "Result" | "Option" => Class::Wrapper,
         _ => Class::Other,

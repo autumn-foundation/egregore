@@ -99,7 +99,7 @@ pub struct HashOrderRow {
     pub verdict: &'static str,
     /// What the items reach: `collected`, `appended`, `written`,
     /// `first_match`, `tie_break`, `position`, `float_sum`; for `unclear` also
-    /// `passed_on`, `loop_effect` and `maybe_sorted`.
+    /// `passed_on`, `loop_effect`, `heap_order` and `maybe_sorted`.
     pub order_use: &'static str,
     /// The collection as a variable or field path, when it is one.
     #[serde(skip_serializing_if = "Option::is_none")]
