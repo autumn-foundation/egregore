@@ -82,6 +82,10 @@ code, except in a closure:
 | a function of the repository | run where its body calls the parameter, or hands it on: on its caller's thread, or in one of the offloading calls above |
 | anything else, or a variable | are not known: counted in `unjudged_call_count` |
 
+`AssertUnwindSafe(..)` only wraps a closure: the call around it decides, as in
+`catch_unwind(AssertUnwindSafe(|| ..))`. With no call around it, the closure
+counts as a variable. A closure called on the spot, `(|| ..)()`, runs there.
+
 An `async` block is async code wherever it is written, except one that is handed
 to `block_on` on a thread that may block.
 
