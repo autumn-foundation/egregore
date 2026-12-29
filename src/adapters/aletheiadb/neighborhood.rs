@@ -191,8 +191,8 @@ impl EmbeddedAletheiaSink {
         };
         // Two repositories that share a commit are told apart by every edge
         // of the store, so no part of it is enough.
-        // A row of a node shows the stored version and its containers, which
-        // no commit decides.
+        // The explorer picks what contains each node that it shows, up to the
+        // repository, and that tells whose version it is.
         let by_containment = matches!(
             question,
             Question::Nodes { .. } | Question::Neighbors { .. }

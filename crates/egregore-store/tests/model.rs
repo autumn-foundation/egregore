@@ -17,6 +17,7 @@ const NODES: u8 = 4;
 struct Step {
     seconds: i64,
     micros: i64,
+    corrects: bool,
     nodes: BTreeMap<u8, Option<u8>>,
     edges: BTreeMap<(u8, u8), Option<u8>>,
 }
@@ -29,10 +30,22 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
     let step = (0..6_i64, nodes, edges).prop_map(|(seconds, nodes, edges)| Step {
         seconds,
         micros: 0,
+        corrects: false,
         nodes,
         edges,
     });
     proptest::collection::vec(step, 1..12)
+}
+
+/// Like [`steps`], and some of them are corrections.
+fn steps_and_corrections() -> impl Strategy<Value = Vec<Step>> {
+    let corrects = proptest::collection::vec(any::<bool>(), 12);
+    (steps(), corrects).prop_map(|(mut steps, corrects)| {
+        for (step, corrects) in steps.iter_mut().zip(corrects) {
+            step.corrects = corrects;
+        }
+        steps
+    })
 }
 
 fn node(name: u8) -> NodeRef {
@@ -99,6 +112,10 @@ impl Model {
                 None => live,
             };
             if changes {
+                // A correction takes the place of the version that it corrects.
+                if step.corrects && live && wanted.is_some() {
+                    versions.pop();
+                }
                 versions.push(wanted);
                 nodes += 1;
             }
@@ -127,6 +144,9 @@ const fn time(step: &Step) -> ValidTime {
 
 fn batch(step: &Step) -> Batch {
     let mut batch = Batch::new(time(step));
+    if step.corrects {
+        batch = batch.correcting();
+    }
     for (&name, wanted) in &step.nodes {
         match wanted {
             Some(content) => batch.put(node(name), node_content(name, *content)).unwrap(),
@@ -204,7 +224,7 @@ proptest! {
     })]
 
     #[test]
-    fn the_store_is_the_model(steps in steps()) {
+    fn the_store_is_the_model(steps in steps_and_corrections()) {
         let dir = TempDir::new().unwrap();
         let mut model = Model::default();
         {

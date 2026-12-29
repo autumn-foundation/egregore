@@ -20,7 +20,7 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use chrono::DateTime;
 use rand::RngCore;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 mod receipts;
@@ -49,7 +49,6 @@ use crate::{
         RecordVersion, UNKNOWN_SCHEMA_VERSION_CODE, UnknownSchemaVersion, accepted_record_tuples,
         validate_record_version,
     },
-    slim_records::SlimRecords,
 };
 
 #[cfg(feature = "embeddings")]
@@ -2540,27 +2539,26 @@ pub struct StoreGeneration {
 
 /// The body of a `GET /v1/records` answer.
 #[derive(Deserialize)]
-struct AllRecordsEnvelope<T> {
-    result: AllRecordsResult<T>,
+struct AllRecordsEnvelope {
+    result: AllRecordsResult,
 }
 
 #[derive(Deserialize)]
-struct AllRecordsResult<T> {
-    records: T,
+struct AllRecordsResult {
+    records: Vec<GraphRecord>,
     #[serde(default)]
     unknown_schema_versions: Vec<UnknownSchemaVersion>,
     #[serde(default)]
     snapshot_timestamp: Option<serde_json::Value>,
 }
 
-/// What the store holds: its records in the form that the caller reads them
-/// into, the tally of records of an unknown schema version, and the snapshot
+/// What the store holds: its records, the tally of records of an unknown schema version, and the snapshot
 /// time.
-type AllRecords<T = Vec<GraphRecord>> = (T, Vec<UnknownSchemaVersion>, String);
+type AllRecords = (Vec<GraphRecord>, Vec<UnknownSchemaVersion>, String);
 
 /// How the daemon answered `GET /v1/records`.
-enum RecordsRead<T> {
-    Records(AllRecords<T>),
+enum RecordsRead {
+    Records(AllRecords),
     Refused { status: u16, body: String },
 }
 
@@ -2574,8 +2572,8 @@ const RECORDS_READ_BUFFER_BYTES: usize = 256 * 1024;
 /// JSON tree, then a clone of the records out of it, held three copies of
 /// the whole store at once: over a store of 140,000 records, more than a
 /// gigabyte. Even the text alone is over half a gigabyte at 760,000.
-fn parse_all_records_response<T: DeserializeOwned>(body: impl Read) -> Result<AllRecords<T>> {
-    let envelope: AllRecordsEnvelope<T> =
+fn parse_all_records_response(body: impl Read) -> Result<AllRecords> {
+    let envelope: AllRecordsEnvelope =
         serde_json::from_reader(body).context("failed to parse daemon records response")?;
     let result = envelope.result;
     let snapshot_timestamp = result
@@ -3552,21 +3550,6 @@ impl DaemonClient {
     /// Returns an error if the daemon does not respond successfully or the
     /// response cannot be parsed.
     pub fn get_all_records(&self) -> Result<(Vec<GraphRecord>, Vec<UnknownSchemaVersion>, String)> {
-        self.read_all_records()
-    }
-
-    /// Fetches all records from the daemon, cut down as they arrive to what
-    /// the explorer reads. The whole records are never in memory together.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the daemon does not respond successfully or the
-    /// response cannot be parsed.
-    pub fn get_slim_records(&self) -> Result<SlimRecords> {
-        self.read_all_records().map(|(records, _, _)| records)
-    }
-
-    fn read_all_records<T: DeserializeOwned>(&self) -> Result<AllRecords<T>> {
         let answer = self.request_records()?;
         let refused = match answer {
             RecordsRead::Records(records) => return Ok(records),
@@ -3590,7 +3573,7 @@ impl DaemonClient {
 
     /// Asks for every record once, and decodes them as they arrive: the text
     /// of the answer is never in memory as a whole.
-    fn request_records<T: DeserializeOwned>(&self) -> Result<RecordsRead<T>> {
+    fn request_records(&self) -> Result<RecordsRead> {
         let stream = self.send("GET", "/v1/records", None, CLIENT_OPERATION_TIMEOUT, true)?;
         let mut answer = BufReader::with_capacity(RECORDS_READ_BUFFER_BYTES, stream);
         let status = read_response_head(&mut answer)?;
@@ -14641,6 +14624,11 @@ fn handle_verb_criteria_for_task(
         }
     };
 
+    let all_history = match all_history_param(params, as_of_valid_time.is_some()) {
+        Ok(all_history) => all_history,
+        Err(e) => return HttpResponse::error_with_id(request_id, e),
+    };
+
     let pin = pinned_commits(None, as_of_valid_time);
     let (corpus, snapshot) = match VerbCorpus::load(state, started, budget, pin) {
         Ok(r) => r,
@@ -14748,7 +14736,14 @@ fn handle_verb_criteria_for_task(
     }
 
     let task_id = resolved_task_ids.iter().next().unwrap();
-    let ctx = graph_query::task_evidence_context(&records, task_id);
+    // The union and a pinned read list what they hold, and mark no deletion.
+    let at_head = !all_history && as_of_valid_time.is_none();
+    let retired_nodes = if at_head {
+        corpus.stored().retired_nodes()
+    } else {
+        &[]
+    };
+    let ctx = graph_query::task_evidence_context_with_retired(&records, retired_nodes, task_id);
 
     if let Err(e) = check_query_budget(started, budget) {
         return HttpResponse::error_with_id(request_id, e);
@@ -14818,12 +14813,36 @@ fn handle_verb_criteria_for_task(
         .collect();
     rem = rem.saturating_sub(acceptance_criteria.len());
 
-    let source_facts: Vec<_> = ctx
-        .source_facts
-        .iter()
-        .take(rem)
-        .map(|r| context_source_fact_to_json(r, &trust))
-        .collect();
+    // The head view holds one version of the cited code; the union rebuilds
+    // that code, and nothing else, at every commit.
+    let every_commit = all_history.then(|| {
+        corpus.stored().at_every_commit(|record| {
+            matches!(record, GraphRecord::Tombstone { .. }) || ctx.cited_code.contains(record.id())
+        })
+    });
+    let corpus_mode = if at_head {
+        graph_query::disclose_corpus(&records, graph_query::CorpusMode::HeadAnchored).0
+    } else {
+        graph_query::CorpusMode::Union
+    };
+    if let Err(e) = check_query_budget(started, budget) {
+        return HttpResponse::error_with_id(request_id, e);
+    }
+    let source_facts: Vec<_> = graph_query::task_code_facts(
+        every_commit.as_deref().unwrap_or(&records),
+        retired_nodes,
+        &ctx.cited_code,
+        corpus.index(),
+        corpus_mode,
+    )
+    .iter()
+    .take(rem)
+    .map(|fact| {
+        let mut row = context_source_fact_to_json(fact.record, &trust);
+        fact.mark(&mut row);
+        row
+    })
+    .collect();
     rem = rem.saturating_sub(source_facts.len());
 
     let observations: Vec<_> = ctx
@@ -14891,27 +14910,28 @@ fn handle_verb_criteria_for_task(
         })
         .collect();
 
-    HttpResponse::success(
-        Some(request_id),
-        200,
-        json!({
-            "verb": "criteria_for_task",
-            "snapshot": snapshot,
-            "task_id": task_id,
-            "tasks": tasks,
-            "acceptance_criteria": acceptance_criteria,
-            "source_facts": source_facts,
-            "observations": observations,
-            "decisions": decisions,
-            "artifacts": artifacts,
-            "verification_evidence": verification_evidence,
-            "reviews": reviews,
-            "external_links": external_links,
-            "unresolved": unresolved,
-            // Issue #196: store-level trust-domain presence (computed pre-filter above).
-            "store_coverage": store_coverage,
-        }),
-    )
+    let mut answer = json!({
+        "verb": "criteria_for_task",
+        "snapshot": snapshot,
+        "task_id": task_id,
+        "tasks": tasks,
+        "acceptance_criteria": acceptance_criteria,
+        "source_facts": source_facts,
+        "observations": observations,
+        "decisions": decisions,
+        "artifacts": artifacts,
+        "verification_evidence": verification_evidence,
+        "reviews": reviews,
+        "external_links": external_links,
+        "unresolved": unresolved,
+        // Issue #196: store-level trust-domain presence (computed pre-filter above).
+        "store_coverage": store_coverage,
+    });
+    // An answer at an instant holds each version up to it: neither corpus.
+    if as_of_valid_time.is_none() {
+        answer["corpus_mode"] = json!(corpus_mode.as_str());
+    }
+    HttpResponse::success(Some(request_id), 200, answer)
 }
 
 // ── agent_sessions_for_repo (issue #112) ─────────────────────────────────────
@@ -17378,8 +17398,7 @@ mod records_response_tests {
             r#"{{"ok":true,"result":{{"records":[{EDGE}],"unknown_schema_versions":[],"snapshot_timestamp":"2026-12-18T17:00:00Z"}}}}"#
         );
         let (records, unknown, at) =
-            parse_all_records_response::<Vec<GraphRecord>>(body.as_bytes())
-                .expect("the body parses");
+            parse_all_records_response(body.as_bytes()).expect("the body parses");
         let tree: serde_json::Value = serde_json::from_str(&body).expect("JSON");
         let through_tree: Vec<GraphRecord> =
             serde_json::from_value(tree["result"]["records"].clone()).expect("records");
@@ -17403,7 +17422,7 @@ mod records_response_tests {
         ] {
             let body = format!(r#"{{"ok":true,"result":{result}}}"#);
             let (records, unknown, at) =
-                parse_all_records_response::<Vec<GraphRecord>>(body.as_bytes()).expect("parses");
+                parse_all_records_response(body.as_bytes()).expect("parses");
             assert!(records.is_empty(), "{result}");
             assert!(unknown.is_empty(), "{result}");
             assert_eq!(at, "", "{result}");
@@ -17416,7 +17435,7 @@ mod records_response_tests {
         let body = format!(r#"{{"ok":true,"result":{{"records":[{EDGE},{EDGE}]}}}}"#);
         for end in [body.len() - 1, body.len() - 3, body.len() / 2] {
             assert!(
-                parse_all_records_response::<Vec<GraphRecord>>(&body.as_bytes()[..end]).is_err(),
+                parse_all_records_response(&body.as_bytes()[..end]).is_err(),
                 "cut at {end}"
             );
         }
@@ -17438,7 +17457,7 @@ mod records_response_tests {
     fn a_body_without_records_is_an_error() {
         for body in ["{}", r#"{"ok":true,"result":{}}"#, "not json"] {
             assert!(
-                parse_all_records_response::<Vec<GraphRecord>>(body.as_bytes()).is_err(),
+                parse_all_records_response(body.as_bytes()).is_err(),
                 "{body}"
             );
         }

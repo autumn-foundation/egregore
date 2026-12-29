@@ -1108,9 +1108,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         // One cursor for the whole body: a `node.walk()` plus a collected
         // child `Vec` per level allocated twice for every node visited.
         let mut cursor = node.walk();
-        self.local_scopes = LocalScopes::default();
-        self.declare_enclosing_block_items(node);
-        self.local_scopes.push();
+        self.local_scopes.enter_function(node, self.source);
         if let Some(parameters) = node.child_by_field_name("parameters") {
             self.local_scopes.bind_pattern(parameters, self.source);
         }
@@ -1120,30 +1118,6 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         for call in &mut self.facts.call_sites[first..] {
             if call.call_kind == CallKind::SelfMethod {
                 call.self_form = held;
-            }
-        }
-    }
-
-    /// Opens a scope for every block around the function `node`, outermost
-    /// first, with its items and imports. A nested function sees those, but
-    /// none of the variables.
-    fn declare_enclosing_block_items(&mut self, node: Node<'_>) {
-        let mut blocks = Vec::new();
-        let mut current = node.parent();
-        while let Some(parent) = current {
-            match parent.kind() {
-                "block" => blocks.push(parent),
-                // A module sees none of the names around it.
-                "mod_item" => break,
-                _ => {}
-            }
-            current = parent.parent();
-        }
-        for block in blocks.into_iter().rev() {
-            self.local_scopes.push();
-            let mut cursor = block.walk();
-            for item in block.named_children(&mut cursor) {
-                self.local_scopes.declare_block_item(item, self.source);
             }
         }
     }

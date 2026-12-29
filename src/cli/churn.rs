@@ -33,11 +33,12 @@ pub(crate) fn query_churn_cmd(
                             .or(range.repository_id.as_deref())
                             .unwrap_or("(unattributed)");
                         println!(
-                            "range {}..{} ({} commits) [{}]",
+                            "range {}..{} ({} commits) [{}]{}",
                             range.first_commit,
                             range.last_commit,
                             range.commit_count,
-                            crate::embeddings::sanitized_handle(scope)
+                            crate::embeddings::sanitized_handle(scope),
+                            history_window::off_line_note(range.off_line_commit_count)
                         );
                     }
                     for file in &report.files {

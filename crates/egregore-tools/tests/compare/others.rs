@@ -5,12 +5,13 @@ use std::sync::Mutex;
 
 use aletheia_egregore::GraphRecord;
 use aletheia_egregore::code_search::{Embed, embeddable_text};
-use aletheia_egregore::explore;
+use aletheia_egregore::explore::Explorer;
 use aletheia_egregore::ir::{EmbeddingModel, NodeKind};
 use aletheia_egregore::query;
 use egregore_store::Store;
 use egregore_tools::{
-    AtQuestion, BrowseQuery, CodeVectors, browse_nodes, node_neighbors, symbol_at, symbol_context,
+    AtQuestion, BrowseQuery, CodeVectors, RangeQuestion, browse_nodes, node_neighbors,
+    range_radius, symbol_at, symbol_context,
 };
 use serde_json::{Value, json};
 
@@ -117,6 +118,7 @@ fn pages(
 
 /// `browse_nodes` for the kinds of code, for all of it and for some texts.
 pub fn browsing(records: &[GraphRecord], store: &Store) -> Outcome<Vec<String>> {
+    let explorer = Explorer::new(records.to_vec());
     let named = named(records);
     let step = named.len().div_ceil(4).max(1);
     let mut wrong = Vec::new();
@@ -158,13 +160,10 @@ pub fn browsing(records: &[GraphRecord], store: &Store) -> Outcome<Vec<String>> 
             let mut old = BTreeSet::new();
             for kind in old_kinds {
                 let (ids, _) = pages(|after| {
-                    Ok(explore::browse_nodes(
-                        records,
-                        &BrowseQuery {
-                            after,
-                            ..query(kind)
-                        },
-                    ))
+                    Ok(explorer.browse(&BrowseQuery {
+                        after,
+                        ..query(kind)
+                    }))
                 })?;
                 old.extend(ids);
             }
@@ -225,9 +224,10 @@ pub fn neighbors<'a>(
     store: &Store,
     handles: impl IntoIterator<Item = &'a str>,
 ) -> Outcome<Vec<String>> {
+    let explorer = Explorer::new(records.to_vec());
     let mut wrong = Vec::new();
     for handle in handles {
-        let old = links(&explore::node_neighbors(records, handle, Some(MOST_LINKS)));
+        let old = links(&explorer.neighbors(handle, Some(MOST_LINKS)));
         let new = links(&node_neighbors(store, handle, Some(MOST_LINKS))?);
         if old.is_some() && new.is_some() && old != new {
             wrong.push(format!(
@@ -299,4 +299,52 @@ pub fn searched_texts(records: &[GraphRecord], store: &Store) -> Outcome<Vec<Str
         old.len(),
         new.len()
     )])
+}
+
+/// `blast_radius` of a range: the code that differs between two commits.
+pub fn ranges(
+    records: &[GraphRecord],
+    store: &Store,
+    ranges: &[(String, String)],
+) -> Outcome<Vec<String>> {
+    let mut wrong = Vec::new();
+    for (base, head) in ranges {
+        let old = query::range_deltas(records, base, head, None)
+            .map_err(|error| format!("{base}..{head}: {error:?}"))?;
+        let range = format!("{base}..{head}");
+        let new = range_radius(
+            store,
+            &RangeQuestion {
+                range: &range,
+                depth: Some(1),
+                repo: None,
+            },
+        )?;
+        for (name, items) in [
+            ("added_symbols", &old.added_symbols),
+            ("modified_symbols", &old.modified_symbols),
+            ("removed_symbols", &old.removed_symbols),
+            ("added_files", &old.added_files),
+            ("modified_files", &old.modified_files),
+            ("removed_files", &old.removed_files),
+        ] {
+            let old: BTreeSet<String> = items.iter().map(|item| key(item.record_id)).collect();
+            let ids = list(&new["range"][name]).filter_map(Value::as_str);
+            let new: BTreeSet<String> = ids.map(key).collect();
+            if old != new {
+                let less: Vec<_> = old.difference(&new).take(5).collect();
+                let more: Vec<_> = new.difference(&old).take(5).collect();
+                wrong.push(format!("{range} {name}\n  old {less:?}\n  new {more:?}"));
+            }
+        }
+        // The old count also has the second parent of each merge.
+        let count = new["range"]["commit_count"].as_u64().unwrap_or_default();
+        if count == 0 || count > old.range_commit_count as u64 {
+            wrong.push(format!(
+                "{range}: {} commits, {count}",
+                old.range_commit_count
+            ));
+        }
+    }
+    Ok(wrong)
 }

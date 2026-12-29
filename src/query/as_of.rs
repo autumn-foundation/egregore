@@ -512,6 +512,41 @@ pub fn head_view<'r>(
         .into()
 }
 
+/// The corpus that a current-state answer reads by default.
+///
+/// Over a history store that is one version per live ID, the one at `HEAD`
+/// ([`head_anchored_view`]). Over any other store it is the last version of
+/// each ID ([`without_superseded_versions`]). The order of `records` stays.
+///
+/// Borrows when nothing is left out, or when the left-out records come first,
+/// as [`put_head_records_last`] and [`put_head_versions_last`] leave them. A
+/// server that answers over a whole store must not copy it for each call.
+#[must_use]
+pub fn current_state_view<'r>(
+    records: &'r [GraphRecord],
+    index: &RepositoryIndex,
+) -> std::borrow::Cow<'r, [GraphRecord]> {
+    let view = if store_has_source_snapshot(records) {
+        head_anchored_view(records, index)
+    } else {
+        match without_superseded_versions(records) {
+            Some(view) => view,
+            None => return records.into(),
+        }
+    };
+    // A view keeps the order, so it is the end of `records` exactly when its
+    // first record stands where that end begins.
+    let end = &records[records.len() - view.len()..];
+    let is_end = match (view.first(), end.first()) {
+        (Some(kept), Some(first)) => std::ptr::eq(*kept, first),
+        _ => true,
+    };
+    if is_end {
+        return end.into();
+    }
+    view.into_iter().cloned().collect::<Vec<_>>().into()
+}
+
 /// Moves the records that are not current at HEAD to the front, so that
 /// [`head_view`] is a slice of `records` and not a copy.
 ///
@@ -1557,6 +1592,53 @@ mod corpus_tests {
             .filter(|r| r.id() == "codegraph:alpha")
             .collect();
         assert_eq!(alpha, vec![&refreshed]);
+    }
+
+    /// The view of [`current_state_view`] is [`head_anchored_view`]. It is a
+    /// slice once the left-out versions stand in front, and its own view.
+    #[test]
+    fn current_state_view_copies_only_when_a_left_out_version_is_between() {
+        use std::borrow::Cow;
+
+        let mut records = vec![
+            sym("codegraph:alpha", "alpha", C1, T1),
+            repo_node("codegraph:repo", Some(C2)),
+            sym("codegraph:gone", "gone", C1, T1),
+            sym("codegraph:alpha", "alpha", C2, T2),
+        ];
+        let index = RepositoryIndex::build(&records);
+        let expected: Vec<GraphRecord> = head_anchored_view(&records, &index)
+            .into_iter()
+            .cloned()
+            .collect();
+        assert_eq!(expected.len(), 2);
+        let view = current_state_view(&records, &index);
+        assert!(matches!(view, Cow::Owned(_)));
+        assert_eq!(*view, *expected);
+
+        put_head_versions_last(&mut records);
+        put_head_records_last(&mut records);
+        let view = current_state_view(&records, &index);
+        assert!(matches!(view, Cow::Borrowed(_)));
+        assert_eq!(*view, *expected);
+        assert_eq!(*current_state_view(&expected, &index), *expected);
+    }
+
+    /// Without a stamped head the last unstamped write of an ID is its state.
+    #[test]
+    fn current_state_view_of_a_plain_store_keeps_the_last_write() {
+        let old = unstamped(sym("codegraph:alpha", "old", C1, T1));
+        let new = unstamped(sym("codegraph:alpha", "new", C1, T1));
+        let beta = unstamped(sym("codegraph:beta", "beta", C1, T1));
+        for (records, expected) in [
+            (vec![], vec![]),
+            (vec![beta.clone()], vec![beta.clone()]),
+            (vec![old.clone(), new.clone()], vec![new.clone()]),
+            (vec![beta.clone(), old, new.clone()], vec![beta, new]),
+        ] {
+            let index = RepositoryIndex::build(&records);
+            assert_eq!(*current_state_view(&records, &index), *expected);
+        }
     }
 
     /// Tombstones survive in write order, and a refresh-retired id is out.

@@ -5,45 +5,50 @@
 //! change. A person who looks at the index first needs to see what it
 //! holds. This module answers two plain questions over the current records:
 //!
-//! - [`browse_nodes`]: which nodes match a text, a kind, a domain and a
+//! - [`Explorer::browse`]: which nodes match a text, a kind, a domain and a
 //!   repository, a page at a time, with the counts of each kind and domain.
-//! - [`node_neighbors`]: one node, its fields, and the edges in and out of
-//!   it with a short row for the node at the other end.
+//! - [`Explorer::neighbors`]: one node, its fields, and the edges in and out
+//!   of it with a short row for the node at the other end.
 //!
-//! Both are pure functions of the records, so a test needs no daemon. They
-//! read any record form ([`RecordShape`]). The daemon answers both from the
-//! part of the store that the answer shows (ADR 0024): `ListedPage` counts the
-//! matches without a copy of the store.
-//! Each id appears once: the latest write of a node wins, and a node whose
-//! latest write is a tombstone is gone (the shared [`Liveness`] gate). A
-//! history store keeps several versions of one id, and a row counts them.
+//! Both are pure functions of the records, so a test needs no daemon. The
+//! daemon answers both from the part of the store that the answer shows
+//! (ADR 0024): `ListedPage` counts the matches without a copy of the store.
+//!
+//! Each id appears once, and a row counts its stored versions. Over a history
+//! store the row shows the version at `HEAD`. Code that `HEAD` no longer has
+//! stays in the answer, with its last version and `status: "deleted"`. A node
+//! without a history whose latest write is a tombstone is gone (the shared
+//! [`Liveness`] gate).
 //!
 //! Values come from the store, so a person or an agent controls them. Every
 //! string is control-sanitized. A free-text field is capped with a visible
 //! `…` marker. A record id is never capped, because a cut id stops being a
 //! citation.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
+use chrono::{DateTime, FixedOffset};
 use serde_json::{Map, Value, json};
 
 #[cfg(feature = "embedded-aletheiadb")]
 use crate::adapters::{AdapterResult, EmbeddedAletheiaSink};
-use crate::ir::{GraphRecord, NodeKind};
-use crate::query::RepositoryIndex;
+use crate::current_view::current_view;
+use crate::history_delta::{is_code_edge, is_code_node};
+use crate::ir::{EdgeLabel, GraphRecord, NodeKind};
 use crate::query::liveness::Liveness;
-use crate::record_shape::{EdgeShape, NodeShape, RecordShape, Shape};
+use crate::query::{RepositoryIndex, head_anchored_view};
+use crate::record_shape::{NodeShape, RecordShape, Shape};
 
-/// The default page size of [`browse_nodes`].
+/// The default page size of [`Explorer::browse`].
 pub const BROWSE_DEFAULT_LIMIT: usize = 50;
 
-/// The largest page size of [`browse_nodes`].
+/// The largest page size of [`Explorer::browse`].
 pub const BROWSE_MAX_LIMIT: usize = 200;
 
-/// The default number of edges per direction of [`node_neighbors`].
+/// The default number of edges per direction of [`Explorer::neighbors`].
 pub const NEIGHBORS_DEFAULT_LIMIT: usize = 100;
 
-/// The largest number of edges per direction of [`node_neighbors`].
+/// The largest number of edges per direction of [`Explorer::neighbors`].
 pub const NEIGHBORS_MAX_LIMIT: usize = 500;
 
 /// The longest summary in a node row, in characters.
@@ -75,82 +80,377 @@ pub struct BrowseQuery<'a> {
     pub limit: Option<u64>,
 }
 
-/// The current version of each node: its index in `records` and the
-/// number of versions of its id.
+/// Whether code is there at `HEAD`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Status {
+    Live,
+    Deleted,
+}
+
+impl Status {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Deleted => "deleted",
+        }
+    }
+}
+
+/// The records of a store, ready for the questions of the explorer.
+#[derive(Debug)]
+pub struct Explorer {
+    /// The state at `HEAD`, with the last version of deleted code
+    /// ([`current_view`]).
+    records: Vec<GraphRecord>,
+    /// Who owns each record, by the edges of every version.
+    index: RepositoryIndex,
+    /// How many versions of each node the store holds.
+    versions: HashMap<String, usize>,
+    /// Each edge of the history. The state at `HEAD` leaves out most of the
+    /// edges that a commit removed.
+    history: BTreeMap<String, HistoryEdge>,
+}
+
+#[derive(Debug)]
+struct HistoryEdge {
+    label: EdgeLabel,
+    source: String,
+    target: String,
+}
+
+/// The version of a node that a row shows.
+#[derive(Clone, Copy)]
+struct Shown<'a> {
+    record: &'a GraphRecord,
+    node: NodeShape<'a>,
+    status: Status,
+}
+
+/// One edge at the node that a person opened.
+struct Link<'a> {
+    status: Status,
+    label: &'static str,
+    /// The node at the other end.
+    other: &'a str,
+    edge_id: &'a str,
+}
+
+/// What a row shows of each node and edge.
 struct Current<'a> {
-    nodes: BTreeMap<&'a str, (usize, usize)>,
+    nodes: BTreeMap<&'a str, Shown<'a>>,
+    /// The edges that are there at `HEAD`.
+    edges: HashSet<&'a str>,
 }
 
 impl<'a> Current<'a> {
-    fn new<R: RecordShape>(records: &'a [R], liveness: &Liveness<'a, R>) -> Self {
-        let mut nodes: BTreeMap<&'a str, (usize, usize)> = BTreeMap::new();
-        for (index, record) in records.iter().enumerate() {
-            if let Shape::Node(node) = record.shape() {
-                let entry = nodes.entry(node.id).or_insert((index, 0));
-                entry.0 = index;
-                entry.1 += 1;
+    fn new(records: &'a [GraphRecord], index: &RepositoryIndex) -> Self {
+        let liveness = Liveness::new(records);
+        let mut nodes = BTreeMap::new();
+        let mut edges = HashSet::new();
+        for record in head_anchored_view(records, index) {
+            match record.shape() {
+                Shape::Node(node) if !liveness.deleted(node.id) => {
+                    let status = Status::Live;
+                    nodes.insert(
+                        node.id,
+                        Shown {
+                            record,
+                            node,
+                            status,
+                        },
+                    );
+                }
+                Shape::Edge(edge) if !liveness.deleted(edge.id) => {
+                    edges.insert(edge.id);
+                }
+                Shape::Node(_) | Shape::Edge(_) | Shape::Tombstone { .. } => {}
             }
         }
-        nodes.retain(|id, _| !liveness.deleted(id));
-        Self { nodes }
+        // What is left has no version at HEAD.
+        let mut left: BTreeMap<&str, (Option<DateTime<FixedOffset>>, Shown<'a>)> = BTreeMap::new();
+        for record in records {
+            let Shape::Node(node) = record.shape() else {
+                continue;
+            };
+            if nodes.contains_key(node.id) || liveness.deleted(node.id) {
+                continue;
+            }
+            let status = if is_code_node(node.kind, node.stored_domain) {
+                Status::Deleted
+            } else {
+                Status::Live
+            };
+            // A graph file is in the order of its text, so time decides first.
+            let written = record
+                .temporal()
+                .and_then(|temporal| DateTime::parse_from_rfc3339(&temporal.valid_time).ok());
+            if left
+                .get(node.id)
+                .is_none_or(|(before, _)| written >= *before)
+            {
+                let shown = Shown {
+                    record,
+                    node,
+                    status,
+                };
+                left.insert(node.id, (written, shown));
+            }
+        }
+        nodes.extend(left.into_iter().map(|(id, (_, shown))| (id, shown)));
+        Self { nodes, edges }
     }
 
-    /// The current version of `id`: its position, its fields and the number
-    /// of its versions.
-    fn get<R: RecordShape>(
-        &self,
-        records: &'a [R],
-        id: &str,
-    ) -> Option<(usize, NodeShape<'a>, usize)> {
-        let (index, versions) = *self.nodes.get(id)?;
-        Some((index, node_at(records, index)?, versions))
-    }
-}
-
-/// The node at `index` of `records`.
-fn node_at<R: RecordShape>(records: &[R], index: usize) -> Option<NodeShape<'_>> {
-    match records.get(index)?.shape() {
-        Shape::Node(node) => Some(node),
-        _ => None,
-    }
-}
-
-/// Lists the nodes of `records` that match `query`, a page at a time.
-///
-/// The answer carries the page (`nodes`), the id to pass as `after` for
-/// the next page (`next_after`, `null` on the last page), the number of
-/// matches (`total`), and the counts of each kind and domain among the
-/// nodes that match the text and the repository (`kinds`, `domains`), so a
-/// caller can offer each filter with its count. `repositories` lists every
-/// repository of the store with its display handle.
-///
-/// No match is `ok: true` with `total: 0` and `outcome: "no_match"`. A
-/// repository selector that resolves to none or to several is the stable
-/// error envelope of `blast_radius`.
-#[must_use]
-pub fn browse_nodes<R: RecordShape>(records: &[R], query: &BrowseQuery<'_>) -> Value {
-    let index = RepositoryIndex::build_from(records);
-    let scope = match scope_of(query, &index) {
-        Ok(scope) => scope,
-        Err(refusal) => return refusal,
-    };
-    let liveness = Liveness::new(records);
-    let current = Current::new(records, &liveness);
-    let mut listing = Listing::new(query);
-    for (position, versions) in current.nodes.values() {
-        let Some(node) = node_at(records, *position) else {
-            continue;
-        };
-        if in_scope(&node, scope.as_deref(), &index) {
-            listing.add(&node, || (node, *versions));
+    /// Whether the edge `id` is there at `HEAD`.
+    ///
+    /// An edge that ends at a commit, a task or a log tells of something that
+    /// happened, and no commit removes that.
+    fn edge_status(&self, id: &str, label: EdgeLabel, ends: [&str; 2]) -> Status {
+        let ends = ends.map(|end| self.nodes.get(end));
+        let of_code = is_code_edge(label)
+            && ends.iter().flatten().all(|end| {
+                end.node.kind == NodeKind::Repository
+                    || is_code_node(end.node.kind, end.node.stored_domain)
+            });
+        let lost_an_end = ends
+            .iter()
+            .flatten()
+            .any(|end| end.status == Status::Deleted);
+        if of_code && (lost_an_end || !self.edges.contains(id)) {
+            Status::Deleted
+        } else {
+            Status::Live
         }
     }
-    let rows: Vec<Value> = listing
-        .page
-        .iter()
-        .map(|(node, versions)| node_row(node, *versions, &index))
-        .collect();
-    listing.answer(&rows, query, scope.as_deref(), &index)
+}
+
+impl Explorer {
+    /// The explorer of `stored`, the records of a store in store order.
+    #[must_use]
+    pub fn new(stored: Vec<GraphRecord>) -> Self {
+        let mut versions: HashMap<String, usize> = HashMap::new();
+        let mut history = BTreeMap::new();
+        for record in &stored {
+            match record {
+                GraphRecord::Node { id, .. } => {
+                    if let Some(count) = versions.get_mut(id) {
+                        *count += 1;
+                    } else {
+                        versions.insert(id.clone(), 1);
+                    }
+                }
+                GraphRecord::Edge {
+                    id,
+                    label,
+                    source,
+                    target,
+                    temporal: Some(_),
+                    ..
+                } if !history.contains_key(id) => {
+                    let edge = HistoryEdge {
+                        label: *label,
+                        source: source.clone(),
+                        target: target.clone(),
+                    };
+                    history.insert(id.clone(), edge);
+                }
+                GraphRecord::Edge { .. } | GraphRecord::Tombstone { .. } => {}
+            }
+        }
+        Self {
+            index: RepositoryIndex::build(&stored),
+            records: current_view(stored),
+            versions,
+            history,
+        }
+    }
+
+    /// The state at `HEAD`, for the freshness stamp.
+    #[must_use]
+    pub fn into_records(self) -> Vec<GraphRecord> {
+        self.records
+    }
+
+    /// Lists the nodes of the store that match `query`, a page at a time.
+    ///
+    /// The answer carries the page (`nodes`), the id to pass as `after` for
+    /// the next page (`next_after`, `null` on the last page), the number of
+    /// matches (`total`), and the counts of each kind and domain among the
+    /// nodes that match the text and the repository (`kinds`, `domains`), so
+    /// a caller can offer each filter with its count. The counts hold deleted
+    /// code too. `repositories` lists every repository of the store with its
+    /// display handle.
+    ///
+    /// No match is `ok: true` with `total: 0` and `outcome: "no_match"`. A
+    /// repository selector that resolves to none or to several is the stable
+    /// error envelope of `blast_radius`.
+    #[must_use]
+    pub fn browse(&self, query: &BrowseQuery<'_>) -> Value {
+        let index = &self.index;
+        let scope = match scope_of(query, index) {
+            Ok(scope) => scope,
+            Err(refusal) => return refusal,
+        };
+        let current = Current::new(&self.records, index);
+        let mut listing = Listing::new(query);
+        for shown in current.nodes.values() {
+            if in_scope(&shown.node, scope.as_deref(), index) {
+                listing.add(&shown.node, || *shown);
+            }
+        }
+        let rows: Vec<Value> = listing.page.iter().map(|shown| self.row(shown)).collect();
+        listing.answer(&rows, query, scope.as_deref(), index)
+    }
+
+    /// One node, its fields, and the edges in and out of it.
+    ///
+    /// Each edge row names its label and the node at the other end, as a node
+    /// row. An edge to an id with no node keeps the id, with `missing: true`.
+    /// An edge that `HEAD` no longer has is there with `status: "deleted"`,
+    /// after the live ones. Then rows sort by label, and by the id at the
+    /// other end. At most `limit` edges per direction come back; `counts`
+    /// holds every edge, `deleted_counts` the deleted ones, and `labels`
+    /// counts each label per direction.
+    ///
+    /// An id that the store does not hold is the stable `no_match` error
+    /// envelope.
+    #[must_use]
+    pub fn neighbors(&self, id: &str, limit: Option<u64>) -> Value {
+        let id = id.trim();
+        if id.is_empty() {
+            return json!({
+                "ok": false,
+                "error": {
+                    "code": "missing_argument",
+                    "field": "id",
+                    "message": "id is required and must be non-empty",
+                },
+            });
+        }
+        let index = &self.index;
+        let current = Current::new(&self.records, index);
+        let Some(shown) = current.nodes.get(id) else {
+            return json!({
+                "ok": false,
+                "error": { "code": "no_match", "id": sanitized(id) },
+            });
+        };
+        let limit = limit.map_or(NEIGHBORS_DEFAULT_LIMIT, |limit| {
+            usize::try_from(limit).map_or(NEIGHBORS_MAX_LIMIT, |limit| {
+                limit.clamp(1, NEIGHBORS_MAX_LIMIT)
+            })
+        });
+        let [outgoing, incoming] = self.links(id, &current);
+        let rows = |links: &[Link<'_>]| -> Vec<Value> {
+            links
+                .iter()
+                .take(limit)
+                .map(|link| {
+                    let node = current.nodes.get(link.other).map_or_else(
+                        || json!({ "id": sanitized(link.other), "missing": true }),
+                        |shown| self.row(shown),
+                    );
+                    json!({
+                        "edge_id": sanitized(link.edge_id),
+                        "label": link.label,
+                        "status": link.status.as_str(),
+                        "node": node,
+                    })
+                })
+                .collect()
+        };
+        let labels = |links: &[Link<'_>]| -> BTreeMap<&str, usize> {
+            let mut counts = BTreeMap::new();
+            for link in links {
+                *counts.entry(link.label).or_default() += 1;
+            }
+            counts
+        };
+        let deleted = |links: &[Link<'_>]| {
+            links
+                .iter()
+                .filter(|link| link.status == Status::Deleted)
+                .count()
+        };
+        json!({
+            "ok": true,
+            "node": self.row(shown),
+            "fields": bounded_value(serde_json::to_value(shown.record).unwrap_or(Value::Null)),
+            "outgoing": rows(&outgoing),
+            "incoming": rows(&incoming),
+            "counts": { "outgoing": outgoing.len(), "incoming": incoming.len() },
+            "deleted_counts": { "outgoing": deleted(&outgoing), "incoming": deleted(&incoming) },
+            "labels": { "outgoing": labels(&outgoing), "incoming": labels(&incoming) },
+            "limit": limit,
+            "disclaimer": DISCLAIMER,
+        })
+    }
+
+    /// The edges out of the node `id` and into it, in the order of the rows.
+    fn links<'a>(&'a self, id: &str, current: &Current<'a>) -> [Vec<Link<'a>>; 2] {
+        let mut met: BTreeMap<&str, (EdgeLabel, &str, &str)> = self
+            .history
+            .iter()
+            .map(|(id, edge)| (id.as_str(), (edge.label, &*edge.source, &*edge.target)))
+            .filter(|(_, (_, source, target))| *source == id || *target == id)
+            .collect();
+        // The last write of an edge speaks for it.
+        for record in &self.records {
+            if let Shape::Edge(edge) = record.shape()
+                && (edge.source == id || edge.target == id)
+                && current.edges.contains(edge.id)
+            {
+                met.insert(edge.id, (edge.label, edge.source, edge.target));
+            }
+        }
+        let mut outgoing = Vec::new();
+        let mut incoming = Vec::new();
+        for (edge_id, (label, source, target)) in met {
+            let status = current.edge_status(edge_id, label, [source, target]);
+            let link = |other| Link {
+                status,
+                label: label.as_str(),
+                other,
+                edge_id,
+            };
+            if source == id {
+                outgoing.push(link(target));
+            }
+            if target == id {
+                incoming.push(link(source));
+            }
+        }
+        for links in [&mut outgoing, &mut incoming] {
+            links.sort_unstable_by_key(|link| (link.status, link.label, link.other, link.edge_id));
+        }
+        [outgoing, incoming]
+    }
+
+    /// The short row of one node: its id, kind, domain, name, path, span,
+    /// repository and summary, the number of versions of its id, and whether
+    /// `HEAD` still has it.
+    fn row(&self, shown: &Shown<'_>) -> Value {
+        let node = &shown.node;
+        let repo = repo_of(node, &self.index);
+        json!({
+            "id": sanitized(node.id),
+            "kind": node.kind.as_str(),
+            "domain": node.domain(),
+            "name": node.name.or(node.title).map(|name| bounded(name, ROW_SUMMARY_MAX_CHARS)),
+            "symbol_kind": node.symbol_kind.map(sanitized),
+            "path": node.path.map(sanitized),
+            "span": node.lines.map(|(start_line, end_line)| json!({
+                "start_line": start_line,
+                "end_line": end_line,
+            })),
+            "repo": repo.map(sanitized),
+            "repo_display": repo.and_then(|repo| self.index.display_of(repo)).map(sanitized),
+            "summary": bounded(node.summary, ROW_SUMMARY_MAX_CHARS),
+            "versions": self.versions.get(node.id).copied().unwrap_or(1),
+            "status": shown.status.as_str(),
+            "blast_radius": shown.status == Status::Live
+                && matches!(node.kind, NodeKind::File | NodeKind::Symbol),
+        })
+    }
 }
 
 /// The repository that `query` asks for: `None` for the whole store.
@@ -220,7 +520,7 @@ impl<'q, T> Listing<'q, T> {
         }
     }
 
-    /// Counts `node`, the current version of a live node in the repository
+    /// Counts `node`, the version that a row shows of a node in the repository
     /// that the query asks for. Nodes come in the order of their IDs. `row`
     /// makes what stands for the node when it is on the page.
     fn add(&mut self, node: &NodeShape<'_>, row: impl FnOnce() -> T) {
@@ -299,7 +599,7 @@ impl<'q, T> Listing<'q, T> {
     }
 }
 
-/// What [`browse_nodes`] answers over a whole store, before the rows of its
+/// What [`Explorer::browse`] answers over a whole store, before the rows of its
 /// page are read.
 #[cfg(feature = "embedded-aletheiadb")]
 pub(crate) struct ListedPage<'q> {
@@ -349,134 +649,20 @@ impl<'q> ListedPage<'q> {
         &self.listing.page
     }
 
-    /// The answer. `records` holds the stored versions of the nodes of the
-    /// page, with what says which repository owns them.
-    pub(crate) fn answer<R: RecordShape>(&self, records: &[R]) -> Value {
-        let index = RepositoryIndex::build_from(records);
-        let liveness = Liveness::new(records);
-        let current = Current::new(records, &liveness);
+    /// The answer. `explorer` holds the stored versions of the nodes of the
+    /// page, with what says which repository owns them and what `HEAD` is.
+    pub(crate) fn answer(&self, explorer: &Explorer) -> Value {
+        let index = &explorer.index;
+        let current = Current::new(&explorer.records, index);
         let rows: Vec<Value> = self
             .ids()
             .iter()
-            .filter_map(|id| current.get(records, id))
-            .map(|(_, node, versions)| node_row(&node, versions, &index))
+            .filter_map(|id| current.nodes.get(id.as_str()))
+            .map(|shown| explorer.row(shown))
             .collect();
         self.listing
-            .answer(&rows, self.query, self.scope.as_deref(), &index)
+            .answer(&rows, self.query, self.scope.as_deref(), index)
     }
-}
-
-/// One node of `records`, its fields, and the edges in and out of it.
-///
-/// Each edge row names its label and the node at the other end, as a node
-/// row. An edge to an id with no live node keeps the id, with
-/// `missing: true`. Rows sort by label, then by the id at the other end.
-/// At most `limit` edges per direction come back; `counts` holds every
-/// edge, and `labels` counts each label per direction.
-///
-/// An id with no live node is the stable `no_match` error envelope.
-#[must_use]
-pub fn node_neighbors(records: &[GraphRecord], id: &str, limit: Option<u64>) -> Value {
-    neighbors_of(records, id, limit, |position| {
-        records
-            .get(position)
-            .and_then(|record| serde_json::to_value(record).ok())
-    })
-}
-
-/// [`node_neighbors`] over any record form. `whole` gives the JSON of the
-/// whole record at a position of `records`.
-pub(crate) fn neighbors_of<R: RecordShape>(
-    records: &[R],
-    id: &str,
-    limit: Option<u64>,
-    whole: impl FnOnce(usize) -> Option<Value>,
-) -> Value {
-    let id = id.trim();
-    if id.is_empty() {
-        return json!({
-            "ok": false,
-            "error": {
-                "code": "missing_argument",
-                "field": "id",
-                "message": "id is required and must be non-empty",
-            },
-        });
-    }
-    let index = RepositoryIndex::build_from(records);
-    let liveness = Liveness::new(records);
-    let current = Current::new(records, &liveness);
-    let Some((position, node, versions)) = current.get(records, id) else {
-        return json!({
-            "ok": false,
-            "error": { "code": "no_match", "id": sanitized(id) },
-        });
-    };
-    let limit = limit.map_or(NEIGHBORS_DEFAULT_LIMIT, |limit| {
-        usize::try_from(limit).map_or(NEIGHBORS_MAX_LIMIT, |limit| {
-            limit.clamp(1, NEIGHBORS_MAX_LIMIT)
-        })
-    });
-    let mut outgoing: Vec<(&str, &str, &str)> = Vec::new();
-    let mut incoming: Vec<(&str, &str, &str)> = Vec::new();
-    let mut seen: BTreeSet<&str> = BTreeSet::new();
-    for (edge_position, edge) in records.iter().enumerate().rev() {
-        let Shape::Edge(EdgeShape {
-            id: edge_id,
-            label,
-            source,
-            target,
-            ..
-        }) = edge.shape()
-        else {
-            continue;
-        };
-        if !liveness.is_latest_edge_version(edge_id, edge_position)
-            || liveness.deleted(edge_id)
-            || !seen.insert(edge_id)
-        {
-            continue;
-        }
-        if source == id {
-            outgoing.push((label.as_str(), target, edge_id));
-        }
-        if target == id {
-            incoming.push((label.as_str(), source, edge_id));
-        }
-    }
-    outgoing.sort_unstable();
-    incoming.sort_unstable();
-    let rows = |edges: &[(&str, &str, &str)]| -> Vec<Value> {
-        edges
-            .iter()
-            .take(limit)
-            .map(|(label, other, edge_id)| {
-                let node = current.get(records, other).map_or_else(
-                    || json!({ "id": sanitized(other), "missing": true }),
-                    |(_, node, versions)| node_row(&node, versions, &index),
-                );
-                json!({ "edge_id": sanitized(edge_id), "label": label, "node": node })
-            })
-            .collect()
-    };
-    let labels = |edges: &[(&str, &str, &str)]| -> BTreeMap<String, usize> {
-        let mut counts = BTreeMap::new();
-        for (label, _, _) in edges {
-            *counts.entry((*label).to_owned()).or_default() += 1;
-        }
-        counts
-    };
-    json!({
-        "ok": true,
-        "node": node_row(&node, versions, &index),
-        "fields": bounded_value(whole(position).unwrap_or(Value::Null)),
-        "outgoing": rows(&outgoing),
-        "incoming": rows(&incoming),
-        "counts": { "outgoing": outgoing.len(), "incoming": incoming.len() },
-        "labels": { "outgoing": labels(&outgoing), "incoming": labels(&incoming) },
-        "limit": limit,
-        "disclaimer": DISCLAIMER,
-    })
 }
 
 /// Whether `node` holds `needle` (lowercase) in its id, name, path or title.
@@ -485,29 +671,6 @@ fn text_matches(node: &NodeShape<'_>, needle: &str) -> bool {
         .into_iter()
         .flatten()
         .any(|value| value.to_lowercase().contains(needle))
-}
-
-/// The short row of one node: its id, kind, domain, name, path, span,
-/// repository and summary, and the number of versions of its id.
-fn node_row(node: &NodeShape<'_>, versions: usize, index: &RepositoryIndex) -> Value {
-    let repo = repo_of(node, index);
-    json!({
-        "id": sanitized(node.id),
-        "kind": node.kind.as_str(),
-        "domain": node.domain(),
-        "name": node.name.or(node.title).map(|name| bounded(name, ROW_SUMMARY_MAX_CHARS)),
-        "symbol_kind": node.symbol_kind.map(sanitized),
-        "path": node.path.map(sanitized),
-        "span": node.lines.map(|(start_line, end_line)| json!({
-            "start_line": start_line,
-            "end_line": end_line,
-        })),
-        "repo": repo.map(sanitized),
-        "repo_display": repo.and_then(|repo| index.display_of(repo)).map(sanitized),
-        "summary": bounded(node.summary, ROW_SUMMARY_MAX_CHARS),
-        "versions": versions,
-        "blast_radius": matches!(node.kind, NodeKind::File | NodeKind::Symbol),
-    })
 }
 
 /// The repository of `node`: its owner, or itself for a repository.

@@ -100,8 +100,7 @@ struct Unit {
 type RawInput = (RawStamp, Vec<GraphRecord>);
 
 struct CommitContext<'a> {
-    same_file:
-        &'a BTreeMap<(String, String), (crate::ir::CallResolution, Vec<crate::ir::SourceSpan>)>,
+    same_file: &'a crate::languages::cross_file::SameFileCallResolutions,
     test_files: &'a BTreeSet<String>,
     attribution: &'a CrateAttributionIndex,
     raw_literals: bool,
@@ -125,7 +124,11 @@ impl CommitContext<'_> {
             );
         }
         for pair in unlabeled_calls {
-            let _ = writeln!(hasher, "{pair:?}\u{0}{:?}", self.same_file.get(pair));
+            let _ = writeln!(
+                hasher,
+                "{pair:?}\u{0}{:?}",
+                self.same_file.get(&pair.0, &pair.1)
+            );
         }
         *hasher.finalize().as_bytes()
     }
