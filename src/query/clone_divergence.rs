@@ -7,8 +7,8 @@
 //! both twins, so this lane joins the two:
 //!
 //! 1. The twins are the near-clone pairs among live Rust functions and methods
-//!    at each repository's **anchor**, the newest indexed commit (highest
-//!    topological rank, SHA-ascending tie-break), paired by the same
+//!    at each repository's **anchor**, the current commit (the stamped HEAD
+//!    when it is indexed, else the newest indexed commit), paired by the same
 //!    tokenizer, shingles and exact Jaccard join `near-clones` uses.
 //!    Identical pairs (the same tokens apart from each twin's own name, the
 //!    token after `fn`) have not diverged and are only counted.
@@ -41,6 +41,7 @@ use super::near_clones::{
     NEAR_CLONES_MAX_LIMIT, NEAR_CLONES_SHINGLE_WIDTH, NearCloneMember, body_tokens, rust_parser,
     shingle_set, similarity_join, stored_body,
 };
+use super::window_anchor::{CommitFacts, IndexedCommits, history_lines};
 use super::{CommitOrder, RepositoryIndex, path_is_under_prefix};
 use crate::ir::{GraphRecord, NodeKind, SourceSpan};
 
@@ -229,7 +230,7 @@ pub enum CloneDivergenceError {
     #[error("store has no commit history; run `eg scan-history` first")]
     NoHistory,
     /// No live Rust function or method in scope at the anchor.
-    #[error("no live Rust function or method symbol in scope at the newest indexed commit")]
+    #[error("no live Rust function or method symbol in scope at the anchor commit")]
     NoMatch,
 }
 
@@ -455,7 +456,7 @@ struct PairWalk {
 struct History<'r> {
     parents: BTreeMap<&'r str, &'r [String]>,
     valid_times: BTreeMap<&'r str, &'r str>,
-    commits_by_owner: BTreeMap<Option<&'r str>, Vec<&'r str>>,
+    commits_by_owner: BTreeMap<Option<&'r str>, IndexedCommits<'r>>,
     snaps: BTreeMap<&'r str, Snaps<'r>>,
 }
 
@@ -500,7 +501,7 @@ fn gather<'r>(
                     .commits_by_owner
                     .entry(index.owner_of(id))
                     .or_default()
-                    .push(sha);
+                    .insert(sha, CommitFacts::from(&**t));
             }
             NodeKind::Symbol
                 if language.as_deref() == Some("rust")
@@ -522,7 +523,7 @@ fn gather<'r>(
     history
 }
 
-/// Ranks near-clone pairs at the newest indexed commit by how often one twin
+/// Ranks near-clone pairs at the anchor commit by how often one twin
 /// was edited without the other. See the module docs for the definitions.
 ///
 /// # Errors
@@ -536,27 +537,23 @@ pub fn clone_divergence(
     index: &RepositoryIndex,
     options: &CloneDivergenceOptions<'_>,
 ) -> Result<CloneDivergence, CloneDivergenceError> {
-    let history = gather(records, index, options.repo_scope);
+    let mut history = gather(records, index, options.repo_scope);
     if history.parents.is_empty() {
         return Err(CloneDivergenceError::NoHistory);
     }
     let order = CommitOrder::build(records);
     let by_rank = |a: &&str, b: &&str| order.rank(a).cmp(&order.rank(b)).then_with(|| a.cmp(b));
 
-    let mut anchor_by_owner: BTreeMap<Option<&str>, &str> = BTreeMap::new();
-    let mut anchors = Vec::new();
-    for (owner, shas) in &history.commits_by_owner {
-        let Some(anchor) = shas.iter().copied().max_by(by_rank) else {
-            continue;
-        };
-        anchor_by_owner.insert(*owner, anchor);
-        anchors.push(HotspotAnchor {
-            repository_id: owner.map(ToOwned::to_owned),
-            repository: owner
-                .and_then(|o| index.display_of(o))
-                .map(ToOwned::to_owned),
-            commit_sha: anchor.to_owned(),
-        });
+    let lines = history_lines(records, &history.commits_by_owner);
+    let anchors = lines
+        .iter()
+        .map(|(owner, line)| HotspotAnchor::new(index, *owner, line))
+        .collect();
+    // Only the anchor and its ancestors are the twins' history (issue #795).
+    for (id, snaps) in &mut history.snaps {
+        if let Some(line) = lines.get(&index.owner_of(id)) {
+            snaps.retain(|sha, _| line.contains(sha));
+        }
     }
 
     let mut shingler = Shingler {
@@ -569,7 +566,7 @@ pub fn clone_divergence(
     let mut skipped_without_body = 0usize;
     let mut candidates: Vec<Candidate<'_>> = Vec::new();
     for (&id, snaps) in &history.snaps {
-        let Some(anchor) = anchor_by_owner.get(&index.owner_of(id)) else {
+        let Some(line) = lines.get(&index.owner_of(id)) else {
             continue;
         };
         // Live means present at the anchor: history replay writes no
@@ -579,7 +576,7 @@ pub fn clone_divergence(
             name: Some(name),
             path: Some(path),
             span: Some(span),
-        }) = snaps.get(anchor)
+        }) = snaps.get(line.anchor)
         else {
             continue;
         };
@@ -701,7 +698,7 @@ pub fn clone_divergence(
 
     Ok(CloneDivergence {
         disclaimer: CLONE_DIVERGENCE_DISCLAIMER,
-        ranking_basis: "lone edits on near-clone twins at the newest indexed commit",
+        ranking_basis: "lone edits on near-clone twins at the anchor commit",
         tie_break: "twin_split_count_desc,diverging_lone_edit_count_desc,\
                     divergence_basis_points_desc,lone_edit_count_desc,a_record_id_asc,\
                     b_record_id_asc",

@@ -44,6 +44,10 @@ eg query churn --graph history.graph.jsonl --limit 10 --format text
   `CHANGED_IN` edge from the file's `File` node to a `Commit` node — exactly
   the commits whose Git diff modified (added, changed) that file, as recorded
   by history replay.
+- Only commits on HEAD's line count: the stamped HEAD when it is indexed, else
+  the newest indexed commit, and its indexed ancestors. Commits on a line that
+  a force push abandoned are not counted
+  ([two lines of one repository](corpus-modes.md#two-lines-of-one-repository)).
 - Only paths that resolve to a live (non-tombstoned) `File` node can rank.
   History replay records only committed, Git-tracked, indexed source files, so
   **untracked or `.gitignore`d paths never appear** (consistent with #67 and
@@ -100,7 +104,7 @@ the one-JSON-object-per-line contract of [`query.md`](query.md):
 | `total_file_count` | number | Ranked files before truncation. |
 | `returned_file_count` | number | Files returned after truncation. |
 | `truncated` | boolean | Completeness signal: whether `--limit` cut the ranking. Never silent. |
-| `commit_ranges` | array | Inclusive commit range(s) the ranking was measured over — one entry per repository scope in the store, sorted by repository record ID, each with `first_commit`, `last_commit` (deterministic topological order, SHA tie-break), and `commit_count`. |
+| `commit_ranges` | array | Inclusive commit range(s) the ranking was measured over — one entry per repository scope in the store, sorted by repository record ID, each with `first_commit` (deterministic topological order, SHA tie-break), `last_commit` (the current commit) and `commit_count`, and with `off_line_commit_count` when indexed commits do not lead to `last_commit`. |
 | `files[]` | array | Ranked rows, highest churn first. |
 
 ### Row fields

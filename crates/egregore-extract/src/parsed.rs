@@ -17,6 +17,8 @@ use crate::error::ExtractError;
 pub struct Parsed {
     /// The hash of the bytes.
     pub content_hash: String,
+    /// The hash of the code without its layout and comments.
+    pub code_hash: String,
     /// The size in bytes.
     pub size: u64,
     /// The record ID of the file.
@@ -95,6 +97,7 @@ impl Parsed {
         let redacted = redact_code_graph_nodes(&mut records);
         let mut parsed = Self {
             content_hash: blake3::hash(bytes).to_hex().to_string(),
+            code_hash: String::new(),
             size: bytes.len() as u64,
             id: String::new(),
             span: Span {
@@ -176,6 +179,7 @@ impl Parsed {
             note,
             call_context,
             lint_suppression,
+            summary,
             ..
         } = &record
         else {
@@ -189,6 +193,7 @@ impl Parsed {
                 self.span = place;
                 self.role = *role;
                 self.cfg = cfg();
+                self.code_hash = blake3::hash(summary.as_bytes()).to_hex().to_string();
                 self.import_records.push(record);
             }
             NodeKind::Symbol | NodeKind::Module => {

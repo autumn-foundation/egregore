@@ -113,6 +113,40 @@ In `plain-v1`, a Rust panic plus its indented/backtrace continuation lines
 (leading whitespace, `stack backtrace:`, `note:`, `at …`, or `<n>: …` frames)
 are one logical event.
 
+Since Rust 1.73 the message stands below the header, not indented:
+
+```text
+thread 'main' (9772) panicked at src/main.rs:1:30:
+index out of bounds: the len is 1 but the index is 7
+stack backtrace:
+```
+
+`scan-logs` reads both forms (issue #765). In the newer form:
+
+- **The message is part of the event**, so two panics with different messages
+  are two signatures. It goes through the same normalization and redaction as
+  every other excerpt.
+- **A message with several lines is kept whole** when `stack backtrace:` or the
+  `` note: run with `RUST_BACKTRACE=1` `` hint follows it. With neither, nothing
+  marks where the message ends, so only its first line and the indented lines
+  below it are kept. One panic with several unindented message lines can thus
+  be two signatures: Rust prints the hint only for the first panic of a process.
+- **An error is never read as message text.** Below the first message line, an
+  unindented line with a level (`FATAL`, `ERROR`, `WARN`) is its own event, also
+  when it was in fact part of the message.
+- **The hint is not part of the template**, so that first panic and its repeats
+  are one signature.
+- **Frames are read only below `stack backtrace:`.** A numbered cause list in
+  the message (`0: connection refused`) is not a backtrace.
+- **A line with its own timestamp is never the message.** When a log collector
+  puts a timestamp in front of every line, the header stays alone, and so do
+  its message and frames.
+
+Signatures of these panics written before this fix hold the header only, under
+other IDs. Re-scan into a fresh `--data-dir` (or a new `--graph` file), or the
+old signature stays beside the new ones and the panics count twice. All other
+record IDs are unchanged.
+
 ### Structured frame capture (issue #322)
 
 Because `template-v1` normalization rewrites file paths to `<PATH>` and the

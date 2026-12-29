@@ -15,6 +15,14 @@ pub enum ExtractError {
     /// The store refused.
     #[error(transparent)]
     Store(#[from] StoreError),
+    /// Git refused, or a file from it cannot be kept.
+    #[error("git: {what}: {reason}")]
+    Git {
+        /// The command or the file.
+        what: String,
+        /// The reason.
+        reason: String,
+    },
     /// The places in a file cannot be packed.
     #[error("{path}: {source}")]
     Pack {

@@ -1,8 +1,8 @@
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::DateTime;
 
+use super::window_anchor::{CommitFacts, newest_commit};
 use super::{CommitOrder, RepositoryIndex};
 use crate::ir::{EdgeLabel, GraphRecord, NodeKind, SnapshotHead};
 
@@ -462,6 +462,18 @@ pub fn ownership_map<'a>(
                     .and_then(|repo_id| snapshot_heads.get(repo_id).copied())
                     .filter(|sha| candidates.contains(sha));
                 head.or_else(|| {
+                    if as_of_dt.is_none() {
+                        // Head absent from the recorded commits: the anchor
+                        // rule of the other history lanes (issue #795).
+                        let facts = commits.iter().map(|(sha, meta)| {
+                            let facts = CommitFacts {
+                                valid_time: meta.valid_time,
+                                parents: Some(meta.parents.clone()),
+                            };
+                            (*sha, facts)
+                        });
+                        return newest_commit(&facts.collect());
+                    }
                     candidates.iter().copied().max_by(|a, b| {
                         // Under `--as-of`, the documented anchor is the most
                         // recent commit at or before the cutoff (valid-time
@@ -469,20 +481,15 @@ pub fn ownership_map<'a>(
                         // Merged histories can hold a side-branch commit
                         // whose committer date is later than a deeper
                         // mainline commit's, so rank alone picks the wrong
-                        // anchor. Without a cutoff (head absent from the
-                        // recorded commits), rank picks the head-most commit.
-                        let time_cmp = if as_of_dt.is_some() {
-                            let parsed = |sha: &str| {
-                                commits
-                                    .get(sha)
-                                    .and_then(|meta| meta.valid_time)
-                                    .and_then(|vt| DateTime::parse_from_rfc3339(vt).ok())
-                            };
-                            parsed(a).cmp(&parsed(b))
-                        } else {
-                            Ordering::Equal
+                        // anchor.
+                        let parsed = |sha: &str| {
+                            commits
+                                .get(sha)
+                                .and_then(|meta| meta.valid_time)
+                                .and_then(|vt| DateTime::parse_from_rfc3339(vt).ok())
                         };
-                        time_cmp
+                        parsed(a)
+                            .cmp(&parsed(b))
                             .then_with(|| order.rank(a).cmp(&order.rank(b)))
                             .then_with(|| a.cmp(b))
                     })

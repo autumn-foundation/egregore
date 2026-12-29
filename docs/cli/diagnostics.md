@@ -95,7 +95,9 @@ unsupported macro invocation println! @ src/main.rs:5 [codegraph:v5:…]
 - `--repo <SELECTOR>` — the standard repository selector (record ID, display
   name, basename/override, remote URL, root commit SHA, or canonical path). An
   unknown or ambiguous selector exits 1 with the standard machine-readable
-  diagnostic on stderr; it never yields a silent empty result.
+  diagnostic on stderr; it never yields a silent empty result. When two
+  repositories have the same path, each marker stays with the repository that
+  produced it.
 - `--file <PATH>` — restrict to one repo-relative file path (exact match).
   A path naming no `File` node in the selected store slice exits 2 with a
   machine-readable `unknown_file` envelope — a typo is never a silent "clean".
@@ -136,7 +138,9 @@ Each gap is a deterministic `Diagnostic` code-graph node emitted by `eg scan` /
 - `name` — the diagnostic subject (`println!`, `unresolved_dispatch: Trait::method`, …);
 - `summary` — the human summary (`unsupported macro invocation println!`, …);
 - `repo_relative_path` + `span` — the citable file/span handle;
-- a `CONTAINS` edge from the owning `File` node (repository attribution);
+- the owning repository, derived when the store is read: the one with a `File`
+  at the marker's path or, when several have one, the one whose ID is in the
+  marker's stable ID (issue #783). No edge records it;
 - standard temporal metadata on history-backed records.
 
 Trust separation holds: `Diagnostic` gap nodes live in the code-graph domain

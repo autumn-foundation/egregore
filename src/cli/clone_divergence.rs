@@ -1,6 +1,6 @@
 use super::*;
 
-/// `eg query clone-divergence`: near-clone pairs at the newest indexed commit,
+/// `eg query clone-divergence`: near-clone pairs at the current commit,
 /// ranked by the commits that edited one twin and not the other.
 ///
 /// History lane: reads every commit of a `scan-history` store (narrowed by the
@@ -87,7 +87,11 @@ fn print_clone_divergence_text(answer: &query::CloneDivergence) {
             .as_deref()
             .or(anchor.repository_id.as_deref())
             .unwrap_or("(unattributed)");
-        let line = format!("anchor {} [{scope}]", anchor.commit_sha);
+        let line = format!(
+            "anchor {} [{scope}]{}",
+            anchor.commit_sha,
+            history_window::off_line_note(anchor.off_line_commit_count)
+        );
         println!("{}", crate::embeddings::sanitized_handle(&line));
     }
     println!("note: {}", answer.disclaimer);
