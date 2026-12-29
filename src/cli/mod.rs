@@ -100,6 +100,7 @@ mod lifeline;
 mod link_logs;
 mod load_bearing;
 pub(crate) mod locate;
+mod lock_order;
 mod log_deltas;
 mod manifest_deps;
 mod memory;
@@ -268,6 +269,7 @@ pub(crate) use lifeline::*;
 pub(crate) use link_logs::*;
 pub(crate) use load_bearing::*;
 pub(crate) use locate::*;
+pub(crate) use lock_order::*;
 pub(crate) use log_deltas::*;
 pub(crate) use manifest_deps::*;
 pub(crate) use memory::*;
@@ -2880,6 +2882,24 @@ pub(crate) enum QuerySubcommand {
     /// (`scope_not_found`), `--entry` names none (`no_match`), no async code
     /// (`no_async_code`), or nothing to list (`no_blocking_calls`).
     AsyncBlocking(AsyncBlockingArgs),
+    /// List the orders in which Rust code takes two locks: which `Mutex` or
+    /// `RwLock` is taken while a guard of another is alive, in the same function
+    /// or through the functions and closures it calls.
+    ///
+    /// Orders that lead back to their first lock are a `cycle`: two threads can
+    /// wait for each other forever. `relock` takes a lock that is already held.
+    /// `--lock <name>` asks what may be taken under one lock, or above it.
+    ///
+    /// Leads, not proof (`disclaimer`): locks are told apart by their
+    /// declaration, not by instance. Read-only and byte-identical across runs.
+    /// Documented in `docs/cli/lock-order.md`.
+    ///
+    /// Exit codes: 0 answer; 1 out-of-range bound, or a `--lock` name that
+    /// several locks share; 2 typed absence: no Rust function in scope
+    /// (`no_rust_functions`), `--under` matches none (`scope_not_found`),
+    /// `--lock` names none (`no_match`), no declared lock is taken
+    /// (`no_locks`), or never two at once (`no_lock_orders`).
+    LockOrder(LockOrderArgs),
     /// List the Rust functions that throw away the error of a file, process or
     /// socket operation: `let _ = save(..)`, `.ok()`, `unwrap_or_default()`,
     /// `Err(_) => {}` and the like. The call graph says what the failed call
@@ -10208,6 +10228,7 @@ fn head_view_eligible(subcommand: &QuerySubcommand) -> bool {
         | Q::DeprecatedSymbols { .. }
         | Q::BlindSpots { .. }
         | Q::AsyncBlocking(_)
+        | Q::LockOrder(_)
         | Q::DroppedErrors(_)
         | Q::Effects { .. }
         | Q::CallHabits { .. }
@@ -11432,6 +11453,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             )
         }
         QuerySubcommand::AsyncBlocking(args) => query_async_blocking_cmd(&args),
+        QuerySubcommand::LockOrder(args) => query_lock_order_cmd(&args),
         QuerySubcommand::DroppedErrors(args) => query_dropped_errors_cmd(&args),
         QuerySubcommand::TestHazards {
             graph,

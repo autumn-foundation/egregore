@@ -2597,6 +2597,29 @@ eligible, ADR 0015). Exit 0 answer; 1 `invalid_limit` / `invalid_also` / `ambigu
 not in the source, and synchronous functions that a framework calls from async code are seen only with
 `--entry`. See `docs/cli/async-blocking.md`.
 
+### `eg query lock-order`
+
+`eg query lock-order` lists the orders in which Rust code takes two locks: `then` is taken while a
+guard of `first` is alive. It walks each stored body in the order it runs, with the scopes of Rust's
+guards (bindings, statement temporaries, `match` / `if let` / `while let` / `for`, `drop`, moves,
+condition variables), and joins the functions by the least fixpoint of what each takes, through
+calls, returned guards, locks passed as arguments and closures that a function runs under its own
+lock. A lock is a declaration: a struct field, a `static`, or a function that returns one. Row
+`verdict`, in answer order: `cycle` (other orders lead from `then` back to `first`), `relock` (the
+very lock that is held), `same_declaration` (perhaps another instance), `consistent`. A row has both
+modes (`exclusive` / `shared`), the best chain as `hop` and `witness`, `named_by` when a caller passes
+the locks in, `function_count`, and `path_resolution`: `resolved`, `stated` (the graph has several
+candidates and the source states the receiver's type or the module of one) or `ambiguous` (only with
+`--include-ambiguous`). `cycles` names every cycle whatever the filters keep. Counted, not guessed:
+`unnamed_acquisition_count`, `unproven_call_count`, `unread_macro_count`,
+`unreadable_function_count`, `test_order_count` (unless `--include-tests`), `depth_capped`.
+`--edition 2021` reads `if let .. else` as before edition 2024. HEAD-anchored over history (head-view
+eligible, ADR 0015). Exit 0 answer; 1 `invalid_limit` / `ambiguous_lock` / bad `--repo`; 2
+`no_rust_functions` / `scope_not_found` / `no_match` (`--lock` names nothing) / `no_locks` /
+`no_lock_orders`. Leads, never proof (`disclaimer`): that two threads run the orders at once is not
+in the source, and neither a missing row nor a missing cycle proves safety. See
+`docs/cli/lock-order.md`.
+
 ### `eg query dropped-errors`
 
 `eg query dropped-errors` lists the places where a Rust function throws away the error of a file,
