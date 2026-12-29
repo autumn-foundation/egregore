@@ -6,6 +6,8 @@
 //! [`LocalScopes`] is the stack of those scopes that the call-site walk
 //! maintains as it enters and leaves nodes.
 
+use std::{collections::HashMap, rc::Rc};
+
 use tree_sitter::Node;
 
 use super::{collect_self_leaves, join_use_path, node_source, use_bound_import_paths};
@@ -35,10 +37,81 @@ struct Scope {
 /// The scopes enclosing the node being visited, outermost first.
 #[derive(Debug, Default)]
 pub(super) struct LocalScopes {
+    /// The blocks around the function being walked: their items and imports,
+    /// but none of their variables. No function can change them.
+    enclosing: Vec<Rc<Scope>>,
+    /// The scopes of the function itself.
     scopes: Vec<Scope>,
+    /// The items of every block that has been in `enclosing`, by node ID. The
+    /// functions of one block share them, so N of them do not read the block N
+    /// times (issue #748). The IDs are of the one syntax tree of the file.
+    block_items: HashMap<usize, Rc<Scope>>,
+}
+
+impl Scope {
+    /// Records a block's value item (`fn`, `const`, `static`, a foreign function)
+    /// or `use` declaration, which the whole block
+    /// sees whatever its position.
+    fn declare(&mut self, item: Node<'_>, source: &str) {
+        match item.kind() {
+            "function_item" | "function_signature_item" | "const_item" | "static_item" => {
+                if let Some(name) = item.child_by_field_name("name") {
+                    self.items.push(node_source(name, source).to_owned());
+                }
+            }
+            "foreign_mod_item" => {
+                if let Some(body) = item.child_by_field_name("body") {
+                    let mut cursor = body.walk();
+                    for declaration in body.named_children(&mut cursor) {
+                        self.declare(declaration, source);
+                    }
+                }
+            }
+            "use_declaration" => {
+                self.imports.extend(import_bindings(item, source));
+                self.has_glob_import |= has_glob_import(item);
+            }
+            _ => {}
+        }
+    }
 }
 
 impl LocalScopes {
+    /// Starts over inside the function `node`, with one open scope for it. A
+    /// nested function sees the items and imports of the blocks around it.
+    pub(super) fn enter_function(&mut self, node: Node<'_>, source: &str) {
+        self.scopes.clear();
+        self.push();
+        self.enclosing.clear();
+        let mut current = node.parent();
+        while let Some(parent) = current {
+            match parent.kind() {
+                "block" => {
+                    let items = self.block_items.entry(parent.id()).or_insert_with(|| {
+                        let mut scope = Scope::default();
+                        let mut cursor = parent.walk();
+                        for item in parent.named_children(&mut cursor) {
+                            scope.declare(item, source);
+                        }
+                        Rc::new(scope)
+                    });
+                    self.enclosing.push(Rc::clone(items));
+                }
+                // A module sees none of the names around it.
+                "mod_item" => break,
+                _ => {}
+            }
+            current = parent.parent();
+        }
+        self.enclosing.reverse();
+    }
+
+    /// Every scope in view, innermost first.
+    fn innermost_first(&self) -> impl Iterator<Item = &Scope> {
+        let enclosing = self.enclosing.iter().rev().map(Rc::as_ref);
+        self.scopes.iter().rev().chain(enclosing)
+    }
+
     pub(super) fn push(&mut self) {
         self.scopes.push(Scope::default());
     }
@@ -69,7 +142,7 @@ impl LocalScopes {
         }
     }
 
-    /// How many scopes are open.
+    /// How many scopes of the function are open.
     pub(super) const fn depth(&self) -> usize {
         self.scopes.len()
     }
@@ -82,32 +155,10 @@ impl LocalScopes {
             .any(|scope| scope.variables.iter().any(|variable| variable == name))
     }
 
-    /// Records a block's value item (`fn`, `const`, `static`, a foreign function)
-    /// or `use` declaration, which the whole block
-    /// sees whatever its position.
+    /// Adds an item of the block that the innermost scope stands for.
     pub(super) fn declare_block_item(&mut self, item: Node<'_>, source: &str) {
-        let Some(scope) = self.scopes.last_mut() else {
-            return;
-        };
-        match item.kind() {
-            "function_item" | "function_signature_item" | "const_item" | "static_item" => {
-                if let Some(name) = item.child_by_field_name("name") {
-                    scope.items.push(node_source(name, source).to_owned());
-                }
-            }
-            "foreign_mod_item" => {
-                if let Some(body) = item.child_by_field_name("body") {
-                    let mut cursor = body.walk();
-                    for declaration in body.named_children(&mut cursor) {
-                        self.declare_block_item(declaration, source);
-                    }
-                }
-            }
-            "use_declaration" => {
-                scope.imports.extend(import_bindings(item, source));
-                scope.has_glob_import |= has_glob_import(item);
-            }
-            _ => {}
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.declare(item, source);
         }
     }
 
@@ -125,7 +176,7 @@ impl LocalScopes {
     }
 
     fn lookup(&self, name: &str, in_value_namespace: bool) -> Option<LocalName> {
-        self.scopes.iter().rev().find_map(|scope| {
+        self.innermost_first().find_map(|scope| {
             // A `let` shadows an item of its own block.
             if in_value_namespace && scope.variables.iter().any(|variable| variable == name) {
                 return Some(LocalName::Variable);
@@ -149,7 +200,7 @@ impl LocalScopes {
 
     /// Whether an enclosing block has a glob import, which can bind any name.
     pub(super) fn has_glob_import(&self) -> bool {
-        self.scopes.iter().any(|scope| scope.has_glob_import)
+        self.innermost_first().any(|scope| scope.has_glob_import)
     }
 }
 
@@ -240,5 +291,61 @@ fn collect_bound_variables(node: Node<'_>, source: &str, out: &mut Vec<String>) 
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Issue #748: N functions in one block read its N items N times.
+    #[test]
+    fn functions_of_one_block_share_its_items() {
+        const SOURCE: &str = "fn outer(local: u8) {\n\
+             use std::fs::read;\n\
+             fn first() {}\n\
+             fn second() { fn third() {} }\n\
+             }";
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .expect("grammar");
+        let tree = parser.parse(SOURCE, None).expect("tree");
+        let function = |name: &str| {
+            let mut found = tree
+                .root_node()
+                .descendant_for_byte_range(
+                    SOURCE.find(name).expect("name"),
+                    SOURCE.find(name).expect("name") + name.len(),
+                )
+                .expect("node");
+            while found.kind() != "function_item" {
+                found = found.parent().expect("function");
+            }
+            found
+        };
+        let import = || Some(LocalName::Import("std::fs::read".to_owned()));
+
+        let mut scopes = LocalScopes::default();
+        scopes.enter_function(function("first"), SOURCE);
+        scopes.bind_variable("own");
+        assert_eq!(scopes.lookup_value("second"), Some(LocalName::Item));
+        assert_eq!(scopes.lookup_value("read"), import());
+        assert_eq!(scopes.lookup_value("third"), None);
+        assert_eq!(scopes.lookup_value("local"), None);
+        let shared = Rc::clone(&scopes.enclosing[0]);
+
+        scopes.enter_function(function("second"), SOURCE);
+        assert_eq!(scopes.lookup_value("first"), Some(LocalName::Item));
+        assert_eq!(scopes.lookup_value("own"), None, "a variable of `first`");
+        assert!(Rc::ptr_eq(&shared, &scopes.enclosing[0]));
+
+        scopes.enter_function(function("third"), SOURCE);
+        assert_eq!(scopes.enclosing.len(), 2);
+        assert_eq!(scopes.lookup_value("third"), Some(LocalName::Item));
+        assert_eq!(scopes.lookup_value("read"), import());
+
+        scopes.enter_function(function("outer"), SOURCE);
+        assert_eq!(scopes.lookup_value("first"), None, "not in its body yet");
     }
 }

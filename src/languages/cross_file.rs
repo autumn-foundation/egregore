@@ -55,6 +55,10 @@ use crate::languages::rust::{ImportBindingReader, is_impl_target_kind};
 mod callee_owner;
 pub mod incremental;
 pub mod meanings;
+mod same_file;
+
+pub use same_file::SameFileCallResolutions;
+use same_file::SameFileRecorder;
 
 pub use callee_owner::{ModuleImportFact, PathBinding, SelfForm, Visibility};
 
@@ -2347,10 +2351,6 @@ fn emit_unresolved_records(
 /// deduplicated spans of its `Resolved` call sites.
 type EdgeEntry = (CallResolution, String, Vec<SourceSpan>);
 
-/// Same-file `(caller, target)` call pairs → the pair's strongest status and
-/// the deduplicated spans of its `Resolved` call sites (issues #134, #462).
-pub type SameFileCallResolutions = BTreeMap<(String, String), (CallResolution, Vec<SourceSpan>)>;
-
 /// One file's share of call resolution: everything the CALLS pass
 /// ([`cross_file_call_records`]) and the same-file labeling pass
 /// ([`label_same_file_call_resolutions`]) derive from that file's call sites.
@@ -2373,7 +2373,7 @@ pub(crate) struct FileCallMaps {
     dispatch_diagnostics: BTreeMap<(String, String, String), SourceSpan>,
     /// `(file, dispatch trait path, method, caller ID)` → caller name.
     dispatch_diagnostic_edges: BTreeMap<(String, String, String, String), String>,
-    /// Same-file `(caller, target)` → status and resolved spans (issue #134).
+    /// What the same-file call pairs are (issue #134).
     same_file: SameFileCallResolutions,
 }
 
@@ -2417,18 +2417,7 @@ impl FileCallMaps {
         for (key, name) in later.dispatch_diagnostic_edges {
             self.dispatch_diagnostic_edges.entry(key).or_insert(name);
         }
-        for (key, (status, spans)) in later.same_file {
-            match self.same_file.entry(key) {
-                Entry::Vacant(entry) => {
-                    entry.insert((status, spans));
-                }
-                Entry::Occupied(entry) => {
-                    let entry = entry.into_mut();
-                    entry.0 = entry.0.min(status);
-                    append_new_spans(&mut entry.1, &spans);
-                }
-            }
-        }
+        self.same_file.merge(later.same_file);
     }
 }
 
@@ -2438,26 +2427,6 @@ fn append_new_spans(spans: &mut Vec<SourceSpan>, later: &[SourceSpan]) {
         if !spans.contains(span) {
             spans.push(*span);
         }
-    }
-}
-
-/// Records one same-file `(caller, target)` hit (issue #134): the strongest
-/// status wins, and only `Resolved` sites contribute spans (issue #462, the
-/// #233 fabrication-guard discipline).
-fn record_same_file(
-    same_file: &mut BTreeMap<(String, String), (CallResolution, Vec<SourceSpan>)>,
-    call: &CallSiteFact,
-    target_id: &str,
-    status: CallResolution,
-) {
-    let entry = same_file
-        .entry((call.caller_id.clone(), target_id.to_owned()))
-        .or_insert((status, Vec::new()));
-    if status < entry.0 {
-        entry.0 = status;
-    }
-    if status == CallResolution::Resolved && !entry.1.contains(&call.span) {
-        entry.1.push(call.span);
     }
 }
 
@@ -2557,6 +2526,7 @@ fn resolve_file_calls(
     caller_crate_root: &str,
 ) -> FileCallMaps {
     let mut maps = FileCallMaps::default();
+    let mut same_file = SameFileRecorder::new(path);
     let dispatch_suppressed = dispatch_suppressed_names(facts);
     walk_file_calls(
         index,
@@ -2578,11 +2548,7 @@ fn resolve_file_calls(
                 &mut maps.dispatch_diagnostic_edges,
             ),
             Meaning::BlockLocal(block_locals, status) => {
-                for definition in block_locals {
-                    if definition.repo_relative_path == path && definition.id != call.caller_id {
-                        record_same_file(&mut maps.same_file, call, &definition.id, status);
-                    }
-                }
+                same_file.record(call, block_locals, status);
                 record_block_local_call(call, block_locals, &mut maps.edges);
             }
             Meaning::Definitions(candidates, resolution) => {
@@ -2594,10 +2560,8 @@ fn resolve_file_calls(
                     || dispatch_suppressed
                         .get(call.caller_id.as_str())
                         .is_some_and(|names| names.contains(simple_name));
+                same_file.record(call, candidates, resolution);
                 for candidate in candidates {
-                    if candidate.repo_relative_path == path && candidate.id != call.caller_id {
-                        record_same_file(&mut maps.same_file, call, &candidate.id, resolution);
-                    }
                     record_candidate_edge(
                         path,
                         call,
@@ -2610,6 +2574,7 @@ fn resolve_file_calls(
             }
         },
     );
+    maps.same_file = same_file.finish();
     maps
 }
 
@@ -3793,17 +3758,17 @@ pub fn apply_same_file_call_resolutions(
         if resolution.is_some() {
             continue;
         }
-        let Some((status, spans)) = resolutions.get(&(source.clone(), target.clone())) else {
+        let Some((status, spans)) = resolutions.get(source, target) else {
             continue;
         };
-        *resolution = Some(*status);
+        *resolution = Some(status);
         // A `Resolved` pair keeps its deduplicated call-site spans; an
         // ambiguous pair drops them (issue #462, the #233 fabrication-guard
         // discipline).
-        if *status == CallResolution::Resolved && !spans.is_empty() {
-            *call_site_spans = Some(spans.clone());
+        if status == CallResolution::Resolved && !spans.is_empty() {
+            *call_site_spans = Some(spans.to_vec());
         }
-        if *status == CallResolution::Ambiguous {
+        if status == CallResolution::Ambiguous {
             *confidence = None;
         }
     }

@@ -32,10 +32,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write as _;
 
 use super::{
-    DefinitionIndex, FileCallMaps, FileFacts, GraphRecord, apply_crate_root_remap,
-    apply_same_file_call_resolutions, call_edge_records, call_records_from_maps, crate_root_id,
-    cross_file_construct_records, cross_file_route_records, emit_unresolved_records,
-    reassign_aux_helper_crate_roots, resolve_file_calls,
+    DefinitionIndex, FileCallMaps, FileFacts, GraphRecord, SameFileCallResolutions,
+    apply_crate_root_remap, apply_same_file_call_resolutions, call_edge_records,
+    call_records_from_maps, crate_root_id, cross_file_construct_records, cross_file_route_records,
+    emit_unresolved_records, reassign_aux_helper_crate_roots, resolve_file_calls,
 };
 
 thread_local! {
@@ -135,7 +135,7 @@ fn map_callers(maps: &FileCallMaps) -> BTreeSet<String> {
     maps.edges
         .keys()
         .map(|(caller, _)| caller)
-        .chain(maps.same_file.keys().map(|(caller, _)| caller))
+        .chain(maps.same_file.callers())
         .chain(maps.diagnostic_edges.keys().map(|(_, _, caller)| caller))
         .chain(
             maps.dispatch_diagnostic_edges
@@ -363,9 +363,7 @@ impl IncrementalCallResolver {
 
     /// The merged same-file resolutions of the last tree (issue #134).
     #[must_use]
-    pub const fn same_file_resolutions(
-        &self,
-    ) -> &BTreeMap<(String, String), (super::CallResolution, Vec<super::SourceSpan>)> {
+    pub const fn same_file_resolutions(&self) -> &SameFileCallResolutions {
         &self.merged.same_file
     }
 
@@ -387,14 +385,6 @@ impl IncrementalCallResolver {
     /// over that tree.
     pub fn label_same_file(&self, records: &mut [GraphRecord]) {
         apply_same_file_call_resolutions(records, &self.merged.same_file);
-    }
-
-    /// The merged same-file resolutions of the last tree (for tests).
-    #[cfg(test)]
-    const fn same_file(
-        &self,
-    ) -> &BTreeMap<(String, String), (super::CallResolution, Vec<super::SourceSpan>)> {
-        &self.merged.same_file
     }
 }
 
