@@ -666,6 +666,8 @@ batch made the queue fill (`queue_full`). Now:
 - The shared-store check finds the `Repository` nodes through the label
   index of `AletheiaDB`, and edges outside the codegraph domain through the
   adapter's edge index.
+- A write compares an edge with the stored edges of the same record ID only,
+  which the adapter's edge index names. It reads no other edge of the store.
 - The index persist is deferred (`persist_indexes` above).
 
 The same write took 0.4 seconds after that. `GET /v1/records` and the query verbs

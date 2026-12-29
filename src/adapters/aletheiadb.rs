@@ -255,6 +255,9 @@ pub struct EmbeddedAletheiaSink {
     /// edge. Test-only probe.
     #[cfg(test)]
     read_back_edge_reads: std::sync::atomic::AtomicUsize,
+    /// Physical edges read from the engine, for any reason. Test-only probe.
+    #[cfg(test)]
+    edge_views: std::sync::atomic::AtomicUsize,
 }
 
 /// Default number of records committed per bulk transaction, matching
@@ -647,6 +650,9 @@ impl EmbeddedAletheiaSink {
 
     /// The edge as this view sees it (see [`Self::view_node`]).
     fn view_edge(&self, edge_id: ::aletheiadb::EdgeId) -> ::aletheiadb::Result<::aletheiadb::Edge> {
+        #[cfg(test)]
+        self.edge_views
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.read_as_of.map_or_else(
             || self.db.get_edge(edge_id),
             |at| self.db.get_edge_at_time(edge_id, at, at),
@@ -842,6 +848,8 @@ impl EmbeddedAletheiaSink {
             per_record_fallback_writes: 0,
             #[cfg(test)]
             read_back_edge_reads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            edge_views: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -5015,16 +5023,9 @@ impl EmbeddedAletheiaSink {
             })
     }
 
-    /// Builds the bulk classification edge index: stable record ID → every
-    /// physical edge ID carrying it, in storage order. One pass over the
-    /// store replaces the per-edge full scan `compare_edge_record`
-    /// performs; the bulk driver maintains the index incrementally as
-    /// chunks commit, so it stays exact for the whole bulk call.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when an edge cannot be read; the caller degrades
-    /// the affected chunk to per-record writes.
+    /// Every physical edge by record ID, from a scan of the whole store: what
+    /// [`Self::edge_ids_by_record`] must hold.
+    #[cfg(test)]
     fn build_edge_index(&self) -> AdapterResult<BTreeMap<String, Vec<::aletheiadb::EdgeId>>> {
         let mut index: BTreeMap<String, Vec<::aletheiadb::EdgeId>> = BTreeMap::new();
         for node_id in self.view_node_ids() {
@@ -5042,39 +5043,6 @@ impl EmbeddedAletheiaSink {
             }
         }
         Ok(index)
-    }
-
-    /// Classifies an edge record against the bulk edge index. Semantics
-    /// mirror [`Self::compare_edge_record`] exactly: `Matched` when any
-    /// physical edge with the record's stable ID reconstructs to the same
-    /// record in convergence form (`GraphRecord::convergence_form`), `Mismatched` when the ID
-    /// exists but no version matches, `Missing` when it does not.
-    fn classify_edge_with_index(
-        &self,
-        record: &GraphRecord,
-        edge_index: &BTreeMap<String, Vec<::aletheiadb::EdgeId>>,
-    ) -> AdapterResult<ExpectedRecordState> {
-        let mut saw_same_id = false;
-        if let Some(candidates) = edge_index.get(record.id()) {
-            let expected_commit = edge_record_git_commit(record);
-            for &edge_id in candidates {
-                saw_same_id = true;
-                if !self.edge_version_commit_matches(record.id(), edge_id, expected_commit)? {
-                    continue;
-                }
-                if self
-                    .read_edge_record(record.id(), edge_id)?
-                    .converges_with(record)
-                {
-                    return Ok(ExpectedRecordState::Matched);
-                }
-            }
-        }
-        if saw_same_id {
-            Ok(ExpectedRecordState::Mismatched)
-        } else {
-            Ok(ExpectedRecordState::Missing)
-        }
     }
 
     /// Resolves one edge endpoint for a bulk chunk. The resolution is
@@ -5131,63 +5099,32 @@ impl EmbeddedAletheiaSink {
         }
     }
 
-    /// Records a per-record-path edge write in the bulk classification
-    /// index, keeping the index exact across the whole bulk call.
-    fn note_bulk_edge_write(
-        &self,
-        edge_index: &mut Option<BTreeMap<String, Vec<::aletheiadb::EdgeId>>>,
-        record: &GraphRecord,
-    ) {
-        if let Some(index) = edge_index.as_mut()
-            && let Some(StoredRecord::Edge(edge_id)) = self.record_handles.get(record.id())
-        {
-            index
-                .entry(record.id().to_owned())
-                .or_default()
-                .push(*edge_id);
-        }
-    }
-
     /// Writes one record through the exact per-record path from inside the
-    /// bulk driver (its own transaction) and keeps the bulk edge index exact.
-    fn bulk_fallback_write(
-        &mut self,
-        record: &GraphRecord,
-        edge_index: &mut Option<BTreeMap<String, Vec<::aletheiadb::EdgeId>>>,
-    ) -> AdapterResult<WriteOutcome> {
+    /// bulk driver (its own transaction).
+    fn bulk_fallback_write(&mut self, record: &GraphRecord) -> AdapterResult<WriteOutcome> {
         #[cfg(test)]
         {
             self.per_record_fallback_writes += 1;
         }
-        let result = write_and_verify(record, self);
-        if matches!(result, Ok(WriteOutcome::Inserted)) {
-            self.note_bulk_edge_write(edge_index, record);
-        }
-        result
+        write_and_verify(record, self)
     }
 
     /// Runs a chunk through the exact per-record path (the degradation
-    /// used whenever a bulk snapshot cannot be built), maintaining the
-    /// bulk edge index for later chunks.
-    fn per_record_chunk(
-        &mut self,
-        chunk: &[&GraphRecord],
-        edge_index: &mut Option<BTreeMap<String, Vec<::aletheiadb::EdgeId>>>,
-    ) -> Vec<AdapterResult<WriteOutcome>> {
+    /// used whenever a bulk snapshot cannot be built).
+    fn per_record_chunk(&mut self, chunk: &[&GraphRecord]) -> Vec<AdapterResult<WriteOutcome>> {
         chunk
             .iter()
-            .map(|record| self.bulk_fallback_write(record, edge_index))
+            .map(|record| self.bulk_fallback_write(record))
             .collect()
     }
 
     /// The bulk write path behind [`GraphSink::write_and_verify_records`]
     /// for the embedded sink.
     ///
-    /// Records are classified against shared snapshots (one active-tombstone
-    /// set per chunk; one edge index per call, maintained as chunks commit)
-    /// and committed in [`Self::bulk_batch_size`]-sized transactions —
-    /// replacing the per-record costs of one transaction commit per record
-    /// and, for edges, one full store scan per record.
+    /// Records are classified against one active-tombstone set per chunk and,
+    /// for edges, [`Self::edge_ids_by_record`], and committed in
+    /// [`Self::bulk_batch_size`]-sized transactions, which replaces one
+    /// transaction commit per record.
     ///
     /// Records whose outcome can depend on another record in the same call
     /// — a stable ID occurring more than once (unless every occurrence is a
@@ -5239,11 +5176,10 @@ impl EmbeddedAletheiaSink {
 
         let mut results: Vec<Option<AdapterResult<WriteOutcome>>> =
             records.iter().map(|_| None).collect();
-        let mut edge_index: Option<BTreeMap<String, Vec<::aletheiadb::EdgeId>>> = None;
         let mut position = 0;
         while position < records.len() {
             if interference[position] {
-                let result = self.bulk_fallback_write(records[position], &mut edge_index);
+                let result = self.bulk_fallback_write(records[position]);
                 results[position] = Some(result);
                 position += 1;
                 continue;
@@ -5255,7 +5191,7 @@ impl EmbeddedAletheiaSink {
             {
                 position += 1;
             }
-            let chunk_results = self.write_chunk_bulk(&records[start..position], &mut edge_index);
+            let chunk_results = self.write_chunk_bulk(&records[start..position]);
             for (slot, result) in results[start..position].iter_mut().zip(chunk_results) {
                 *slot = Some(result);
             }
@@ -5274,18 +5210,14 @@ impl EmbeddedAletheiaSink {
     /// chunk pass — stream order (and therefore sequential semantics) is
     /// preserved exactly. See [`Self::write_records_bulk`] for the
     /// contract.
-    fn write_chunk_bulk(
-        &mut self,
-        chunk: &[&GraphRecord],
-        edge_index: &mut Option<BTreeMap<String, Vec<::aletheiadb::EdgeId>>>,
-    ) -> Vec<AdapterResult<WriteOutcome>> {
-        match self.write_chunk_bulk_pass(chunk, edge_index) {
+    fn write_chunk_bulk(&mut self, chunk: &[&GraphRecord]) -> Vec<AdapterResult<WriteOutcome>> {
+        match self.write_chunk_bulk_pass(chunk) {
             ChunkPass::Done(results) => results,
             ChunkPass::SplitAt(slot) => {
-                let mut results = self.write_chunk_bulk(&chunk[..slot], edge_index);
-                let single = self.bulk_fallback_write(chunk[slot], edge_index);
+                let mut results = self.write_chunk_bulk(&chunk[..slot]);
+                let single = self.bulk_fallback_write(chunk[slot]);
                 results.push(single);
-                results.extend(self.write_chunk_bulk(&chunk[slot + 1..], edge_index));
+                results.extend(self.write_chunk_bulk(&chunk[slot + 1..]));
                 results
             }
         }
@@ -5296,17 +5228,13 @@ impl EmbeddedAletheiaSink {
     /// the chunk must be written per-record (nothing from the partial
     /// pass is committed in that case).
     #[allow(clippy::too_many_lines)]
-    fn write_chunk_bulk_pass(
-        &mut self,
-        chunk: &[&GraphRecord],
-        edge_index: &mut Option<BTreeMap<String, Vec<::aletheiadb::EdgeId>>>,
-    ) -> ChunkPass {
+    fn write_chunk_bulk_pass(&mut self, chunk: &[&GraphRecord]) -> ChunkPass {
         // The active-tombstone snapshot is exact for the whole chunk: chunk
         // records have unique IDs, and a chunk write can only add a
         // tombstone for an ID outside this call's inputs (in-call targets
         // are interference records), which no chunk classification consults.
         let Ok(deleted) = self.active_deleted_ids() else {
-            return ChunkPass::Done(self.per_record_chunk(chunk, edge_index));
+            return ChunkPass::Done(self.per_record_chunk(chunk));
         };
 
         let mut items: Vec<BulkChunkItem> = Vec::with_capacity(chunk.len());
@@ -5345,68 +5273,57 @@ impl EmbeddedAletheiaSink {
                     target,
                     temporal,
                     ..
-                } => {
-                    if edge_index.is_none() {
-                        match self.build_edge_index() {
-                            Ok(index) => *edge_index = Some(index),
-                            Err(_) => {
-                                return ChunkPass::Done(self.per_record_chunk(chunk, edge_index));
-                            }
+                } => match self.compare_edge_record(record.id(), record) {
+                    Err(error) => items.push(BulkChunkItem::Failed(error)),
+                    Ok(state) => {
+                        if state == ExpectedRecordState::Matched
+                            && !self.needs_revival(record, &deleted)
+                        {
+                            items.push(BulkChunkItem::Unchanged);
+                        } else {
+                            let source_ref = match self.bulk_endpoint_ref(
+                                record,
+                                source,
+                                temporal.as_deref(),
+                                "source",
+                                &chunk_node_writes,
+                            ) {
+                                BulkEndpoint::Resolved(endpoint_ref) => endpoint_ref,
+                                BulkEndpoint::PerRecord => {
+                                    return ChunkPass::SplitAt(items.len());
+                                }
+                                BulkEndpoint::Failed(error) => {
+                                    items.push(BulkChunkItem::Failed(error));
+                                    continue;
+                                }
+                            };
+                            let target_ref = match self.bulk_endpoint_ref(
+                                record,
+                                target,
+                                temporal.as_deref(),
+                                "target",
+                                &chunk_node_writes,
+                            ) {
+                                BulkEndpoint::Resolved(endpoint_ref) => endpoint_ref,
+                                BulkEndpoint::PerRecord => {
+                                    return ChunkPass::SplitAt(items.len());
+                                }
+                                BulkEndpoint::Failed(error) => {
+                                    items.push(BulkChunkItem::Failed(error));
+                                    continue;
+                                }
+                            };
+                            let prepared = self.prepare_edge_write(record);
+                            items.push(BulkChunkItem::Write(Some(PreparedWrite::Edge {
+                                label: prepared.label,
+                                properties: prepared.properties,
+                                seq: prepared.seq,
+                                source: source_ref,
+                                target: target_ref,
+                            })));
                         }
                     }
-                    let index = edge_index.as_ref().expect("edge index available");
-                    match self.classify_edge_with_index(record, index) {
-                        Err(error) => items.push(BulkChunkItem::Failed(error)),
-                        Ok(state) => {
-                            if state == ExpectedRecordState::Matched
-                                && !self.needs_revival(record, &deleted)
-                            {
-                                items.push(BulkChunkItem::Unchanged);
-                            } else {
-                                let source_ref = match self.bulk_endpoint_ref(
-                                    record,
-                                    source,
-                                    temporal.as_deref(),
-                                    "source",
-                                    &chunk_node_writes,
-                                ) {
-                                    BulkEndpoint::Resolved(endpoint_ref) => endpoint_ref,
-                                    BulkEndpoint::PerRecord => {
-                                        return ChunkPass::SplitAt(items.len());
-                                    }
-                                    BulkEndpoint::Failed(error) => {
-                                        items.push(BulkChunkItem::Failed(error));
-                                        continue;
-                                    }
-                                };
-                                let target_ref = match self.bulk_endpoint_ref(
-                                    record,
-                                    target,
-                                    temporal.as_deref(),
-                                    "target",
-                                    &chunk_node_writes,
-                                ) {
-                                    BulkEndpoint::Resolved(endpoint_ref) => endpoint_ref,
-                                    BulkEndpoint::PerRecord => {
-                                        return ChunkPass::SplitAt(items.len());
-                                    }
-                                    BulkEndpoint::Failed(error) => {
-                                        items.push(BulkChunkItem::Failed(error));
-                                        continue;
-                                    }
-                                };
-                                let prepared = self.prepare_edge_write(record);
-                                items.push(BulkChunkItem::Write(Some(PreparedWrite::Edge {
-                                    label: prepared.label,
-                                    properties: prepared.properties,
-                                    seq: prepared.seq,
-                                    source: source_ref,
-                                    target: target_ref,
-                                })));
-                            }
-                        }
-                    }
-                }
+                },
                 GraphRecord::Tombstone { .. } => match self.expected_record_state(record) {
                     Err(error) => items.push(BulkChunkItem::Failed(error)),
                     Ok(state) => {
@@ -5455,12 +5372,6 @@ impl EmbeddedAletheiaSink {
                     for (slot, write) in writes {
                         if let CreatedWrite::Edge { edge_id, .. } = write {
                             self.note_created_edge(chunk[slot].id(), edge_id);
-                            if let Some(index) = edge_index.as_mut() {
-                                index
-                                    .entry(chunk[slot].id().to_owned())
-                                    .or_default()
-                                    .push(edge_id);
-                            }
                         }
                         created.insert(slot, write);
                     }
@@ -5491,7 +5402,7 @@ impl EmbeddedAletheiaSink {
                     if tx_failed {
                         // The chunk transaction rolled back: redo this
                         // record through the exact per-record path.
-                        results[slot] = Some(self.bulk_fallback_write(record, edge_index));
+                        results[slot] = Some(self.bulk_fallback_write(record));
                         continue;
                     }
                     let write = created
@@ -12441,8 +12352,7 @@ mod tests {
 
     /// Reference verdict for edge classification: rebuild EVERY stored
     /// version of the ID and accept any equal one. The commit prefilter in
-    /// `compare_edge_record` / `classify_edge_with_index` must agree with it
-    /// on every probe.
+    /// `compare_edge_record` must agree with it on every probe.
     fn full_reconstruction_verdict(
         sink: &EmbeddedAletheiaSink,
         record: &GraphRecord,
@@ -12550,7 +12460,6 @@ mod tests {
         ];
 
         let check = |sink: &EmbeddedAletheiaSink| {
-            let index = sink.build_edge_index().expect("edge index");
             for (probe, want) in probes.iter().zip(expected) {
                 let reference = full_reconstruction_verdict(sink, probe);
                 assert_eq!(reference, want, "reference verdict for {probe:?}");
@@ -12559,12 +12468,6 @@ mod tests {
                         .expect("compare"),
                     reference,
                     "per-record verdict for {probe:?}"
-                );
-                assert_eq!(
-                    sink.classify_edge_with_index(probe, &index)
-                        .expect("classify"),
-                    reference,
-                    "bulk verdict for {probe:?}"
                 );
             }
         };
@@ -13599,6 +13502,43 @@ mod bulk_tests {
             edge_lookup_sets(&reopened.edge_ids_by_record),
             edge_index_sets(&reopened.build_edge_index().expect("full scan")),
         );
+    }
+
+    /// A bulk write reads the stored edges that carry the IDs of the batch, and
+    /// no other edge of the store: the daemon writes each claim as one bulk
+    /// call, so a read of every edge would make a claim cost what the store
+    /// holds.
+    #[test]
+    fn a_bulk_write_reads_only_the_edges_it_names() {
+        let views_with = |others: usize| {
+            let temp = tempfile::tempdir().expect("temp dir");
+            let mut sink = EmbeddedAletheiaSink::open(temp.path().join("store")).expect("open");
+            let id = |name: &str| format!("codegraph:v1:reads-{name}");
+            let mut records = vec![b_node(&id("a"), "a"), b_node(&id("b"), "b")];
+            for n in 0..others {
+                records.push(b_edge(&id(&format!("other{n}")), &id("a"), &id("b")));
+            }
+            let edge = b_edge(&id("e"), &id("a"), &id("b"));
+            records.push(edge.clone());
+            assert!(crate::adapters::ingest_records(&records, &mut sink).is_success());
+            let mut views = Vec::new();
+            for batch in [
+                // Stored already, changed, and new.
+                [b_node(&id("a"), "a"), edge.clone()],
+                [b_node(&id("a"), "a"), with_edge_summary(edge, "changed")],
+                [
+                    b_node(&id("c"), "c"),
+                    b_edge(&id("new"), &id("a"), &id("c")),
+                ],
+            ] {
+                sink.edge_views
+                    .store(0, std::sync::atomic::Ordering::Relaxed);
+                assert!(crate::adapters::ingest_records(&batch, &mut sink).is_success());
+                views.push(sink.edge_views.load(std::sync::atomic::Ordering::Relaxed));
+            }
+            views
+        };
+        assert_eq!(views_with(2), views_with(60));
     }
 
     /// `compare_edge_record` keeps its three verdicts: `Matched` for any
