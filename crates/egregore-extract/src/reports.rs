@@ -90,17 +90,22 @@ pub fn write_reports(
         hours: BTreeMap::new(),
         done: Reported::default(),
     };
-    for record in records {
+    let last = last_records(records);
+    for (position, record) in records.iter().enumerate() {
         match record {
             GraphRecord::Node { id, kind, .. } => match place_of(record) {
                 Some(Place::Node(label)) => {
                     let node = key::node(label, id);
+                    let (time, properties) = writer.around.content(label, record)?;
+                    let is_last = last.get(key::of_record(id)) == Some(&position);
+                    if !is_last && was_so(store, &node, time, &properties)? {
+                        continue;
+                    }
                     let full = writer.open.is_full();
                     if full || writer.open.nodes.contains_key(&node) {
                         // A project file can hold several states of one task.
                         writer.write()?;
                     }
-                    let (time, properties) = writer.around.content(label, record)?;
                     let links = writer.around.links(&node, record);
                     writer.open.links.extend(links);
                     writer.frames(&node, record, time);
@@ -113,9 +118,15 @@ pub fn write_reports(
                 Some(Place::Part) | None => {}
             },
             GraphRecord::Tombstone { deleted_id, .. } => {
+                let labels = report_labels(deleted_id);
+                if labels.iter().any(|label| {
+                    let node = key::node(*label, deleted_id);
+                    writer.open.nodes.contains_key(&node)
+                }) {
+                    writer.write()?;
+                }
                 if let Some(node) = find(store, deleted_id)?
-                    && report_labels(deleted_id).contains(&node.label)
-                    && !writer.open.nodes.contains_key(&node)
+                    && labels.contains(&node.label)
                 {
                     let gone = (ValidTime::now(), None);
                     writer.open.nodes.insert(node, gone);
@@ -125,6 +136,38 @@ pub fn write_reports(
         }
     }
     writer.finish()
+}
+
+/// The position of the last record about each node, by the key of the node.
+fn last_records(records: &[GraphRecord]) -> BTreeMap<&str, usize> {
+    let places = records.iter().enumerate();
+    places
+        .filter_map(|(position, record)| {
+            let about = match record {
+                GraphRecord::Node { id, .. } => id,
+                GraphRecord::Tombstone { deleted_id, .. } => deleted_id,
+                GraphRecord::Edge { .. } => return None,
+            };
+            Some((key::of_record(about), position))
+        })
+        .collect()
+}
+
+/// Whether the store knows that the node said this, then or since.
+///
+/// A project file holds every state of a task. When it comes again, an old
+/// state must not come back.
+fn was_so(
+    store: &Store,
+    node: &NodeRef,
+    time: ValidTime,
+    properties: &Properties,
+) -> Result<bool, ExtractError> {
+    if store.get(node)?.is_none() {
+        return Ok(false);
+    }
+    let mut history = store.history(node)?.into_iter().filter_map(Found::live);
+    Ok(history.any(|version| version.since >= time && version.properties == *properties))
 }
 
 /// The node that a record ID of `eg`, or `Label:key`, names. It can be

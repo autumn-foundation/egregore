@@ -22,6 +22,9 @@ whole batch and nothing is written.
 | Spans | `feeds::spans` | [span-rollup.md](span-rollup.md) |
 
 - The same batch again writes nothing.
+  A project file holds every state of a task. When it comes again, a state
+  that the store already knows does not come back.
+- In a batch, the last record about a node counts, also when it is a deletion.
 - A large batch takes several transactions. A batch that stops half way leaves
   what it wrote, and the same batch again adds the rest.
 - A feed can name what no other feed has sent yet. That link is left out, and the

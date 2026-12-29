@@ -7,6 +7,8 @@ use std::net::TcpListener;
 use aletheia_egregore::feed_formats::pick_repository_id;
 use aletheia_egregore::github::import::ImportOptions;
 use aletheia_egregore::github::state::State;
+use aletheia_egregore::ir::GraphRecord;
+use aletheia_egregore::local_project::{self, import_local_tasks};
 use egregore_extract::feeds::{self, FeedError};
 use egregore_extract::{Dangling, find, write_reports};
 use egregore_store::pack::{Hour, unpack_moments, unpack_spans};
@@ -44,9 +46,13 @@ fn time(text: &str) -> ValidTime {
     ValidTime::from_micros(time.timestamp_micros())
 }
 
-fn live(store: &Store, node: &NodeRef) -> Properties {
+fn live_or_none(store: &Store, node: &NodeRef) -> Option<Properties> {
     let found = store.get(node).unwrap().and_then(Found::live);
-    found.unwrap_or_else(|| panic!("{node}")).properties
+    found.map(|version| version.properties)
+}
+
+fn live(store: &Store, node: &NodeRef) -> Properties {
+    live_or_none(store, node).unwrap_or_else(|| panic!("{node}"))
 }
 
 /// The one node of `label` whose `name` is `value`.
@@ -295,6 +301,72 @@ fn a_task_keeps_each_state_that_a_project_file_has() {
     assert_eq!(text(&said, "text"), "It ends.");
     let edge = EdgeRef::new(node, EdgeLabel::Contains, criterion);
     assert!(store.edge(&edge).unwrap().is_some());
+}
+
+#[test]
+fn a_project_file_that_comes_again_goes_through_no_old_state() {
+    let (_dir, store) = open();
+    let states = [
+        ("open", "2026-09-16T05:30:00Z"),
+        ("in_progress", "2026-09-17T05:30:00Z"),
+        ("open", "2026-09-18T05:30:00Z"),
+        ("closed_completed", "2026-09-19T05:30:00Z"),
+    ];
+    let lines = states.map(|(status, updated)| task(status, updated));
+    // It stopped after the second state. The next call goes on from there.
+    let part = [HEADER, &lines[0], &lines[1]].join("\n");
+    feeds::project(&store, &part).unwrap();
+    let file = [HEADER, &lines.join("\n")].join("\n");
+    for new in [2, 0] {
+        let done = feeds::project(&store, &file).unwrap();
+        assert_eq!(done.receipt.nodes.versions(), new);
+        assert_eq!(done.receipt.edges.versions(), 0);
+    }
+    let handle = ".egregore%2Ftasks%2Fdemo.jsonl:fix";
+    let (node, _) = one(&store, NodeLabel::Task, "handle", handle);
+    let history = store.history(&node).unwrap().into_iter();
+    let said: Vec<_> = history
+        .filter_map(Found::live)
+        .map(|version| {
+            (
+                text(&version.properties, "status").to_owned(),
+                version.since,
+            )
+        })
+        .collect();
+    assert_eq!(
+        said,
+        states.map(|(status, updated)| (status.to_owned(), time(updated)))
+    );
+}
+
+#[test]
+fn a_deletion_counts_after_a_report_of_the_same_batch() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("demo.jsonl");
+    let line = task("open", "2026-09-16T05:30:00Z");
+    std::fs::write(&path, [HEADER, &line].join("\n")).unwrap();
+    let read = import_local_tasks(&path, dir.path(), &local_project::ImportOptions::default());
+    let mut records = read.unwrap().graph.records().to_vec();
+    let id = records.iter().find(|r| r.node_kind_name() == Some("Task"));
+    let id = id.unwrap().id().to_owned();
+    let gone = format!(
+        r#"{{"record_type":"tombstone","id":"project:v1:gone","schema_version":1,"deleted_id":"{id}","summary":"removed"}}"#
+    );
+    records.push(GraphRecord::from_json_str(&gone).unwrap());
+
+    // The node is new, then deleted, then there again.
+    let (_dir, store) = open();
+    for (round, versions) in [(1, 2), (2, 0)] {
+        let done = write_reports(&store, &records, None, Dangling::LeaveOut).unwrap();
+        let node = find(&store, &id).unwrap().unwrap();
+        assert!(live_or_none(&store, &node).is_none(), "round {round}");
+        assert_eq!(done.receipt.nodes.versions(), versions, "round {round}");
+    }
+    records.pop();
+    write_reports(&store, &records, None, Dangling::LeaveOut).unwrap();
+    let node = find(&store, &id).unwrap().unwrap();
+    assert!(live_or_none(&store, &node).is_some());
 }
 
 #[test]
