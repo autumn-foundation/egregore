@@ -888,6 +888,17 @@ fn a_planned_read_is_a_rebuild_of_the_whole_store() {
     }
 }
 
+/// The checked-out commit is not the last one of any branch (issue #779).
+#[test]
+fn a_planned_read_is_a_rebuild_when_head_is_behind_a_branch() {
+    let repo = branched();
+    let mut sink = open(&repo.file("versions"));
+    place(&mut sink, &repo.scan_all("history.jsonl"));
+    repo.git(&["checkout", "-q", "one~1"], "");
+    place(&mut sink, &repo.scan_all("behind.jsonl"));
+    assert_planned(&sink, &views(&repo));
+}
+
 /// An ingest that was cut off between the versions and the `Commit` nodes.
 #[test]
 fn a_planned_read_of_a_half_written_history_is_the_same() {

@@ -6551,7 +6551,7 @@ pub fn validate_agent_memory_record_for_cli(
             anyhow::bail!("evidence_links (Observation requires at least one evidence link)");
         }
         // One store read for every link of the record, not one per link.
-        let store = StoreRecordsOnce::new(sink, None);
+        let store = StoreRecordsOnce::new(sink, None).citing(std::slice::from_ref(record));
         for link in links {
             if link.confidence.is_empty() {
                 anyhow::bail!("evidence_links[].confidence (required)");
@@ -8453,7 +8453,7 @@ fn resolve_evidence_target(
         // target that the store never saw at a commit has none, and the
         // store is not read for it.
         let store_records = if sink.has_commit_observation(id) {
-            store.get()?.at_every_commit(|record| record.id() == id)
+            store.at_every_commit(id)?
         } else {
             Vec::new()
         };
@@ -9145,28 +9145,27 @@ fn validate_and_synthesize_evidence_edges(
     // The store records that evidence links and retractions check against,
     // read once for the whole batch, before the read lock below: a snapshot
     // takes its own lock first (see `StoreSnapshots`).
-    let reads_store = {
+    let reads_all = {
         let sink = sink_read(sink)?;
-        records
-            .iter()
-            .any(|record| needs_store_records(record, &sink))
+        needs_every_store_record(records, &sink)?
     };
-    let prefetched = reads_store
-        .then(|| {
-            snapshots.stored(
-                Deadline::none(),
-                || sink_read(sink),
-                read_stored_records_for_write,
-            )
-        })
-        .transpose()?
-        .map(|(_, stored)| stored);
+    let prefetched = if reads_all {
+        let (_, stored) = snapshots.stored(
+            Deadline::none(),
+            || sink_read(sink),
+            read_stored_records_for_write,
+        )?;
+        Some(stored)
+    } else {
+        // A copy that a reader left costs less than a read of the targets.
+        snapshots.stored_if_kept()
+    };
     // Phase 1: validate and resolve all targets while holding the read lock.
     let resolved: Vec<ResolvedLink> = {
         let sink_guard = sink
             .read()
             .map_err(|_| ApiError::internal("embedded sink lock poisoned"))?;
-        let store = StoreRecordsOnce::new(&sink_guard, prefetched);
+        let store = StoreRecordsOnce::new(&sink_guard, prefetched).citing(records);
         let mut resolved = Vec::new();
         for record in records {
             if let GraphRecord::Edge { id, label, .. } = record
@@ -10792,6 +10791,39 @@ fn needs_store_records(record: &GraphRecord, sink: &EmbeddedAletheiaSink) -> boo
     }
 }
 
+/// Whether validating `records` needs every record of the store.
+///
+/// A target named by its ID needs only its own versions and the commits,
+/// which [`StoreRecordsOnce::at_every_commit`] reads. An agent posts a claim
+/// about a symbol for each thing it learns, and each one read the whole store.
+fn needs_every_store_record(
+    records: &[GraphRecord],
+    sink: &EmbeddedAletheiaSink,
+) -> WriteResult<bool> {
+    let names_no_target = |record: &GraphRecord| match record {
+        GraphRecord::Node {
+            kind: NodeKind::Retraction,
+            ..
+        } => true,
+        GraphRecord::Node {
+            evidence_links: Some(links),
+            ..
+        } => links.iter().any(|link| link.target_record_id.is_none()),
+        GraphRecord::Node { .. } | GraphRecord::Edge { .. } | GraphRecord::Tombstone { .. } => {
+            false
+        }
+    };
+    if records.iter().any(names_no_target) {
+        return Ok(true);
+    }
+    Ok(records
+        .iter()
+        .any(|record| needs_store_records(record, sink))
+        && sink
+            .repositories_share_a_commit()
+            .map_err(|error| ApiError::internal(error.to_string()))?)
+}
+
 /// The store records one validation pass checks against, read at most once.
 ///
 /// The write path checked each evidence link against a full read of its
@@ -10802,6 +10834,10 @@ struct StoreRecordsOnce<'a> {
     sink: &'a EmbeddedAletheiaSink,
     prefetched: Option<Arc<StoredRecords>>,
     read: std::cell::OnceCell<StoredRecords>,
+    /// The record IDs that the pass cites and the store saw at a commit.
+    cited: BTreeSet<String>,
+    /// The versions of `cited`, with the commits.
+    cited_read: std::cell::OnceCell<StoredRecords>,
 }
 
 impl<'a> StoreRecordsOnce<'a> {
@@ -10810,6 +10846,51 @@ impl<'a> StoreRecordsOnce<'a> {
             sink,
             prefetched,
             read: std::cell::OnceCell::new(),
+            cited: BTreeSet::new(),
+            cited_read: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// Reads the targets that `records` cite together, not one by one.
+    fn citing(mut self, records: &[GraphRecord]) -> Self {
+        let links = records.iter().filter_map(|record| match record {
+            GraphRecord::Node { evidence_links, .. } => evidence_links.as_deref(),
+            GraphRecord::Edge { .. } | GraphRecord::Tombstone { .. } => None,
+        });
+        self.cited = links
+            .flatten()
+            .filter_map(|link| link.target_record_id.as_ref())
+            .filter(|id| self.sink.has_commit_observation(id))
+            .cloned()
+            .collect();
+        self
+    }
+
+    /// The record `id` at every commit it is live at.
+    fn at_every_commit(&self, id: &str) -> WriteResult<Vec<GraphRecord>> {
+        let failed = |error: crate::adapters::AdapterError| ApiError::internal(error.to_string());
+        let of = |stored: &StoredRecords| stored.at_every_commit(|record| record.id() == id);
+        if let Some(all) = self.prefetched.as_deref().or_else(|| self.read.get()) {
+            return Ok(of(all));
+        }
+        let is_cited = self.cited.contains(id);
+        if is_cited && let Some(cited) = self.cited_read.get() {
+            return Ok(of(cited));
+        }
+        if self.sink.repositories_share_a_commit().map_err(failed)? {
+            return self.get().map(of);
+        }
+        let read = |ids: &BTreeSet<String>| {
+            self.sink
+                .read_with_commits(ids)
+                .map(StoredRecords::part)
+                .map_err(failed)
+        };
+        if is_cited {
+            let cited = read(&self.cited)?;
+            Ok(of(self.cited_read.get_or_init(|| cited)))
+        } else {
+            read(&BTreeSet::from([id.to_owned()])).map(|alone| of(&alone))
         }
     }
 
@@ -20381,6 +20462,200 @@ mod tests {
         assert_eq!(routed, newest);
         assert!(resolve_evidence_target(&link(Some("feedface"))?, &sink, &[], &store).is_err());
         Ok(())
+    }
+
+    /// A citation by ID reads the versions of its target and the commits, not
+    /// the store. Before, each claim about a symbol read every record.
+    #[test]
+    fn a_citation_by_id_reads_its_target_and_the_commits_only() -> Result<()> {
+        let (_temp, sink, expected) = history_ingest_sink()?;
+        let cited = symbol_ids(&expected);
+        let batch = [claim_about(cited.iter().map(String::as_str))?];
+        assert!(!needs_every_store_record(&batch, &sink).map_err(|error| anyhow!(error.message))?);
+        let store = StoreRecordsOnce::new(&sink, None).citing(&batch);
+        for id in &cited {
+            store
+                .at_every_commit(id)
+                .map_err(|error| anyhow!(error.message))?;
+        }
+        assert!(store.read.get().is_none(), "no full read");
+        let read = store.cited_read.get().context("one read of the targets")?;
+        let commits: BTreeSet<&str> = read
+            .records()
+            .iter()
+            .filter(|record| {
+                matches!(
+                    record,
+                    GraphRecord::Node {
+                        kind: NodeKind::Commit,
+                        ..
+                    }
+                )
+            })
+            .map(GraphRecord::id)
+            .collect();
+        for record in read.records() {
+            let is_needed = match record {
+                GraphRecord::Node { id, kind, .. } => {
+                    *kind == NodeKind::Repository
+                        || commits.contains(id.as_str())
+                        || cited.contains(id)
+                }
+                GraphRecord::Edge { target, .. } => commits.contains(target.as_str()),
+                GraphRecord::Tombstone { .. } => false,
+            };
+            assert!(is_needed, "{} is not needed", record.id());
+        }
+        let all = sink
+            .read_all_records_physical()
+            .map_err(|error| anyhow!(error.to_string()))?;
+        assert!(read.records().len() < all.len());
+        Ok(())
+    }
+
+    /// A write checks its citations against the copy of the store that a
+    /// reader left, until a write makes it out of date.
+    #[test]
+    fn a_kept_copy_serves_until_the_next_write() -> Result<()> {
+        let (_temp, sink, _) = history_ingest_sink()?;
+        let sink = Arc::new(RwLock::new(sink));
+        let snapshots = StoreSnapshots::default();
+        assert!(snapshots.stored_if_kept().is_none(), "nothing was read");
+        snapshots
+            .stored(
+                Deadline::none(),
+                || sink_read(&sink),
+                read_stored_records_for_write,
+            )
+            .map_err(|error| anyhow!(error.message))?;
+        assert!(snapshots.stored_if_kept().is_some());
+        snapshots.wrote();
+        assert!(snapshots.stored_if_kept().is_none(), "out of date");
+        Ok(())
+    }
+
+    /// What the smaller read says of a record at every commit is what the
+    /// full read says, for every record of the store: alone, and in a batch.
+    #[test]
+    fn a_target_at_every_commit_is_the_same_from_either_read() -> Result<()> {
+        let (_temp, mut sink, expected) = history_ingest_sink()?;
+        // A record that a commit retired, and one with no history.
+        let gone = symbol_ids(&expected)[0].clone();
+        let tombstone = GraphRecord::Tombstone {
+            id: format!("{gone}:gone"),
+            schema_version: crate::ir::SCHEMA_VERSION,
+            deleted_id: gone,
+            summary: "deleted".to_owned(),
+            producer: None,
+        };
+        assert_eq!(ingest_records(&[tombstone], &mut sink).failed, 0);
+        let all =
+            Arc::new(read_stored_records_for_write(&sink).map_err(|error| anyhow!(error.message))?);
+        let ids: BTreeSet<&str> = expected
+            .iter()
+            .filter(|record| matches!(record, GraphRecord::Node { .. }))
+            .map(GraphRecord::id)
+            .collect();
+        let batch = [claim_about(ids.iter().copied())?];
+        let whole = StoreRecordsOnce::new(&sink, Some(all));
+        let alone = StoreRecordsOnce::new(&sink, None);
+        let together = StoreRecordsOnce::new(&sink, None).citing(&batch);
+        let mut versions = 0;
+        for id in ids {
+            let answers = [&whole, &alone, &together].map(|store| store.at_every_commit(id));
+            let [Ok(whole), Ok(alone), Ok(together)] = answers else {
+                anyhow::bail!("{id} was not read");
+            };
+            assert_eq!(alone, whole, "{id} alone");
+            assert_eq!(together, whole, "{id} in a batch");
+            versions += whole.len();
+        }
+        assert!(versions > all_commits(&expected).len());
+        assert!(alone.read.get().is_none() && together.read.get().is_none());
+        Ok(())
+    }
+
+    /// Two repositories with one commit: only the edges of the whole store
+    /// tell whose a record is, so the whole store is read.
+    #[test]
+    fn repositories_that_share_a_commit_are_read_whole() -> Result<()> {
+        let (_temp, mut sink, expected) = history_ingest_sink()?;
+        let mut twin = expected
+            .iter()
+            .find(|record| {
+                matches!(
+                    record,
+                    GraphRecord::Node {
+                        kind: NodeKind::Commit,
+                        ..
+                    }
+                )
+            })
+            .context("a commit")?
+            .clone();
+        if let GraphRecord::Node { id, .. } = &mut twin {
+            id.push_str("twin");
+        }
+        assert_eq!(ingest_records(&[twin], &mut sink).failed, 0);
+        let cited = symbol_ids(&expected);
+        let batch = [claim_about(cited.iter().map(String::as_str))?];
+        assert!(needs_every_store_record(&batch, &sink).map_err(|error| anyhow!(error.message))?);
+        let store = StoreRecordsOnce::new(&sink, None).citing(&batch);
+        store
+            .at_every_commit(&cited[0])
+            .map_err(|error| anyhow!(error.message))?;
+        assert!(store.read.get().is_some(), "a full read");
+        Ok(())
+    }
+
+    fn symbol_ids(records: &[GraphRecord]) -> Vec<String> {
+        let ids: BTreeSet<&str> = records
+            .iter()
+            .filter(|record| {
+                matches!(
+                    record,
+                    GraphRecord::Node {
+                        kind: NodeKind::Symbol,
+                        ..
+                    }
+                )
+            })
+            .map(GraphRecord::id)
+            .collect();
+        ids.into_iter().map(str::to_owned).collect()
+    }
+
+    fn all_commits(records: &[GraphRecord]) -> BTreeSet<&str> {
+        records
+            .iter()
+            .filter_map(|record| match record {
+                GraphRecord::Node {
+                    temporal: Some(temporal),
+                    ..
+                } => Some(temporal.git_commit.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// An observation that cites each of `targets` by its record ID.
+    fn claim_about<'a>(targets: impl Iterator<Item = &'a str>) -> Result<GraphRecord> {
+        let links: Vec<EvidenceLink> = targets
+            .map(|id| {
+                serde_json::from_value(json!({
+                    "target_record_id": id,
+                    "target_domain": "codegraph",
+                    "relation": "OBSERVES",
+                    "confidence": "0.5",
+                }))
+            })
+            .collect::<std::result::Result<_, _>>()?;
+        let (claim, ..) = forget_retraction_fixture("a claim", "2026-07-01T00:00:00Z")?;
+        Ok(mutate_event(&claim, |record| {
+            if let GraphRecord::Node { evidence_links, .. } = record {
+                *evidence_links = Some(links.clone());
+            }
+        }))
     }
 
     /// A query with a budget that finds the snapshot slot held by another

@@ -13,6 +13,7 @@
 mod advisories;
 mod advisory_paths;
 mod as_of;
+mod async_blocking;
 mod author_scope;
 mod belief_timeline;
 mod call_habits;
@@ -254,6 +255,7 @@ pub use neighborhood::*;
 // Appended (issue #163); kept at the end to minimize cross-lane merge conflicts.
 pub use memory_collapse::*;
 // Appended (issue #162); kept at the end to minimize cross-lane merge conflicts.
+pub use async_blocking::*;
 pub use call_habits::*;
 pub use clone_divergence::*;
 pub use complexity::*;

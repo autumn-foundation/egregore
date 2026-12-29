@@ -22,6 +22,7 @@ mod allocator;
 mod ambiguous_time_views;
 mod antigravity;
 mod asof_file_symbols;
+mod async_blocking;
 mod author_attribution_doc;
 mod autoindex;
 mod bare_name_suggestions;
@@ -60,6 +61,7 @@ mod daemon;
 mod daemon_history_reads;
 mod daemon_start;
 mod decision_write;
+mod declared_names;
 mod deep_syntax_scan;
 mod dependency_floors;
 mod deprecation_note_secret_truncation;
@@ -102,6 +104,8 @@ mod history;
 mod history_deltas;
 mod history_first_parent;
 mod history_head_view;
+#[cfg(feature = "embedded-aletheiadb")]
+mod history_other_branch;
 mod history_window_disclosure;
 
 mod clone_divergence;

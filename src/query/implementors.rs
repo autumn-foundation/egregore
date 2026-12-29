@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::DateTime;
 
 use super::RepositoryIndex;
+use super::as_of::VersionRanks;
 use super::liveness::Liveness;
 use crate::ir::{EdgeLabel, GraphRecord, NodeKind, TemporalMetadata};
 
@@ -68,35 +69,6 @@ pub enum ImplementorsResolution<'a> {
     NoMatch,
 }
 
-/// Orders two records that share a stable ID: the current-tree (untemporal)
-/// record wins over history records; among history records the
-/// chronologically newest `valid_time` wins (ties break on the commit SHA).
-///
-/// `valid_time` is compared as a parsed instant, never lexically:
-/// scan-history stores the committer's LOCAL offset (`%cI`; only `+00:00`
-/// is rewritten to `Z`), and RFC 3339 strings with mixed offsets do not
-/// sort chronologically as bytes. `DateTime` ordering compares instants, so
-/// two spellings of one instant tie and fall through to the SHA tie-break;
-/// an unparseable timestamp sorts lowest. Deterministic for identical
-/// inputs.
-fn implementors_view_key(
-    record: &GraphRecord,
-) -> (u8, Option<DateTime<chrono::FixedOffset>>, &str) {
-    match record {
-        GraphRecord::Node {
-            temporal: Some(t), ..
-        }
-        | GraphRecord::Edge {
-            temporal: Some(t), ..
-        } => (
-            0,
-            DateTime::parse_from_rfc3339(&t.valid_time).ok(),
-            t.git_commit.as_str(),
-        ),
-        _ => (1, None, ""),
-    }
-}
-
 /// Resolves the trait handle (exact symbol name or canonical record ID) to
 /// live Symbol candidates in the current view: one record per stable ID,
 /// tombstoned IDs excluded, sorted by record ID.
@@ -117,6 +89,7 @@ pub fn implementors_resolve_trait<'r>(
     // trait removed before HEAD just has no HEAD snapshot. Treat it like a
     // tombstoned one (stale_handle), as `eg query symbol` marks it deleted.
     let off_head = super::non_head_current_record_ids(records, index);
+    let ranks = VersionRanks::at_head(records, index);
     let mut best: BTreeMap<&str, &GraphRecord> = BTreeMap::new();
     // A current embedded read emits active tombstones but FILTERS OUT the
     // deleted node itself, so a saved record-ID handle used after deletion
@@ -163,7 +136,7 @@ pub fn implementors_resolve_trait<'r>(
         }
         let replace = best
             .get(id.as_str())
-            .is_none_or(|prev| implementors_view_key(record) > implementors_view_key(prev));
+            .is_none_or(|prev| ranks.of(record) > ranks.of(prev));
         if replace {
             best.insert(id.as_str(), record);
         }
@@ -525,10 +498,16 @@ pub fn implementors_rows_for<'r>(
     let liveness = Liveness::new(records);
     // The unpinned view is HEAD-anchored: an impl deleted before HEAD has no
     // tombstone in a replayed history, only a missing HEAD snapshot.
-    let off_head = if pin_commit.is_none() {
-        super::non_head_current_record_ids(records, index)
+    let (off_head, ranks) = if pin_commit.is_none() {
+        (
+            super::non_head_current_record_ids(records, index),
+            VersionRanks::at_head(records, index),
+        )
     } else {
-        std::collections::HashSet::new()
+        (
+            std::collections::HashSet::new(),
+            VersionRanks::by_age(index),
+        )
     };
 
     // One Symbol record per stable ID for impl lookup and type resolution.
@@ -567,7 +546,7 @@ pub fn implementors_rows_for<'r>(
         }
         let replace = node_view
             .get(id.as_str())
-            .is_none_or(|prev| implementors_view_key(record) > implementors_view_key(prev));
+            .is_none_or(|prev| ranks.of(record) > ranks.of(prev));
         if replace {
             node_view.insert(id.as_str(), record);
         }
@@ -631,7 +610,7 @@ pub fn implementors_rows_for<'r>(
             }
             let replace = edge_view
                 .get(id.as_str())
-                .is_none_or(|prev| implementors_view_key(record) > implementors_view_key(prev));
+                .is_none_or(|prev| ranks.of(record) > ranks.of(prev));
             if replace {
                 edge_view.insert(id.as_str(), record);
             }

@@ -655,8 +655,13 @@ batch made the queue fill (`queue_full`). Now:
 
 - Semantic validation reads the store only for a batch with a semantic
   drift node.
-- Every evidence link and retraction of a batch checks against one shared
-  read, the snapshot that readers use while no write lands
+- An evidence link that names its target by `target_record_id` reads the
+  stored versions of that target and the commits, once for the whole batch.
+  On a store with 400 commits of history a claim about one symbol decodes 822
+  records instead of 117,520 (`docs/perf/claim-write-baselines.md`).
+- A retraction, a link by path, span and commit, and a store in which two
+  repositories share a commit still need every record. They check against one
+  shared read, the snapshot that readers use while no write lands
   (`StoreSnapshots` in `src/daemon/snapshots.rs`).
 - The shared-store check finds the `Repository` nodes through the label
   index of `AletheiaDB`, and edges outside the codegraph domain through the

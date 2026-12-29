@@ -852,6 +852,35 @@ glob import supplies the name in the other configuration. No record shape
 changed, so `SCHEMA_VERSION` is unchanged; `CACHE_SCHEMA_VERSION` went 42 → 43.
 Tests: `tests/integration/call_callee_identity.rs`.
 
+### A declared name is no call (#738)
+
+The same-file textual pass reads the text of a function to find the calls that
+have no call fact. That text no longer holds the names that it declares: the
+function's own, and those of items nested in it (functions, methods, types). So
+`fn go(` in `A::go` is no call of `B::go`, a Python decorator that returns its inner
+function `REFERENCES` it and does not call it, and `interface{ Close() error }` in a
+Go signature calls no `Close`. A computed TypeScript method name `[KEY]` still
+references `KEY`.
+
+Measured on 2026-12-28 with `eg scan` before and after:
+
+| Repository | `CALLS` edges before | removed | of them now `REFERENCES` |
+| --- | ---: | ---: | ---: |
+| ripgrep 15.1.0 | 24,933 | 901 | 56 |
+| flask 3.1.0 | 1,319 | 870 | 165 |
+| zod v4.1.0 | 548 | 64 | 5 |
+| cobra v1.10.1 | 606 | 0 | 0 |
+
+A text search of the caller found no call of the name for any removed edge. No
+edge with a `resolution` changed.
+
+Honest limits: names that a function binds with `let`, a parameter or `const go = …`
+still match a same-named definition, and so does an `fn go(` inside a macro's
+arguments. A real call is still matched by name alone here, so it can link the
+file's last definition of that name. No record shape changed, so `SCHEMA_VERSION`
+is unchanged; `CACHE_SCHEMA_VERSION` went 50 → 51. Tests:
+`tests/integration/declared_names.rs`.
+
 ### A path or a type picks the callee within one file (#739)
 
 The per-file text pass links a name to the file's last definition of it. When a
@@ -2581,6 +2610,26 @@ function reaches over resolved `CALLS` (shared walk with `panic-reach`), with ho
 (`disclaimer`): methods on existing handles, macros, function values, dynamic dispatch, FFI and
 dependencies are out of scope. See `docs/cli/effects.md`.
 
+### `eg query async-blocking`
+
+`eg query async-blocking` lists the calls in async Rust code (an `async fn`, block or closure, or a
+hand-written `poll`) that block the thread they run on. It parses each stored body and gives every
+call a thread: an async worker, the caller's, one that may block (a closure handed to
+`spawn_blocking`, `block_in_place`, `thread::spawn`, or to a function of the repository that does
+so), or unknown. From each call on a worker it follows resolved `CALLS` through synchronous functions
+to the nearest API of a closed catalog (`kind`, worst first: `block_on`, `sleep`, `process`,
+`network`, `fs_write`, `fs_read`; `--also KIND=PATH` adds a dependency's). One row is one callee in one
+context, with `hop`, `witness`, `path_resolution`, `reached_kinds` and `site_count`. The walk stops at
+async functions, which have rows of their own. Everything else is counted: `offloaded_call_count`,
+`unjudged_call_count`, `unproven_call_count`, `unread_macro_count`, `depth_capped_call_count`,
+`test_row_count` (unless `--include-tests`) and `unreadable_function_count`. `--entry <name | record
+ID>` reads one function alone, as if it ran on a worker. HEAD-anchored over history (head-view
+eligible, ADR 0015). Exit 0 answer; 1 `invalid_limit` / `invalid_also` / `ambiguous_symbol` / bad
+`--repo`; 2 `no_rust_functions` / `scope_not_found` / `no_match` (`--entry` names nothing) /
+`no_async_code` / `no_blocking_calls`. Leads, never proof (`disclaimer`): how long a call blocks is
+not in the source, and synchronous functions that a framework calls from async code are seen only with
+`--entry`. See `docs/cli/async-blocking.md`.
+
 ### `eg query dropped-errors`
 
 `eg query dropped-errors` lists the places where a Rust function throws away the error of a file,
@@ -3542,8 +3591,9 @@ and `/health`" and "Reads between writes" in `docs/cli/serve.md`.
 The daemon holds its store lock for a full read at most once between two
 writes: `GET /v1/records` and the query verbs share a snapshot kept under
 `store_generation`. A write no longer reads the whole store: semantic
-validation reads it only for a semantic drift node, every evidence link
-and retraction of a batch shares one read, the shared-store check finds
+validation reads it only for a semantic drift node, an evidence link by
+record ID reads only the versions of its target and the commits, every other
+evidence link and retraction of a batch shares one read, the shared-store check finds
 `Repository` nodes through the label index and non-codegraph edges through
 the edge index, and the index persist is deferred to a quiet queue (2 s),
 at most 30 s, and daemon stop, once one write in 40 (at most 20,000) is not

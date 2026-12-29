@@ -24,7 +24,8 @@ use std::collections::BTreeMap;
 use tree_sitter::{Node, Parser};
 
 pub use self::shapes::ErrorLoss;
-use self::shapes::{Drop, Needs, Spellings, callee, carried_call, drops, method_call, text};
+use self::shapes::{Drop, Needs, Spellings, carried_call, drops};
+pub(super) use self::shapes::{callee, method_call, text, token_calls};
 use super::effects::{
     EFFECTS_DEFAULT_MAX_DEPTH, EFFECTS_MAX_DEPTH, EffectAnchor, EffectKind, EffectReach, EffectRow,
     EffectsError, EffectsOptions, Function, compact_path, effects, find_function,
@@ -816,7 +817,7 @@ pub fn dropped_errors(
 
 /// A stored body that parses: storing it without spaces turns the type in
 /// `id: ::krate::Id` into `id:::krate::Id`.
-fn spaced(body: &str) -> Cow<'_, str> {
+pub(super) fn spaced(body: &str) -> Cow<'_, str> {
     if body.contains(":::") {
         Cow::Owned(body.replace(":::", ": ::"))
     } else {

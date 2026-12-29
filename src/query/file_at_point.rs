@@ -504,32 +504,6 @@ pub struct LocationContext<'a> {
     pub max_span_end_line: Option<usize>,
 }
 
-/// Recency ordering for two versions of one stable record ID in the
-/// current-state view. A non-temporal (current-scan) record outranks every
-/// history-backed snapshot; history-backed snapshots order by parsed valid
-/// time (unparseable valid times sort oldest), with the commit SHA as a
-/// deterministic tiebreak for equal-time commits (e.g. rebases).
-///
-/// Shared with the other head-anchored current-state lanes (`public_api`,
-/// `unreferenced`, issue #427): after [`super::non_head_current_record_ids`]
-/// removes fully-off-HEAD IDs, a keep-last dedupe keyed on this recency order
-/// selects the surviving version — the HEAD (newest-valid-time) one — matching
-/// the per-record HEAD gate those lanes previously inlined.
-pub(super) fn version_recency_key(
-    record: &GraphRecord,
-) -> (u8, Option<DateTime<chrono::FixedOffset>>, &str) {
-    let GraphRecord::Node { temporal, .. } = record else {
-        return (0, None, "");
-    };
-    temporal.as_ref().map_or((1, None, ""), |t| {
-        (
-            0,
-            DateTime::parse_from_rfc3339(&t.valid_time).ok(),
-            t.git_commit.as_str(),
-        )
-    })
-}
-
 /// Resolves the smallest enclosing `Symbol` for a `path:line` location.
 ///
 /// View selection mirrors the other single-answer query verbs:
@@ -574,8 +548,7 @@ pub fn location_context<'a>(
     // pre-deletion version as if it were current. A commit-pinned view
     // (`at_commit`) selects records by that commit directly and never consults
     // this set. The set groups by stable ID: an ID with any HEAD-current
-    // version is retained whole, and the recency keep-last below picks its HEAD
-    // (newest-valid-time) version — matching the prior inline gate.
+    // version is retained whole, and the ranks below pick its HEAD version.
     let non_head_current: Option<std::collections::HashSet<String>> = at_commit
         .is_none()
         .then(|| super::non_head_current_record_ids(records, index));
@@ -584,6 +557,7 @@ pub fn location_context<'a>(
     // records with a stamped head, newest-version-per-ID otherwise, always
     // tombstone-excluded), or the exact per-commit snapshot when a temporal
     // pin is supplied.
+    let ranks = super::as_of::VersionRanks::at_head(records, index);
     let mut nodes: BTreeMap<&str, &'a GraphRecord> = BTreeMap::new();
     for record in records {
         let GraphRecord::Node {
@@ -624,7 +598,7 @@ pub fn location_context<'a>(
         // Replace only when the incoming record is at least as recent.
         let replace = nodes
             .get(id.as_str())
-            .is_none_or(|existing| version_recency_key(record) >= version_recency_key(existing));
+            .is_none_or(|existing| ranks.of(record) >= ranks.of(existing));
         if replace {
             nodes.insert(id.as_str(), record);
         }

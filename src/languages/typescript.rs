@@ -131,6 +131,25 @@ struct PendingHeritage {
 /// template-literal `${…}` interpolation expressions still count as code.
 const REFERENCE_EXCLUDED_KINDS: &[&str] = &["comment", "string_fragment", "regex_pattern"];
 
+/// Node kinds that declare the item in their `name` field. A declaration is not
+/// a use of the name (issue #738).
+const DECLARING_KINDS: &[&str] = &[
+    "function_declaration",
+    "generator_function_declaration",
+    "function_expression",
+    "generator_function",
+    "function_signature",
+    "method_definition",
+    "method_signature",
+    "abstract_method_signature",
+    "class",
+    "class_declaration",
+    "abstract_class_declaration",
+    "interface_declaration",
+    "type_alias_declaration",
+    "enum_declaration",
+];
+
 struct TypeScriptExtractor<'graph, 'source> {
     file: &'source SourceFile,
     file_id: &'source str,
@@ -324,7 +343,7 @@ impl<'graph, 'source> TypeScriptExtractor<'graph, 'source> {
         self.symbol_bodies.push(SymbolBody {
             id: id.clone(),
             name: qualified_name,
-            text: reference_text(node, self.source, REFERENCE_EXCLUDED_KINDS),
+            text: reference_text(node, self.source, REFERENCE_EXCLUDED_KINDS, DECLARING_KINDS),
         });
 
         self.scope_stack.push(Scope {
@@ -354,7 +373,7 @@ impl<'graph, 'source> TypeScriptExtractor<'graph, 'source> {
         self.symbol_bodies.push(SymbolBody {
             id: id.clone(),
             name: qualified_name,
-            text: reference_text(node, self.source, REFERENCE_EXCLUDED_KINDS),
+            text: reference_text(node, self.source, REFERENCE_EXCLUDED_KINDS, DECLARING_KINDS),
         });
 
         self.scope_stack.push(Scope {
@@ -403,7 +422,12 @@ impl<'graph, 'source> TypeScriptExtractor<'graph, 'source> {
                 self.symbol_bodies.push(SymbolBody {
                     id,
                     name: qualified_name,
-                    text: reference_text(declarator, self.source, REFERENCE_EXCLUDED_KINDS),
+                    text: reference_text(
+                        declarator,
+                        self.source,
+                        REFERENCE_EXCLUDED_KINDS,
+                        DECLARING_KINDS,
+                    ),
                 });
             } else {
                 let id = self.add_symbol(declarator, "variable", &qualified_name);

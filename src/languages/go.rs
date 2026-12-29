@@ -9,9 +9,10 @@ use crate::{
     fs::SourceFile,
     ir::{EdgeLabel, Graph, GraphRecord, NodeKind, stable_id},
     languages::common::{
-        SymbolBody, add_graph_edge, collapse_whitespace, descendant_kinds, emit_reference_edges,
-        identifier_text, next_symbol_ordinal, node_name, normalize_c_like_code, path_segments,
-        record_syntax_errors, reference_text_by_trigger, repeatable_node_id, span,
+        Declarations, SymbolBody, add_graph_edge, collapse_whitespace, descendant_kinds,
+        emit_reference_edges, identifier_text, next_symbol_ordinal, node_name,
+        normalize_c_like_code, path_segments, record_syntax_errors, reference_text_by_trigger,
+        repeatable_node_id, span,
     },
 };
 
@@ -113,6 +114,13 @@ pub(super) const REFERENCE_EXCLUDED_KINDS: &[&str] = &[
 /// with `/`, interpreted strings with `"`, raw strings with `` ` ``, runes with
 /// `'` (the contract of [`reference_text_by_trigger`]).
 pub(super) const REFERENCE_TRIGGER_BYTES: &[u8] = b"/\"'`";
+
+/// The items that a function body can declare. A declaration is not a use of
+/// the name (issue #738).
+pub(super) const DECLARATIONS: Declarations = Declarations {
+    kinds: &["method_elem", "type_spec", "type_alias"],
+    keywords: &["interface", "type"],
+};
 
 struct GoExtractor<'graph, 'source> {
     file: &'source SourceFile,
@@ -236,6 +244,7 @@ impl<'graph, 'source> GoExtractor<'graph, 'source> {
                 self.source,
                 REFERENCE_EXCLUDED_KINDS,
                 REFERENCE_TRIGGER_BYTES,
+                DECLARATIONS,
             ),
         });
     }
@@ -263,6 +272,7 @@ impl<'graph, 'source> GoExtractor<'graph, 'source> {
                 self.source,
                 REFERENCE_EXCLUDED_KINDS,
                 REFERENCE_TRIGGER_BYTES,
+                DECLARATIONS,
             ),
         });
     }

@@ -172,6 +172,7 @@ pub fn deprecated_symbols<'a>(
     // re-emits the full graph at every commit, so a deprecation mark or call
     // edge absent at HEAD must not shape the answer.
     let non_head_current = super::non_head_current_record_ids(records, index);
+    let ranks = super::as_of::VersionRanks::at_head(records, index);
 
     // Live, in-scope, HEAD-current Symbol nodes, keep-last dedupe by stable
     // ID so history graphs resolve to their newest version. Collection is
@@ -191,10 +192,9 @@ pub fn deprecated_symbols<'a>(
         if !is_owned(id) || non_head_current.contains(id.as_str()) {
             continue;
         }
-        let replace = symbols.get(id.as_str()).is_none_or(|existing| {
-            super::file_at_point::version_recency_key(record)
-                >= super::file_at_point::version_recency_key(existing)
-        });
+        let replace = symbols
+            .get(id.as_str())
+            .is_none_or(|existing| ranks.of(record) >= ranks.of(existing));
         if replace {
             symbols.insert(id.as_str(), record);
         }
