@@ -95,7 +95,8 @@ pub enum Copied {
 
 /// Writes the reports of an export of an old store.
 ///
-/// It leaves a report alone that a feed has given a later content. It counts a
+/// It leaves a report alone that a feed has given a later content, also when the
+/// old store deleted it. It counts a
 /// record that misses what its label needs with those that have no place,
 /// because nobody can send it again better.
 ///
@@ -128,6 +129,9 @@ fn write_records(
         done: Reported::default(),
     };
     let last = last_records(records);
+    // The nodes that have nothing newer than the copy. Only those can a copied
+    // deletion take away: it has no time to compare.
+    let mut ours = BTreeSet::new();
     for (position, record) in records.iter().enumerate() {
         match record {
             GraphRecord::Node { id, kind, .. } => match place_of(record) {
@@ -143,8 +147,12 @@ fn write_records(
                         }
                         content => content?,
                     };
-                    if copied.is_some() && says_more(store, &node, time, &properties)? {
-                        continue;
+                    if copied.is_some() {
+                        if says_more(store, &node, time, &properties)? {
+                            ours.remove(&node);
+                            continue;
+                        }
+                        ours.insert(node.clone());
                     }
                     let is_last = last.get(key::of_record(id)) == Some(&position);
                     if !is_last && was_so(store, &node, time, &properties)? {
@@ -187,6 +195,7 @@ fn write_records(
                 }
                 if let Some(node) = find(store, deleted_id)?
                     && labels.contains(&node.label)
+                    && (copied.is_none() || ours.contains(&node))
                 {
                     let gone = (ValidTime::now(), None);
                     writer.open.nodes.insert(node, gone);

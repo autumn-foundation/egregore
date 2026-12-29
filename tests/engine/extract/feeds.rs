@@ -367,6 +367,34 @@ fn a_copy_of_an_old_store_leaves_a_newer_state_alone() {
 }
 
 #[test]
+fn a_copied_deletion_leaves_what_a_feed_said_later() {
+    let old = project(&[HEADER, &task("open", "2026-09-16T05:30:00Z")]);
+    let new = project(&[HEADER, &task("closed_completed", "2026-09-19T05:30:00Z")]);
+    let id = old.iter().find(|r| r.node_kind_name() == Some("Task"));
+    let id = id.unwrap().id().to_owned();
+    let gone = GraphRecord::from_json_str(&format!(
+        r#"{{"record_type":"tombstone","id":"project:v1:gone","schema_version":1,"deleted_id":"{id}","summary":"removed"}}"#
+    ))
+    .unwrap();
+    let mut both = old;
+    both.push(gone.clone());
+    let live_after = |fed: Option<&[GraphRecord]>, copied: &[GraphRecord]| {
+        let (_dir, store) = open();
+        if let Some(fed) = fed {
+            write_reports(&store, fed, None, Dangling::LeaveOut).unwrap();
+        }
+        copy_reports(&store, copied, &Copied::All).unwrap();
+        let node = find(&store, &id).unwrap().unwrap();
+        live_or_none(&store, &node).is_some()
+    };
+    // The old store can hold the report and its deletion, or the deletion only.
+    assert!(live_after(Some(&new), &both));
+    assert!(live_after(Some(&new), &[gone]));
+    // With no later word of a feed, the deletion counts.
+    assert!(!live_after(None, &both));
+}
+
+#[test]
 fn a_deletion_counts_after_a_report_of_the_same_batch() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("demo.jsonl");
