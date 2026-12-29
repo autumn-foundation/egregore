@@ -353,6 +353,49 @@ fn info_debug_lines_bump_line_count_but_mint_no_signature() {
     }
 }
 
+/// Rust 1.73 moved the panic message to its own line (issue #765): two
+/// unrelated panics are two signatures, each with its own message and frames.
+#[test]
+fn unrelated_modern_panics_are_two_signatures_with_frames() {
+    use std::fmt::Write as _;
+    let temp = tempfile::tempdir().expect("temp dir");
+    let log = temp.path().join("modern.log");
+    let mut text = String::new();
+    for (message, at, function) in [
+        ("no config loaded", "src/a.rs:2:5", "load"),
+        ("index out of bounds", "src/b.rs:9:1", "pick"),
+    ] {
+        let _ = write!(
+            text,
+            "\nthread 'main' (7) panicked at {at}:\n{message}\nstack backtrace:\n   \
+             0: app::{function}\n             at ./{at}\n"
+        );
+    }
+    std::fs::write(&log, text).expect("write log");
+    let records = parse_records(&scan_to_jsonl(&log, temp.path()));
+
+    let mut got: Vec<(bool, bool, Value, Value)> = nodes_of_kind(&records, "ErrorSignature")
+        .into_iter()
+        .map(|s| {
+            let excerpt = s["log"]["template_excerpt"].as_str().expect("excerpt");
+            (
+                excerpt.contains("no config loaded"),
+                excerpt.contains("index out of bounds"),
+                s["log"]["occurrence_count"].clone(),
+                s["log"]["frames"][0]["file_path"].clone(),
+            )
+        })
+        .collect();
+    got.sort_by_key(|row| row.1);
+    assert_eq!(
+        got,
+        [
+            (true, false, 1.into(), "src/a.rs".into()),
+            (false, true, 1.into(), "src/b.rs".into()),
+        ]
+    );
+}
+
 // ── AC: multi-line panic is ONE event/signature ──────────────────────────────
 
 #[test]

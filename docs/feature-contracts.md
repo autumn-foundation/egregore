@@ -312,7 +312,9 @@ whole-second commit endpoint counts a `12:30:00.900` occurrence as after
 `log:v2:` records still deserialize. Raw log text never enters the graph;
 excerpts are `template-v1`-normalized, redacted, and bounded. A log outside
 `--repo-path` is recorded as `<PATH>/<file name>`, never its host directory, so its
-IDs do not depend on where it lives (issue #604). Deterministic
+IDs do not depend on where it lives (issue #604). A Rust panic is one event with its
+message and frames in both the old form and the one since Rust 1.73, which prints the
+message below the header (issue #765). Deterministic
 and byte-stable; CRLF and LF checkouts yield identical IDs. Unrecognized
 (binary/non-UTF-8) input exits 1 with a machine-readable diagnostic and no partial
 output. Add `--protected-raw-artifacts --protected-store <dir> --producer <id>`
