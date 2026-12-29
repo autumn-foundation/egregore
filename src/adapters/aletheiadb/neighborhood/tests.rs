@@ -12,7 +12,7 @@ use crate::{
     adapters::{aletheiadb::versions::tests as versions, ingest_records},
     cli::blast_radius::{parse_range, range_anchors},
     current_view::current_view,
-    explore::{self, BrowseQuery, ListedPage},
+    explore::{BrowseQuery, Explorer, ListedPage},
     feed_formats::import_span_rollups,
     history_delta::DeltaEncoder,
     mcp,
@@ -499,7 +499,7 @@ impl Call {
                 };
                 mcp::tool_symbol_at_from_stored(stored, name, selector, None).0
             }
-            "node_neighbors" => explore::node_neighbors(&stored, handle, depth),
+            "node_neighbors" => Explorer::new(stored).neighbors(handle, depth),
             tool => {
                 let records = &current_view(stored);
                 match tool {
@@ -635,6 +635,7 @@ fn compare_pages(rng: &mut StdRng, sink: &EmbeddedAletheiaSink, full: &[GraphRec
         code_id("repo", 1),
         "nothing".to_owned(),
     ];
+    let explorer = Explorer::new(full.to_vec());
     let mut rows = 0;
     for _ in 0..60 {
         let mut asked = |of: &[&'static str]| {
@@ -656,11 +657,11 @@ fn compare_pages(rng: &mut StdRng, sink: &EmbeddedAletheiaSink, full: &[GraphRec
                 after: after.as_deref(),
                 limit,
             };
-            let expected = explore::browse_nodes(full, &query);
+            let expected = explorer.browse(&query);
             let got = match ListedPage::of(sink, &query, || Ok(())).expect("a pass") {
                 Ok(listed) => {
                     let part = read(sink, Question::Nodes { ids: listed.ids() });
-                    listed.answer(&part)
+                    listed.answer(&Explorer::new(part))
                 }
                 Err(refusal) => refusal,
             };
@@ -901,6 +902,133 @@ fn calls_about(rng: &mut StdRng, graph: &[GraphRecord]) -> Vec<Call> {
             repo: None,
         })
         .collect()
+}
+
+/// The explorer over a history against a plain scan of the code at `HEAD`: a
+/// row is live when the scan has the record, and shows the line of the scan.
+/// Returns the number of deleted rows.
+fn compare_with_head(repo: &versions::Repo, stored: Vec<GraphRecord>) -> usize {
+    let head = repo.scan_head();
+    let mut lines_at_head: BTreeMap<&str, Option<usize>> = BTreeMap::new();
+    let mut edges_at_head: BTreeSet<&str> = BTreeSet::new();
+    for record in &head {
+        match record {
+            GraphRecord::Node { id, span, .. } => {
+                lines_at_head.insert(id, span.as_ref().map(|span| span.start_line));
+            }
+            GraphRecord::Edge { id, .. } => {
+                edges_at_head.insert(id);
+            }
+            GraphRecord::Tombstone { .. } => {}
+        }
+    }
+    let explorer = Explorer::new(stored);
+    let mut deleted = 0;
+    for kind in ["File", "Symbol", "Import"] {
+        let answer = explorer.browse(&BrowseQuery {
+            kind: Some(kind),
+            limit: Some(200),
+            ..BrowseQuery::default()
+        });
+        assert!(answer["next_after"].is_null(), "one page");
+        let of_kind =
+            |record: &&GraphRecord| record.node_kind_ref().is_some_and(|k| k.as_str() == kind);
+        let mut live = 0;
+        for row in answer["nodes"].as_array().expect("rows") {
+            let id = row["id"].as_str().expect("an id");
+            if row["status"] == "live" {
+                live += 1;
+                let scanned = lines_at_head.get(id).expect("live code is at HEAD");
+                assert_eq!(
+                    row["span"]["start_line"].as_u64(),
+                    scanned.map(|line| line as u64)
+                );
+            } else {
+                deleted += 1;
+                assert!(!lines_at_head.contains_key(id), "{row} is at HEAD");
+            }
+            let node = explorer.neighbors(id, Some(500));
+            for edge in ["incoming", "outgoing"]
+                .iter()
+                .flat_map(|way| node[*way].as_array().expect("rows"))
+            {
+                let kind = edge["node"]["kind"].as_str().expect("a kind");
+                if matches!(kind, "Commit" | "Change") {
+                    assert_eq!(edge["status"], "live", "{edge}");
+                } else {
+                    let id = edge["edge_id"].as_str().expect("an id");
+                    let there = edges_at_head.contains(id);
+                    assert_eq!(edge["status"] == "live", there, "{edge}");
+                }
+            }
+        }
+        assert_eq!(live, head.iter().filter(of_kind).count(), "{kind}");
+    }
+    deleted
+}
+
+#[test]
+fn the_explorer_over_a_history_agrees_with_a_scan_of_head() {
+    let compared = |seed: u64| {
+        let repo = if seed == 0 {
+            versions::branched()
+        } else {
+            versions::random(seed)
+        };
+        let graph = repo.scan_all("history.jsonl");
+        if seed < 2 {
+            let mut copies = versions::open(&repo.file("copies"));
+            let mut sink = versions::open(&repo.file("versions"));
+            versions::ingest(&mut copies, &graph);
+            versions::place(&mut sink, &graph);
+            for store in [copies, sink] {
+                let stored = store.read_reach(&Reach(None)).expect("a full read");
+                compare_with_head(&repo, stored);
+            }
+        }
+        compare_with_head(&repo, versions::records(&graph))
+    };
+    let deleted: usize = std::thread::scope(|scope| {
+        // Every thread starts before the first is joined.
+        #[allow(clippy::needless_collect)]
+        let seeds: Vec<_> = (0..6)
+            .map(|seed| scope.spawn(move || compared(seed)))
+            .collect();
+        seeds
+            .into_iter()
+            .map(|seed| seed.join().expect("no difference"))
+            .sum()
+    });
+    assert!(deleted > 5, "only {deleted} rows are deleted code");
+}
+
+/// Two repositories of one store share commits, and one is behind. The
+/// explorer reads a part of the store, and each node follows its own `HEAD`.
+#[test]
+fn the_explorer_reads_each_fork_at_its_own_head() {
+    let repo = versions::branched();
+    let (ahead, head) = repo.fork("ahead", 0);
+    let (behind, older) = repo.fork("behind", 2);
+    let mut sink = versions::open(&repo.file("store"));
+    versions::ingest(&mut sink, &ahead);
+    versions::ingest(&mut sink, &behind);
+    let at_head: BTreeSet<&str> = head.iter().chain(&older).map(GraphRecord::id).collect();
+    let mut stored = versions::records(&ahead);
+    stored.extend(versions::records(&behind));
+    let ids: BTreeSet<&str> = stored
+        .iter()
+        .filter(|r| matches!(r.node_kind_ref(), Some(NodeKind::File | NodeKind::Symbol)))
+        .map(GraphRecord::id)
+        .collect();
+    let mut deleted = 0;
+    for id in ids {
+        let part = read(&sink, Question::Neighbors { id });
+        let answer = Explorer::new(part).neighbors(id, None);
+        let there = at_head.contains(id);
+        assert_eq!(answer["node"]["status"] == "live", there, "{answer}");
+        deleted += usize::from(!there);
+    }
+    assert!(deleted > 0, "no code is deleted");
 }
 
 /// A history kept as versions is walked to the same records as one that is

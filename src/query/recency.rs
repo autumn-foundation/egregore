@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::DateTime;
 
 use super::lifeline::{BodyStep, body_step};
+use super::window_anchor::{CommitFacts, IndexedCommits, history_lines, is_zero};
 use super::{CommitOrder, RepositoryIndex};
 use crate::ir::{GraphRecord, NodeKind, SourceSpan};
 
@@ -20,7 +21,7 @@ pub const RECENCY_MAX_LIMIT: usize = 500;
 /// indexed history cannot date.
 pub const RECENCY_BASIS_WINDOW_START: &str = "at_or_before_window_start";
 
-/// The newest indexed commit dormancy is measured against, for one repository
+/// The current commit dormancy is measured against, for one repository
 /// scope.
 #[derive(serde::Serialize, Clone, PartialEq, Eq, Debug)]
 pub struct RecencyAnchor {
@@ -31,12 +32,18 @@ pub struct RecencyAnchor {
     /// Human-usable repository identity handle, when attributable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repository: Option<String>,
-    /// The newest indexed commit SHA (highest topological rank, SHA-ascending
-    /// tie-break) — the reference point every dormancy in this scope is
-    /// measured against.
+    /// The current commit: the stamped HEAD when it is indexed, else the
+    /// newest indexed commit (one that no other descends from, latest
+    /// committer date first). The reference point of every dormancy in this
+    /// scope.
     pub commit_sha: String,
     /// The anchor commit's valid time.
     pub valid_time: String,
+    /// Indexed commits of this repository that do not lead to the anchor: a
+    /// line from before a force push, or a window with a gap after it. Their
+    /// changes are not counted. Absent when there are none.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub off_line_commit_count: usize,
 }
 
 /// One ranked symbol row in a dormancy ranking, most dormant first.
@@ -122,7 +129,7 @@ pub struct RecencyReport {
     pub returned_symbol_count: usize,
     /// Completeness signal: whether `symbols` was truncated by `limit`.
     pub truncated: bool,
-    /// The newest-indexed-commit anchor(s) dormancy was measured against, one
+    /// The current-commit anchor(s) dormancy was measured against, one
     /// per repository scope, sorted by repository record ID.
     pub anchors: Vec<RecencyAnchor>,
     /// Ranked rows, most dormant first.
@@ -167,11 +174,11 @@ struct SnapInfo<'a> {
 /// dormant first — over the commit history captured by `eg scan-history`
 /// (issue #219).
 ///
-/// The anchor a symbol's dormancy is measured against is the **newest indexed
-/// commit per repository owner** (highest topological rank, SHA-ascending
-/// tie-break), never wall-clock "now". This agrees with `eg query churn`'s
+/// The anchor a symbol's dormancy is measured against is the **current commit
+/// per repository owner** (the stamped HEAD when it is indexed, else the newest
+/// indexed commit), never wall-clock "now". This agrees with `eg query churn`'s
 /// `last_commit` anchor. A symbol last changed at the anchor commit has
-/// dormancy `0`.
+/// dormancy `0`. Only the anchor and its ancestors count (issue #795).
 ///
 /// A symbol's last change is the highest-topological-rank commit at which its
 /// body differs from its parent snapshot, or at which it was introduced —
@@ -210,16 +217,16 @@ pub fn symbol_recency(
         })
         .collect();
     // History replay emits no `Tombstone` for a between-commit deletion: a
-    // removed symbol just has no snapshot at its repository's newest indexed
-    // commit. On a replayed (snapshot-stamped) store that absence means the
-    // symbol is gone, not dormant. The anchor, not the stamped checkout HEAD,
-    // is the reference, so a `scan-history --to <rev>` window still ranks.
+    // removed symbol just has no snapshot at its repository's anchor. On a
+    // replayed (snapshot-stamped) store that absence means the symbol is gone,
+    // not dormant. An unindexed checkout HEAD is never the anchor, so a
+    // `scan-history --to <rev>` window still ranks.
     let replayed_history = !super::as_of::collect_repo_heads(records).is_empty();
 
     // Commit SHA → valid time, parent SHAs, and per-owner commit sets.
     let mut commit_valid_times: BTreeMap<&str, &str> = BTreeMap::new();
     let mut parent_map: BTreeMap<&str, &[String]> = BTreeMap::new();
-    let mut commits_by_owner: BTreeMap<Option<&str>, BTreeSet<&str>> = BTreeMap::new();
+    let mut commits_by_owner: BTreeMap<Option<&str>, IndexedCommits<'_>> = BTreeMap::new();
     // Symbol record ID → its per-commit snapshots (keyed by commit SHA).
     let mut symbol_snaps: BTreeMap<&str, BTreeMap<&str, SnapInfo>> = BTreeMap::new();
 
@@ -252,7 +259,7 @@ pub fn symbol_recency(
                 commits_by_owner
                     .entry(index.owner_of(id))
                     .or_default()
-                    .insert(sha);
+                    .insert(sha, CommitFacts::from(&**t));
             }
             NodeKind::Symbol => {
                 let Some(t) = temporal.as_ref() else {
@@ -281,33 +288,21 @@ pub fn symbol_recency(
 
     let commit_order = CommitOrder::build(records);
 
-    // Newest indexed commit per owner: highest topological rank, SHA ascending
-    // as the stable tie-break (agrees with churn's `last_commit`).
-    let mut anchor_by_owner: BTreeMap<Option<&str>, &str> = BTreeMap::new();
-    let mut anchors: Vec<RecencyAnchor> = Vec::new();
-    for (owner, shas) in &commits_by_owner {
-        let mut ordered: Vec<&str> = shas.iter().copied().collect();
-        ordered.sort_by(|a, b| {
-            commit_order
-                .rank(a)
-                .cmp(&commit_order.rank(b))
-                .then_with(|| a.cmp(b))
-        });
-        let Some(&anchor_sha) = ordered.last() else {
-            continue;
-        };
-        anchor_by_owner.insert(*owner, anchor_sha);
-        anchors.push(RecencyAnchor {
+    let lines = history_lines(records, &commits_by_owner);
+    let anchors: Vec<RecencyAnchor> = lines
+        .iter()
+        .map(|(owner, line)| RecencyAnchor {
             repository_id: owner.map(ToOwned::to_owned),
             repository: owner
                 .and_then(|o| index.display_of(o))
                 .map(ToOwned::to_owned),
-            commit_sha: anchor_sha.to_owned(),
+            commit_sha: line.anchor.to_owned(),
             valid_time: commit_valid_times
-                .get(anchor_sha)
+                .get(line.anchor)
                 .map_or_else(String::new, |vt| (*vt).to_owned()),
-        });
-    }
+            off_line_commit_count: line.off_line_commit_count,
+        })
+        .collect();
 
     let valid_time = |sha: &str| {
         commit_valid_times
@@ -318,10 +313,11 @@ pub fn symbol_recency(
     let mut rows: Vec<RecencyRow> = Vec::new();
     for (sym_id, snaps) in &symbol_snaps {
         let owner = index.owner_of(sym_id);
-        let Some(&anchor_sha) = anchor_by_owner.get(&owner) else {
+        let Some(line) = lines.get(&owner) else {
             // The symbol's owner has no indexed commit to anchor against.
             continue;
         };
+        let anchor_sha = line.anchor;
         if replayed_history && !snaps.contains_key(anchor_sha) {
             continue;
         }
@@ -333,6 +329,7 @@ pub fn symbol_recency(
         // there at the commit, but the parent to compare with is not indexed.
         let mut changes: Vec<(&str, BodyStep)> = snaps
             .iter()
+            .filter(|(sha, _)| line.contains(sha))
             .map(|(sha, snap)| {
                 let step = body_step(
                     parent_map.get(sha).copied().unwrap_or_default(),
@@ -440,7 +437,7 @@ pub fn symbol_recency(
     Ok(RecencyReport {
         ranking_basis: "least_recent_last_change",
         tie_break: "dormancy_seconds_desc,last_change_commit_rank_asc,repo_relative_path_asc,record_id_asc",
-        dormancy_basis: "measured against the newest indexed commit per repository, never wall-clock",
+        dormancy_basis: "measured against the current commit per repository (the stamped HEAD when indexed, else the newest indexed commit), never wall-clock",
         limit,
         total_symbol_count,
         returned_symbol_count: rows.len(),

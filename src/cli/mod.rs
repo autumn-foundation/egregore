@@ -61,6 +61,8 @@ mod deps;
 mod diagnostics;
 #[cfg(all(test, feature = "embeddings"))]
 mod doc_command_drift;
+#[cfg(all(test, feature = "embeddings"))]
+mod doc_surface_map;
 mod doctor;
 mod drift;
 mod drift_reach;
@@ -1490,7 +1492,7 @@ pub(crate) enum Commands {
     },
     /// Import a Claude Code transcript JSONL into agent-memory JSONL.
     ///
-    /// Documented in `docs/cli/claude-code-import.md`.
+    /// Documented in `docs/cli/agent-sessions.md`.
     ImportClaudeCode {
         /// Path to the Claude Code session transcript JSONL file.
         transcript_path: PathBuf,
@@ -3508,6 +3510,16 @@ pub(crate) enum QuerySubcommand {
         #[cfg(feature = "embedded-aletheiadb")]
         #[arg(long, requires = "data_dir", conflicts_with = "graph")]
         daemon: bool,
+        /// List each cited code record once, as it is at each repository's
+        /// stamped HEAD, and mark deleted ones (`status: "deleted"`). This is
+        /// the default over a scan-history store. Mutually exclusive with
+        /// --all-history (`unsupported_combination`, exit 1).
+        #[arg(long)]
+        at_head: bool,
+        /// List every commit's version of each cited code record. Mutually
+        /// exclusive with --at-head (`unsupported_combination`, exit 1).
+        #[arg(long)]
+        all_history: bool,
     },
     /// Surface ready-to-dispatch tasks by resolving task dependencies (issue #161).
     TaskReady {
@@ -6162,7 +6174,8 @@ pub(crate) enum QuerySubcommand {
     /// dormancy-triage signal. Each row carries the stable `Symbol` record ID
     /// and name, the repo-relative path and span, the last-change commit SHA
     /// and its valid time, and a dormancy span (seconds and whole days)
-    /// measured against the **newest indexed commit per repository**, never
+    /// measured against the **current commit per repository** (the stamped
+    /// HEAD when it is indexed, else the newest indexed commit), never
     /// wall-clock "now". Only live (non-tombstoned) symbols with an
     /// attributable last change can rank.
     ///
@@ -6204,9 +6217,9 @@ pub(crate) enum QuerySubcommand {
     /// callable scores `change_count x complexity`: the commits whose
     /// recorded body differs from every parent snapshot (introductions are
     /// not changes; a merge that keeps one side's body is not a second
-    /// change), times its complexity at the newest indexed commit. Rows also
+    /// change), times its complexity at the current commit. Rows also
     /// carry the complexity the symbol was introduced with and the growth
-    /// since. Unchanged code and code deleted before the newest indexed
+    /// since. Unchanged code and code deleted before the current
     /// commit never rank. Answers are leads, not proof.
     ///
     /// Ordering is byte-stable: score descending, then change count, then
@@ -8860,13 +8873,6 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
 // Query output types
 // ---------------------------------------------------------------------------
 
-#[derive(Serialize, Clone, Eq, PartialEq, Debug)]
-pub(crate) struct DiagnosticRef<'a> {
-    record_id: &'a str,
-    repo_relative_path: &'a str,
-    span: SourceSpan,
-}
-
 #[derive(Serialize)]
 pub(crate) struct SymbolResult<'a> {
     record_id: &'a str,
@@ -9066,19 +9072,8 @@ pub(crate) fn resolve_current_state_corpus(
     query::CorpusModeSource,
     Option<Vec<GraphRecord>>,
 )> {
-    let has_snapshot = query::store_has_source_snapshot(records);
     let (corpus_mode, corpus_mode_source) =
-        match query::resolve_corpus_mode(has_temporal_pin, at_head, all_history, has_snapshot) {
-            Ok(pair) => pair,
-            Err(message) => {
-                let envelope = serde_json::json!({
-                    "ok": false,
-                    "error": { "code": "unsupported_combination", "message": message },
-                });
-                println!("{}", serde_json::to_string(&envelope)?);
-                std::process::exit(1);
-            }
-        };
+        resolve_corpus_or_exit(records, has_temporal_pin, at_head, all_history)?;
     let filtered = match corpus_mode {
         // One observation per live id, the HEAD one (issue #558): an id-level
         // filter alone kept every historical version of each surviving id, so
@@ -9096,6 +9091,30 @@ pub(crate) fn resolve_current_state_corpus(
         corpus_mode_source,
         filtered,
     ))
+}
+
+/// [`query::resolve_corpus_mode`] over `records`.
+///
+/// On a conflicting flag combination, prints the machine-readable
+/// `unsupported_combination` envelope on stdout and exits 1.
+pub(crate) fn resolve_corpus_or_exit(
+    records: &[GraphRecord],
+    has_temporal_pin: bool,
+    at_head: bool,
+    all_history: bool,
+) -> Result<(query::CorpusMode, query::CorpusModeSource)> {
+    let has_snapshot = query::store_has_source_snapshot(records);
+    match query::resolve_corpus_mode(has_temporal_pin, at_head, all_history, has_snapshot) {
+        Ok(pair) => Ok(pair),
+        Err(message) => {
+            let envelope = serde_json::json!({
+                "ok": false,
+                "error": { "code": "unsupported_combination", "message": message },
+            });
+            println!("{}", serde_json::to_string(&envelope)?);
+            std::process::exit(1);
+        }
+    }
 }
 
 /// The HEAD-anchored corpus of a `scan-history` store (one version per live
@@ -9148,38 +9167,6 @@ pub(crate) fn stamp_symbol_corpus(
         row.corpus_mode = Some(mode.as_str());
         row.corpus_mode_source = Some(source.as_str());
         row.corpus_disclaimer = Some(mode.disclaimer().to_owned());
-    }
-}
-
-pub(crate) fn get_file_diagnostics<'a>(
-    records: &'a [GraphRecord],
-    file_path: &str,
-    deleted: &std::collections::BTreeSet<&str>,
-) -> (&'static str, Option<Vec<DiagnosticRef<'a>>>) {
-    let mut diagnostics = Vec::new();
-    for r in records {
-        if let GraphRecord::Node {
-            id,
-            kind: NodeKind::Diagnostic,
-            repo_relative_path: Some(path),
-            span: Some(span),
-            ..
-        } = r
-            && path == file_path
-            && !deleted.contains(id.as_str())
-        {
-            diagnostics.push(DiagnosticRef {
-                record_id: id.as_str(),
-                repo_relative_path: path.as_str(),
-                span: *span,
-            });
-        }
-    }
-    if diagnostics.is_empty() {
-        ("complete", None)
-    } else {
-        diagnostics.sort_by_key(|d| (d.span.start_line, d.record_id));
-        ("partial", Some(diagnostics))
     }
 }
 
@@ -9351,6 +9338,13 @@ pub(crate) struct ContextSourceFact<'a> {
     language: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     symbol_kind: Option<&'a str>,
+    /// `deleted` when the current code no longer has the record; absent on a
+    /// live row. Only `query task` sets it (issue #767).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<&'static str>,
+    /// How the record was deleted; present with `status`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deletion: Option<query::SymbolDeletion>,
 }
 
 /// One item in the `observations` section.
@@ -9358,6 +9352,7 @@ pub(crate) struct ContextSourceFact<'a> {
 /// Per AC3 from issue #38, every observation must include `record_id`,
 /// `provenance_handle` (or `agent_id`/`session_id`), `observed_at`,
 /// `confidence`, and the evidence links.
+use crate::query::marker_owner::{DiagnosticRef, FileDiagnostics};
 use crate::query::{
     ContextDecision, ContextLinkedItem, ContextObservation, context_decision, context_linked_item,
     context_observation,
@@ -9486,6 +9481,10 @@ pub(crate) struct ContextResponse<'a> {
 pub(crate) struct TaskContextResponse<'a> {
     ok: bool,
     task_id: &'a str,
+    /// The corpus that `source_facts` was read from (issue #767).
+    corpus_mode: &'static str,
+    corpus_mode_source: &'static str,
+    corpus_disclaimer: &'static str,
     tasks: Vec<ContextLinkedItem<'a>>,
     acceptance_criteria: Vec<ContextLinkedItem<'a>>,
     source_facts: Vec<ContextSourceFact<'a>>,
@@ -10065,6 +10064,7 @@ impl PrintText for ConflictsResponse<'_> {
 /// keeps the full rebuild. An allow-list: a new lane reads every commit
 /// until it is added here with an equivalence test
 /// (`tests/integration/history_head_view.rs`).
+#[allow(clippy::too_many_lines)]
 fn head_view_eligible(subcommand: &QuerySubcommand) -> bool {
     use QuerySubcommand as Q;
     match subcommand {
@@ -10145,6 +10145,7 @@ fn head_view_eligible(subcommand: &QuerySubcommand) -> bool {
         | Q::LoadBearing { all_history, .. }
         | Q::Stability { all_history, .. }
         | Q::Context { all_history, .. }
+        | Q::Task { all_history, .. }
         | Q::Subsystem { all_history, .. }
         | Q::Cycles { all_history, .. }
         | Q::WhoImports { all_history, .. }
@@ -11744,7 +11745,14 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             } else {
                 crate::graph_index::Selector::Whole
             };
-            let records = load_records_selected(graph.as_deref(), data_dir.as_deref(), &selector)?;
+            // A refusal names deleted code, also what a refresh retired. The
+            // union marks no deletion.
+            let (records, retired) = load_records_with_retired_selected(
+                graph.as_deref(),
+                data_dir.as_deref(),
+                &[selector],
+                !all_history,
+            )?;
             // Pre-compute the context owner so the freshness hint matches the
             // repository that actually owns the returned source facts.  Without this,
             // `query_freshness_code` auto-detects the identity from `repo_path`, which
@@ -11795,6 +11803,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             );
             query_context_cmd(
                 &records,
+                &retired,
                 &name,
                 freshness,
                 supersession,
@@ -11835,16 +11844,27 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             data_dir,
             #[cfg(feature = "embedded-aletheiadb")]
             daemon,
+            at_head,
+            all_history,
         } => {
             #[cfg(feature = "embedded-aletheiadb")]
             if daemon {
                 let dir = data_dir
                     .as_deref()
                     .expect("clap requires --data-dir with --daemon");
-                return query_task_via_daemon(&id_or_handle, dir);
+                let corpus = DaemonCorpus::from_flags(false, at_head, all_history)?;
+                return query_task_via_daemon(&id_or_handle, dir, corpus);
             }
-            let records = load_query_records(graph.as_deref(), data_dir.as_deref())?;
-            query_task_cmd(&records, &id_or_handle)
+            // The retired nodes come from the same store snapshot, as in
+            // `query symbols`. The union marks no deletion.
+            let (records, retired) = load_records_with_retired_selected(
+                graph.as_deref(),
+                data_dir.as_deref(),
+                &[crate::graph_index::Selector::Whole],
+                !all_history,
+            )?;
+            let corpus = resolve_corpus_or_exit(&records, false, at_head, all_history)?;
+            query_task_cmd(&records, &retired.nodes, &id_or_handle, corpus)
         }
         QuerySubcommand::TaskReady {
             graph,
@@ -11988,11 +12008,18 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             all_history,
             max_records,
         } => {
-            let records = load_query_records(graph.as_deref(), data_dir.as_deref())?;
+            // A refusal names deleted code, as in `query context`.
+            let (records, retired) = load_records_with_retired_selected(
+                graph.as_deref(),
+                data_dir.as_deref(),
+                &[crate::graph_index::Selector::Whole],
+                !all_history,
+            )?;
             let index = query::RepositoryIndex::build(&records);
             let selected = resolve_repo_scope(&index, repo.as_deref());
             query_failures_cmd(
                 &records,
+                &retired,
                 &handle,
                 &index,
                 selected.as_deref(),

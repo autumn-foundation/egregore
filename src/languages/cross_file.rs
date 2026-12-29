@@ -55,6 +55,10 @@ use crate::languages::rust::{ImportBindingReader, is_impl_target_kind};
 mod callee_owner;
 pub mod incremental;
 pub mod meanings;
+mod same_file;
+
+pub use same_file::SameFileCallResolutions;
+use same_file::SameFileRecorder;
 
 pub use callee_owner::{ModuleImportFact, PathBinding, SelfForm, Visibility};
 
@@ -663,22 +667,24 @@ impl FileFacts {
     /// the function that an import or a path names, or the method of the type
     /// that the call names (issue #739).
     pub(crate) fn textually_unmatchable_calls(&self) -> impl Iterator<Item = &CallSiteFact> {
-        let mut by_name: BTreeMap<&str, Vec<&DefinitionFact>> = BTreeMap::new();
+        let last_by_name = self.last_definitions();
+        // Definitions by owner and name, so that a call reads only those of the
+        // type that it names, however many types have such a method.
+        let mut by_owner: BTreeMap<[&str; 2], Vec<&DefinitionFact>> = BTreeMap::new();
         for definition in &self.definitions {
-            by_name
-                .entry(definition.simple_name.as_str())
-                .or_default()
-                .push(definition);
+            if let [.., owner, name] = definition.match_segments.as_slice() {
+                by_owner.entry([owner, name]).or_default().push(definition);
+            }
         }
         self.call_sites.iter().filter(move |call| {
             if call.defies_name_match() {
                 return true;
             }
-            let same_named = call
+            let target = call
                 .callee_segments
                 .last()
-                .and_then(|name| by_name.get(name.as_str()));
-            let Some((target, earlier)) = same_named.and_then(|named| named.split_last()) else {
+                .and_then(|name| last_by_name.get(name.as_str()));
+            let Some(target) = target else {
                 return false;
             };
             if !call.own_functions.is_empty() {
@@ -694,28 +700,57 @@ impl FileFacts {
             // The type that the call names has the method, and it is not (only)
             // the last definition.
             call.named_suffix().is_some_and(|suffix| {
-                earlier
-                    .iter()
-                    .any(|definition| segments_end_with(&definition.match_segments, &suffix))
+                let [.., owner, name] = suffix.as_slice() else {
+                    return false;
+                };
+                by_owner.get(&[*owner, *name]).is_some_and(|named| {
+                    named.iter().any(|definition| {
+                        definition.id != target.id
+                            && segments_end_with(&definition.match_segments, &suffix)
+                    })
+                })
             })
         })
     }
 
-    /// Whether the repo-wide pass certainly makes no edge from `caller_id` to
-    /// the file's last definition of `name`, whose record ID is `target_id`.
-    pub(crate) fn never_links(&self, caller_id: &str, name: &str, target_id: &str) -> bool {
-        let target = self
-            .definitions
+    /// The file's last definition of each simple name.
+    fn last_definitions(&self) -> BTreeMap<&str, &DefinitionFact> {
+        self.definitions
             .iter()
-            .rfind(|definition| definition.simple_name == name);
-        target.is_some_and(|target| {
-            target.id == target_id
-                && !self.call_sites.iter().any(|call| {
-                    call.caller_id == caller_id
-                        && call.callee_segments.last().is_some_and(|last| last == name)
-                        && call.may_mean(target)
-                })
-        })
+            .map(|definition| (definition.simple_name.as_str(), definition))
+            .collect()
+    }
+
+    /// Those of the `(caller ID, callee name)` pairs in `calls` for which the
+    /// repo-wide pass certainly makes no edge from the caller to the file's last
+    /// definition of the name. `textual_targets` is what the textual pass links
+    /// each name to.
+    pub(crate) fn never_linked<'calls>(
+        &self,
+        calls: &'calls BTreeSet<(String, String)>,
+        textual_targets: &BTreeMap<String, String>,
+    ) -> BTreeSet<&'calls (String, String)> {
+        if calls.is_empty() {
+            return BTreeSet::new();
+        }
+        let last_by_name = self.last_definitions();
+        let mut never: BTreeSet<&(String, String)> = calls
+            .iter()
+            .filter(|(_, name)| {
+                last_by_name
+                    .get(name.as_str())
+                    .is_some_and(|last| textual_targets.get(name) == Some(&last.id))
+            })
+            .collect();
+        for call in &self.call_sites {
+            if let Some(name) = call.callee_segments.last()
+                && let Some(last) = last_by_name.get(name.as_str())
+                && call.may_mean(last)
+            {
+                never.remove(&(call.caller_id.clone(), name.clone()));
+            }
+        }
+        never
     }
 
     /// Returns `true` when the file exported no cross-file resolution facts of
@@ -2427,10 +2462,6 @@ fn emit_unresolved_records(
 /// deduplicated spans of its `Resolved` call sites.
 type EdgeEntry = (CallResolution, String, Vec<SourceSpan>);
 
-/// Same-file `(caller, target)` call pairs → the pair's strongest status and
-/// the deduplicated spans of its `Resolved` call sites (issues #134, #462).
-pub type SameFileCallResolutions = BTreeMap<(String, String), (CallResolution, Vec<SourceSpan>)>;
-
 /// One file's share of call resolution: everything the CALLS pass
 /// ([`cross_file_call_records`]) and the same-file labeling pass
 /// ([`label_same_file_call_resolutions`]) derive from that file's call sites.
@@ -2453,7 +2484,7 @@ pub(crate) struct FileCallMaps {
     dispatch_diagnostics: BTreeMap<(String, String, String), SourceSpan>,
     /// `(file, dispatch trait path, method, caller ID)` → caller name.
     dispatch_diagnostic_edges: BTreeMap<(String, String, String, String), String>,
-    /// Same-file `(caller, target)` → status and resolved spans (issue #134).
+    /// What the same-file call pairs are (issue #134).
     same_file: SameFileCallResolutions,
 }
 
@@ -2497,18 +2528,7 @@ impl FileCallMaps {
         for (key, name) in later.dispatch_diagnostic_edges {
             self.dispatch_diagnostic_edges.entry(key).or_insert(name);
         }
-        for (key, (status, spans)) in later.same_file {
-            match self.same_file.entry(key) {
-                Entry::Vacant(entry) => {
-                    entry.insert((status, spans));
-                }
-                Entry::Occupied(entry) => {
-                    let entry = entry.into_mut();
-                    entry.0 = entry.0.min(status);
-                    append_new_spans(&mut entry.1, &spans);
-                }
-            }
-        }
+        self.same_file.merge(later.same_file);
     }
 }
 
@@ -2518,26 +2538,6 @@ fn append_new_spans(spans: &mut Vec<SourceSpan>, later: &[SourceSpan]) {
         if !spans.contains(span) {
             spans.push(*span);
         }
-    }
-}
-
-/// Records one same-file `(caller, target)` hit (issue #134): the strongest
-/// status wins, and only `Resolved` sites contribute spans (issue #462, the
-/// #233 fabrication-guard discipline).
-fn record_same_file(
-    same_file: &mut BTreeMap<(String, String), (CallResolution, Vec<SourceSpan>)>,
-    call: &CallSiteFact,
-    target_id: &str,
-    status: CallResolution,
-) {
-    let entry = same_file
-        .entry((call.caller_id.clone(), target_id.to_owned()))
-        .or_insert((status, Vec::new()));
-    if status < entry.0 {
-        entry.0 = status;
-    }
-    if status == CallResolution::Resolved && !entry.1.contains(&call.span) {
-        entry.1.push(call.span);
     }
 }
 
@@ -2637,6 +2637,7 @@ fn resolve_file_calls(
     caller_crate_root: &str,
 ) -> FileCallMaps {
     let mut maps = FileCallMaps::default();
+    let mut same_file = SameFileRecorder::new(path);
     let dispatch_suppressed = dispatch_suppressed_names(facts);
     walk_file_calls(
         index,
@@ -2658,11 +2659,7 @@ fn resolve_file_calls(
                 &mut maps.dispatch_diagnostic_edges,
             ),
             Meaning::BlockLocal(block_locals, status) => {
-                for definition in block_locals {
-                    if definition.repo_relative_path == path && definition.id != call.caller_id {
-                        record_same_file(&mut maps.same_file, call, &definition.id, status);
-                    }
-                }
+                same_file.record(call, block_locals, status);
                 record_block_local_call(call, block_locals, &mut maps.edges);
             }
             Meaning::Definitions(candidates, resolution) => {
@@ -2674,10 +2671,8 @@ fn resolve_file_calls(
                     || dispatch_suppressed
                         .get(call.caller_id.as_str())
                         .is_some_and(|names| names.contains(simple_name));
+                same_file.record(call, candidates, resolution);
                 for candidate in candidates {
-                    if candidate.repo_relative_path == path && candidate.id != call.caller_id {
-                        record_same_file(&mut maps.same_file, call, &candidate.id, resolution);
-                    }
                     record_candidate_edge(
                         path,
                         call,
@@ -2690,6 +2685,7 @@ fn resolve_file_calls(
             }
         },
     );
+    maps.same_file = same_file.finish();
     maps
 }
 
@@ -3481,17 +3477,19 @@ impl<'facts> ImplTargetIndex<'facts> {
         // cross-file ambiguity bounds can never drift a target-kind or a
         // counting rule apart. Only qualified names carrying at least one
         // impl-target-kind fact ([`is_impl_target_kind`]) are counted — a
-        // value-namespace collision never triggers the guard.
+        // value-namespace collision never triggers the guard. A name with
+        // another leaf never counts, so only this leaf's entries are read: the
+        // check runs for every bare `impl`, and reading the whole index each
+        // time made the pass quadratic in the size of the crate.
         crate::languages::rust::bare_simple_name_is_ambiguous(
             simple,
-            self.by_qualified
-                .iter()
+            self.with_leaf(simple)
                 .filter_map(|((root, qualified), facts)| {
-                    (*root == crate_root
+                    (root == crate_root
                         && facts
                             .iter()
                             .any(|fact| is_impl_target_kind(&fact.symbol_kind)))
-                    .then_some(*qualified)
+                    .then_some(qualified)
                 }),
         )
     }
@@ -3871,17 +3869,17 @@ pub fn apply_same_file_call_resolutions(
         if resolution.is_some() {
             continue;
         }
-        let Some((status, spans)) = resolutions.get(&(source.clone(), target.clone())) else {
+        let Some((status, spans)) = resolutions.get(source, target) else {
             continue;
         };
-        *resolution = Some(*status);
+        *resolution = Some(status);
         // A `Resolved` pair keeps its deduplicated call-site spans; an
         // ambiguous pair drops them (issue #462, the #233 fabrication-guard
         // discipline).
-        if *status == CallResolution::Resolved && !spans.is_empty() {
-            *call_site_spans = Some(spans.clone());
+        if status == CallResolution::Resolved && !spans.is_empty() {
+            *call_site_spans = Some(spans.to_vec());
         }
-        if *status == CallResolution::Ambiguous {
+        if status == CallResolution::Ambiguous {
             *confidence = None;
         }
     }
@@ -6232,6 +6230,58 @@ mod tests {
         assert_eq!(index.with_leaf("Store").count(), 4);
         assert_eq!(qualified_leaf("a::b::Store"), "Store");
         assert_eq!(qualified_leaf("Store"), "Store");
+    }
+
+    #[test]
+    fn the_same_named_type_check_matches_a_count_over_the_whole_index() {
+        let mut facts_by_file = BTreeMap::new();
+        facts_by_file.insert(
+            "src/lib.rs".to_owned(),
+            FileFacts {
+                impl_targets: vec![
+                    impl_target("t1", "Store", &[], "struct"),
+                    impl_target("t2", "a::Store", &["a"], "trait"),
+                    // The same name in another crate does not count.
+                    impl_target("t3", "a::Only", &["a"], "enum"),
+                    impl_target_in("t4", "Only", &[], "struct", "bin/tool"),
+                    // Nor does a value.
+                    impl_target("t5", "Limit", &[], "type_alias"),
+                    impl_target("t6", "a::Limit", &["a"], "const"),
+                    // One name defined twice is one name.
+                    impl_target("t7", "Twice", &[], "struct"),
+                    impl_target("t8", "Twice", &[], "struct"),
+                    // Names that only end in the same letters.
+                    impl_target("t9", "a::MyStore", &["a"], "struct"),
+                    impl_target("t10", "a::Pair", &["a"], "enum"),
+                    impl_target("t11", "b::Pair", &["b"], "struct"),
+                ],
+                ..FileFacts::default()
+            },
+        );
+        let index = ImplTargetIndex::build(&facts_by_file);
+        let names = [
+            "Store", "Pair", "Only", "Limit", "Twice", "MyStore", "Missing", "", "a::Store",
+        ];
+        for crate_root in ["lib", "bin/tool", "elsewhere"] {
+            for name in names {
+                let same_named = index
+                    .by_qualified
+                    .iter()
+                    .filter(|((root, _), _)| *root == crate_root)
+                    .filter(|((_, qualified), _)| qualified_leaf(qualified) == name)
+                    .filter(|(_, facts)| facts.iter().any(|f| is_impl_target_kind(&f.symbol_kind)))
+                    .count();
+                assert_eq!(
+                    index.bare_simple_name_is_ambiguous(crate_root, name),
+                    same_named > 1,
+                    "{name:?} in {crate_root}"
+                );
+            }
+        }
+        assert!(index.bare_simple_name_is_ambiguous("lib", "Store"));
+        assert!(index.bare_simple_name_is_ambiguous("lib", "Pair"));
+        assert!(!index.bare_simple_name_is_ambiguous("lib", "Only"));
+        assert!(!index.bare_simple_name_is_ambiguous("lib", "Limit"));
     }
 
     fn pending_impl(source_id: &str, trait_path: &str, module: &[&str]) -> PendingImplFact {

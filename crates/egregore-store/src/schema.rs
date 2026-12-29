@@ -176,6 +176,8 @@ const FILE: &[Property] = &[
     plain("manifest", Kind::Text),
     plain("no_package", Kind::Text),
     plain("content_hash", Kind::Text),
+    // The hash of the code without its layout and comments.
+    plain("code_hash", Kind::Text),
     plain("line_count", Kind::Integer),
     plain("size", Kind::Integer),
     // The place of each symbol in the file. A commit that moves every symbol
@@ -251,9 +253,16 @@ const DEPENDENCY: &[Property] = &[
 const COMMIT: &[Property] = &[
     fixed("sha", Kind::Text, Index::Ordered),
     fixed("repo", Kind::Text, Index::None),
+    // From when its code is true. Commits can have a clock that goes back, and
+    // the store cannot, so it can be later than `committed`.
     fixed("time", Kind::Integer, Index::Ordered),
+    plain("committed", Kind::Integer),
     plain("author", Kind::Text),
+    plain("email", Kind::Text),
     plain("summary", Kind::Text),
+    // `A path`, `M path` or `D path` for each file that differs from the first
+    // parent, code or not.
+    plain("changed", Kind::Text),
 ];
 
 const INGEST: &[Property] = &[
@@ -262,6 +271,9 @@ const INGEST: &[Property] = &[
     fixed("version", Kind::Text, Index::None),
     plain("repo", Kind::Text),
     plain("commit", Kind::Text),
+    // Whether it read the commit again that the last one read. Then no code
+    // changed: what starts or ends at its time was read badly before.
+    plain("corrects", Kind::Flag),
     // `name version` for each parser.
     plain("parsers", Kind::Text),
     // Of a scan: the files that it saw and read, whether it saw all of them,

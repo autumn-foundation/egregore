@@ -124,9 +124,9 @@ pub fn risk_category(macro_name: &str, summary: &str) -> Option<RiskCategory> {
 ///   current view is returned: non-temporal records that are not tombstoned,
 ///   plus every history-backed version present in the store.
 /// * `repo` — optional resolved repository record ID (issue #67 scoping).
-///   The scanner wires no containment edges for `Diagnostic` nodes, so
-///   markers are attributed through their owning `File`: a marker is in
-///   scope when its file is. Rows carry the attribution in
+///   A marker is in scope when that repository produced it. One whose
+///   producer is unknown is in scope when its file is. Rows carry the
+///   attribution in
 ///   [`RiskMarkerRow::repository_id`].
 ///
 /// # Errors
@@ -148,13 +148,10 @@ pub fn risk_markers<'a>(
     //      repository topology, so the strict filter finds it.
     let view = InventoryView::resolve(records, path_prefix, at, index, repo)?;
 
-    // File-mediated repository membership. The scanner wires no containment
-    // edges for `Diagnostic` nodes (`owner_of` is `None` for every marker),
-    // so a marker is attributed to the selected repository through its file:
-    // the marker textually lives in that file, and the `File` node carries
-    // the repository topology. Map each repo-relative path in the selected
-    // view to the set of owning repository IDs (a set, because two
-    // repositories in one store can share a path).
+    // File-mediated repository membership, for a record whose own owner is
+    // unknown. Map each repo-relative path in the selected view to the set of
+    // owning repository IDs (a set, because two repositories in one store can
+    // share a path).
     let file_owners: BTreeMap<&str, BTreeSet<&str>> = {
         let mut map: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         for record in records.iter().filter(|r| view.in_selected_view(r)) {
@@ -183,19 +180,21 @@ pub fn risk_markers<'a>(
         }
     };
 
-    // Owner-based membership, widened by the file-mediated attribution above
-    // for a path-bearing node.
+    // Owner-based membership. A path-bearing node with no owner is in scope
+    // when its file is; one that another repository owns never is (issue #783).
     let record_in_repo_scope = |record: &GraphRecord| -> bool {
         view.owned_by_repo(record)
             || repo.is_some_and(|repo_id| {
                 matches!(
                     record,
                     GraphRecord::Node {
+                        id,
                         repo_relative_path: Some(path),
                         ..
-                    } if file_owners
-                        .get(path.as_str())
-                        .is_some_and(|owners| owners.contains(repo_id))
+                    } if index.owner_of(id).is_none()
+                        && file_owners
+                            .get(path.as_str())
+                            .is_some_and(|owners| owners.contains(repo_id))
                 )
             })
     };
@@ -343,6 +342,14 @@ pub fn risk_markers<'a>(
             continue;
         }
 
+        // Repository attribution for the row: the direct owner when the
+        // scanner provides one, else the owning file's repository for
+        // unambiguous paths. Under `--repo` every surviving marker is in the
+        // selected repository by construction of the scope filter.
+        let repository_id: Option<&str> = repo
+            .or_else(|| index.owner_of(id))
+            .or_else(|| single_file_owner(path.as_str()));
+
         let enclosing_symbol = symbols_by_path
             .get(path.as_str())
             .into_iter()
@@ -358,15 +365,12 @@ pub fn risk_markers<'a>(
                 symbol_span.start_byte <= marker_span.start_byte
                     && marker_span.end_byte <= symbol_span.end_byte
                     && same_file_version(record, symbol)
-                    // Repository guard: the scanner provides no
-                    // diagnostic↔repository topology, so same-path span
-                    // containment is the attribution signal (as in
-                    // debt_markers). When the query is repository-scoped, a
-                    // candidate symbol positively owned by a DIFFERENT
-                    // repository is still excluded — it cannot enclose this
-                    // repository's marker.
-                    && repo.is_none_or(|selected| {
-                        index.owner_of(symbol.id()).is_none_or(|owner| owner == selected)
+                    // Two repositories can have the same path: a symbol of
+                    // another repository cannot enclose this marker.
+                    && repository_id.is_none_or(|marker_repo| {
+                        index
+                            .owner_of(symbol.id())
+                            .is_none_or(|owner| owner == marker_repo)
                     })
             })
             .min_by(|a, b| {
@@ -379,14 +383,6 @@ pub fn risk_markers<'a>(
                 width(a).cmp(&width(b)).then_with(|| a.id().cmp(b.id()))
             })
             .copied();
-
-        // Repository attribution for the row: the direct owner when the
-        // scanner provides one, else the owning file's repository for
-        // unambiguous paths. Under `--repo` every surviving marker is in the
-        // selected repository by construction of the scope filter.
-        let repository_id: Option<&str> = repo
-            .or_else(|| index.owner_of(id))
-            .or_else(|| single_file_owner(path.as_str()));
 
         markers.push(RiskMarkerRow {
             record,

@@ -136,6 +136,11 @@ optional fields (present only on this edge kind):
 Each edge is mirrored by an `EvidenceLink` (relation `FRAME_RESOLVES_TO`) on the
 source `ErrorSignature` node; the two representations agree at write time.
 
+The edge carries no `temporal`: it names the target record, not one version of
+it. A store that holds the target at several commits links the edge to the
+newest one (issue #766). The link's `target_git_commit` is the commit of the
+version that the frame was matched against.
+
 ### `EMITTED_DURING` edge fields (issue #323)
 
 An `EMITTED_DURING` edge runs `ErrorSignature` → an agent run / command and
@@ -179,6 +184,13 @@ hashing, so CRLF and LF checkouts yield identical IDs.
 
 `normalized_template` is the `template-v1` fingerprint **after** redaction, so a
 secret never enters the fingerprint hash preimage.
+
+For a panic as Rust 1.73 and later print it, the template covers the message
+below the header too (issue #765; see
+[Multi-line events](../cli/scan-logs.md#multi-line-events)). Only the IDs of
+those signatures, and of their events and buckets, changed;
+`LOG_SCHEMA_VERSION` stays 3 because the record shape and every other ID did
+not.
 
 Since **schema v2** (issue #361) `LogOccurrenceBucket` identity is **source-aware**:
 the owning `LogSource` (`source_id`) is folded into the bucket's stable ID and

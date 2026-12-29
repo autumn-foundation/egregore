@@ -1,8 +1,10 @@
 use serde_json::Value;
 
-use super::{BROWSE_MAX_LIMIT, BrowseQuery, FIELD_MAX_CHARS, ROW_SUMMARY_MAX_CHARS};
+use super::{BROWSE_MAX_LIMIT, BrowseQuery, Explorer, FIELD_MAX_CHARS, ROW_SUMMARY_MAX_CHARS};
+use crate::history_delta::DeltaEncoder;
 use crate::ir::{
     EdgeLabel, GraphRecord, IdentitySource, NodeKind, RepositoryIdentityPayload, SCHEMA_VERSION,
+    SnapshotHead, SourceSnapshotPayload, SourceSpan, TemporalMetadata,
 };
 
 const REPO_A: &str = "codegraph:v1:repo-a";
@@ -12,27 +14,12 @@ const FILE_B: &str = "codegraph:v1:file-b";
 const SYM_A: &str = "codegraph:v1:sym-a";
 const OBS: &str = "agent_memory:v1:obs-1";
 
-/// `records` as `eg serve` reads them for the explorer.
-#[cfg(feature = "embedded-aletheiadb")]
-fn slim(records: &[GraphRecord]) -> crate::slim_records::SlimRecords {
-    let json = serde_json::to_string(records).expect("the records encode");
-    serde_json::from_str(&json).expect("the records read as slim ones")
-}
-
-/// The answer over the full records, which the slim ones must give as well.
 fn browse_nodes(records: &[GraphRecord], query: &BrowseQuery<'_>) -> Value {
-    let answer = super::browse_nodes(records, query);
-    #[cfg(feature = "embedded-aletheiadb")]
-    assert_eq!(super::browse_nodes(slim(records).records(), query), answer);
-    answer
+    Explorer::new(records.to_vec()).browse(query)
 }
 
-/// The answer over the full records, which the slim ones must give as well.
 fn node_neighbors(records: &[GraphRecord], id: &str, limit: Option<u64>) -> Value {
-    let answer = super::node_neighbors(records, id, limit);
-    #[cfg(feature = "embedded-aletheiadb")]
-    assert_eq!(slim(records).node_neighbors(id, limit), answer);
-    answer
+    Explorer::new(records.to_vec()).neighbors(id, limit)
 }
 
 fn repo(id: &str, basename: &str) -> GraphRecord {
@@ -356,4 +343,160 @@ fn store_text_is_sanitized_and_bounded() {
     let text = answer["fields"]["text"].as_str().unwrap_or_default();
     assert_eq!(text.chars().count(), FIELD_MAX_CHARS + 1);
     assert_eq!(answer["fields"]["id"], OBS, "an id is never cut");
+}
+
+/// Two commits of one file, as `eg scan-history` stores them. `f` moves from
+/// line 2 to line 3 and calls `new` in place of `old`, and `gone` is deleted.
+/// The lines of the second commit come first, as they can in a graph file.
+fn history() -> Vec<GraphRecord> {
+    let names = ["f", "gone", "new", "old"];
+    let commit = |number: usize, has: &[(&str, usize)], calls: &str| {
+        let temporal = TemporalMetadata {
+            valid_time: format!("2026-01-0{number}T00:00:00Z"),
+            observed_at: format!("2026-01-0{number}T00:00:00Z"),
+            git_commit: format!("{number:040}"),
+            git_parent_commits: (1..number).map(|n| format!("{n:040}")).collect(),
+            author_time: None,
+            valid_time_source: None,
+        };
+        let commit = format!("codegraph:v1:commit-{number}");
+        let mut records = vec![
+            node(&commit, NodeKind::Commit, None, &temporal.git_commit),
+            node(FILE_A, NodeKind::File, Some("lib.rs"), "lib.rs"),
+            edge(EdgeLabel::Contains, REPO_A, FILE_A),
+            edge(
+                EdgeLabel::Calls,
+                "codegraph:v1:f",
+                &format!("codegraph:v1:{calls}"),
+            ),
+            edge(EdgeLabel::ChangedIn, "codegraph:v1:f", &commit),
+        ];
+        for (name, line) in has {
+            assert!(names.contains(name));
+            let id = format!("codegraph:v1:{name}");
+            let mut symbol = node(&id, NodeKind::Symbol, Some("lib.rs"), name);
+            if let GraphRecord::Node { span, .. } = &mut symbol {
+                *span = Some(SourceSpan {
+                    start_byte: 0,
+                    end_byte: 1,
+                    start_line: *line,
+                    end_line: *line,
+                    start_column: None,
+                    end_column: None,
+                });
+            }
+            records.push(symbol);
+            records.push(edge(EdgeLabel::Defines, FILE_A, &id));
+        }
+        let records = records
+            .into_iter()
+            .map(|record| record.with_temporal(temporal.clone()))
+            .collect();
+        (temporal.git_commit, records)
+    };
+    let mut encoder = DeltaEncoder::new();
+    let (first, records) = commit(1, &[("f", 2), ("old", 3), ("new", 4), ("gone", 5)], "old");
+    let first = encoder.encode_commit(&first, records);
+    let (head, records) = commit(2, &[("f", 3), ("old", 4), ("new", 5)], "new");
+    let second = encoder.encode_commit(&head, records);
+
+    let mut stored = vec![repo(REPO_A, "alpha")];
+    if let GraphRecord::Node {
+        source_snapshot, ..
+    } = &mut stored[0]
+    {
+        *source_snapshot = Some(Box::new(SourceSnapshotPayload {
+            head: SnapshotHead::Commit { sha: head },
+            dirty: false,
+            repository_id: REPO_A.to_owned(),
+            scanned_at: "2026-01-09T00:00:00Z".to_owned(),
+        }));
+    }
+    for number in 1..=2 {
+        let commit = format!("codegraph:v1:commit-{number}");
+        stored.push(edge(EdgeLabel::Contains, REPO_A, &commit));
+    }
+    stored.extend(second);
+    stored.extend(first);
+    stored
+}
+
+fn row<'a>(answer: &'a Value, name: &str) -> &'a Value {
+    let rows = answer["nodes"].as_array().expect("rows");
+    let mut named = rows.iter().filter(|row| row["name"] == name);
+    let row = named.next().expect("a row");
+    assert!(named.next().is_none(), "one row for {name}");
+    row
+}
+
+#[test]
+fn browse_shows_the_version_at_head_and_marks_deleted_code() {
+    let answer = browse_nodes(&history(), &BrowseQuery::default());
+    let f = row(&answer, "f");
+    assert_eq!(f["span"]["start_line"], 3);
+    assert_eq!(f["versions"], 2, "each stored version counts");
+    assert_eq!(f["status"], "live");
+    assert_eq!(f["blast_radius"], true);
+    let gone = row(&answer, "gone");
+    assert_eq!(gone["span"]["start_line"], 5, "its last version");
+    assert_eq!(gone["status"], "deleted");
+    assert_eq!(gone["blast_radius"], false, "`blast_radius` refuses it");
+    assert_eq!(answer["kinds"]["Symbol"], 4, "the counts hold deleted code");
+    // An older commit is a part of the history, and nothing deleted it.
+    for number in 1..=2 {
+        assert_eq!(row(&answer, &format!("{number:040}"))["status"], "live");
+    }
+    let still_there = answer["nodes"].as_array().expect("rows");
+    let deleted = still_there.iter().filter(|row| row["status"] == "deleted");
+    assert_eq!(deleted.count(), 1);
+}
+
+/// The other end, the label and the status of each edge row.
+fn links<'a>(answer: &'a Value, way: &str) -> Vec<(&'a str, &'a str, &'a str)> {
+    let rows = answer[way].as_array().expect("rows").iter();
+    rows.map(|row| {
+        let text = |value: &'a Value| value.as_str().expect("text");
+        (
+            text(&row["node"]["name"]),
+            text(&row["label"]),
+            text(&row["status"]),
+        )
+    })
+    .collect()
+}
+
+#[test]
+fn neighbors_mark_the_edges_that_head_no_longer_has() {
+    let records = history();
+    let f = node_neighbors(&records, "codegraph:v1:f", None);
+    assert_eq!(f["node"]["span"]["start_line"], 3);
+    assert_eq!(f["fields"]["span"]["start_line"], 3);
+    assert_eq!(f["fields"]["temporal"]["git_commit"], format!("{:040}", 2));
+    let (first, second) = (format!("{:040}", 1), format!("{:040}", 2));
+    assert_eq!(
+        links(&f, "outgoing"),
+        [
+            ("new", "CALLS", "live"),
+            (first.as_str(), "CHANGED_IN", "live"),
+            (second.as_str(), "CHANGED_IN", "live"),
+            ("old", "CALLS", "deleted"),
+        ]
+    );
+    assert_eq!(f["counts"]["outgoing"], 4);
+    assert_eq!(f["deleted_counts"]["outgoing"], 1);
+    assert_eq!(f["deleted_counts"]["incoming"], 0);
+
+    let gone = node_neighbors(&records, "codegraph:v1:gone", None);
+    assert_eq!(gone["node"]["status"], "deleted");
+    assert_eq!(links(&gone, "incoming"), [("lib.rs", "DEFINES", "deleted")]);
+}
+
+#[test]
+fn a_refresh_that_removes_a_symbol_marks_it_and_its_edges() {
+    let mut records = history();
+    records.push(tombstone("codegraph:v1:new"));
+    let answer = browse_nodes(&records, &BrowseQuery::default());
+    assert_eq!(row(&answer, "new")["status"], "deleted");
+    let f = node_neighbors(&records, "codegraph:v1:f", None);
+    assert!(links(&f, "outgoing").contains(&("new", "CALLS", "deleted")));
 }

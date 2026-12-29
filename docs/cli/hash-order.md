@@ -50,19 +50,46 @@ Every iteration over a random-order collection gets one:
 | `collected` | collects into a `Vec`, `String` or other list that it does not sort afterwards |
 | `appended` | pushes onto, or extends, such a list |
 | `written` | prints or writes inside the loop |
-| `first_match` | takes `next`, `find`, `take(n)`, ..., or returns an item from the loop |
+| `first_match` | takes `next`, `find`, `take(n)`, ..., or returns an item from the loop. `unclear` when the loop has two ways out with different answers, neither of them an item |
 | `tie_break` | picks with `max_by_key` and the like, where two equal keys can swap. `unclear` when the key is a tuple or a `then` chain, which may break every tie |
 | `position` | numbers the items (`enumerate`, `position`) |
-| `float_sum` | adds `f32` or `f64` values, whose sum depends on the order of its terms |
+| `float_sum` | adds `f32` or `f64` values, whose sum depends on the order of its terms. `unclear` when nothing states that the values are integers |
 | `passed_on` | (`unclear`) hands the iterator to a call, a `fold` or its caller |
-| `loop_effect` | (`unclear`) calls a method or assigns a variable that outlives the loop, or updates a running value in steps that may not commute (`n %= k`, `n *= 31; n += k`, a total read inside the loop) |
+| `loop_effect` | (`unclear`) does something in a step that this lane does not know to be harmless: see below |
+| `heap_order` | (`unclear`) fills a `BinaryHeap` that leaves the function, or that it reads other than with `pop`, `peek` or `into_sorted_vec` (`into_vec`, `iter`) |
 | `maybe_sorted` | (`unclear`) sorts the list on some paths only: in a branch or a closure, or after something read, copied or returned the list |
 
-`count`, `any`, `all`, `min`, `max`, an integer `sum`, collecting into a B-tree,
-a heap or another map, inserting into one, and `find(..).is_some()` are settled.
-So is a list that the same function always sorts later, by a `sort*` method or by
-a call whose name contains `sort`. What a closure in the chain does counts too:
-`keys().inspect(|k| println!("{k}")).count()` is `written`.
+An iteration is `settled` only when every part of it is known not to show the
+order. What the lane does not know is `unclear`. Settled are:
+
+- `count`, `any`, `all`, `min`, `max`, a sum of integers and `find(..).is_some()`;
+- collecting into a B-tree or another map, and inserting into one under a key
+  that comes from the item;
+- a list that the same function always sorts later, by a `sort*` method or by a
+  call whose name contains `sort`;
+- a local `BinaryHeap` that is only drained in order;
+- a running value whose steps commute (`n += k`, `n |= k`), and a flag that every
+  step sets to the same value;
+- a call whose value the step uses, when it cannot write through its receiver or
+  an argument (`out.insert(k, score(k))`).
+
+`loop_effect` covers the rest of what a step can do:
+
+- a call made for its effect (`log.add(k)`, `tx.send(k).unwrap()`, `job.run()`) or
+  one that can write to what outlives the step (`ids.next()`, `intern(&mut ids, k)`);
+- a macro that is not known to be pure (`info!`);
+- an assignment to a variable that outlives the loop, and a running value whose
+  steps may not commute (`n %= k`, `n *= 31; n += k`, a total read inside the loop);
+- a collection that is filled and also measured or copied in the loop
+  (`ids.insert(k, ids.len())`);
+- a collection, total or flag that is updated in a loop which can stop early, by
+  `break`, `return` or `?`, or by `any`, `all` and the like: what was added before
+  the stop depends on the order. A local that nobody sees after the `return` does
+  not count.
+
+What a closure in the chain does counts too, and so does the closure of
+`extract_if` and `retain`: `keys().inspect(|k| println!("{k}")).count()` and
+`m.retain(|k, _| { println!("{k}"); true })` are `written`.
 
 ## What counts as proven
 
@@ -146,6 +173,10 @@ deterministic. The lane does not see:
 - which of several errors `?` returns from a loop, and which value wins when two
   items are inserted under one key or written to one index;
 - whether a sort is total: `sort_by_key` on a list in hash order leaves equal
-  keys in hash order;
+  keys in hash order, and a heap gives out items of equal rank in an order that
+  depends on when they arrived;
+- what a called function does besides return its value, when the step uses that
+  value and hands over nothing that can be written to: it may print, or change a
+  `static` or a `RefCell`;
 - what a caller does with a returned list, and dependencies;
 - languages other than Rust.

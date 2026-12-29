@@ -13,8 +13,9 @@ fn recorded(facts_by_file: &BTreeMap<String, FileFacts>) -> (Pairs, Pairs) {
     let remap = reassign_aux_helper_crate_roots(facts_by_file);
     let remapped = apply_crate_root_remap(facts_by_file, &remap);
     let maps = resolve_tree_calls(&remapped, &remap);
+    let same = maps.same_file.pairs();
+    let same = same.iter().map(|(pair, status)| (pair, *status));
     let cross = maps.edges.iter().map(|(pair, entry)| (pair, entry.0));
-    let same = maps.same_file.iter().map(|(pair, entry)| (pair, entry.0));
     let mut proven = Pairs::new();
     let mut ambiguous = Pairs::new();
     for (pair, status) in cross.chain(same) {

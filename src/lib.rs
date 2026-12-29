@@ -197,9 +197,6 @@ pub mod serve_data;
 pub mod serve_feed;
 /// A value that many records in a row carry unchanged.
 pub mod shared_value;
-/// The records of a store, cut down to what the explorer reads.
-#[cfg(feature = "embedded-aletheiadb")]
-pub mod slim_records;
 /// A Sprite task that keeps the index Sprite running while it works.
 pub mod sprite_task;
 /// Write-time supersession / contradiction authoring for `eg write observation` (issue #184).

@@ -198,6 +198,7 @@ pub(crate) fn query_symbol_all<'a>(
     role: RoleFilter,
 ) -> Result<()> {
     let deleted = current_deleted_ids(records);
+    let diagnostics = FileDiagnostics::build(records, index, &deleted);
     // Issue #472: targets of ACTIVE repository-eviction tombstones are suppressed
     // from this current-state lane, including their temporal snapshots. Ordinary
     // `forget` tombstones keep the issue #231 temporal exemption — only eviction
@@ -244,7 +245,7 @@ pub(crate) fn query_symbol_all<'a>(
             // Keep only the latest version per id under the head-anchored corpus.
             !head_anchored || latest_by_id.get(r.id()).is_none_or(|latest| latest == i)
         })
-        .filter_map(|(_, r)| symbol_result(r, name, index, records, &deleted))
+        .filter_map(|(_, r)| symbol_result(r, name, index, &diagnostics))
         .collect();
     push_deleted_symbol_rows(&mut results, all_records, retired, name, index, corpus_mode);
     if let Some(repo) = selected_repo {
@@ -373,7 +374,7 @@ fn push_deleted_symbol_rows_matching<'a>(
     }
     let committed = matches!(corpus_mode, query::CorpusMode::HeadAnchored);
     let live: std::collections::HashSet<&str> = results.iter().map(|r| r.record_id).collect();
-    let deleted_ids = current_deleted_ids(all_records);
+    let diagnostics = FileDiagnostics::build(all_records, index, &current_deleted_ids(all_records));
     let parents = retired_attribution_parents(all_records, &retired.parents);
     for deleted in
         query::deleted_symbols_matching(all_records, &retired.nodes, &matches, index, committed)
@@ -381,7 +382,7 @@ fn push_deleted_symbol_rows_matching<'a>(
         if live.contains(deleted.record.id()) {
             continue;
         }
-        if let Some(mut row) = symbol_row(deleted.record, index, all_records, &deleted_ids) {
+        if let Some(mut row) = symbol_row(deleted.record, index, &diagnostics) {
             if row.repository_id.is_none() {
                 // A refresh tombstones the containment edges along with the
                 // symbol, so the live index no longer owns it; chase its
@@ -389,6 +390,8 @@ fn push_deleted_symbol_rows_matching<'a>(
                 // `--repo` scoping keeps a deleted match it really owns.
                 row.repository_id = owner_through_parents(index, row.record_id, &parents);
                 row.repository = row.repository_id.and_then(|repo| index.display_of(repo));
+                row.extraction_completeness =
+                    diagnostics.completeness(row.repo_relative_path, row.repository_id);
             }
             row.status = Some("deleted");
             row.deletion = Some(deleted.deletion);
@@ -542,8 +545,7 @@ pub(crate) fn symbol_result<'a>(
     record: &'a GraphRecord,
     name: &str,
     index: &'a query::RepositoryIndex,
-    all_records: &'a [GraphRecord],
-    deleted: &std::collections::BTreeSet<&str>,
+    diagnostics: &FileDiagnostics<'_, '_>,
 ) -> Option<SymbolResult<'a>> {
     if let GraphRecord::Node {
         kind: NodeKind::Symbol,
@@ -552,7 +554,7 @@ pub(crate) fn symbol_result<'a>(
     } = record
         && node_name.as_deref() == Some(name)
     {
-        symbol_row(record, index, all_records, deleted)
+        symbol_row(record, index, diagnostics)
     } else {
         None
     }
@@ -582,8 +584,7 @@ pub(crate) fn stamp_valid_time<'a>(result: &mut SymbolResult<'a>, record: &'a Gr
 pub(crate) fn symbol_row<'a>(
     record: &'a GraphRecord,
     index: &'a query::RepositoryIndex,
-    all_records: &'a [GraphRecord],
-    deleted: &std::collections::BTreeSet<&str>,
+    diagnostics: &FileDiagnostics<'_, '_>,
 ) -> Option<SymbolResult<'a>> {
     let GraphRecord::Node {
         id,
@@ -601,11 +602,6 @@ pub(crate) fn symbol_row<'a>(
     else {
         return None;
     };
-    let (completeness, _) = repo_relative_path
-        .as_deref()
-        .map_or(("complete", None), |path| {
-            get_file_diagnostics(all_records, path, deleted)
-        });
     let repository_id = index.owner_of(id);
     Some(SymbolResult {
         record_id: id,
@@ -633,7 +629,8 @@ pub(crate) fn symbol_row<'a>(
         repository_id,
         repository: repository_id.and_then(|repo| index.display_of(repo)),
         freshness: None,
-        extraction_completeness: completeness,
+        extraction_completeness: diagnostics
+            .completeness(repo_relative_path.as_deref(), repository_id),
         diagnostics: None,
         corpus_mode: None,
         corpus_mode_source: None,
@@ -694,6 +691,7 @@ pub(crate) fn query_symbols_matching<'a>(
     corpus_mode_source: query::CorpusModeSource,
 ) -> Result<()> {
     let deleted = current_deleted_ids(records);
+    let diagnostics = FileDiagnostics::build(records, index, &deleted);
     // Issue #472: targets of ACTIVE repository-eviction tombstones are suppressed
     // from this current-state lane, including their temporal snapshots. Ordinary
     // `forget` tombstones keep the issue #231 temporal exemption (the
@@ -730,7 +728,7 @@ pub(crate) fn query_symbols_matching<'a>(
                 } if query::symbol_name_matches(pattern, node_name, case_insensitive)
             )
         })
-        .filter_map(|r| symbol_row(r, index, records, &deleted))
+        .filter_map(|r| symbol_row(r, index, &diagnostics))
         .collect();
     push_deleted_symbol_rows_matching(
         &mut results,
@@ -845,8 +843,8 @@ pub(crate) fn query_symbol_at(
     // identity's versions at the commit — bind the candidate count before the
     // pick so the printed row can report what the selection narrowed.
     let candidates = matches.iter().filter(|r| r.id() == record.id()).count();
-    let deleted = current_deleted_ids(records);
-    if let Some(result) = symbol_result(record, name, index, records, &deleted) {
+    let diagnostics = FileDiagnostics::build(records, index, &current_deleted_ids(records));
+    if let Some(result) = symbol_result(record, name, index, &diagnostics) {
         // Candidates were already narrowed above; this stamps the
         // containment caveat on the surviving row.
         let mut scoped = vec![result];

@@ -25,6 +25,8 @@
 //! ```
 
 mod error;
+mod git;
+mod history;
 mod key;
 mod parsed;
 mod wants;
@@ -38,7 +40,8 @@ use std::path::Path;
 
 use aletheia_egregore::crate_attribution::{CrateAttributionIndex, ManifestPackageFact};
 use aletheia_egregore::extract::{
-    ReadSource, language_of, parser_versions, read_source, repository_name, settle_coverage,
+    ReadSource, SYNTAX_ERROR, language_of, parser_versions, read_source, repository_name,
+    settle_coverage,
 };
 use aletheia_egregore::fs::{ScanCoverageTally, discover_source_files_with_coverage};
 use aletheia_egregore::identity::{
@@ -53,6 +56,7 @@ use egregore_store::{
 };
 
 pub use error::ExtractError;
+pub use history::Replayed;
 
 use parsed::Parsed;
 use wants::{Tree, Wants, package, whole};
@@ -272,6 +276,12 @@ impl<'s> Extractor<'s> {
     /// not after the last write of this repository, the write is true from one
     /// microsecond after that one.
     ///
+    /// When the store has the same commit and neither tree is dirty, no code
+    /// changed: the write [corrects](egregore_store::Batch::correcting) the
+    /// last one, and `at` does not count. So after a start, first write the
+    /// commit that the store has, and then the next one. Else a change of the
+    /// extractor looks like a change of the code.
+    ///
     /// A write that fits in one transaction is there completely or not at all.
     /// A larger one, such as a first scan, takes several. When it stops half
     /// way, the next write completes it.
@@ -280,14 +290,32 @@ impl<'s> Extractor<'s> {
     ///
     /// When the store refuses.
     pub fn write(&mut self, snapshot: &Snapshot, at: ValidTime) -> Result<Report, ExtractError> {
-        let (plan, files) = self.plan(snapshot, at)?;
-        let receipt = write::apply_all(self.store, &plan.steps, plan.at)?;
+        self.put(snapshot, at, None)
+    }
+
+    /// Writes the read files as those of a commit, and the commit.
+    fn write_commit(
+        &mut self,
+        snapshot: &Snapshot,
+        point: history::Point,
+    ) -> Result<Report, ExtractError> {
+        self.put(snapshot, point.time, Some(point))
+    }
+
+    fn put(
+        &mut self,
+        snapshot: &Snapshot,
+        at: ValidTime,
+        point: Option<history::Point>,
+    ) -> Result<Report, ExtractError> {
+        let (plan, files) = self.plan(snapshot, at, point)?;
+        let receipt = write::apply_all(self.store, &plan.steps, plan.time)?;
         self.written = plan.written;
         Ok(Report {
             files,
             unread: self.unread.len(),
             receipt,
-            at: (!plan.steps.is_empty()).then_some(plan.at),
+            at: (!plan.steps.is_empty()).then_some(plan.time.at),
         })
     }
 
@@ -296,6 +324,7 @@ impl<'s> Extractor<'s> {
         &mut self,
         snapshot: &Snapshot,
         at: ValidTime,
+        point: Option<history::Point>,
     ) -> Result<(write::Plan, usize), ExtractError> {
         let attribution = CrateAttributionIndex::from_facts(snapshot.manifests.clone());
         let tree = Tree::new(
@@ -317,6 +346,12 @@ impl<'s> Extractor<'s> {
             .iter()
             .map(|(path, reason)| format!("{reason} {path}"))
             .collect();
+        problems.extend(
+            self.parsed
+                .iter()
+                .filter(|(_, parsed)| parsed.syntax_error)
+                .map(|(path, _)| format!("{SYNTAX_ERROR} {path}")),
+        );
         let manifests = self.manifests(snapshot, &attribution, &mut problems)?;
         let mut indexed: BTreeSet<&str> = self.parsed.keys().map(String::as_str).collect();
         for (path, wants) in manifests {
@@ -326,7 +361,7 @@ impl<'s> Extractor<'s> {
         write.shared(tree.shared(&self.repository, &self.parsed))?;
 
         let (repo, ingest) = self.about(snapshot, &indexed, &problems);
-        Ok((write.plan(repo, ingest, at)?, indexed.len()))
+        Ok((write.plan(repo, ingest, at, point)?, indexed.len()))
     }
 
     /// The manifests that declare dependencies. Such a file has a node, though

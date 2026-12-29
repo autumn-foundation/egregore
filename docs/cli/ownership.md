@@ -56,7 +56,8 @@ eg query ownership src/lib.rs --graph history.graph.jsonl --as-of 2026-01-02T00:
 ## The metric, frozen
 
 Aggregation runs over the commits reachable from the resolved **anchor**: the
-repository head by default, the `--at` commit, or the most recent in-scope
+repository head by default (the newest indexed commit when the head is not
+indexed, see [corpus modes](corpus-modes.md#two-lines-of-one-repository)), the `--at` commit, or the most recent in-scope
 commit at or before `--as-of`. Only files **present at the anchor commit**
 with a resolvable `File` node are reported, so every row's handle resolves to
 an existing record and untracked or `.gitignore`d paths never appear. Files

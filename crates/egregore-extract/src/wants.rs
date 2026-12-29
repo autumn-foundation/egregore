@@ -242,6 +242,7 @@ impl Tree {
         properties.extend([
             ("path", Value::from(full_path.as_str())),
             ("content_hash", Value::from(parsed.content_hash.as_str())),
+            ("code_hash", Value::from(parsed.code_hash.as_str())),
             ("size", whole(parsed.size)),
             ("line_count", whole(parsed.span.end_line)),
             ("lines", Value::from(lines)),

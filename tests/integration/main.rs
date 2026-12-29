@@ -108,6 +108,7 @@ mod clone_divergence;
 mod dropped_errors;
 mod effects;
 mod hidden_coupling;
+mod history_abandoned_line;
 #[cfg(feature = "embedded-aletheiadb")]
 mod history_reappearing_edge;
 mod history_safety;
@@ -143,6 +144,8 @@ mod mcp;
 mod mcp_contract;
 mod mcp_failure_history;
 mod mcp_freshness;
+#[cfg(feature = "embedded-aletheiadb")]
+mod mcp_head_view;
 mod mcp_record_observation;
 mod mcp_search_code;
 mod mcp_stdio;
@@ -155,6 +158,7 @@ mod memory_recall;
 mod memory_recall_corpus;
 mod mentions_contract;
 mod near_clones;
+mod not_a_store;
 mod onramp_bounded_history;
 mod onramp_mcp_registration;
 mod onramp_skill_recipes;
@@ -278,6 +282,8 @@ mod stored_record_repair;
 mod supersede_write;
 mod symbol_latency;
 mod symbol_metadata;
+#[cfg(feature = "embedded-aletheiadb")]
+mod task_corpus;
 mod task_evidence_gate;
 mod task_list_cli;
 mod task_overlap_cli;
@@ -329,3 +335,5 @@ mod write_error_remedy;
 mod long_name_scan;
 // Warden: eg scan holds the graph it writes once, not several times over.
 mod scan_memory_peak;
+// Issue #777: a file with a syntax error never answers `complete`.
+mod syntax_errors;

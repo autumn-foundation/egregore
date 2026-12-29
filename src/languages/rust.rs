@@ -128,7 +128,7 @@ pub fn extract_file_source(
             path: file.path.clone(),
         });
     }
-    super::common::walk_within_budget(
+    let facts = super::common::walk_within_budget(
         root,
         &file.path,
         |node| inherited_gate(node, source),
@@ -154,7 +154,9 @@ pub fn extract_file_source(
             extractor.facts.file_cfg_gates = extractor.file_cfg_gates.clone();
             Ok(extractor.facts)
         },
-    )
+    )?;
+    super::common::record_syntax_errors(&tree, file, file_id, repository_id, "rust", graph);
+    Ok(facts)
 }
 
 /// Tree-sitter node kinds whose text never yields reference edges (issue #134):
@@ -1112,9 +1114,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         // One cursor for the whole body: a `node.walk()` plus a collected
         // child `Vec` per level allocated twice for every node visited.
         let mut cursor = node.walk();
-        self.local_scopes = LocalScopes::default();
-        self.declare_enclosing_block_items(node);
-        self.local_scopes.push();
+        self.local_scopes.enter_function(node, self.source);
         if let Some(parameters) = node.child_by_field_name("parameters") {
             self.local_scopes.bind_pattern(parameters, self.source);
         }
@@ -1124,30 +1124,6 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         for call in &mut self.facts.call_sites[first..] {
             if call.call_kind == CallKind::SelfMethod {
                 call.self_form = held;
-            }
-        }
-    }
-
-    /// Opens a scope for every block around the function `node`, outermost
-    /// first, with its items and imports. A nested function sees those, but
-    /// none of the variables.
-    fn declare_enclosing_block_items(&mut self, node: Node<'_>) {
-        let mut blocks = Vec::new();
-        let mut current = node.parent();
-        while let Some(parent) = current {
-            match parent.kind() {
-                "block" => blocks.push(parent),
-                // A module sees none of the names around it.
-                "mod_item" => break,
-                _ => {}
-            }
-            current = parent.parent();
-        }
-        for block in blocks.into_iter().rev() {
-            self.local_scopes.push();
-            let mut cursor = block.walk();
-            for item in block.named_children(&mut cursor) {
-                self.local_scopes.declare_block_item(item, self.source);
             }
         }
     }
@@ -3153,30 +3129,20 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         // inside a macro has a call-site fact too. A call without one
         // (`<B as T>::f()`) keeps its textual edge where the owning pass
         // certainly makes no edge to the same target.
-        let mut keys_by_name: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
-        for key in self.definitions.keys() {
-            let name = key.rsplit("::").next().unwrap_or(key);
-            keys_by_name.entry(name).or_default().push(key);
-        }
-        let suppressed: BTreeSet<(String, String)> = self
+        let kept = self
             .facts
-            .textually_unmatchable_calls()
-            .filter_map(|call| {
-                let keys = keys_by_name.get(call.callee_segments.last()?.as_str())?;
-                Some(
-                    keys.iter()
-                        .map(|key| (call.caller_id.clone(), (*key).clone())),
-                )
-            })
-            .flatten()
-            .filter(|(caller_id, key)| {
-                let call = (caller_id.clone(), key.clone());
-                !(self.factless_calls.contains(&call)
-                    && self
-                        .facts
-                        .never_links(caller_id, key, &self.definitions[key]))
-            })
-            .collect();
+            .never_linked(&self.factless_calls, &self.definitions);
+        let mut suppressed: BTreeSet<(String, String)> = BTreeSet::new();
+        for call in self.facts.textually_unmatchable_calls() {
+            let Some(name) = call.callee_segments.last() else {
+                continue;
+            };
+            suppressed.insert((call.caller_id.clone(), format!("::{name}")));
+            let bare = (call.caller_id.clone(), name.clone());
+            if !kept.contains(&bare) {
+                suppressed.insert(bare);
+            }
+        }
         // A block-local `fn` shadows its bare simple name for the enclosing
         // body (issue #422): the text pass must not emit an edge from the
         // enclosing body to the shadowed module-level definition — the bare

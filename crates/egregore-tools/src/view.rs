@@ -94,6 +94,16 @@ impl<'s> View<'s> {
     /// The repository of a node. Its path starts with the name of the
     /// repository. Where that fits several, the containment decides.
     pub fn owner(&self, entry: &Entry) -> Result<Option<&Entry>, ToolError> {
+        self.owner_at(entry, None)
+    }
+
+    /// The repository of a node that was live `at` a time, or that is live now.
+    /// The containment of a deleted node ended with it.
+    pub fn owner_at(
+        &self,
+        entry: &Entry,
+        at: Option<ValidTime>,
+    ) -> Result<Option<&Entry>, ToolError> {
         if entry.label == NodeLabel::Repo {
             return Ok(self.repos.iter().find(|repo| repo.key() == entry.key()));
         }
@@ -109,23 +119,29 @@ impl<'s> View<'s> {
             .filter(|repo| inside(repo, path).is_some());
         match (named.next(), named.next()) {
             (first, None) => Ok(first),
-            _ => self.container(entry.id()),
+            _ => self.container(entry.id(), at),
         }
     }
 
-    fn container(&self, id: EntryId) -> Result<Option<&Entry>, ToolError> {
-        let mut at = id;
+    fn container(
+        &self,
+        mut id: EntryId,
+        at: Option<ValidTime>,
+    ) -> Result<Option<&Entry>, ToolError> {
         // A symbol is a few levels deep in its file. The bound ends a loop
         // that only a damaged store can have.
         for _ in 0..64 {
-            let above = self.store.arrows(at, Way::In, EdgeLabel::Contains)?;
+            let above = match at {
+                Some(at) => self.store.arrows_at(id, Way::In, EdgeLabel::Contains, at)?,
+                None => self.store.arrows(id, Way::In, EdgeLabel::Contains)?,
+            };
             let Some(above) = above.into_iter().map(|arrow| arrow.other).min() else {
                 return Ok(None);
             };
             if let Some(repo) = self.repos.iter().find(|repo| repo.id() == above) {
                 return Ok(Some(repo));
             }
-            at = above;
+            id = above;
         }
         Ok(None)
     }

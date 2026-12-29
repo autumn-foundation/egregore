@@ -706,3 +706,73 @@ fn the_cli_answers_in_json_and_text_with_documented_exit_codes() {
         (Some(1), "invalid_limit".to_owned())
     );
 }
+
+/// `let _ =` on a call that nobody awaits drops a future: the operation never
+/// ran, so no error is lost (#782).
+#[test]
+fn a_future_that_is_never_awaited_drops_no_error() {
+    let rows = rows_of(
+        "use std::path::Path;\n\
+         pub async fn save(p: &Path) -> std::io::Result<()> { std::fs::write(p, \"x\") }\n\
+         pub(crate) async unsafe fn raw(p: &Path) -> std::io::Result<()> { std::fs::write(p, \"x\") }\n\
+         pub async fn api_dropped(p: &Path) { let _ = tokio::fs::write(p, \"x\"); }\n\
+         pub async fn api_awaited(p: &Path) { let _ = tokio::fs::write(p, \"x\").await; }\n\
+         pub async fn own_dropped(p: &Path) { let _ = save(p); }\n\
+         pub async fn own_mapped(p: &Path) { let _ = (save(p)).map_err(|e| e.kind()); }\n\
+         pub async fn own_raw(p: &Path) { let _ = unsafe { raw(p) }; let _ = raw(p); }\n\
+         pub fn from_sync_code(p: &Path) { let _ = save(p); }\n\
+         pub async fn own_awaited(p: &Path) { let _ = save(p).await; }\n\
+         pub async fn own_awaited_in_parens(p: &Path) { let _ = (save(p).await).map_err(|e| e.kind()); }\n\
+         pub async fn own_mapped_then_awaited(p: &Path) { let _ = save(p).map_err(|e| e.kind()).await; }\n\
+         pub async fn one_of_each(p: &Path) { let _ = save(p); let _ = save(p).await; }\n",
+    );
+    assert_eq!(
+        rows,
+        [
+            "api_awaited: silent let_underscore tokio::fs::write fs_write@0",
+            "own_awaited: silent let_underscore save fs_write@1",
+            "own_awaited_in_parens: silent let_underscore save fs_write@1",
+            "own_mapped_then_awaited: silent let_underscore save fs_write@1",
+            "one_of_each: silent let_underscore save fs_write@1",
+        ]
+    );
+}
+
+/// An `await` further down the chain is that of another call.
+#[test]
+fn each_call_of_a_chain_needs_its_own_await() {
+    let rows = rows_of(
+        "use std::path::Path;\nuse tokio::fs::{File, OpenOptions};\n\
+         pub async fn dropped(p: &Path) -> std::io::Result<()> {\n    \
+             let _ = File::create(p).await?.write_all(b\"x\");\n    Ok(())\n}\n\
+         pub async fn awaited(p: &Path) -> std::io::Result<()> {\n    \
+             let _ = File::create(p).await?.write_all(b\"x\").await;\n    Ok(())\n}\n\
+         pub async fn opened(p: &Path) { let _ = OpenOptions::new().write(true).open(p); }\n",
+    );
+    assert_eq!(
+        rows,
+        ["awaited: silent let_underscore File::create(..).write_all fs_write@0"]
+    );
+}
+
+/// Not every call of an async runtime is a future.
+#[test]
+fn a_runtime_call_that_runs_at_once_needs_no_await() {
+    let rows = rows_of(
+        "pub fn child() { let _ = tokio::process::Command::new(\"ls\").spawn(); }\n\
+         pub fn never_run() { let _ = tokio::process::Command::new(\"ls\").status(); }\n\
+         pub fn listener() { let _ = tokio::net::UnixListener::bind(\"s\"); }\n\
+         pub fn never_bound() { let _ = tokio::net::TcpListener::bind(\"[::]:0\"); }\n\
+         pub fn never_bound_either() { let _ = async_std::net::TcpListener::bind(\"[::]:0\"); }\n\
+         pub async fn closed(how: std::net::Shutdown) -> std::io::Result<()> {\n    \
+             let _ = async_std::net::TcpStream::connect(\"h:1\").await?.shutdown(how);\n    Ok(())\n}\n",
+    );
+    assert_eq!(
+        rows,
+        [
+            "child: silent let_underscore tokio::process::Command::new(..).spawn process@0",
+            "listener: silent let_underscore tokio::net::UnixListener::bind network@0",
+            "closed: silent let_underscore async_std::net::TcpStream::connect(..).shutdown network@0",
+        ]
+    );
+}

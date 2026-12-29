@@ -177,6 +177,14 @@ input. The incremental `CACHE_SCHEMA_VERSION` bumped 35 → 36, because a cached
 `Import` record without a `role` would make every test-only import look like
 production. See [`test-production-roles.md`](../cli/test-production-roles.md).
 
+Issue #777 added the `syntax_error` marker, a `Diagnostic` node with a span and
+a `CONTAINS` edge from its `File`, WITHOUT a version bump: the kinds, fields and
+label all existed, no other record changes, and a reader that does not know the
+name still counts the marker as a gap. It is never an input of another record's
+ID. The incremental `CACHE_SCHEMA_VERSION` bumped 49 → 50, because a cached file
+with an error would otherwise keep answering `complete`. A store written before
+says `complete` until its next refresh.
+
 Issue #162 added the optional `complexity` field (`u32`) on Rust callable
 `Symbol` node records (`function` / `method` / `test` symbol kinds) WITHOUT a
 version bump: the addition is `additive` —

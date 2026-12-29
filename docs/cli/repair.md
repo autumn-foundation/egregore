@@ -271,7 +271,8 @@ No row repeats a stored value other than a record ID of a known domain.
   version and fails.
 
 The known cause was a kill during the first index persist after a restart. `eg`
-now prevents it ([ADR 0018](../adr/0018-string-ids-stay-append-only.md)).
+prevented it from 2026-12-22, and `AletheiaDB` prevents it since 0.5.0
+([ADR 0018](../adr/0018-string-ids-stay-append-only.md)).
 
 ## Out of scope
 

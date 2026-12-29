@@ -35,7 +35,13 @@ pub struct TaskEvidenceContext<'a> {
     /// `AcceptanceCriterion` nodes owned by the Task.
     pub acceptance_criteria: Vec<&'a GraphRecord>,
     /// Code-graph files or symbols linked to the task.
+    ///
+    /// Every stored version of each. [`task_code_facts`](super::task_code_facts)
+    /// gives the rows of one corpus.
     pub source_facts: Vec<&'a GraphRecord>,
+    /// The record IDs of the code that the task reaches, with the code that a
+    /// refresh retired, which `source_facts` leaves out.
+    pub cited_code: BTreeSet<&'a str>,
     /// Agent-authored observations and failures referencing the task.
     ///
     /// Section contract (issue #191): this section holds `Observation` and
@@ -66,10 +72,11 @@ pub struct TaskEvidenceContext<'a> {
 impl TaskEvidenceContext<'_> {
     /// Returns `true` when no task matching the queried handle exists in the store.
     #[must_use]
-    pub const fn is_no_match(&self) -> bool {
+    pub fn is_no_match(&self) -> bool {
         self.tasks.is_empty()
             && self.acceptance_criteria.is_empty()
             && self.source_facts.is_empty()
+            && self.cited_code.is_empty()
             && self.observations.is_empty()
             && self.decisions.is_empty()
             && self.artifacts.is_empty()
@@ -335,11 +342,38 @@ pub fn resolve_task_ids(
 
 /// Retrieves the evidence-backed task context starting from a resolved task ID.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn task_evidence_context<'a>(
     records: &'a [GraphRecord],
     task_id: &str,
 ) -> TaskEvidenceContext<'a> {
+    task_evidence_context_with_retired(records, &[], task_id)
+}
+
+/// [`task_evidence_context`] over a store read that leaves out the code nodes
+/// that `eg refresh` retired, with those nodes.
+///
+/// A link to a retired node is then in
+/// [`cited_code`](TaskEvidenceContext::cited_code) and not in
+/// [`unresolved`](TaskEvidenceContext::unresolved), as over a graph file, whose
+/// lines carry the node.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn task_evidence_context_with_retired<'a>(
+    records: &'a [GraphRecord],
+    retired_nodes: &'a [GraphRecord],
+    task_id: &str,
+) -> TaskEvidenceContext<'a> {
+    let evicted = if retired_nodes.is_empty() {
+        std::collections::HashSet::new()
+    } else {
+        crate::repo_evict::active_eviction_tombstoned_ids(records)
+    };
+    let retired_nodes = || {
+        retired_nodes
+            .iter()
+            .filter(|node| !evicted.contains(node.id()))
+    };
+
     let tombstoned_ids: BTreeSet<&str> = records
         .iter()
         .filter_map(|r| {
@@ -361,10 +395,17 @@ pub fn task_evidence_context<'a>(
     // See `super::liveness`.
     let liveness = super::liveness::Liveness::new(records);
 
-    let present_ids: BTreeSet<&str> = records.iter().map(GraphRecord::id).collect();
+    let present_ids: BTreeSet<&str> = records
+        .iter()
+        .chain(retired_nodes())
+        .map(GraphRecord::id)
+        .collect();
 
-    let by_id: std::collections::BTreeMap<&str, &GraphRecord> =
-        records.iter().map(|r| (r.id(), r)).collect();
+    // A stored version of an ID speaks for it before its retired one.
+    let by_id: std::collections::BTreeMap<&str, &GraphRecord> = retired_nodes()
+        .chain(records)
+        .map(|r| (r.id(), r))
+        .collect();
 
     let has_any_temporal_version: BTreeSet<&str> = records
         .iter()
@@ -565,8 +606,10 @@ pub fn task_evidence_context<'a>(
     let mut temporal_evidence_scanned: BTreeSet<String> = BTreeSet::new();
     let mut evidence_links_scanned: BTreeSet<&str> = BTreeSet::new();
     let mut unresolved = Vec::new();
+    let mut cited_code: BTreeSet<&'a str> = BTreeSet::new();
 
     let classify_and_insert_task = |record_id: &'a str,
+                                    cited_code: &mut BTreeSet<&'a str>,
                                     source_facts: &mut BTreeSet<&'a str>,
                                     observations: &mut BTreeSet<&'a str>,
                                     decisions: &mut BTreeSet<&'a str>,
@@ -574,15 +617,15 @@ pub fn task_evidence_context<'a>(
                                     verification_evidence: &mut BTreeSet<&'a str>,
                                     reviews: &mut BTreeSet<&'a str>|
      -> bool {
+        let Some(GraphRecord::Node { kind, .. }) = by_id.get(record_id) else {
+            return false;
+        };
+        if classify_node(*kind) == Some(ContextSection::SourceFact) {
+            cited_code.insert(record_id);
+        }
         if tombstoned_ids.contains(record_id) && !has_any_temporal_version.contains(record_id) {
             return false;
         }
-        let Some(rec) = by_id.get(record_id) else {
-            return false;
-        };
-        let GraphRecord::Node { kind, .. } = rec else {
-            return false;
-        };
         if *kind == NodeKind::Review {
             reviews.insert(record_id);
             return true;
@@ -645,6 +688,7 @@ pub fn task_evidence_context<'a>(
                     {
                         let was_classified = classify_and_insert_task(
                             id,
+                            &mut cited_code,
                             &mut source_facts,
                             &mut observations,
                             &mut decisions,
@@ -688,6 +732,7 @@ pub fn task_evidence_context<'a>(
                                 {
                                     let target_classified = classify_and_insert_task(
                                         target_id.as_str(),
+                                        &mut cited_code,
                                         &mut source_facts,
                                         &mut observations,
                                         &mut decisions,
@@ -830,11 +875,15 @@ pub fn task_evidence_context<'a>(
         out
     };
 
+    // The task's own edges name their targets without a look at the node.
+    cited_code.extend(source_facts.iter().copied());
+
     TaskEvidenceContext {
         task_id: task_id.to_owned(),
         tasks: tasks_out,
         acceptance_criteria: resolve(&acceptance_criteria),
         source_facts: resolve(&source_facts),
+        cited_code,
         observations: resolve(&observations),
         decisions: resolve(&decisions),
         artifacts: resolve(&artifacts),

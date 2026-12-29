@@ -45,7 +45,6 @@ pub use code_texts::{CodeCursor, CodeText};
 pub use neighborhood::{Question, Reach};
 mod overview;
 mod physical;
-mod string_table;
 mod undecodable;
 mod versions;
 
@@ -801,7 +800,6 @@ impl EmbeddedAletheiaSink {
         let resolved = crate::encrypted_store::resolve_encryption_config(data_dir)
             .map_err(|error| error.to_adapter_error())?;
         config.encryption = resolved.config;
-        string_table::pin_string_ids(&config);
         let db = ::aletheiadb::AletheiaDB::with_unified_config(config).map_err(|error| {
             // Issue #54: the key material loaded (checked pre-open), so a
             // failed open under an encrypted marker means a wrong key.
@@ -4902,14 +4900,18 @@ impl EmbeddedAletheiaSink {
         {
             return Ok(node_id);
         }
-        if let Some(node_id) = self
-            .node_lookup
-            .endpoint_node(record_id, edge_git_commit)
-            .map_err(|message| AdapterError::Rejected {
+        let stored = match self.node_lookup.endpoint_node(record_id, edge_git_commit) {
+            // The commit that such an edge was resolved at, if any, is on the
+            // evidence link of its source (issue #766).
+            Err(_) if edge_git_commit.is_none() && names_a_record_not_a_version(edge_id) => {
+                self.node_lookup.latest_node(record_id)
+            }
+            stored => stored.map_err(|message| AdapterError::Rejected {
                 record_id: edge_id.to_owned(),
                 message: format!("{endpoint} node {record_id} {message}"),
-            })?
-        {
+            })?,
+        };
+        if let Some(node_id) = stored {
             return Ok(node_id);
         }
         if let Some(node_id) = self.history.node_at(record_id, edge_git_commit) {
@@ -7007,6 +7009,16 @@ const fn is_commit_stamped(record: &GraphRecord) -> bool {
 /// Whether `tombstone_id` is the repository-eviction tombstone of `deleted_id`.
 fn is_eviction_tombstone_id(tombstone_id: &str, deleted_id: &str) -> bool {
     tombstone_id == crate::repo_evict::eviction_tombstone_id(deleted_id).0
+}
+
+/// Whether an edge with no commit names a code record, not one of its versions.
+///
+/// True for every domain but the code graph: a log, a review or an agent says
+/// which symbol or file it means. A code edge with no commit beside code at
+/// several commits is a fact about an unknown one of them, so it is refused.
+fn names_a_record_not_a_version(edge_id: &str) -> bool {
+    crate::schema_version::domain_from_record_id(edge_id)
+        .is_some_and(|domain| domain != crate::ir::Domain::CodeGraph.as_str())
 }
 
 fn edge_record_git_commit(record: &GraphRecord) -> Option<&str> {
@@ -12229,6 +12241,29 @@ mod tests {
         obs
     }
 
+    /// A store at `dir` that holds `codegraph:v1:sym` at commits c1 and c2.
+    fn seeded_store(dir: &Path) -> EmbeddedAletheiaSink {
+        let symbol = |commit: &str, time: &str| {
+            GraphRecord::node(
+                "codegraph:v1:sym".to_owned(),
+                NodeKind::Symbol,
+                Some("lib.rs".to_owned()),
+                None,
+                Some("sym".to_owned()),
+                format!("sym at {commit}"),
+            )
+            .with_temporal(temporal_observed(commit, time, time))
+        };
+        let mut sink = EmbeddedAletheiaSink::open(dir).expect("embedded store should open");
+        let history = [
+            symbol("c1", "2026-01-01T00:00:00Z"),
+            symbol("c2", "2026-02-01T00:00:00Z"),
+        ];
+        let report = crate::adapters::ingest_records(&history, &mut sink);
+        assert!(report.is_success(), "{:?}", report.failures);
+        sink
+    }
+
     /// Issue #580: a citer with one unpinned link and one link pinned to the
     /// target's current commit (c2) stores one edge routed to c2, as the
     /// daemon does; pinned to c1 instead, the links disagree and the citer
@@ -12239,34 +12274,6 @@ mod tests {
 
         let link = observes_sym_link;
         let observation = observation_with_links;
-        let symbol = |commit: &str, time: &str| {
-            GraphRecord::node(
-                "codegraph:v1:sym".to_owned(),
-                NodeKind::Symbol,
-                Some("lib.rs".to_owned()),
-                None,
-                Some("sym".to_owned()),
-                format!("sym at {commit}"),
-            )
-            .with_temporal(TemporalMetadata {
-                git_commit: commit.to_owned(),
-                git_parent_commits: Vec::new(),
-                valid_time: time.to_owned(),
-                observed_at: time.to_owned(),
-                author_time: None,
-                valid_time_source: None,
-            })
-        };
-        let seeded_store = |dir: &std::path::Path| {
-            let mut sink = EmbeddedAletheiaSink::open(dir).expect("embedded store should open");
-            let history = vec![
-                symbol("c1", "2026-01-01T00:00:00Z"),
-                symbol("c2", "2026-02-01T00:00:00Z"),
-            ];
-            let report = crate::adapters::ingest_records(&history, &mut sink);
-            assert!(report.is_success(), "{:?}", report.failures);
-            sink
-        };
         let observes_commits = |sink: &EmbeddedAletheiaSink| -> Vec<Option<String>> {
             sink.read_all_records()
                 .expect("store should read")
@@ -12322,6 +12329,114 @@ mod tests {
         );
         assert!(sink.read_back("agent_memory:v1:obs").unwrap().is_none());
         assert!(observes_commits(&sink).is_empty());
+    }
+
+    /// Issue #766: an edge of another domain that names no commit (a backtrace
+    /// frame, a review comment, an `eg link-evidence` link) names a code
+    /// record, not one of its versions. A store that holds the target at
+    /// several commits links it to the newest one and stamps no commit on the
+    /// edge. A code edge with no commit claims a version, so it still fails.
+    #[test]
+    fn an_edge_of_another_domain_without_a_commit_links_to_the_newest_version() {
+        let temp = tempfile::tempdir().expect("temp dir should be created");
+        let source = |id: &str, kind: NodeKind, version: u32| {
+            let mut node =
+                GraphRecord::node(id.to_owned(), kind, None, None, None, "source".to_owned());
+            if let GraphRecord::Node { schema_version, .. } = &mut node {
+                *schema_version = version;
+            }
+            node
+        };
+        let edge = |id: &str, label: EdgeLabel, from: &str, version: u32| {
+            let mut edge = GraphRecord::edge(
+                label,
+                from.to_owned(),
+                "codegraph:v1:sym".to_owned(),
+                None,
+                "names sym".to_owned(),
+            );
+            if let GraphRecord::Edge {
+                id: edge_id,
+                schema_version,
+                ..
+            } = &mut edge
+            {
+                id.clone_into(edge_id);
+                *schema_version = version;
+            }
+            edge
+        };
+        for (domain, kind, label, version) in [
+            (
+                "log:v3",
+                NodeKind::ErrorSignature,
+                EdgeLabel::FrameResolvesTo,
+                crate::ir::LOG_SCHEMA_VERSION,
+            ),
+            (
+                "project:v1",
+                NodeKind::Review,
+                EdgeLabel::TouchesFile,
+                crate::ir::PROJECT_SCHEMA_VERSION,
+            ),
+            (
+                "agent_memory:v1",
+                NodeKind::Observation,
+                EdgeLabel::Observes,
+                crate::ir::AGENT_MEMORY_SCHEMA_VERSION,
+            ),
+        ] {
+            let mut sink = seeded_store(&temp.path().join(domain.replace(':', "-")));
+            let from = format!("{domain}:source");
+            let batch = [
+                source(&from, kind, version),
+                edge(&format!("{domain}:edge"), label, &from, version),
+            ];
+            let report = crate::adapters::ingest_records(&batch, &mut sink);
+            assert!(report.is_success(), "{domain}: {:?}", report.failures);
+
+            let stored = sink
+                .edge_ids_by_record
+                .get(batch[1].id())
+                .unwrap_or_default()
+                .to_vec();
+            assert_eq!(stored.len(), 1, "{domain}");
+            assert_eq!(
+                sink.db.get_edge_target(stored[0]).ok(),
+                sink.node_lookup.node_for_commit("codegraph:v1:sym", "c2"),
+                "{domain}: linked to the newest version"
+            );
+            let read = sink.read_back(batch[1].id()).expect("edge should read");
+            assert!(
+                matches!(read, Some(GraphRecord::Edge { temporal: None, .. })),
+                "{domain}: {read:?}"
+            );
+
+            let again = crate::adapters::ingest_records(&batch, &mut sink);
+            assert_eq!((again.failed, again.unchanged), (0, 2), "{domain}");
+        }
+
+        let mut sink = seeded_store(&temp.path().join("code"));
+        let batch = [
+            source(
+                "codegraph:v1:source",
+                NodeKind::File,
+                crate::ir::SCHEMA_VERSION,
+            ),
+            edge(
+                "codegraph:v1:edge",
+                EdgeLabel::Defines,
+                "codegraph:v1:source",
+                crate::ir::SCHEMA_VERSION,
+            ),
+        ];
+        let report = crate::adapters::ingest_records(&batch, &mut sink);
+        assert_eq!(report.failed, 1, "{:?}", report.failures);
+        assert!(
+            report.failures[0]
+                .message
+                .contains("no matching edge commit")
+        );
     }
 
     /// Reference verdict for edge classification: rebuild EVERY stored

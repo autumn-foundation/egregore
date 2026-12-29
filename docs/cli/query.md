@@ -28,7 +28,7 @@ eg query similar <HANDLE> --data-dir <DIR>  [--limit N] [--format json|text]
 eg query implementors <TRAIT> --graph <PATH>   [--at <COMMIT>] [--as-of <INSTANT>] [--repo <SELECTOR>] [--format json|text]
 eg query implementors <TRAIT> --data-dir <DIR> [--at <COMMIT>] [--as-of <INSTANT>] [--repo <SELECTOR>] [--format json|text]
 eg query context  <NAME>  --graph <PATH>    [--repo-path <DIR>] [--max-records N] [--candidate <RECORD_ID|FILE:SPAN>] [--max-tokens N | --max-bytes N]
-eg query task     <HANDLE> --graph <PATH>
+eg query task     <HANDLE> --graph <PATH> [--at-head | --all-history]
 eg query task-ready       --graph <PATH>    [--format json|text]
 eg query task-ready       --data-dir <DIR>  [--format json|text]
 eg query task-overlap     --graph <PATH>    [--format json|text] [--status <LIST>]
@@ -294,7 +294,7 @@ Evidence-backed audit subcommands have their own pages:
   deliberate argument swaps are marked `reciprocal_token_index`
   ([rename-slips.md](rename-slips.md)).
 - `eg query clone-divergence` — the **missed-fix lead**: over a
-  `scan-history` store, the near-clone pairs at the newest indexed commit
+  `scan-history` store, the near-clone pairs at the current commit
   ranked by the commits that edited one twin and not the other (lone edits),
   with the pair similarity before and after each. A lone edit that split
   twins identical apart from their names ranks first; pairs edited only
@@ -408,6 +408,17 @@ Most subcommands accept exactly one input source:
 
 - `--graph <PATH>` — read from a JSONL file produced by `eg scan` or `eg scan-history`.
 - `--data-dir <DIR>` — read from an embedded `AletheiaDB` store populated by `eg ingest --adapter embedded`. Requires the `embedded-aletheiadb` feature (enabled by default). Providing both `--graph` and `--data-dir` is an error.
+
+A `--data-dir` that is not a store is refused before any lookup: exit `1`,
+nothing on stdout, and one line on stderr that names the cause and the remedy.
+It is never answered as `no_match` or as an empty result.
+
+| `--data-dir` names | Stderr |
+|--------------------|--------|
+| nothing | `error: embedded store not found at <path> - run ...` |
+| an empty folder | `error: embedded store at <path> is empty - run ...` |
+| a folder with a store in its `.egregore`, such as the repository root | `error: <path> is not an embedded store (...) - the store is inside it: pass ...` |
+| any other folder without a `wal` or `indexes` folder | `error: <path> is not an embedded store (...) - run ...` |
 
 `eg query semantic`, `eg query semantic-context`, `eg query semantic-memory`, and `eg query similar` accept **only** `--data-dir`. The store must additionally have been populated with the `--embed` flag (`eg ingest --adapter embedded --data-dir <DIR> --embed`); a store without embeddings returns no results — except `eg query semantic-memory --collapse`, which degrades to normalized-text equality clustering over every recallable memory record without loading a model (issue #163). `eg query semantic` returns only deterministic **code** hits; `eg query semantic-memory` returns only **agent-authored** memory hits — the two are never blended (issue #91). `eg query similar` returns only **code** hits (symbol/file nodes) ranked against the anchor's stored embedding — it never loads a model and never embeds the handle (issue #154). `eg query semantic-context` follows the `eg query context` no-match convention: on no semantic hit clearing `--min-score` it prints `{"ok":false,"error":{"code":"no_match",...}}` to **stdout** and exits `2`.
 
@@ -561,6 +572,18 @@ ingested store, no project config. See [query-lanes.md](query-lanes.md).
 | `1` | An error occurred (missing file, malformed JSONL, ambiguous commit prefix, unknown/ambiguous repository selector, ambiguous unscoped repository collision). A single-line message is written to stderr. No partial JSON appears on stdout. |
 | `2` | No match found. A single-line message is written to stderr. Stdout is empty. (Exception: `eg query resolve` reports a dangling handle as a structured `dangling_handle` JSON envelope on stdout — see the read-back citation contract below.) |
 | `141` | Stdout's reader closed early (`eg query … \| head`). Nothing is written to stderr; the rows the reader took were already printed. Applies to every `eg`/`egregore` command (`src/broken_pipe.rs`). |
+
+### Deleted code on `no_match` (#756)
+
+`eg query context` and `eg query failures` answer about the code at `HEAD`, so
+a handle to deleted code exits `2`. The error object then also carries
+`deleted`: one row per deleted record with its last `repo_relative_path`,
+`span` and `git_commit`, `"status": "deleted"`, and the `deletion` object of
+`eg query symbol` (`basis`, and `deleted_in_commit` when a commit removed it).
+A moved file reads the same way: the old path was deleted by the commit that
+moved it. No `deleted` field means that the store never held such code. With
+`--all-history` the old versions are the answer, so nothing is marked. The MCP
+tools `symbol_context` and `failure_history` add the same rows.
 
 ### Bare-name suggestions on `no_match` (Wayfinder)
 
@@ -1070,9 +1093,12 @@ See [`freshness.md`](freshness.md) for the standalone store-level report.
 
 `eg query symbol` and `eg query file` return an `extraction_completeness` signal (`complete` / `partial`) in their JSON output format.
 - `complete`: The queried file or symbol scope contains zero `Diagnostic` markers (unparsed macro blocks or syntax errors).
+  A file whose syntax tree holds an error has one `syntax_error` marker (issue #777), for example a file with merge-conflict markers; see [diagnostics.md](diagnostics.md).
 - `partial`: The scope contains at least one active `Diagnostic` marker, indicating that code extraction may have been incomplete, and some symbols or elements within this scope might be missing from the index.
 
-For `eg query file <file>`, if the completeness is `partial`, the output also includes a `diagnostics` array enumerating the active diagnostic markers within that file (each containing `record_id`, `repo_relative_path`, and `span`).
+For `eg query file <file>`, if the completeness is `partial`, the output also includes a `diagnostics` array enumerating the active diagnostic markers within that file (each containing `record_id`, `repo_relative_path`, and `span`). The array is on the first printed row.
+
+A path can exist in several repositories of one store. Each row reads only the markers of its own repository (issue #783): without `--repo`, the rows of one repository can be `complete` while the rows of another are `partial`, and each repository's `diagnostics` array is on the first printed row of that repository. A marker whose repository cannot be proven counts for every row at its path, because a hidden gap is worse than a cautious answer.
 
 The completeness signal is advisory and states only that extraction *may* be incomplete in the scope; it does not make direct truth claims about symbol presence or absence.
 

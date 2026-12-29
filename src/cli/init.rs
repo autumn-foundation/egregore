@@ -1226,7 +1226,7 @@ fn read_existing_store(
     if !has_store {
         return Ok(None);
     }
-    let records = load_records_from_data_dir_readonly(data_dir)?;
+    let records = load_records_with_evicted_history(data_dir)?;
     let mut per_domain: BTreeMap<String, usize> = BTreeMap::new();
     let mut history_tip_present = false;
     for record in &records {

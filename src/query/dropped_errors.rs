@@ -395,6 +395,24 @@ fn api_returns_result(api: &str, method: Option<&str>) -> bool {
     }
 }
 
+/// Whether `api`, or `method` on a chain that starts with it, gives a future:
+/// nothing runs before an `.await`. For calls that [`api_returns_result`].
+fn api_returns_future(api: &str, method: Option<&str>) -> bool {
+    let Some((krate @ ("tokio" | "async_std"), _)) = api.split_once("::") else {
+        return false;
+    };
+    let tail: Vec<&str> = api.rsplit("::").take(2).collect();
+    let (name, owner) = (tail[0], tail.get(1).copied().unwrap_or_default());
+    // The cataloged calls of these crates that run at once, as `std`'s do.
+    !matches!(
+        (krate, owner, name, method),
+        ("tokio", "Command", "new", Some("spawn"))
+            | ("tokio", "UnixDatagram", "bind" | "unbound", None)
+            | ("tokio", "UnixListener", "bind", None)
+            | ("async_std", "TcpStream", _, Some("shutdown"))
+    )
+}
+
 /// How an operation gets to its worst effect.
 struct Found<'e> {
     /// The callee whose error is dropped, as written.
@@ -559,7 +577,7 @@ impl<'a> Lane<'a, '_> {
                 _ => unknown,
             };
         }
-        let Some(call) = carried_call(drop.operation, source) else {
+        let Some((call, awaited)) = carried_call(drop.operation, source) else {
             return unknown;
         };
         let (written, method) = match (method_call(call, source), callee(call)) {
@@ -572,6 +590,9 @@ impl<'a> Lane<'a, '_> {
             && let Some(effect) = self.direct(caller, &root)
             && api_returns_result(&effect.api, method)
         {
+            if drop.needs == Needs::Result && !awaited && api_returns_future(&effect.api, method) {
+                return Judged::NotADrop;
+            }
             let operation =
                 method.map_or_else(|| root.clone(), |name| format!("{root}(..).{name}"));
             return at_api(operation, effect);
@@ -582,7 +603,7 @@ impl<'a> Lane<'a, '_> {
             return unknown;
         }
         if drop.needs == Needs::Result {
-            targets.retain(|edge| self.returns_result(edge.0, parser));
+            targets.retain(|edge| self.returns_result(edge.0, awaited, parser));
             if targets.is_empty() {
                 return Judged::NotADrop;
             }
@@ -600,8 +621,9 @@ impl<'a> Lane<'a, '_> {
         }
     }
 
-    /// Whether the signature of `target` says `Result`.
-    fn returns_result(&self, target: &str, parser: &mut Parser) -> bool {
+    /// Whether a call of `target` gives a `Result`: its signature says so, and
+    /// the call is `awaited` if it is an `async fn`.
+    fn returns_result(&self, target: &str, awaited: bool, parser: &mut Parser) -> bool {
         let body = self.functions.get(target).and_then(|f| f.body);
         let body = body.map(spaced);
         let body = body.as_deref();
@@ -612,6 +634,7 @@ impl<'a> Lane<'a, '_> {
             .tree
             .root_node()
             .named_child(0)
+            .filter(|item| awaited || !shapes::is_async(*item))
             .and_then(|item| item.child_by_field_name("return_type"))
             .map(|ty| ty.child_by_field_name("type").unwrap_or(ty))
             .zip(body)

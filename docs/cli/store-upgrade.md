@@ -100,7 +100,7 @@ What 0.4.0 changes for Egregore:
   and need nothing from Egregore.
 - **A kill during an index persist could still swap stored strings.** 0.4.0
   replaces the string table and the files that use it one after another. Egregore
-  now keeps the table append-only, so either order reads correctly
+  kept the table append-only until 0.5.0 did it itself
   ([ADR 0018](../adr/0018-string-ids-stay-append-only.md), #613). For a store
   that was damaged before, see
   [`eg repair run --records`](repair.md#stored-record-repair-issue-613).
