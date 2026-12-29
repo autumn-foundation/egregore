@@ -99,11 +99,23 @@ pub const SYMBOLS_IN: Question = Question {
     reads: Reads::Index("path"),
 };
 
-/// The commits whose SHA is in a range: those that start with a prefix. Three
-/// are enough to know that a prefix is too short.
+/// The commits whose SHA is in a range: those that start with a prefix. Several
+/// repositories can have one commit. Past that, a few are enough to know that a
+/// prefix is too short.
 pub const COMMITS_FROM: Question = Question {
     text: "MATCH (c:Commit) WHERE c.sha >= $from AND c.sha < $to \
-           RETURN c ORDER BY c.sha LIMIT 3",
+           RETURN c ORDER BY c.sha LIMIT 50",
+    parameters: &[("from", Sample::Text), ("to", Sample::Text)],
+    reads: Reads::Index("sha"),
+};
+
+/// Every commit whose SHA is in a range, in no order.
+///
+/// A limit would count the commits of all repositories, so those of one could
+/// hide those of another. With a filter by repository, the engine reads every
+/// commit.
+pub const EVERY_COMMIT_FROM: Question = Question {
+    text: "MATCH (c:Commit) WHERE c.sha >= $from AND c.sha < $to RETURN c",
     parameters: &[("from", Sample::Text), ("to", Sample::Text)],
     reads: Reads::Index("sha"),
 };
@@ -195,6 +207,7 @@ pub fn all() -> Vec<Question> {
         COMMITTED_AT,
         SYMBOLS_IN,
         COMMITS_FROM,
+        EVERY_COMMIT_FROM,
     ];
     for label in NodeLabel::ALL {
         all.extend([page(label), count(label), every(label)]);

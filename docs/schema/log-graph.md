@@ -180,6 +180,13 @@ hashing, so CRLF and LF checkouts yield identical IDs.
 `normalized_template` is the `template-v1` fingerprint **after** redaction, so a
 secret never enters the fingerprint hash preimage.
 
+For a panic as Rust 1.73 and later print it, the template covers the message
+below the header too (issue #765; see
+[Multi-line events](../cli/scan-logs.md#multi-line-events)). Only the IDs of
+those signatures, and of their events and buckets, changed;
+`LOG_SCHEMA_VERSION` stays 3 because the record shape and every other ID did
+not.
+
 Since **schema v2** (issue #361) `LogOccurrenceBucket` identity is **source-aware**:
 the owning `LogSource` (`source_id`) is folded into the bucket's stable ID and
 carried as a required, citable payload field. Two distinct sources (e.g. two app

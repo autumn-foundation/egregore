@@ -329,7 +329,8 @@ retired in between).
 A resumed replay (`--resume-from`) encodes its first new commit against the
 frontier's tip; a frontier written before deltas starts a new chain with a
 full first commit. A rewritten history replayed into the same store branches
-from the shared prefix, and each branch rebuilds on its own.
+from the shared prefix, and each branch rebuilds on its own. The history lanes
+then answer about HEAD's branch ([corpus modes](corpus-modes.md#two-lines-of-one-repository)).
 
 A windowed replay (`--max-commits`, the `eg serve` code feed's bound) roots
 its chain at the window's first commit. When the window moves, that commit is

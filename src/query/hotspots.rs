@@ -15,9 +15,10 @@
 //!   symbol's snapshot at the anchor commit.
 //! - `hotspot_score = change_count x complexity` (saturating).
 //!
-//! The anchor is the newest indexed commit per repository (highest
-//! topological rank, SHA-ascending tie-break), the same anchor `eg query
-//! recency` and `eg query churn` use, never wall-clock time. Only symbols with
+//! The anchor is the current commit per repository (the stamped HEAD when it
+//! is indexed, else the newest indexed commit), the same anchor `eg query
+//! recency` and `eg query churn` use, never wall-clock time. Only the anchor
+//! and its ancestors count (issue #795). Only symbols with
 //! a snapshot at their repository's anchor are live; a symbol deleted before
 //! the anchor never ranks. A score of `0` (never changed after introduction)
 //! is not a hotspot and never ranks.
@@ -30,9 +31,10 @@
 //! descending, then `complexity` descending, then `repo_relative_path`
 //! ascending, then `record_id` ascending.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use super::liveness::Liveness;
+use super::window_anchor::{CommitFacts, HistoryLine, IndexedCommits, history_lines, is_zero};
 use super::{CommitOrder, RepositoryIndex};
 use crate::ir::{GraphRecord, NodeKind, SourceSpan};
 
@@ -44,10 +46,10 @@ pub const HOTSPOTS_MAX_LIMIT: usize = 500;
 
 /// The lane's standing disclaimer, carried on every answer.
 pub const HOTSPOTS_DISCLAIMER: &str = "Leads, not proof: hotspot_score = commits that changed \
-     the symbol's body x its structural complexity at the newest indexed commit. A high score \
+     the symbol's body x its structural complexity at the anchor commit. A high score \
      says where change and decision density meet, not that the code is wrong.";
 
-/// The newest indexed commit a repository scope's hotspots are measured at.
+/// The current commit a repository scope's hotspots are measured at.
 #[derive(serde::Serialize, Clone, PartialEq, Eq, Debug)]
 pub struct HotspotAnchor {
     /// Repository record ID; `None` groups rows the store topology cannot
@@ -57,8 +59,31 @@ pub struct HotspotAnchor {
     /// Human-usable repository identity handle, when attributable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repository: Option<String>,
-    /// The newest indexed commit SHA in the scope.
+    /// The stamped HEAD when it is indexed, else the newest indexed commit.
     pub commit_sha: String,
+    /// Indexed commits of this repository that do not lead to the anchor: a
+    /// line from before a force push, or a window with a gap after it. Their
+    /// changes are not counted. Absent when there are none.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub off_line_commit_count: usize,
+}
+
+impl HotspotAnchor {
+    /// The anchor of `line`, the history of the repository scope `owner`.
+    pub(super) fn new(
+        index: &RepositoryIndex,
+        owner: Option<&str>,
+        line: &HistoryLine<'_>,
+    ) -> Self {
+        Self {
+            repository_id: owner.map(ToOwned::to_owned),
+            repository: owner
+                .and_then(|o| index.display_of(o))
+                .map(ToOwned::to_owned),
+            commit_sha: line.anchor.to_owned(),
+            off_line_commit_count: line.off_line_commit_count,
+        }
+    }
 }
 
 /// One ranked hotspot row.
@@ -179,7 +204,7 @@ pub fn symbol_hotspots(
     let tombstoned = Liveness::new(records).active_tombstoned_ids();
 
     let mut parent_map: BTreeMap<&str, &[String]> = BTreeMap::new();
-    let mut commits_by_owner: BTreeMap<Option<&str>, BTreeSet<&str>> = BTreeMap::new();
+    let mut commits_by_owner: BTreeMap<Option<&str>, IndexedCommits<'_>> = BTreeMap::new();
     let mut symbol_snaps: BTreeMap<&str, BTreeMap<&str, Snap>> = BTreeMap::new();
 
     for record in records {
@@ -208,7 +233,7 @@ pub fn symbol_hotspots(
                 commits_by_owner
                     .entry(index.owner_of(id))
                     .or_default()
-                    .insert(t.git_commit.as_str());
+                    .insert(t.git_commit.as_str(), CommitFacts::from(&**t));
             }
             NodeKind::Symbol => {
                 symbol_snaps.entry(id.as_str()).or_default().insert(
@@ -240,31 +265,22 @@ pub fn symbol_hotspots(
             .then_with(|| a.cmp(b))
     };
 
-    let mut anchor_by_owner: BTreeMap<Option<&str>, &str> = BTreeMap::new();
-    let mut anchors = Vec::new();
-    for (owner, shas) in &commits_by_owner {
-        let Some(anchor) = shas.iter().copied().max_by(by_rank) else {
-            continue;
-        };
-        anchor_by_owner.insert(*owner, anchor);
-        anchors.push(HotspotAnchor {
-            repository_id: owner.map(ToOwned::to_owned),
-            repository: owner
-                .and_then(|o| index.display_of(o))
-                .map(ToOwned::to_owned),
-            commit_sha: anchor.to_owned(),
-        });
-    }
+    let lines = history_lines(records, &commits_by_owner);
+    let anchors = lines
+        .iter()
+        .map(|(owner, line)| HotspotAnchor::new(&index, *owner, line))
+        .collect();
 
     let mut rows = Vec::new();
-    for (sym_id, snaps) in &symbol_snaps {
+    for (sym_id, snaps) in &mut symbol_snaps {
         let owner = index.owner_of(sym_id);
-        let Some(anchor) = anchor_by_owner.get(&owner) else {
+        let Some(line) = lines.get(&owner) else {
             continue;
         };
+        snaps.retain(|sha, _| line.contains(sha));
         // Live means present at the anchor: history replay writes no
         // tombstone for a deletion between commits.
-        let Some(head) = snaps.get(anchor) else {
+        let Some(head) = snaps.get(line.anchor) else {
             continue;
         };
         let (Some(name), Some(kind), Some(path), Some(complexity)) =
@@ -275,7 +291,7 @@ pub fn symbol_hotspots(
 
         let mut changes: Vec<&str> = snaps
             .iter()
-            .filter(|(sha, snap)| body_changed(parent_map.get(*sha).copied(), snap.body, snaps))
+            .filter(|(sha, snap)| body_changed(parent_map.get(*sha).copied(), snap.body, &*snaps))
             .map(|(sha, _)| *sha)
             .collect();
         changes.sort_by(by_rank);

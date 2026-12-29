@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use aletheiadb::core::GLOBAL_INTERNER;
 use aletheiadb::cypher::CypherParameterValue;
 use aletheiadb::query::executor::EntityResult;
-use aletheiadb::{EdgeId, NodeId, PropertyMap, PropertyValue, QueryResults, StorageError};
+use aletheiadb::{Edge, EdgeId, NodeId, PropertyMap, PropertyValue, QueryResults, StorageError};
 
 use super::question::Cell;
 use super::{Store, all_known, damaged, state};
@@ -229,18 +229,39 @@ impl Store {
     ) -> Result<Vec<Arrow>, StoreError> {
         self.edges(id, way, label)
             .into_iter()
-            .map(|edge| {
-                let edge = self.db.get_edge(edge)?;
-                let other = match way {
-                    Way::In => edge.source,
-                    Way::Out => edge.target,
-                };
-                Ok(Arrow {
-                    other: EntryId(other),
-                    stored: Stored(edge.properties),
-                })
-            })
+            .map(|edge| Ok(arrow(self.db.get_edge(edge)?, way)))
             .collect()
+    }
+
+    /// The links of a node with this label as they were `at` a time, as the
+    /// store knows it now.
+    ///
+    /// No index has the labels of the past, so this reads each link that the
+    /// node had then.
+    ///
+    /// # Errors
+    ///
+    /// When the store is damaged.
+    pub fn arrows_at(
+        &self,
+        id: EntryId,
+        way: Way,
+        label: EdgeLabel,
+        at: ValidTime,
+    ) -> Result<Vec<Arrow>, StoreError> {
+        let (at, known) = (at.stamp(), all_known());
+        let edges = match way {
+            Way::In => self.db.get_incoming_edges_at_time(id.0, at, known),
+            Way::Out => self.db.get_outgoing_edges_at_time(id.0, at, known),
+        };
+        let mut arrows = Vec::new();
+        for edge in edges {
+            let edge = self.db.get_edge_at_time(edge, at, known)?;
+            if edge.has_label_str(label.name()) {
+                arrows.push(arrow(edge, way));
+            }
+        }
+        Ok(arrows)
     }
 
     /// How many live links of a node have this label.
@@ -332,6 +353,17 @@ impl Store {
         Ok(self
             .db
             .execute_cypher_with_params(question, parameters(with))?)
+    }
+}
+
+fn arrow(edge: Edge, way: Way) -> Arrow {
+    let other = match way {
+        Way::In => edge.source,
+        Way::Out => edge.target,
+    };
+    Arrow {
+        other: EntryId(other),
+        stored: Stored(edge.properties),
     }
 }
 

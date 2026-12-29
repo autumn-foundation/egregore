@@ -54,6 +54,12 @@ pub enum Found {
 }
 
 impl Found {
+    const fn since(&self) -> ValidTime {
+        match self {
+            Self::Live(version) | Self::Deleted(version) => version.since,
+        }
+    }
+
     /// The node, unless it is deleted.
     #[must_use]
     pub fn live(self) -> Option<Version> {
@@ -126,7 +132,8 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// When `dir` holds something else, or another process has it open.
+    /// When `dir` holds something else, another process has it open, or two of
+    /// its nodes have one key.
     pub fn open(dir: &Path) -> Result<Self, StoreError> {
         claim(dir)?;
         let mut config = durable_config_for_data_dir(dir);
@@ -149,6 +156,14 @@ impl Store {
                     Index::Equal => index.enable()?,
                     Index::Ordered => index.ordered().enable()?,
                 }
+            }
+        }
+        // Each new rule is a record in the log and a look at every node, so
+        // only those that are not there are asked for.
+        let unique = db.list_unique_constraints();
+        for label in NodeLabel::ALL {
+            if !unique.contains(&(label.name().to_owned(), KEY.to_owned())) {
+                db.unique_constraint(label.name(), KEY).enable()?;
             }
         }
         Ok(Self {
@@ -232,7 +247,8 @@ impl Store {
         }
     }
 
-    /// Each version of the node, oldest first.
+    /// Each version of the node, oldest first. A version that a
+    /// [correction](Batch::correcting) replaced is not one of them.
     ///
     /// # Errors
     ///
@@ -241,12 +257,19 @@ impl Store {
         let Some(id) = self.id(node)? else {
             return Ok(Vec::new());
         };
-        self.db
-            .get_node_history(id)?
-            .versions
-            .iter()
-            .map(|version| found(node, &version.properties))
-            .collect()
+        let mut history: Vec<Found> = Vec::new();
+        for version in &self.db.get_node_history(id)?.versions {
+            let version = found(node, &version.properties)?;
+            // Only a correction has the time of the version before it.
+            if history
+                .last()
+                .is_some_and(|last| last.since() == version.since())
+            {
+                history.pop();
+            }
+            history.push(version);
+        }
+        Ok(history)
     }
 
     /// The properties of an edge that is there now.

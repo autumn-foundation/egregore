@@ -1,5 +1,7 @@
 //! What a caller of the store sees.
 
+use aletheiadb::config::durable_config_for_data_dir;
+use aletheiadb::{AletheiaDB, NodeId, PropertyMapBuilder};
 use egregore_store::{
     Batch, EdgeLabel, EdgeRef, Found, NodeLabel, NodeRef, Properties, Receipt, Store, StoreError,
     Tally, ValidTime, Value,
@@ -115,6 +117,70 @@ fn a_change_is_a_version_from_its_time() {
     assert_eq!(read(9).unwrap(), "one");
     assert_eq!(read(10).unwrap(), "two");
     assert_eq!(doc(store.get(&symbol("a")).unwrap()).unwrap(), "two");
+}
+
+#[test]
+fn a_correction_keeps_the_time_of_what_stays() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    for name in ["a", "b", "gone"] {
+        put(&store, 1, name, "one");
+    }
+    put(&store, 5, "a", "two");
+    let mut batch = Batch::new(at(5));
+    let sites = |site: u8| Properties::from([("sites", Value::from(vec![site]))]);
+    batch.link(calls("a", "b"), sites(1)).unwrap();
+    batch.link(calls("a", "gone"), sites(1)).unwrap();
+    store.apply(&batch).unwrap();
+
+    let mut batch = Batch::new(at(9)).correcting();
+    batch
+        .put(symbol("a"), content("a", "two, read better"))
+        .unwrap();
+    batch.put(symbol("new"), content("new", "one")).unwrap();
+    batch.remove(symbol("gone")).unwrap();
+    batch.link(calls("a", "b"), sites(2)).unwrap();
+    batch.link(calls("b", "a"), sites(1)).unwrap();
+    let receipt = store.apply(&batch).unwrap();
+    let tally = |created, updated, deleted| Tally {
+        created,
+        updated,
+        deleted,
+        unchanged: 0,
+    };
+    assert_eq!(receipt.nodes, tally(1, 1, 1));
+    assert_eq!(receipt.edges, tally(1, 1, 1));
+
+    let check = |store: &Store| {
+        let doc = |name: &str, seconds| {
+            let found = store.get_at(&symbol(name), at(seconds)).unwrap();
+            let version = found.and_then(Found::live)?;
+            Some((version.since, version.properties["doc"].clone()))
+        };
+        // What stays has its old time, and the past reads it better.
+        assert_eq!(doc("a", 4), Some((at(1), "one".into())));
+        assert_eq!(doc("a", 5), Some((at(5), "two, read better".into())));
+        assert_eq!(doc("a", 10), Some((at(5), "two, read better".into())));
+        assert_eq!(store.history(&symbol("a")).unwrap().len(), 2);
+        assert_eq!(
+            store.edge_at(&calls("a", "b"), at(5)).unwrap(),
+            Some(sites(2))
+        );
+        // What comes and what goes does so at the time of the correction.
+        assert_eq!(doc("new", 8), None);
+        assert_eq!(doc("new", 9), Some((at(9), "one".into())));
+        assert_eq!(doc("gone", 8), Some((at(1), "one".into())));
+        assert_eq!(doc("gone", 9), None);
+        assert_eq!(store.edge_at(&calls("b", "a"), at(8)).unwrap(), None);
+        assert!(store.edge_at(&calls("a", "gone"), at(8)).unwrap().is_some());
+        assert_eq!(store.edge_at(&calls("a", "gone"), at(9)).unwrap(), None);
+    };
+    check(&store);
+    // The same correction again says nothing new.
+    let again = store.apply(&batch).unwrap();
+    assert_eq!((again.nodes.versions(), again.edges.versions()), (0, 0));
+    drop(store);
+    check(&Store::open(dir.path()).unwrap());
 }
 
 #[test]
@@ -408,6 +474,73 @@ fn two_labels_can_share_a_key() {
     assert!(store.get(&outside).unwrap().is_some());
 }
 
+/// The database of the store, past the rules of [`Store`].
+fn database(dir: &TempDir) -> AletheiaDB {
+    AletheiaDB::with_unified_config(durable_config_for_data_dir(dir.path())).unwrap()
+}
+
+fn second_a(database: &AletheiaDB) -> Result<NodeId, aletheiadb::Error> {
+    let properties = PropertyMapBuilder::new().insert("key", "repo:a").build();
+    database.create_node("Symbol", properties)
+}
+
+#[test]
+fn the_database_refuses_a_second_node_with_a_key() {
+    let (dir, store) = pair();
+    store.save().unwrap();
+    drop(store);
+    let database = database(&dir);
+    let mut unique = database.list_unique_constraints();
+    unique.sort();
+    let mut keys: Vec<_> = NodeLabel::ALL
+        .into_iter()
+        .map(|label| (label.name().to_owned(), "key".to_owned()))
+        .collect();
+    keys.sort();
+    assert_eq!(unique, keys);
+    let error = second_a(&database).unwrap_err().to_string();
+    assert!(error.contains("Symbol.key"), "{error}");
+}
+
+#[test]
+fn a_store_from_before_the_rule_gets_it_when_it_opens() {
+    let (dir, store) = pair();
+    drop(store);
+    let old = database(&dir);
+    old.disable_unique_constraint("Symbol", "key").unwrap();
+    drop(old);
+    drop(Store::open(dir.path()).unwrap());
+    assert!(second_a(&database(&dir)).is_err());
+}
+
+#[test]
+fn a_store_with_two_nodes_for_a_key_does_not_open() {
+    let (dir, store) = pair();
+    drop(store);
+    let broken = database(&dir);
+    broken.disable_unique_constraint("Symbol", "key").unwrap();
+    second_a(&broken).unwrap();
+    drop(broken);
+    let error = Store::open(dir.path()).unwrap_err().to_string();
+    assert!(error.contains("repo:a"), "{error}");
+}
+
+#[test]
+fn an_open_writes_no_rule_that_is_there() {
+    let (dir, store) = pair();
+    drop(store);
+    let size = || -> u64 {
+        std::fs::read_dir(dir.path().join("wal"))
+            .unwrap()
+            .map(|file| file.unwrap().metadata().unwrap().len())
+            .sum()
+    };
+    drop(Store::open(dir.path()).unwrap());
+    let before = size();
+    drop(Store::open(dir.path()).unwrap());
+    assert_eq!(size(), before);
+}
+
 #[test]
 fn writes_from_two_threads_make_one_node_per_key() {
     let dir = TempDir::new().unwrap();
@@ -573,6 +706,14 @@ mod reading {
         assert_eq!(store.count(LIVE, &[]).unwrap(), 1);
         let past = store.entry_at(&symbol("b"), at(3), None).unwrap().unwrap();
         assert!(past.live);
+        // Its link ended with it.
+        let callers = |at| {
+            let arrows = store.arrows_at(found[0].id(), Way::In, EdgeLabel::Calls, at);
+            arrows.unwrap().len()
+        };
+        assert_eq!((callers(at(3)), callers(at(5))), (1, 0));
+        let other = store.arrows_at(found[0].id(), Way::In, EdgeLabel::Contains, at(3));
+        assert!(other.unwrap().is_empty());
         assert!(
             store
                 .entry_at(&symbol("b"), at(-1), None)

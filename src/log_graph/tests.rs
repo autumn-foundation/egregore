@@ -1067,3 +1067,161 @@ fn normalize_frame_path_keeps_repo_and_toolchain_paths() {
         );
     }
 }
+
+// ── Panics as Rust 1.73 and later print them (issue #765) ────────────────────
+
+const TX: &str = "2026-01-02T03:04:05Z";
+
+fn plain_occurrences(text: &str) -> Vec<Occurrence> {
+    parse_plain(text, TX, "2026-01-02T03:00:00Z", std::path::Path::new("."))
+}
+
+fn templates(text: &str) -> Vec<String> {
+    plain_occurrences(text)
+        .into_iter()
+        .map(|o| o.template)
+        .collect()
+}
+
+#[test]
+fn modern_panic_header_is_told_from_the_old_one() {
+    for header in [
+        "thread 'main' (9772) panicked at src/main.rs:1:30:",
+        "thread 'main' panicked at src/main.rs:1:30:",
+        "thread '<unnamed>' panicked at C:\\app\\src\\main.rs:1:30:",
+        "2026-01-02T03:04:05Z ERROR panicked at src/lib.rs:7:9:",
+    ] {
+        assert!(is_modern_panic_header(header), "{header}");
+    }
+    for other in [
+        "thread 'main' panicked at 'boom', src/main.rs:1:30",
+        "thread 'main' panicked at src/main.rs:1:30",
+        "thread 'main' panicked at src/main.rs:",
+        "ERROR at src/main.rs:1:30:",
+        "",
+    ] {
+        assert!(!is_modern_panic_header(other), "{other}");
+    }
+}
+
+#[test]
+fn unrelated_modern_panics_keep_their_messages_and_frames() {
+    let occs = plain_occurrences(
+        "\nthread 'main' (7) panicked at src/a.rs:2:5:\n\
+         no config loaded\n\
+         stack backtrace:\n   0: app::load\n             at ./src/a.rs:2:5\n\
+         note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.\n\
+         \nthread 'main' (7) panicked at src/b.rs:9:1:\n\
+         index out of bounds: the len is 1 but the index is 7\n\
+         stack backtrace:\n   0: app::pick\n             at ./src/b.rs:9:1\n",
+    );
+    assert_eq!(occs.len(), 2);
+    assert_ne!(occs[0].template, occs[1].template);
+    assert!(occs[0].template.contains("no config loaded"));
+    assert_eq!(occs[0].frames[0].module_path.as_deref(), Some("app::load"));
+    assert_eq!(occs[0].frames[0].file_path.as_deref(), Some("src/a.rs"));
+    assert_eq!(occs[1].frames[0].module_path.as_deref(), Some("app::pick"));
+    assert_eq!(occs[1].source_line, 9);
+}
+
+#[test]
+fn a_repeated_modern_panic_is_one_signature_with_or_without_the_hint() {
+    // std prints the `RUST_BACKTRACE=1` hint for the first panic of a process only.
+    let t = templates(
+        "thread 'main' (7) panicked at src/a.rs:2:5:\nno config loaded\n\
+         note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\
+         \nthread 'main' (7) panicked at src/a.rs:2:5:\nno config loaded\n",
+    );
+    assert_eq!(t.len(), 2);
+    assert_eq!(t[0], t[1]);
+    assert!(!t[0].contains("RUST_BACKTRACE"));
+}
+
+#[test]
+fn a_modern_message_with_several_lines_stays_whole_and_mints_no_frames() {
+    // An `unwrap` on an `anyhow::Error`: its cause list looks like frames.
+    let occs = plain_occurrences(
+        "thread 'main' (7) panicked at src/a.rs:2:5:\n\
+         called `Result::unwrap()` on an `Err` value: start\n\
+         \nCaused by:\n    0: connection refused\n    1: ERROR from peer\n\
+         stack backtrace:\n   0: app::load\n             at ./src/a.rs:2:5\n",
+    );
+    assert_eq!(occs.len(), 1);
+    assert!(occs[0].template.contains("connection refused"));
+    assert_eq!(occs[0].frames.len(), 1, "a cause is not a frame");
+    assert_eq!(occs[0].frames[0].module_path.as_deref(), Some("app::load"));
+
+    // `assert_eq!` indents its operands, so they need no end marker.
+    let t = templates(
+        "thread 'main' (7) panicked at src/a.rs:2:5:\n\
+         assertion `left == right` failed\n  left: 1\n right: 2\nserver stopped\n",
+    );
+    assert!(t[0].ends_with("left: <NUM>\n right: <NUM>"), "{}", t[0]);
+}
+
+#[test]
+fn a_modern_panic_without_an_end_marker_takes_no_other_event() {
+    let head = "thread 'main' (7) panicked at src/a.rs:2:5:\n";
+    // Plain output after the message is not part of it, though a later panic
+    // has a marker.
+    let t = templates(&format!(
+        "{head}first\nserver stopped\n\n{head}second\nstack backtrace:\n   0: app::x\n"
+    ));
+    assert_eq!(t.len(), 2);
+    assert!(t[0].ends_with(":\nfirst"), "{}", t[0]);
+
+    // A timestamped line is its own event, straight after the header or later.
+    for between in ["", "first\n"] {
+        let t = templates(&format!(
+            "{head}{between}2026-01-02T03:04:06Z ERROR db down\nstack backtrace:\n   0: app::x\n"
+        ));
+        assert_eq!(t.len(), 2, "{t:?}");
+        assert!(!t[0].contains("db down"));
+        assert!(t[1].contains("db down"));
+    }
+
+    // So is an error with no timestamp, and its backtrace is its own.
+    let occs = plain_occurrences(&format!(
+        "{head}first\nERROR database unavailable\nstack backtrace:\n   0: db::connect\n"
+    ));
+    assert_eq!(occs.len(), 2);
+    assert!(occs[0].template.ends_with(":\nfirst"));
+    assert!(occs[0].frames.is_empty());
+    assert_eq!(occs[1].severity, Severity::Error);
+    assert_eq!(occs[1].frames.len(), 1);
+    // Straight below the header it is the message.
+    let t = templates(&format!("{head}ERROR in config\n"));
+    assert_eq!(t.len(), 1);
+    assert!(t[0].ends_with("ERROR in config"));
+
+    // A header cut off by the next panic, or by the end of the log.
+    assert_eq!(templates(&format!("{head}{head}first\n")).len(), 2);
+    assert_eq!(templates(head).len(), 1);
+    // `panic!("")` prints an empty message line.
+    let t = templates(&format!("{head}\nstack backtrace:\n   0: app::x\n"));
+    assert!(t[0].contains("app::x"), "{}", t[0]);
+}
+
+#[test]
+fn a_secret_in_a_modern_panic_message_is_redacted() {
+    let occs = plain_occurrences(
+        "thread 'main' (7) panicked at src/a.rs:2:5:\n\
+         cannot reach postgres://admin:hunter2secret@db.internal/app\n",
+    );
+    assert!(occs[0].redacted);
+    assert!(!occs[0].template.contains("hunter2secret"));
+}
+
+#[test]
+fn an_old_panic_keeps_its_template() {
+    // The template is the signature's identity: this one must not move.
+    let t = templates(
+        "thread 'main' panicked at 'boom', src/a.rs:2:5\n\
+         note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+    );
+    assert_eq!(
+        t,
+        ["thread 'main' panicked at 'boom', <PATH>\n\
+          note: run with `RUST_BACKTRACE=<NUM>` environment variable to display a backtrace"]
+    );
+}
