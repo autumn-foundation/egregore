@@ -705,35 +705,8 @@ fn find_session_cookie(value: &str) -> Option<usize> {
 }
 
 fn find_api_token(value: &str) -> Option<usize> {
-    // Well-known API token prefixes
-    const PREFIXES: &[&str] = &[
-        "sk-",         // OpenAI and compatible providers
-        "sk_",         // Stripe live/test secret keys
-        "rk_",         // Stripe live/test restricted keys
-        "ghp_",        // GitHub personal access token (classic)
-        "ghs_",        // GitHub server-to-server token
-        "github_pat_", // GitHub fine-grained PAT
-        "glpat-",      // GitLab personal access token
-        "xoxb-",       // Slack bot token
-        "xoxp-",       // Slack user token
-    ];
-    for prefix in PREFIXES {
-        let mut search_from = 0_usize;
-        while let Some(rel) = value[search_from..].find(prefix) {
-            let abs = search_from + rel;
-            let after = &value[abs + prefix.len()..];
-            let len = after
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-                .count();
-            if len >= 20 {
-                return Some(abs);
-            }
-            search_from = abs + prefix.len();
-            if search_from >= value.len() {
-                break;
-            }
-        }
+    if let Some((start, _)) = find_api_prefix_span(value) {
+        return Some(start);
     }
     // Bearer token (HTTP Authorization header) — matched case-insensitively.
     // Scan ALL occurrences so a short example ("Bearer test") does not shadow
@@ -1218,40 +1191,83 @@ fn find_api_token_span_gated(value: &str, anchors: u16) -> Option<(usize, usize)
     best
 }
 
-/// The earliest well-known API token prefix followed by at least 20 token bytes.
+/// Well-known API token prefixes.
+const API_TOKEN_PREFIXES: &[&str] = &[
+    "sk-",         // OpenAI and compatible providers
+    "sk_",         // Stripe live/test secret keys
+    "rk_",         // Stripe live/test restricted keys
+    "ghp_",        // GitHub personal access token (classic)
+    "ghs_",        // GitHub server-to-server token
+    "github_pat_", // GitHub fine-grained PAT
+    "glpat-",      // GitLab personal access token
+    "xoxb-",       // Slack bot token
+    "xoxp-",       // Slack user token
+];
+
+/// The shortest run of token bytes after a prefix that counts as a token.
+const MIN_TOKEN_BYTES: usize = 20;
+
+/// The earliest well-known API token prefix followed by at least
+/// [`MIN_TOKEN_BYTES`] token bytes, unless it is part of a name
+/// ([`is_name_of_words`]).
 fn find_api_prefix_span(value: &str) -> Option<(usize, usize)> {
-    const PREFIXES: &[&str] = &[
-        "sk-",
-        "sk_",
-        "rk_",
-        "ghp_",
-        "ghs_",
-        "github_pat_",
-        "glpat-",
-        "xoxb-",
-        "xoxp-",
-    ];
     let mut best = None;
-    for prefix in PREFIXES {
+    for prefix in API_TOKEN_PREFIXES {
         let mut search_from = 0_usize;
         while let Some(rel) = value[search_from..].find(prefix) {
             let abs = search_from + rel;
             let after = &value[abs + prefix.len()..];
             let len = after
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
                 .count();
-            if len >= 20 {
+            if len >= MIN_TOKEN_BYTES && !is_name_of_words(&value[..abs], &after[..len]) {
                 keep_earlier(&mut best, (abs, prefix.len() + len));
                 break;
             }
             search_from = abs + prefix.len();
-            if search_from >= value.len() {
-                break;
-            }
         }
     }
     best
+}
+
+/// Whether a token prefix is only the end of a word in a name, as in
+/// `task_priority_queue_store`, `network_request_timeout` or `risk-based-review`.
+///
+/// Two things must hold, and in doubt the answer is no, so the text is masked:
+///
+/// - `before` ends in a lowercase letter that belongs to a word. In JSON text
+///   the `n` of a `\n` escape does not;
+/// - `tail`, the token bytes after the prefix, is all words ([`is_word`]). A
+///   generated key is not, also when it stands directly after a word.
+fn is_name_of_words(before: &str, tail: &str) -> bool {
+    let after_a_word = match before.as_bytes() {
+        [] | [.., b'\\', _] => false,
+        [.., last] => last.is_ascii_lowercase(),
+    };
+    after_a_word && tail.split(['_', '-', '.']).all(is_word)
+}
+
+/// Whether `part` of a name is a word: `queue`, `utf8`, `MAIN`, `2026`,
+/// `EventId`, or nothing (`a__b`). Digits stand at the end only, each capital of
+/// a mixed-case word starts a new one, and no word reaches
+/// [`MIN_TOKEN_BYTES`]. Random text breaks one of these within a few bytes.
+fn is_word(part: &str) -> bool {
+    let letters = part.trim_end_matches(|c: char| c.is_ascii_digit());
+    if part.len() - letters.len() >= MIN_TOKEN_BYTES {
+        return false;
+    }
+    if letters.bytes().all(|b| b.is_ascii_uppercase()) {
+        return letters.len() < MIN_TOKEN_BYTES;
+    }
+    letters
+        .split(|c: char| c.is_ascii_uppercase())
+        .enumerate()
+        .all(|(index, rest)| {
+            (index == 0 || !rest.is_empty())
+                && rest.len() < MIN_TOKEN_BYTES
+                && rest.bytes().all(|b| b.is_ascii_lowercase())
+        })
 }
 
 /// The earliest `bearer ` (any ASCII case) followed by at least 20 token bytes.

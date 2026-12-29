@@ -60,6 +60,15 @@ The default policy must redact at least these named classes before persistence:
 | `env_secret` | `.env`-style `KEY=VALUE` assignments whose key matches the documented secret-name allowlist. |
 | `email` | Email addresses (PII), including the Git author email on exported `Commit` records. |
 
+An API key is found by its prefix (`sk-`, `sk_`, `rk_`, `ghp_`, `ghs_`,
+`github_pat_`, `glpat-`, `xoxb-`, `xoxp-`) and at least 20 letters, digits, `-`,
+`_` or `.` after it. A prefix that is only the end of a word in a name is not a
+key, so `task_priority_queue_store`, `network_request_timeout_is_reported` and
+`risk-based-review-checklist` stay as they are. That holds only when the name
+goes on in words (`queue`, `utf8`, `MAIN`, `EventId`, `2026`), each shorter than
+20 characters. A name with any other part, such as `task_3f9ac01b77de4c5d8a21`,
+is masked, because a key can stand directly after a word.
+
 The `api_token` class also covers credentials carried in HTTP form, matched
 case-insensitively wherever they appear in a redacted field (a log line, a
 `curl -H` argument, a header map, a string literal). Only the credential value

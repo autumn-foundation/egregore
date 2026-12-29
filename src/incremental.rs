@@ -213,10 +213,13 @@ use crate::{
 /// 49 -> 50: a file with a syntax error has a `syntax_error` marker (issue
 /// #777). A cache written before would replay the file without it, and the
 /// answer about it would still say `complete`; caches must rebuild.
+/// 50 -> 51: redaction leaves a name such as `task_priority_queue_store` alone.
+/// A cache written before would replay the `<REDACTED:api_token:...>` that hides
+/// a doc comment with such a name; caches must rebuild.
 /// Independent of this version, the cache records the writing binary's
 /// producer signature (issue #234): a signature mismatch invalidates reuse
 /// without a schema bump, and caches missing the signature always rebuild.
-pub(crate) const CACHE_SCHEMA_VERSION: u32 = 50;
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 51;
 
 /// Result of an incremental repository scan.
 #[derive(Debug, Clone, Eq, PartialEq)]
