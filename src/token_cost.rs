@@ -25,6 +25,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::ir::{GraphRecord, NodeKind, SourceSpan};
+use crate::query::marker_owner::{DiagnosticRef, FileDiagnostics};
 use crate::query::{CorpusMode, RepositoryIndex, disclose_corpus};
 
 /// Name of the pinned, deterministic token-count method (AC3).
@@ -338,13 +339,6 @@ pub struct TokenCostReport {
 /// One Egregore answer row, serialized exactly like the `eg query symbol` /
 /// `eg query file` JSON line (AC1: the measured cost is the returned answer).
 #[derive(Debug, Clone, Serialize)]
-struct DiagnosticRef<'a> {
-    record_id: &'a str,
-    repo_relative_path: &'a str,
-    span: SourceSpan,
-}
-
-#[derive(Debug, Clone, Serialize)]
 struct SymbolAnswerRow<'a> {
     record_id: &'a str,
     schema_version: u32,
@@ -523,32 +517,9 @@ where
     // Mirror `query_symbol_all`: sort by (start_line, record_id).
     matched.sort_by(|a, b| symbol_sort_key(a).cmp(&symbol_sort_key(b)));
 
-    let mut diagnostics_by_path: std::collections::HashMap<&str, Vec<DiagnosticRef<'_>>> =
-        std::collections::HashMap::new();
-    if include_diagnostics {
-        for r in records {
-            if let GraphRecord::Node {
-                id,
-                kind: NodeKind::Diagnostic,
-                repo_relative_path: Some(path),
-                span: Some(span),
-                ..
-            } = r
-            {
-                diagnostics_by_path
-                    .entry(path.as_str())
-                    .or_default()
-                    .push(DiagnosticRef {
-                        record_id: id.as_str(),
-                        repo_relative_path: path.as_str(),
-                        span: *span,
-                    });
-            }
-        }
-        for diags in diagnostics_by_path.values_mut() {
-            diags.sort_by_key(|d| (d.span.start_line, d.record_id));
-        }
-    }
+    let diagnostics = include_diagnostics
+        .then(|| FileDiagnostics::build(records, index, &std::collections::BTreeSet::new()));
+    let mut listed: std::collections::BTreeSet<Option<&str>> = std::collections::BTreeSet::new();
 
     // The `eg query symbol` lane discloses the corpus it read on every row
     // (issue #427); `eg query file` does not. Compute it once over the same
@@ -561,7 +532,6 @@ where
     let mut serialized = Vec::with_capacity(matched.len());
     let mut has_expected = false;
     let mut expected_has_handle = false;
-    let mut is_first = true;
     // `eg query file` keeps the FIRST occurrence of each DISTINCT
     // `(repository_id, crate_attribution)` pair and blanks the repeats (issue
     // #117), because a repo-relative path is not globally unique: it can exist
@@ -592,11 +562,6 @@ where
         } = record
         {
             let path = repo_relative_path.as_deref();
-            let (completeness, diags) = path.map_or(("complete", None), |p| {
-                diagnostics_by_path
-                    .get(p)
-                    .map_or(("complete", None), |diags| ("partial", Some(diags.clone())))
-            });
             let git_commit = temporal.as_ref().map(|t| t.git_commit.as_str());
             let repository_id = index.owner_of(id);
             let row = SymbolAnswerRow {
@@ -614,13 +579,14 @@ where
                 git_commit,
                 repository_id,
                 repository: repository_id.and_then(|repo| index.display_of(repo)),
-                extraction_completeness: completeness,
-                diagnostics: if include_diagnostics && is_first {
-                    is_first = false;
-                    diags
-                } else {
-                    None
-                },
+                extraction_completeness: diagnostics.as_ref().map_or("complete", |markers| {
+                    markers.completeness(path, repository_id)
+                }),
+                diagnostics: diagnostics
+                    .as_ref()
+                    .zip(path)
+                    .filter(|_| listed.insert(repository_id))
+                    .and_then(|(markers, path)| markers.listed(path, repository_id)),
                 crate_attribution: if include_declaration_surface {
                     crate_attribution.as_ref()
                 } else {

@@ -47,13 +47,7 @@ impl DaemonCorpus {
         result: &mut serde_json::Value,
         history_only: bool,
     ) -> Result<()> {
-        let mode = result["corpus_mode"].as_str().and_then(corpus_mode_named);
-        if self == Self::AllHistory && mode != Some(query::CorpusMode::Union) {
-            anyhow::bail!(
-                "the running daemon does not support --all-history here; restart it with this \
-                 version of eg, or run the query without --daemon"
-            );
-        }
+        let mode = self.answered_mode(result)?;
         let completeness = RowCompleteness::from_daemon_page(&result["page"]);
         if let Some(cut) = completeness.filter(|completeness| !completeness.result_complete) {
             eprintln!(
@@ -67,11 +61,7 @@ impl DaemonCorpus {
                 })
             );
         }
-        let source = if self == Self::Default {
-            query::CorpusModeSource::Default
-        } else {
-            query::CorpusModeSource::ExplicitFlag
-        };
+        let source = self.source();
         let rows = result["records"].as_array();
         let has_history = mode == Some(query::CorpusMode::HeadAnchored)
             || rows.is_some_and(|rows| rows.iter().any(|row| row["git_commit"].is_string()));
@@ -87,6 +77,42 @@ impl DaemonCorpus {
             }
         }
         Ok(())
+    }
+
+    /// [`Self::check_and_stamp`] for an answer that is one envelope: the
+    /// corpus goes on the envelope. A daemon that reports no corpus leaves the
+    /// answer as it is.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::check_and_stamp`].
+    pub(crate) fn check_and_stamp_answer(self, result: &mut serde_json::Value) -> Result<()> {
+        if let Some(mode) = self.answered_mode(result)? {
+            result["corpus_mode_source"] = serde_json::json!(self.source().as_str());
+            result["corpus_disclaimer"] = serde_json::json!(mode.disclaimer());
+        }
+        Ok(())
+    }
+
+    /// The corpus that the daemon reports, refused when it is not the one
+    /// that `--all-history` asks for.
+    fn answered_mode(self, result: &serde_json::Value) -> Result<Option<query::CorpusMode>> {
+        let mode = result["corpus_mode"].as_str().and_then(corpus_mode_named);
+        if self == Self::AllHistory && mode != Some(query::CorpusMode::Union) {
+            anyhow::bail!(
+                "the running daemon does not support --all-history here; restart it with this \
+                 version of eg, or run the query without --daemon"
+            );
+        }
+        Ok(mode)
+    }
+
+    fn source(self) -> query::CorpusModeSource {
+        if self == Self::Default {
+            query::CorpusModeSource::Default
+        } else {
+            query::CorpusModeSource::ExplicitFlag
+        }
     }
 }
 

@@ -147,7 +147,18 @@ pub fn symbol_lifeline(
     repo_id: Option<&str>,
 ) -> Result<Vec<LifelineEvent>, LifelineError> {
     let index = RepositoryIndex::build(records);
+    code_lifeline(records, &index, NodeKind::Symbol, query, repo_id)
+}
 
+/// [`symbol_lifeline`] for code nodes of `lifeline_kind`, over the index of
+/// `records`.
+pub(super) fn code_lifeline(
+    records: &[GraphRecord],
+    index: &RepositoryIndex,
+    lifeline_kind: NodeKind,
+    query: &str,
+    repo_id: Option<&str>,
+) -> Result<Vec<LifelineEvent>, LifelineError> {
     let is_owned =
         |id: &str| -> bool { repo_id.is_none_or(|r_id| index.owner_of(id) == Some(r_id)) };
 
@@ -169,11 +180,12 @@ pub fn symbol_lifeline(
     for r in records {
         if let GraphRecord::Node {
             id,
-            kind: NodeKind::Symbol,
+            kind,
             name,
             temporal,
             ..
         } = r
+            && *kind == lifeline_kind
         {
             let tombstoned = tombstone_map.contains_key(id.as_str());
             if (tombstoned && temporal.is_none()) || evicted.contains(id.as_str()) {
@@ -245,12 +257,12 @@ pub fn symbol_lifeline(
                 }
             }
             GraphRecord::Node {
-                kind: NodeKind::Symbol,
+                kind,
                 id,
                 temporal: Some(t),
                 summary,
                 ..
-            } if id == target_symbol_id => {
+            } if *kind == lifeline_kind && id == target_symbol_id => {
                 symbol_snapshots.insert(t.git_commit.as_str(), r);
                 symbol_snapshot_bodies.insert(t.git_commit.as_str(), summary.as_str());
             }

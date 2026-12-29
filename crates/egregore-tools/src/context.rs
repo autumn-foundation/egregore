@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use crate::error::ToolError;
 use crate::records::{Records, record_id};
 use crate::view::{View, by_id, id_of, repo_name};
-use crate::{evidence, handle, questions, row};
+use crate::{handle, questions, reports, row};
 
 /// The most characters of a doc comment or a signature.
 const MOST_TEXT: usize = 2_000;
@@ -162,7 +162,7 @@ fn context(view: &View<'_>, symbol: &Entry) -> Result<Value, ToolError> {
         "drift_history": [],
         "unresolved": reported["unresolved"],
         "policy": [],
-        "store_coverage": evidence::coverage(view.store)?,
+        "store_coverage": reports::coverage(view.store)?,
     }))
 }
 
@@ -170,7 +170,7 @@ fn context(view: &View<'_>, symbol: &Entry) -> Result<Value, ToolError> {
 /// `eg query context`.
 fn reports(view: &View<'_>, symbol: &Entry, files: &[&Entry]) -> Result<Value, ToolError> {
     let seeds = files.iter().copied().chain([symbol]).map(Entry::id);
-    let mut records = Records::around(view, seeds, evidence::HOPS, 0)?;
+    let mut records = Records::around(view, seeds, reports::HOPS, 0)?;
     let anchor = record_id(symbol);
     for file in files {
         // The rules find the file of a symbol through this.

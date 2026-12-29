@@ -97,16 +97,16 @@ use crate::{
         build_observation_records_with_producer, mcp_observation_producer, now_rfc3339,
         validate_observation_request,
     },
+    explore::Explorer,
     history_delta::CommitFilter,
     idle_release::{IdleRecords, KEEP_IDLE, release_when_idle},
     ir::{EdgeLabel, EvidenceLink},
     mcp_contract::MCP_CONTRACT_VERSION,
     query,
     record_shape::RecordShape,
-    records_cache::{ReadRecords, RecordsCache},
+    records_cache::RecordsCache,
     schema_version::{UnknownSchemaVersion, record_version, validate_record_version},
     semantic_confidence::{ConfidenceBand, SEMANTIC_CONFIDENT_THRESHOLD, SEMANTIC_SELECTION_BASIS},
-    slim_records::SlimRecords,
 };
 
 // ── Tool parameter types ──────────────────────────────────────────────────────
@@ -617,56 +617,30 @@ impl EgregoreMcpServer {
         serde_json::to_string(&payload).unwrap_or_default()
     }
 
-    /// Answers a call of the explorer from `verb`, as [`Self::answer`] does.
-    ///
-    /// The explorer reads a few fields of each record. So over a daemon from
-    /// before the verb, it takes the full records when a call since the last
-    /// write read them, else a slim copy ([`SlimRecords`]), which takes a
-    /// small part of the memory.
+    /// [`Self::answer`] for the explorer, which counts the stored versions of a
+    /// node and marks deleted code. So over a daemon from before the verb, each
+    /// call reads the store as it is, and no copy is kept.
     fn explore(
-        &self,
         data_dir: &Path,
         repo_path: &Path,
         verb: &str,
         params: &Value,
-        over_records: impl FnOnce(&[GraphRecord]) -> Value,
-        over_slim: impl FnOnce(&SlimRecords) -> Value,
+        over: impl FnOnce(&Explorer) -> Value,
     ) -> String {
         Self::answer_or(data_dir, repo_path, verb, params, || {
-            match self.slim_records(data_dir) {
-                Ok(ReadRecords::Full(records)) => {
-                    let mut payload = over_records(&records);
+            let read =
+                DaemonClient::from_data_dir(data_dir).and_then(|client| client.get_all_records());
+            match read {
+                Ok((stored, _unknown, _ts)) => {
+                    let explorer = Explorer::new(stored);
+                    let mut payload = over(&explorer);
+                    let records = explorer.into_records();
                     stamp_freshness_on_payload(&mut payload, &records, repo_path, Some(data_dir));
                     payload
                 }
-                Ok(ReadRecords::Slim(slim)) => {
-                    let mut payload = over_slim(&slim);
-                    stamp_freshness_on_payload(
-                        &mut payload,
-                        slim.records(),
-                        repo_path,
-                        Some(data_dir),
-                    );
-                    payload
-                }
-                Err(error) => error,
+                Err(error) => daemon_error(&error.to_string()),
             }
         })
-    }
-
-    /// The records for the explorer, in the form that is kept.
-    ///
-    /// # Errors
-    ///
-    /// Returns the `daemon_not_running` or `daemon_stale` envelope.
-    fn slim_records(&self, data_dir: &Path) -> Result<ReadRecords, Value> {
-        let failed = |error: anyhow::Error| daemon_error(&error.to_string());
-        let client = DaemonClient::from_data_dir(data_dir).map_err(failed)?;
-        // As in `current_records`: a fresh read reports the real failure.
-        let generation = client.store_generation().ok().flatten();
-        self.records
-            .get_or_read_slim(generation, || client.get_slim_records())
-            .map_err(failed)
     }
 
     /// Keeps the records of the last read in `records`, which the feeds of
@@ -1556,7 +1530,7 @@ impl EgregoreMcpServer {
         })
     }
 
-    /// Lists the live nodes of the store that match a text, a kind, a
+    /// Lists the nodes of the store that match a text, a kind, a
     /// domain and a repository, a page at a time, with the counts of each
     /// kind and domain. The read side of the zerg index explorer.
     #[tool(description = "Browse the nodes of the store: give any of `text` \
@@ -1566,8 +1540,10 @@ impl EgregoreMcpServer {
             `next_after` to pass as `after` for the next page, the `total` \
             match count, the counts of each kind and domain among the nodes \
             that match the text and repo, and every repository of the \
-            store. The latest write of each id wins and a tombstoned id is \
-            gone. `outcome` is `no_match` when nothing matches. Rows are \
+            store. A row shows the version at HEAD. Code that HEAD no longer \
+            has keeps its row, with its last version and `status` `deleted` \
+            instead of `live`; `total` and the counts include it. `outcome` \
+            is `no_match` when nothing matches. Rows are \
             leads; the domain says how far to trust each one.")]
     #[must_use]
     pub fn browse_nodes(&self, Parameters(args): Parameters<BrowseNodesArgs>) -> String {
@@ -1581,7 +1557,7 @@ impl EgregoreMcpServer {
             after: args.after.as_deref(),
             limit: args.limit,
         };
-        self.explore(
+        Self::explore(
             &data_dir,
             &repo_path,
             "browse_nodes",
@@ -1593,8 +1569,7 @@ impl EgregoreMcpServer {
                 "after": args.after,
                 "limit": args.limit,
             }),
-            |records| crate::explore::browse_nodes(records, &query),
-            |slim| crate::explore::browse_nodes(slim.records(), &query),
+            |explorer| explorer.browse(&query),
         )
     }
 
@@ -1604,9 +1579,12 @@ impl EgregoreMcpServer {
     #[tool(description = "One node of the store by record `id`: its row, \
             its fields (strings control-sanitized, free text capped), and \
             the edges in and out of it, each with its label and a row for \
-            the node at the other end (`missing: true` when that node is \
-            gone). At most `limit` edges per direction (default 100, at \
-            most 500); `counts` and `labels` cover every edge. Errors use \
+            the node at the other end (`missing: true` when the store does \
+            not hold it). The row and each edge have a `status`: `live`, or \
+            `deleted` when HEAD no longer has it. Live edges come first. At \
+            most `limit` edges per direction (default 100, at most 500); \
+            `counts` and `labels` cover every edge, and `deleted_counts` \
+            the deleted ones. Errors use \
             the stable envelope (no_match, missing_argument).")]
     #[must_use]
     pub fn node_neighbors(&self, Parameters(args): Parameters<NodeNeighborsArgs>) -> String {
@@ -1615,13 +1593,12 @@ impl EgregoreMcpServer {
         }
         let data_dir = self.data_dir_for(args.data_dir.as_deref());
         let repo_path = self.repo_path_for(args.repo_path.as_deref());
-        self.explore(
+        Self::explore(
             &data_dir,
             &repo_path,
             "node_neighbors",
             &json!({ "id": args.id, "limit": args.limit }),
-            |records| crate::explore::node_neighbors(records, &args.id, args.limit),
-            |slim| slim.node_neighbors(&args.id, args.limit),
+            |explorer| explorer.neighbors(&args.id, args.limit),
         )
     }
 

@@ -751,6 +751,30 @@ built as the graph takes them, and `Graph::extend` grows the record list once
 for all of them. A record is 1,480 bytes wide, mostly fields that an edge
 never has, so the record list is still over half of what remains.
 
+## `eg scan`: two crafted files that cost the square of their size (issue #748)
+
+Release build, 4 cores, trunk `62357a6` before and after. The graphs are
+byte-identical with the wall-clock stamps masked: these inputs, `corpus/`, this
+repository and `scan-history --max-commits 3` over it.
+
+| Input | Source | Peak before | Peak after | Time before | Time after |
+|---|---|---|---|---|---|
+| 1,000 types with a method `f` and 1,000 `g().f()` calls, one file | 68 KB | 362 MB | 84 MB | 1.2 s | 0.2 s |
+| 3,000 × 3,000, one file | 212 KB | 2,827 MB | 161 MB | 10.5 s | 0.6 s |
+| 400 × 400, two files | 27 KB | 457 MB | 455 MB | 1.0 s | 0.7 s |
+| 3,000 functions in one function | 35 KB | 58 MB | 55 MB | 3.0 s | 0.1 s |
+| 6,000 functions in one function | 71 KB | 87 MB | 83 MB | 12.7 s | 0.2 s |
+
+- **Same-file pairs.** Each ambiguous call was one map entry per method of the
+  name, to label the edges of the per-file pass. That pass emits few of them.
+  `SameFileCallResolutions` now holds each set of candidates once, and a caller
+  names its sets.
+- **Items of a block.** Each nested function read every item of the blocks
+  around it again. `LocalScopes` now reads a block once.
+
+The two-file input keeps its peak on purpose: each pair is an edge of the graph,
+and no edge is dropped.
+
 ## `eg scan`: same-named type check, baseline (2026-12-28, trunk `2b8eddb`)
 
 A Rust `impl` that names its trait or type without a path is resolved only when

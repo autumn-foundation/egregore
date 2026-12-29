@@ -71,12 +71,22 @@ pub fn tool_symbol_context_from_records(records: &[GraphRecord], symbol_name: &s
 /// When `candidate` is `None`, the name is resolved with
 /// [`query::symbol_context`]: a name shared by distinct identities returns
 /// the `ambiguous_symbol` disambiguation error instead of a blended answer.
+///
+/// The answer is about the code at `HEAD`, as `eg query context` gives it:
+/// `records` may hold deleted code and old versions, and those are absent
+/// here ([`query::current_state_view`], issue #756).
 #[must_use]
 pub fn tool_symbol_context_from_records_with_candidate(
     records: &[GraphRecord],
     symbol_name: &str,
     candidate: Option<&str>,
 ) -> Value {
+    // Which domains the store holds is a fact about all of it.
+    let coverage = query::StoreCoverage::from_records(records);
+    let view = query::current_state_view(records, &query::RepositoryIndex::build(records));
+    let stored = records;
+    let records: &[GraphRecord] = &view;
+
     // Disambiguated re-query: anchor on exactly one symbol identity.
     if let Some(selector) = candidate {
         let anchor = records
@@ -93,23 +103,17 @@ pub fn tool_symbol_context_from_records_with_candidate(
             })
             .or_else(|| query::resolve_symbol_file_span_handle(records, selector));
         let Some(anchor) = anchor else {
-            return json!({
-                "ok": false,
-                "error": { "code": "no_match", "candidate": selector }
-            });
+            return symbol_miss(stored, "candidate", selector);
         };
         let ctx = query::record_context(records, anchor.id());
         if ctx.is_no_match() {
-            return json!({
-                "ok": false,
-                "error": { "code": "no_match", "candidate": selector }
-            });
+            return symbol_miss(stored, "candidate", selector);
         }
         let name = match anchor {
             GraphRecord::Node { name: Some(n), .. } => n.as_str(),
             _ => selector,
         };
-        return symbol_context_payload(records, &ctx, name);
+        return symbol_context_payload(records, &ctx, name, coverage);
     }
 
     let ctx = query::symbol_context(records, symbol_name);
@@ -143,13 +147,47 @@ pub fn tool_symbol_context_from_records_with_candidate(
     }
 
     if ctx.is_no_match() {
-        return json!({
-            "ok": false,
-            "error": { "code": "no_match", "symbol_name": symbol_name }
-        });
+        return symbol_miss(stored, "symbol_name", symbol_name);
     }
 
-    symbol_context_payload(records, &ctx, symbol_name)
+    symbol_context_payload(records, &ctx, symbol_name, coverage)
+}
+
+/// The `no_match` of `symbol_context` for the `handle` in the field `key`.
+fn symbol_miss(stored: &[GraphRecord], key: &str, handle: &str) -> Value {
+    let mut payload = json!({ "ok": false, "error": { "code": "no_match", key: handle } });
+    tell_deleted_code(
+        &mut payload,
+        stored,
+        &[],
+        handle,
+        query::HandleScope::Symbols,
+    );
+    payload
+}
+
+/// Names the deleted code behind a refusal in `error.deleted`, so that a
+/// handle to code that is gone does not read as one that never was.
+///
+/// `stored` is what the answer was read from, before the cut to `HEAD`.
+/// `retired` holds the retired code nodes that a store read leaves out.
+pub(crate) fn tell_deleted_code(
+    payload: &mut Value,
+    stored: &[GraphRecord],
+    retired: &[GraphRecord],
+    handle: &str,
+    scope: query::HandleScope,
+) {
+    let index = query::RepositoryIndex::build(stored);
+    let deleted = query::deleted_code_of_handle(stored, retired, handle, scope, &index);
+    query::add_deleted_code(payload, &deleted);
+}
+
+/// Whether `payload` refuses a handle and names no deleted code.
+pub(crate) fn is_bare_miss(payload: &Value) -> bool {
+    let error = &payload["error"];
+    matches!(error["code"].as_str(), Some("no_match" | "stale_handle"))
+        && error["deleted"].is_null()
 }
 
 /// Renders the `ok:true` symbol-context payload from a resolved
@@ -159,6 +197,7 @@ fn symbol_context_payload(
     records: &[GraphRecord],
     ctx: &query::SymbolContext<'_>,
     symbol_name: &str,
+    coverage: query::StoreCoverage,
 ) -> Value {
     let trust = query::TrustIndex::build(records);
 
@@ -245,10 +284,9 @@ fn symbol_context_payload(
         "drift_history": drift_history,
         "unresolved": unresolved,
         "policy": policy,
-        // Issue #196: store-level domain presence. The twins always receive
-        // the full record slice (`get_all_records`), so `from_records` reads
-        // the whole store.
-        "store_coverage": crate::query::StoreCoverage::from_records(records),
+        // Issue #196: store-level domain presence, read from the records
+        // before the cut to `HEAD`.
+        "store_coverage": coverage,
     })
 }
 
@@ -353,14 +391,24 @@ pub fn tool_task_evidence_from_records(records: &[GraphRecord], id_or_handle: &s
         })
         .collect();
 
+    let (corpus_mode, ..) = query::disclose_corpus(records, query::CorpusMode::HeadAnchored);
     // Reuses the index built above: each build scans the whole graph and
     // allocates the node/edge/tombstone maps plus a temporal resolver, so a
     // second one would double that cost per request for no benefit.
-    let source_facts: Vec<Value> = ctx
-        .source_facts
-        .iter()
-        .filter_map(|r| record_to_source_fact(r, &trust))
-        .collect();
+    let source_facts: Vec<Value> = query::task_code_facts(
+        records,
+        &[],
+        &ctx.cited_code,
+        &query::RepositoryIndex::build(records),
+        corpus_mode,
+    )
+    .iter()
+    .filter_map(|fact| {
+        let mut row = record_to_source_fact(fact.record, &trust)?;
+        fact.mark(&mut row);
+        Some(row)
+    })
+    .collect();
     let observations: Vec<Value> = ctx
         .observations
         .iter()
@@ -398,6 +446,7 @@ pub fn tool_task_evidence_from_records(records: &[GraphRecord], id_or_handle: &s
     json!({
         "ok": true,
         "task_id": task_id,
+        "corpus_mode": corpus_mode.as_str(),
         "tasks": tasks,
         "acceptance_criteria": acceptance_criteria,
         "source_facts": source_facts,
@@ -444,9 +493,16 @@ pub fn tool_task_evidence_from_records(records: &[GraphRecord], id_or_handle: &s
 /// Rows reuse the CLI's redaction-safe serializers — no raw transcript text,
 /// command stdout/stderr, or patch hunks appear anywhere; only hashes,
 /// handles, bounded summaries, and redaction markers.
+///
+/// A handle names the code at `HEAD`, as in `eg query failures`: `records` may
+/// hold deleted code and old versions, and those are absent here
+/// ([`query::current_state_view`], issue #756).
 #[must_use]
 pub fn tool_failure_history_from_records(records: &[GraphRecord], handle: &str) -> Value {
     let repo_index = query::RepositoryIndex::build(records);
+    let view = query::current_state_view(records, &repo_index);
+    let stored = records;
+    let records: &[GraphRecord] = &view;
     let target = match query::resolve_failure_handle(records, handle, &repo_index, None) {
         Ok(target) => target,
         Err(query::FailureHandleError::Ambiguous { handle, candidates }) => {
@@ -481,10 +537,18 @@ pub fn tool_failure_history_from_records(records: &[GraphRecord], handle: &str) 
         } else {
             "no_match"
         };
-        return json!({
+        let mut payload = json!({
             "ok": false,
             "error": { "code": code, "handle": handle },
         });
+        tell_deleted_code(
+            &mut payload,
+            stored,
+            &[],
+            handle,
+            query::HandleScope::AnyCode,
+        );
+        return payload;
     }
 
     let ctx = query::failure_history_context(records, &target);

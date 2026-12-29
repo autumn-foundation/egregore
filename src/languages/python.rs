@@ -10,7 +10,8 @@ use crate::{
     ir::{EdgeLabel, Graph, GraphRecord, NodeKind, stable_id},
     languages::common::{
         SymbolBody, add_graph_edge, collapse_whitespace, emit_reference_edges, identifier_text,
-        next_symbol_ordinal, node_name, path_segments, reference_text, repeatable_node_id, span,
+        next_symbol_ordinal, node_name, path_segments, record_syntax_errors, reference_text,
+        repeatable_node_id, span,
     },
 };
 
@@ -85,7 +86,9 @@ pub fn extract_file_source(
             extractor.emit_reference_edges();
             Ok(())
         },
-    )
+    )?;
+    record_syntax_errors(&tree, file, file_id, repository_id, "python", graph);
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]

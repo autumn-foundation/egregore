@@ -25,9 +25,10 @@ pub(crate) fn failure_attempt_json<'a>(
     }
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn query_failures_cmd(
     records: &[GraphRecord],
+    retired: &RetiredCode,
     handle: &str,
     index: &query::RepositoryIndex,
     repo_scope: Option<&str>,
@@ -40,6 +41,7 @@ pub(crate) fn query_failures_cmd(
     // off-HEAD records BEFORE traversal.
     let (corpus_mode, corpus_mode_source, filtered) =
         resolve_current_state_corpus(records, index, false, at_head, all_history)?;
+    let stored = records;
     let records: &[GraphRecord] = filtered.as_deref().unwrap_or(records);
 
     let target = match query::resolve_failure_handle(records, handle, index, repo_scope) {
@@ -67,6 +69,22 @@ pub(crate) fn query_failures_cmd(
             "ok": false,
             "error": { "code": code, "handle": handle },
         });
+        if !all_history {
+            let mut deleted = query::deleted_code_of_handle(
+                stored,
+                &retired.nodes,
+                handle,
+                query::HandleScope::AnyCode,
+                index,
+            );
+            if repo_scope.is_some() {
+                let parents = retired_attribution_parents(stored, &retired.parents);
+                deleted.retain(|deleted| {
+                    owner_through_parents(index, deleted.record.id(), &parents) == repo_scope
+                });
+            }
+            query::add_deleted_code(&mut envelope, &deleted);
+        }
         add_name_suggestions(&mut envelope, records, handle, index, repo_scope);
         println!("{}", history_window::to_json(&envelope)?);
         std::process::exit(2);

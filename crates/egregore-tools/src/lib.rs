@@ -22,6 +22,7 @@ mod radius;
 mod range;
 mod record;
 mod records;
+mod reports;
 mod row;
 mod search;
 mod spans;
@@ -33,7 +34,6 @@ pub use aletheia_egregore::explore::BrowseQuery;
 pub use at::{AtQuestion, symbol_at};
 pub use context::symbol_context;
 pub use error::ToolError;
-pub use evidence::{failure_history, task_evidence};
 pub use explore::{browse_nodes, node_neighbors};
 pub use query::{Asked, Cursors};
 pub use radius::{RadiusQuestion, blast_radius};
@@ -42,6 +42,7 @@ pub use record::{
     Author, Decision, Evidence, Failure, Observation, record_decision, record_failure,
     record_observation,
 };
+pub use reports::{failure_history, task_evidence};
 pub use search::{CodeVectors, VectorError};
 pub use spans::hot_paths;
 pub use store::{inspect_store, stamp_freshness, store_freshness};

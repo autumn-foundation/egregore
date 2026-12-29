@@ -173,6 +173,12 @@ Evidence-backed context for a named code symbol, trust-separated by domain.
 Empty result: a symbol with no records returns the **`no_match`** error
 (§5.8), never an empty `ok: true` payload — so "not found" is unambiguous.
 
+Over a store that holds Git history the answer is about the code at `HEAD`, as
+in `eg query context`. A live symbol is listed once, at its current span. A
+symbol that was deleted is `no_match`, by its name and as a `candidate`, and
+never makes a live name ambiguous. The refusal names the deletion in
+`error.deleted` (§5.8). `symbol_at` (with a commit) reads code that is gone.
+
 ### 4.3 `task_evidence`
 
 Evidence-backed context for a task: canonical record ID, GitHub URL,
@@ -194,7 +200,8 @@ GitHub short handle, or local JSONL handle.
 | `task_id` | string | stable | Resolved canonical task record ID |
 | `tasks` | array | stable | The anchor task row(s) (§5.3) |
 | `acceptance_criteria` | array | stable | Linked-item rows (§5.3); a row with `status: "verified"` may carry a nested `verification_record` object (provisional) |
-| `source_facts` | array | stable | §5.1 |
+| `corpus_mode` | string | provisional | The corpus of `source_facts`: `head_anchored`, or `single_snapshot` when the store does not know its `HEAD` (#767) |
+| `source_facts` | array | stable | §5.1. Each cited record once, at `HEAD`; then those that the current code no longer has, with `status: "deleted"` and a `deletion` object (both provisional, absent on a live row; #767) |
 | `observations` | array | stable | §5.2. `Decision` records never appear here; see `decisions` |
 | `decisions` | array | provisional | §5.9; added by #191 |
 | `artifacts` | array | stable | §5.3 |
@@ -271,6 +278,10 @@ summaries, and redaction markers.
 A resolved target with no recorded failures returns a successful,
 explicitly-empty answer (empty sections + `safety_note`) — distinct from an
 unresolvable handle, which is a structured error.
+
+Over a store that holds Git history a code handle names the code at `HEAD`: a
+symbol or file that was deleted or moved away is `no_match` (or
+`stale_handle`), and `error.deleted` names the deletion (§5.8).
 
 **Errors** — see §5.8: `missing_argument` (empty `handle`),
 `unsupported_handle` (malformed canonical ID), `ambiguous_handle`
@@ -597,10 +608,14 @@ is never evidence for itself. The write rules of §4.6 hold.
 
 ### 4.12 `browse_nodes`
 
-Browse the live nodes of the store, for the index explorer of zerg
-(`src/explore.rs`). The latest write of each id wins, and an id whose latest
-write is a tombstone is gone. A history store keeps several versions of one
-id; the row counts them in `versions`.
+Browse the nodes of the store, for the index explorer of zerg
+(`src/explore.rs`). Each id has one row. A history store keeps several versions
+of one id: the row shows the one at `HEAD` and counts them in `versions`.
+
+Code that `HEAD` no longer has keeps its row, so that it can be found. The row
+shows its last version, with `status: "deleted"`. `eg query symbol` says how it
+was deleted. A commit, a task or a log is never `deleted`. Code that only a
+plain scan wrote, and that a tombstone then removed, is gone.
 
 **Inputs**
 
@@ -622,19 +637,20 @@ id; the row counts them in `versions`.
 | `ok` | `true` | stable | |
 | `outcome` | `"matched"` \| `"no_match"` | stable | |
 | `query` | object | stable | The echoed filters, the resolved repository ID and the clamped `limit` |
-| `total` | integer | stable | Every match, not only the page |
+| `total` | integer | stable | Every match, not only the page; deleted code counts |
 | `nodes` | array | stable | Node rows (below), sorted by record ID |
 | `next_after` | string \| null | stable | Pass as `after` for the next page; `null` on the last page |
-| `kinds`, `domains` | object | stable | Counts among the nodes that match `text` and `repo`, before the `kind` and `domain` filters |
+| `kinds`, `domains` | object | stable | Counts among the nodes that match `text` and `repo`, before the `kind` and `domain` filters; deleted code counts |
 | `repositories` | array | stable | `{id, display}` of each repository of the store |
 | `disclaimer` | string | stable | |
 | `freshness` | object | stable | §6 |
 
 A node row is `{id, kind, domain, name, symbol_kind, path, span: {start_line,
-end_line}, repo, repo_display, summary, versions, blast_radius}`. `name`
+end_line}, repo, repo_display, summary, versions, status, blast_radius}`. `name`
 falls back to a task title. `summary` and `name` are capped at 240
-characters with a `…` marker. `blast_radius` is `true` for a `File` or a
-`Symbol`, which `blast_radius` takes as a handle. Every string is
+characters with a `…` marker. `status` is `live` or `deleted`. `blast_radius`
+is `true` for a live `File` or `Symbol`, which `blast_radius` takes as a
+handle. Every string is
 control-sanitized; a record ID is never cut.
 
 **Errors**: `unknown_repository_selector`, `ambiguous_repository_selector`,
@@ -662,16 +678,17 @@ of zerg (`src/explore.rs`).
 |---|---|---|---|
 | `ok` | `true` | stable | |
 | `node` | object | stable | The node row of §4.12 |
-| `fields` | object | provisional | The stored record; strings control-sanitized, each capped at 4000 characters with a `…` marker |
-| `outgoing`, `incoming` | array | stable | `{edge_id, label, node}`, sorted by label then the other ID; `node` is a node row, or `{id, missing: true}` when the other end is gone |
+| `fields` | object | provisional | The version that the row shows, whole; strings control-sanitized, each capped at 4000 characters with a `…` marker |
+| `outgoing`, `incoming` | array | stable | `{edge_id, label, status, node}`: live edges first, then by label and the other ID. `status` is `deleted` for an edge of the code that `HEAD` no longer has, such as a removed call. `node` is a node row, or `{id, missing: true}` when the store does not hold the other end |
 | `counts` | object | stable | `outgoing` and `incoming`: every edge, before `limit` |
+| `deleted_counts` | object | stable | `outgoing` and `incoming`: how many of `counts` are deleted edges |
 | `labels` | object | stable | `outgoing` and `incoming`: the count of each label |
 | `limit` | integer | stable | The clamped limit |
 | `disclaimer` | string | stable | |
 | `freshness` | object | stable | §6 |
 
-**Errors**: `missing_argument` (no `id`), `no_match` (no live node has the
-ID), plus the daemon codes.
+**Errors**: `missing_argument` (no `id`), `no_match` (the store holds no node
+with the ID), plus the daemon codes.
 
 ---
 
@@ -813,7 +830,15 @@ Every error shares one stable envelope:
 | `ambiguous_repository` | Same-name collision across repositories | `repositories`, `includes_unattributed_rows` | Caller must query a single-repository store (issue #67) |
 | `ambiguous_symbol` | Name matched >1 distinct symbol | `symbol_name`, `candidates` (array of objects with `record_id`, `repo_relative_path`, `span`, `file_span_handle`) | `symbol_context` (ADR 0007, issue #192) and `symbol_at`: re-query with the `candidate` argument — the tool never picks one |
 
-The agent rule: `no_match` ⇒ the entity does not exist; `daemon_not_running`
+`symbol_context` and `failure_history` add `deleted` (array, provisional) to
+`no_match` and `stale_handle` when the handle names code that the store once
+held (#756): one row per record, with `record_id`, `kind`, `name`,
+`repo_relative_path`, `span` and `git_commit` of the last recorded version,
+`status: "deleted"`, and the `deletion` object of `eg query symbol` (`basis`,
+`deleted_in_commit`, …). Without `deleted`, the store has no record of such
+code.
+
+The agent rule: `no_match` ⇒ the entity does not exist now; `daemon_not_running`
 / `daemon_stale` ⇒ the store cannot be read. The two are never conflated.
 Error `code` identifiers are stable; adding a new code is additive.
 

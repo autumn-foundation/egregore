@@ -235,10 +235,13 @@ pub(crate) fn apply_supersession<'a, R: SupersessionRow<'a>>(
 /// record ID or a `file:span` handle); otherwise look the name up directly.
 /// Exits the process with a JSON error envelope when the recall is
 /// ambiguous or matches nothing.
+///
+/// `tell_deleted` adds to a refusal the deleted code that the handle names.
 fn resolve_symbol_or_candidate<'a>(
     records: &'a [GraphRecord],
     symbol_name: &'a str,
     candidate: Option<&'a str>,
+    tell_deleted: &dyn Fn(&mut serde_json::Value, &str),
 ) -> Result<(query::SymbolContext<'a>, &'a str)> {
     if let Some(selector) = candidate {
         let anchor = records
@@ -255,12 +258,12 @@ fn resolve_symbol_or_candidate<'a>(
             })
             .or_else(|| query::resolve_symbol_file_span_handle(records, selector));
         let Some(anchor) = anchor else {
-            emit_no_match_candidate(selector)?;
+            emit_no_match_candidate(selector, tell_deleted)?;
             std::process::exit(2);
         };
         let ctx = query::record_context(records, anchor.id());
         if ctx.is_no_match() {
-            emit_no_match_candidate(selector)?;
+            emit_no_match_candidate(selector, tell_deleted)?;
             std::process::exit(2);
         }
         let name = match anchor {
@@ -304,6 +307,7 @@ fn resolve_symbol_or_candidate<'a>(
                 "symbol_name": symbol_name
             }
         });
+        tell_deleted(&mut envelope, symbol_name);
         // `records` is already the repository-scoped view the lane answers
         // over, so the suggestions need no further scope.
         let index = query::RepositoryIndex::build(records);
@@ -321,15 +325,32 @@ fn resolve_symbol_or_candidate<'a>(
     Ok((ctx, symbol_name))
 }
 
+/// Adds the deleted symbol that `handle` names to a refusal (issue #756).
+fn tell_deleted_symbol(
+    envelope: &mut serde_json::Value,
+    stored: &[GraphRecord],
+    retired: &RetiredCode,
+    handle: &str,
+    index: &query::RepositoryIndex,
+) {
+    let scope = query::HandleScope::Symbols;
+    let deleted = query::deleted_code_of_handle(stored, &retired.nodes, handle, scope, index);
+    query::add_deleted_code(envelope, &deleted);
+}
+
 /// Emit the `no_match` envelope for an unresolvable `--candidate` selector.
-fn emit_no_match_candidate(selector: &str) -> Result<()> {
-    let envelope = serde_json::json!({
+fn emit_no_match_candidate(
+    selector: &str,
+    tell_deleted: &dyn Fn(&mut serde_json::Value, &str),
+) -> Result<()> {
+    let mut envelope = serde_json::json!({
         "ok": false,
         "error": {
             "code": "no_match",
             "candidate": selector,
         }
     });
+    tell_deleted(&mut envelope, selector);
     println!("{}", history_window::to_json(&envelope)?);
     Ok(())
 }
@@ -337,6 +358,7 @@ fn emit_no_match_candidate(selector: &str) -> Result<()> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn query_context_cmd(
     records: &[GraphRecord],
+    retired: &RetiredCode,
     symbol_name: &str,
     freshness: Option<(String, &'static str)>,
     supersession: crate::temporal_status::SupersessionMode,
@@ -356,11 +378,18 @@ pub(crate) fn query_context_cmd(
     let index = query::RepositoryIndex::build(records);
     let (corpus_mode, corpus_mode_source, filtered) =
         resolve_current_state_corpus(records, &index, false, at_head, all_history)?;
+    let stored = records;
     let records: &[GraphRecord] = filtered.as_deref().unwrap_or(records);
 
     // Issue #192: a name shared by distinct symbols is reported, never merged;
     // `--candidate` re-queries for exactly one of them.
-    let (ctx, display_name) = resolve_symbol_or_candidate(records, symbol_name, candidate)?;
+    let tell_deleted = |envelope: &mut serde_json::Value, handle: &str| {
+        if !all_history {
+            tell_deleted_symbol(envelope, stored, retired, handle, &index);
+        }
+    };
+    let (ctx, display_name) =
+        resolve_symbol_or_candidate(records, symbol_name, candidate, &tell_deleted)?;
 
     let trust = query::TrustIndex::build(records);
     let sections = build_context_sections(records, &ctx, &trust);
@@ -555,5 +584,7 @@ pub(crate) fn context_source_fact<'a>(
             .or_else(|| temporal.as_ref().map(|t| t.valid_time.as_str())),
         language: language.as_deref(),
         symbol_kind: symbol_kind.as_deref(),
+        status: None,
+        deletion: None,
     })
 }

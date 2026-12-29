@@ -19,9 +19,9 @@ use egregore_store::{EdgeLabel, NodeLabel, Value as Stored};
 use serde_json::{Value, json};
 
 use crate::error::ToolError;
-use crate::evidence::{self, any};
 use crate::places::Places;
 use crate::records::{Records, record_id};
+use crate::reports::{self, any};
 use crate::spans::{self, Signature};
 use crate::view::{View, id_of, inside, repo_name};
 use crate::{questions, row};
@@ -150,7 +150,7 @@ fn attempts(view: &View<'_>, changed: &BTreeSet<EntryId>) -> Result<Attempts, To
     if !named {
         return Ok(Attempts::default());
     }
-    let (hops, code_hops) = (evidence::HOPS, evidence::CODE_HOPS);
+    let (hops, code_hops) = (reports::HOPS, reports::CODE_HOPS);
     let records = Records::around(view, changed.iter().copied(), hops, code_hops)?;
     let target = ResolvedFailureTarget {
         handle: String::new(),

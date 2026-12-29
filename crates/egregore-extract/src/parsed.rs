@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use aletheia_egregore::extract::SYNTAX_ERROR;
 use aletheia_egregore::ir::{
     EdgeLabel as Said, EntryPointKind, GraphRecord, NodeKind, SourceSpan, SymbolRole,
 };
@@ -31,6 +32,8 @@ pub struct Parsed {
     pub links: Vec<(Link, String, String)>,
     pub imports: Vec<Import>,
     pub marks: Vec<(Span, Mark)>,
+    /// A place in the file did not parse, so symbols can be missing.
+    pub syntax_error: bool,
     /// The secrets that a marker replaced, in the texts of this file.
     pub redacted: RedactionTally,
     /// The records that the pass over the imports reads.
@@ -113,6 +116,7 @@ impl Parsed {
             links: Vec::new(),
             imports: Vec::new(),
             marks: Vec::new(),
+            syntax_error: false,
             redacted,
             import_records: Vec::new(),
         };
@@ -250,6 +254,7 @@ impl Parsed {
                     },
                 ));
             }
+            NodeKind::Diagnostic if name == SYNTAX_ERROR => self.syntax_error = true,
             other => return Err(no_place(path, other.as_str())),
         }
         Ok(())

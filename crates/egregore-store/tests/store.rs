@@ -1,5 +1,7 @@
 //! What a caller of the store sees.
 
+use aletheiadb::config::durable_config_for_data_dir;
+use aletheiadb::{AletheiaDB, NodeId, PropertyMapBuilder};
 use egregore_store::{
     Batch, EdgeLabel, EdgeRef, Found, NodeLabel, NodeRef, Properties, Receipt, Store, StoreError,
     Tally, ValidTime, Value,
@@ -515,6 +517,73 @@ fn two_labels_can_share_a_key() {
     batch.put(outside.clone(), outside_content("a")).unwrap();
     assert_eq!(store.apply(&batch).unwrap().nodes, tally(1, 0, 0, 0));
     assert!(store.get(&outside).unwrap().is_some());
+}
+
+/// The database of the store, past the rules of [`Store`].
+fn database(dir: &TempDir) -> AletheiaDB {
+    AletheiaDB::with_unified_config(durable_config_for_data_dir(dir.path())).unwrap()
+}
+
+fn second_a(database: &AletheiaDB) -> Result<NodeId, aletheiadb::Error> {
+    let properties = PropertyMapBuilder::new().insert("key", "repo:a").build();
+    database.create_node("Symbol", properties)
+}
+
+#[test]
+fn the_database_refuses_a_second_node_with_a_key() {
+    let (dir, store) = pair();
+    store.save().unwrap();
+    drop(store);
+    let database = database(&dir);
+    let mut unique = database.list_unique_constraints();
+    unique.sort();
+    let mut keys: Vec<_> = NodeLabel::ALL
+        .into_iter()
+        .map(|label| (label.name().to_owned(), "key".to_owned()))
+        .collect();
+    keys.sort();
+    assert_eq!(unique, keys);
+    let error = second_a(&database).unwrap_err().to_string();
+    assert!(error.contains("Symbol.key"), "{error}");
+}
+
+#[test]
+fn a_store_from_before_the_rule_gets_it_when_it_opens() {
+    let (dir, store) = pair();
+    drop(store);
+    let old = database(&dir);
+    old.disable_unique_constraint("Symbol", "key").unwrap();
+    drop(old);
+    drop(Store::open(dir.path()).unwrap());
+    assert!(second_a(&database(&dir)).is_err());
+}
+
+#[test]
+fn a_store_with_two_nodes_for_a_key_does_not_open() {
+    let (dir, store) = pair();
+    drop(store);
+    let broken = database(&dir);
+    broken.disable_unique_constraint("Symbol", "key").unwrap();
+    second_a(&broken).unwrap();
+    drop(broken);
+    let error = Store::open(dir.path()).unwrap_err().to_string();
+    assert!(error.contains("repo:a"), "{error}");
+}
+
+#[test]
+fn an_open_writes_no_rule_that_is_there() {
+    let (dir, store) = pair();
+    drop(store);
+    let size = || -> u64 {
+        std::fs::read_dir(dir.path().join("wal"))
+            .unwrap()
+            .map(|file| file.unwrap().metadata().unwrap().len())
+            .sum()
+    };
+    drop(Store::open(dir.path()).unwrap());
+    let before = size();
+    drop(Store::open(dir.path()).unwrap());
+    assert_eq!(size(), before);
 }
 
 #[test]

@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::liveness::Liveness;
+use super::window_anchor::{CommitFacts, IndexedCommits, history_lines, is_zero};
 use super::{CommitOrder, RepositoryIndex};
 use crate::ir::{EdgeLabel, GraphRecord, NodeKind};
 
@@ -51,10 +52,17 @@ pub struct ChurnCommitRange {
     pub repository: Option<String>,
     /// First commit (inclusive) in deterministic topological order.
     pub first_commit: String,
-    /// Last commit (inclusive) in deterministic topological order.
+    /// Last commit (inclusive): the stamped HEAD when it is indexed, else the
+    /// newest indexed commit.
     pub last_commit: String,
-    /// Number of distinct commits in the scope.
+    /// Number of distinct commits in the range: the last commit and its
+    /// indexed ancestors.
     pub commit_count: usize,
+    /// Indexed commits of this repository that do not lead to `last_commit`:
+    /// a line from before a force push, or a window with a gap after it. They
+    /// are not counted. Absent when there are none.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub off_line_commit_count: usize,
 }
 
 /// Deterministic file-churn ranking over a `scan-history` temporal store.
@@ -107,7 +115,8 @@ pub enum FileChurnError {
 ///
 /// Counting is graph-native and read-only: a file's churn is the number of
 /// distinct commit SHAs among `CHANGED_IN` edges from its `File` node to
-/// `Commit` nodes. Only paths with a live (non-tombstoned) `File` node can
+/// `Commit` nodes that are the current commit or an ancestor of it (issue
+/// #795). Only paths with a live (non-tombstoned) `File` node can
 /// rank, so untracked, ignored, and non-indexed paths never appear — history
 /// replay only records committed, Git-tracked source files (#67/#99).
 ///
@@ -155,7 +164,7 @@ pub fn file_churn(
 
     // Commit node record ID → SHA, and per-repository-scope SHA sets.
     let mut commit_sha_by_node: BTreeMap<&str, &str> = BTreeMap::new();
-    let mut commits_by_owner: BTreeMap<Option<&str>, BTreeSet<&str>> = BTreeMap::new();
+    let mut commits_by_owner: BTreeMap<Option<&str>, IndexedCommits<'_>> = BTreeMap::new();
     // Live File node record ID → (path, schema_version).
     let mut files: BTreeMap<&str, (&str, u32)> = BTreeMap::new();
 
@@ -186,7 +195,13 @@ pub fn file_churn(
                     commits_by_owner
                         .entry(index.owner_of(id))
                         .or_default()
-                        .insert(sha);
+                        .insert(
+                            sha,
+                            temporal
+                                .as_deref()
+                                .map(CommitFacts::from)
+                                .unwrap_or_default(),
+                        );
                 }
             }
             NodeKind::File => {
@@ -201,6 +216,10 @@ pub fn file_churn(
     if commit_sha_by_node.is_empty() {
         return Err(FileChurnError::NoHistory);
     }
+
+    // Only the current commit and its ancestors count: a store can also hold
+    // a line that a force push abandoned (issue #795).
+    let lines = history_lines(records, &commits_by_owner);
 
     // File node ID → distinct commit SHAs that modified it.
     let mut changed_commits: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
@@ -227,7 +246,11 @@ pub fn file_churn(
         if !files.contains_key(source.as_str()) {
             continue;
         }
-        if let Some(&sha) = commit_sha_by_node.get(target.as_str()) {
+        if let Some(&sha) = commit_sha_by_node.get(target.as_str())
+            && lines
+                .get(&index.owner_of(target))
+                .is_some_and(|line| line.contains(sha))
+        {
             changed_commits
                 .entry(source.as_str())
                 .or_default()
@@ -242,35 +265,34 @@ pub fn file_churn(
     // Deterministic inclusive bounds per repository scope: topological rank
     // first (longest ancestor chain), SHA ascending as the stable tie-break.
     let commit_order = CommitOrder::build(records);
+    let by_rank = |a: &&str, b: &&str| {
+        commit_order
+            .rank(a)
+            .cmp(&commit_order.rank(b))
+            .then_with(|| a.cmp(b))
+    };
     let range_bounds = |shas: &BTreeSet<&str>| -> Option<(String, String)> {
-        let mut ordered: Vec<&str> = shas.iter().copied().collect();
-        ordered.sort_by(|a, b| {
-            commit_order
-                .rank(a)
-                .cmp(&commit_order.rank(b))
-                .then(a.cmp(b))
-        });
-        match (ordered.first(), ordered.last()) {
-            (Some(first), Some(last)) => Some(((*first).to_owned(), (*last).to_owned())),
-            _ => None,
-        }
+        let first = shas.iter().copied().min_by(by_rank)?;
+        let last = shas.iter().copied().max_by(by_rank)?;
+        Some((first.to_owned(), last.to_owned()))
     };
 
     let mut commit_ranges = Vec::new();
     let mut bounds_by_owner: BTreeMap<Option<&str>, (String, String)> = BTreeMap::new();
-    for (owner, shas) in &commits_by_owner {
-        if let Some((first, last)) = range_bounds(shas) {
-            bounds_by_owner.insert(*owner, (first.clone(), last.clone()));
-            commit_ranges.push(ChurnCommitRange {
-                repository_id: owner.map(ToOwned::to_owned),
-                repository: owner
-                    .and_then(|o| index.display_of(o))
-                    .map(ToOwned::to_owned),
-                first_commit: first,
-                last_commit: last,
-                commit_count: shas.len(),
-            });
-        }
+    for (owner, line) in &lines {
+        let first = line.commits().min_by(by_rank).unwrap_or(line.anchor);
+        let (first, last) = (first.to_owned(), line.anchor.to_owned());
+        bounds_by_owner.insert(*owner, (first.clone(), last.clone()));
+        commit_ranges.push(ChurnCommitRange {
+            repository_id: owner.map(ToOwned::to_owned),
+            repository: owner
+                .and_then(|o| index.display_of(o))
+                .map(ToOwned::to_owned),
+            first_commit: first,
+            last_commit: last,
+            commit_count: line.commits().count(),
+            off_line_commit_count: line.off_line_commit_count,
+        });
     }
 
     let mut rows: Vec<ChurnFile> = Vec::new();

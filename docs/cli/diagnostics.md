@@ -24,6 +24,16 @@ the scanner mints:
 | unsupported macro invocation | `unsupported macro invocation println!` | a `macro_invocation` naming no uniquely resolvable repo-defined macro: external macros (e.g. `println!`), or a repo name defined zero or ≥2 times |
 | unresolved call | `unresolved call external_crate::missing_fn` | a call with no in-repo resolution target |
 | unresolved dispatch | `unresolved trait-dispatch target Trait::method (no in-crate implementor method)` | a trait call with no matching implementor |
+| syntax error (`name`: `syntax_error`) | `syntax error: 3 places in this file did not parse, symbols can be missing` | the file parsed with errors (issue #777), so code near them can have no record |
+
+A file has at most one `syntax_error` marker, however many errors it holds. Its
+span is the first place that did not parse and the summary counts the places.
+The parser guesses how to go on after an error, so a missing symbol can be
+outside the span: read the whole file as incomplete. A stray `<<<<<<<` from a
+merge is the common cause. All four languages have the marker. Valid code that
+a Tree-sitter grammar does not know yet gets it too, even when no symbol was
+lost. A file that does not parse at all is skipped instead (see
+[scan.md](scan.md)).
 
 A `macro_invocation` that names exactly one repo-defined `macro_rules!`
 macro does not surface here at all: it resolves repo-wide to a `CALLS`
@@ -95,7 +105,9 @@ unsupported macro invocation println! @ src/main.rs:5 [codegraph:v5:…]
 - `--repo <SELECTOR>` — the standard repository selector (record ID, display
   name, basename/override, remote URL, root commit SHA, or canonical path). An
   unknown or ambiguous selector exits 1 with the standard machine-readable
-  diagnostic on stderr; it never yields a silent empty result.
+  diagnostic on stderr; it never yields a silent empty result. When two
+  repositories have the same path, each marker stays with the repository that
+  produced it.
 - `--file <PATH>` — restrict to one repo-relative file path (exact match).
   A path naming no `File` node in the selected store slice exits 2 with a
   machine-readable `unknown_file` envelope — a typo is never a silent "clean".
@@ -136,7 +148,9 @@ Each gap is a deterministic `Diagnostic` code-graph node emitted by `eg scan` /
 - `name` — the diagnostic subject (`println!`, `unresolved_dispatch: Trait::method`, …);
 - `summary` — the human summary (`unsupported macro invocation println!`, …);
 - `repo_relative_path` + `span` — the citable file/span handle;
-- a `CONTAINS` edge from the owning `File` node (repository attribution);
+- the owning repository, derived when the store is read: the one with a `File`
+  at the marker's path or, when several have one, the one whose ID is in the
+  marker's stable ID (issue #783). No edge records it;
 - standard temporal metadata on history-backed records.
 
 Trust separation holds: `Diagnostic` gap nodes live in the code-graph domain

@@ -140,7 +140,8 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// When `dir` holds something else, or another process has it open.
+    /// When `dir` holds something else, another process has it open, or two of
+    /// its nodes have one key.
     pub fn open(dir: &Path) -> Result<Self, StoreError> {
         claim(dir)?;
         let mut config = durable_config_for_data_dir(dir);
@@ -163,6 +164,14 @@ impl Store {
                     Index::Equal => index.enable()?,
                     Index::Ordered => index.ordered().enable()?,
                 }
+            }
+        }
+        // Each new rule is a record in the log and a look at every node, so
+        // only those that are not there are asked for.
+        let unique = db.list_unique_constraints();
+        for label in NodeLabel::ALL {
+            if !unique.contains(&(label.name().to_owned(), KEY.to_owned())) {
+                db.unique_constraint(label.name(), KEY).enable()?;
             }
         }
         Ok(Self {

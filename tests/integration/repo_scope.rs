@@ -1394,3 +1394,222 @@ fn scoped_file_query_with_no_match_in_selected_repo_exits_no_match() {
         .code(2)
         .stdout(predicate::str::is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// Issue #783: extraction markers of a colliding path stay in the repository
+// that produced them, in either store order.
+// ---------------------------------------------------------------------------
+
+/// Two repositories with `src/lib.rs` and a shared symbol, one store file per
+/// merge order. Only `widget-b` has markers in it: an unresolved call, a macro
+/// and an unresolved trait dispatch.
+///
+/// Returns `(tempdir, [a then b, b then a], marker_ids_of_b)`.
+fn scanned_marker_collision() -> (tempfile::TempDir, [PathBuf; 2], Vec<String>) {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let mut scans = Vec::new();
+    for (dir, body) in [
+        ("widget-a", "pub fn clean() {}\npub fn shared() {}\n"),
+        (
+            "widget-b",
+            "pub trait Remote {\n    fn go(&self);\n}\npub fn gap(far: &dyn Remote) {\n    \
+             other::missing();\n    todo!();\n    far.go();\n}\npub fn shared() {}\n",
+        ),
+    ] {
+        let src = temp.path().join(dir).join("src");
+        fs::create_dir_all(&src).expect("create src dir");
+        fs::write(src.join("lib.rs"), body).expect("write lib.rs");
+        let out = temp.path().join(format!("{dir}.jsonl"));
+        eg().arg("scan")
+            .arg(temp.path().join(dir))
+            .arg("--out")
+            .arg(&out)
+            .args(["--repo-id-override", dir])
+            .assert()
+            .success();
+        scans.push(fs::read_to_string(&out).expect("read scan"));
+    }
+    let markers = |jsonl: &str| -> Vec<serde_json::Value> {
+        parse_jsonl(jsonl.as_bytes())
+            .into_iter()
+            .filter(|record| record["kind"] == "Diagnostic")
+            .collect()
+    };
+    assert!(markers(&scans[0]).is_empty(), "widget-a must scan clean");
+    let of_b = markers(&scans[1]);
+    for prefix in ["other::missing", "todo!", "unresolved_dispatch: "] {
+        assert!(
+            of_b.iter()
+                .any(|m| m["name"].as_str().is_some_and(|n| n.starts_with(prefix))),
+            "widget-b needs a `{prefix}` marker: {of_b:?}"
+        );
+    }
+    let mut ids: Vec<String> = of_b
+        .iter()
+        .map(|m| m["id"].as_str().expect("marker id").to_owned())
+        .collect();
+    ids.sort();
+
+    let stores = [("ab.jsonl", 0, 1), ("ba.jsonl", 1, 0)].map(|(name, first, second)| {
+        let store = temp.path().join(name);
+        fs::write(&store, format!("{}{}", scans[first], scans[second])).expect("write store");
+        store
+    });
+    (temp, stores, ids)
+}
+
+/// The sorted record IDs of the markers that `rows` list.
+fn listed_markers<'r>(rows: impl IntoIterator<Item = &'r serde_json::Value>) -> Vec<String> {
+    let mut ids: Vec<String> = rows
+        .into_iter()
+        .filter_map(|row| row["diagnostics"].as_array())
+        .flatten()
+        .map(|marker| marker["record_id"].as_str().expect("record_id").to_owned())
+        .collect();
+    ids.sort();
+    ids
+}
+
+fn query_rows(store: &PathBuf, args: &[&str]) -> Vec<serde_json::Value> {
+    let assert = eg()
+        .arg("query")
+        .args(args)
+        .arg("--graph")
+        .arg(store)
+        .assert()
+        .success();
+    parse_jsonl(&assert.get_output().stdout)
+}
+
+#[test]
+fn scoped_file_query_lists_only_its_own_repositorys_markers() {
+    let (_temp, stores, markers) = scanned_marker_collision();
+    for store in &stores {
+        let clean = query_rows(store, &["file", "src/lib.rs", "--repo", "widget-a"]);
+        assert_eq!(clean.len(), 2);
+        assert_eq!(listed_markers(&clean), Vec::<String>::new());
+        for row in &clean {
+            assert_eq!(row["extraction_completeness"], "complete", "{row}");
+        }
+
+        let partial = query_rows(store, &["file", "src/lib.rs", "--repo", "widget-b"]);
+        assert_eq!(listed_markers(&partial), markers);
+        for row in &partial {
+            assert_eq!(row["extraction_completeness"], "partial", "{row}");
+        }
+    }
+}
+
+#[test]
+fn unscoped_file_query_keeps_markers_on_their_own_repositorys_rows() {
+    let (_temp, stores, markers) = scanned_marker_collision();
+    let answers = stores.each_ref().map(|store| {
+        let rows = query_rows(store, &["file", "src/lib.rs"]);
+        for row in &rows {
+            let expected = if row["repository"] == "widget-b" {
+                "partial"
+            } else {
+                "complete"
+            };
+            assert_eq!(row["extraction_completeness"], expected, "{row}");
+        }
+        let first_of_b = rows
+            .iter()
+            .find(|row| row["repository"] == "widget-b")
+            .expect("a widget-b row");
+        assert_eq!(listed_markers([first_of_b]), markers);
+        assert_eq!(listed_markers(&rows), markers, "listed once");
+        rows
+    });
+    assert_eq!(answers[0], answers[1], "store order must not matter");
+}
+
+#[test]
+fn role_scope_keeps_the_markers_of_a_partial_file() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let src = temp.path().join("repo/src");
+    fs::create_dir_all(&src).expect("create src dir");
+    fs::write(
+        src.join("lib.rs"),
+        "pub fn gap() {\n    other::missing();\n}\n#[test]\nfn checks() {}\n",
+    )
+    .expect("write lib.rs");
+    let store = temp.path().join("g.jsonl");
+    eg().arg("scan")
+        .arg(temp.path().join("repo"))
+        .arg("--out")
+        .arg(&store)
+        .assert()
+        .success();
+    for role in ["all", "production", "test"] {
+        let rows = query_rows(&store, &["file", "src/lib.rs", "--role", role]);
+        assert_eq!(rows[0]["extraction_completeness"], "partial");
+        assert_eq!(listed_markers([&rows[0]]).len(), 1, "--role {role}");
+    }
+}
+
+#[test]
+fn symbol_lanes_read_completeness_from_their_own_repository() {
+    let (_temp, stores, _) = scanned_marker_collision();
+    for store in &stores {
+        for lane in [["symbol", "shared"], ["symbols", "share*"]] {
+            let rows = query_rows(store, &lane);
+            assert_eq!(rows.len(), 2);
+            for row in rows {
+                let expected = if row["repository"] == "widget-b" {
+                    "partial"
+                } else {
+                    "complete"
+                };
+                assert_eq!(row["extraction_completeness"], expected, "{row}");
+            }
+        }
+    }
+}
+
+#[test]
+fn diagnostics_lane_scopes_markers_of_a_colliding_path() {
+    let (_temp, stores, markers) = scanned_marker_collision();
+    for store in &stores {
+        let clean = query_rows(store, &["diagnostics", "--repo", "widget-a"]);
+        assert_eq!(clean[0]["empty_reason"], "no_gaps_in_scope");
+
+        for args in [&["diagnostics", "--repo", "widget-b"][..], &["diagnostics"]] {
+            let rows = query_rows(store, args);
+            let mut ids: Vec<&str> = rows
+                .iter()
+                .map(|row| row["record_id"].as_str().expect("record_id"))
+                .collect();
+            ids.sort_unstable();
+            assert_eq!(ids, markers);
+            for row in &rows {
+                assert_eq!(row["repository"], "widget-b", "{row}");
+            }
+        }
+    }
+}
+
+#[test]
+fn risk_markers_lane_scopes_markers_of_a_colliding_path() {
+    let (_temp, stores, _) = scanned_marker_collision();
+    for store in &stores {
+        let markers = |args: &[&str]| -> Vec<serde_json::Value> {
+            let assert = eg()
+                .args(["query", "risk-markers", "--graph"])
+                .arg(store)
+                .args(args)
+                .assert()
+                .success();
+            let answer: serde_json::Value =
+                serde_json::from_slice(&assert.get_output().stdout).expect("JSON envelope");
+            answer["markers"].as_array().expect("markers").clone()
+        };
+        assert!(markers(&["--repo", "widget-a"]).is_empty());
+        for args in [&["--repo", "widget-b"][..], &[]] {
+            let rows = markers(args);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["macro_name"], "todo!");
+            assert_eq!(rows[0]["repository"], "widget-b");
+        }
+    }
+}
