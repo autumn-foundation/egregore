@@ -549,11 +549,13 @@ mod tests {
     fn a_feed_hashes_all_bytes_in_order() {
         let most = Feed::MOST_WAITING;
         let long = [1, most - 1, most, most + 1, 3 * most, 7, 0, most / 2, most];
-        for sizes in [&[][..], &[5], &[most], &[most, 1], &long, &[9; 5_000]] {
+        let many = vec![9; 5_000];
+        for sizes in [&[][..], &[5], &[most], &[most, 1], &long, &many] {
             let mut feed = Feed::new();
             let mut plain = blake3::Hasher::new();
             for (at, size) in sizes.iter().enumerate() {
-                let bytes: Vec<u8> = (0..*size).map(|i| ((i + at) % 251) as u8).collect();
+                let start = u8::try_from(at % 251).unwrap();
+                let bytes: Vec<u8> = (start..251).chain(0..start).cycle().take(*size).collect();
                 feed.write(&bytes);
                 plain.update(&bytes);
             }
