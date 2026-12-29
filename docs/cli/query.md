@@ -92,6 +92,8 @@ eg query effects          --graph <PATH>    [--repo <SELECTOR>] [--kind process,
 eg query effects          --data-dir <DIR>  [--repo <SELECTOR>] [--kind process,network,fs_write,fs_read,env,clock,exit] [--also KIND=PATH]... [--under <PREFIX>] [--from <SYMBOL> [--max-depth N] [--include-ambiguous]] [--include-tests] [--limit N] [--format json|text]
 eg query async-blocking   --graph <PATH>    [--repo <SELECTOR>] [--under <PREFIX> | --entry <SYMBOL>] [--kind block_on,sleep,process,network,fs_write,fs_read] [--also KIND=PATH]... [--max-depth N] [--include-ambiguous] [--include-tests] [--limit N] [--format json|text]
 eg query async-blocking   --data-dir <DIR>  [--repo <SELECTOR>] [--under <PREFIX> | --entry <SYMBOL>] [--kind block_on,sleep,process,network,fs_write,fs_read] [--also KIND=PATH]... [--max-depth N] [--include-ambiguous] [--include-tests] [--limit N] [--format json|text]
+eg query lock-order       --graph <PATH>    [--repo <SELECTOR>] [--under <PREFIX>] [--lock <NAME|RECORD_ID>] [--verdict cycle,relock,same_declaration,consistent] [--max-depth N] [--include-ambiguous] [--include-tests] [--edition 2021|2024] [--limit N] [--format json|text]
+eg query lock-order       --data-dir <DIR>  [--repo <SELECTOR>] [--under <PREFIX>] [--lock <NAME|RECORD_ID>] [--verdict cycle,relock,same_declaration,consistent] [--max-depth N] [--include-ambiguous] [--include-tests] [--edition 2021|2024] [--limit N] [--format json|text]
 eg query dropped-errors   --graph <PATH>    [--repo <SELECTOR>] [--under <PREFIX>] [--effect fs_write,process,network,fs_read,fs_remove] [--loss silent|replaced] [--from <SYMBOL>] [--max-depth N] [--include-ambiguous] [--include-tests] [--limit N] [--format json|text]
 eg query dropped-errors   --data-dir <DIR>  [--repo <SELECTOR>] [--under <PREFIX>] [--effect fs_write,process,network,fs_read,fs_remove] [--loss silent|replaced] [--from <SYMBOL>] [--max-depth N] [--include-ambiguous] [--include-tests] [--limit N] [--format json|text]
 eg query test-hazards     --graph <PATH>    [--repo <SELECTOR>] [--hazard env_write,network,sleep,random,clock,env_read,process] [--also HAZARD=PATH]... [--under <PREFIX>] [--test <NAME>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
@@ -333,6 +335,11 @@ Evidence-backed audit subcommands have their own pages:
   or several synchronous calls down, with a witness call chain. Calls inside
   `spawn_blocking` are counted, not listed. `--entry` asks the same of one
   synchronous function ([async-blocking.md](async-blocking.md)).
+- `eg query lock-order` — **which locks are taken while another one is held,
+  and which of those orders can deadlock?** Every order of two declared locks
+  in Rust code, itself or several calls down, with a witness call chain; orders
+  that lead back to their first lock are a cycle, and taking the same lock
+  twice is a `relock` ([lock-order.md](lock-order.md)).
 - `eg query dropped-errors` — **which code throws an error away, and what was
   the failed call doing?** `let _ = save(..)`, `.ok()`, `unwrap_or_default()`,
   `Err(_) => {}` and the like, kept when the call writes or reads files, starts
@@ -1342,6 +1349,8 @@ Failures are stable, machine-readable JSON on stderr with exit code `1`:
   drift`, `eg query semantic`) stay usable in a multi-repo store: every row
   carries `repository_id` and `repository`, and colliding rows from different
   repositories are returned side by side — never merged across the boundary.
+  `eg query orient` gives each repository its own module tree
+  ([`orient.md`](orient.md)).
 - **Unscoped single-answer time views** (`eg query symbol --as-of`, `--at`)
   fail closed on a collision with
   `{"code":"ambiguous_repository","repositories":[…]}` and exit `1`, because a

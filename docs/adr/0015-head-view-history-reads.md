@@ -40,6 +40,15 @@ deleted node and the edges that place it in its file and repository. That is
 what keeps deleted code searchable (`status: deleted` rows with a `commit`
 basis) and nothing more.
 
+*Amended 2026-12-28 (issue #779).* A store can hold several branches, so a
+chain has several tips and `HEAD` need not be one of them. The full state is
+taken at the commit that the `Repository` node is stamped with. At the other
+tips, as at a retirement, only nodes and containment edges are kept. An ID that
+`HEAD` has appears once, at `HEAD`: a version of it from another branch, or from
+before it was deleted and came back, is left out. When the stamped `HEAD` is
+not in the graph (a window that ends before it, issue #616), each tip still
+counts as `HEAD`.
+
 ### Which reads use it
 
 `eg query` selects the view once per command (`head_view_eligible` in
@@ -91,8 +100,10 @@ never reach an answer, so checking them bought nothing but the error.
   over `--graph` and `--data-dir` on a history that edits, deletes, re-adds
   and moves code.
 - **I2 (definition).** The head view equals its definition computed directly
-  from the full-copy commits (property test over random histories,
-  `head_view_is_the_tip_state_plus_the_last_version_of_each_retired_id`).
+  from the full-copy commits (property tests over random histories,
+  `head_view_is_the_tip_state_plus_the_last_version_of_each_retired_id`, and
+  over random branches with any commit as `HEAD`,
+  `head_view_is_the_state_at_the_stamped_head_of_a_branched_history`).
 - **I3 (streaming = in memory).** The streaming plan equals the in-memory head
   view, record for record and in order
   (`the_streaming_plan_equals_the_in_memory_head_view`).

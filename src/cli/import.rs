@@ -150,6 +150,7 @@ pub(crate) fn import_github_cmd(
     let opts = ImportOptions {
         source_repo: repo,
         api_base,
+        token: None,
         token_file,
         code_graph,
         transaction_time: transaction_time.map(str::to_owned),

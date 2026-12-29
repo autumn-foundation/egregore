@@ -768,3 +768,47 @@ fn a_rebuild_that_outlasts_the_budget_is_a_query_timeout() {
         assert_eq!(rejection.code, "query_timeout", "{verb} {params}");
     }
 }
+
+/// Issue #779: the store holds a line of commits newer than the checkout
+/// HEAD, and the daemon still answers the code of HEAD.
+#[test]
+fn the_daemon_answers_head_when_the_store_holds_newer_commits() {
+    let served = serve(|fx, store| {
+        let repo = fx.root.join("repo");
+        git(
+            &repo,
+            &["checkout", "-q", "--detach", "trunk~2"],
+            "2026-03-05T00:00:00Z",
+        );
+        let graph = fx.root.join("older.jsonl");
+        for args in [
+            vec!["scan-history", utf8(&repo), "--out", utf8(&graph)],
+            vec![
+                "ingest",
+                utf8(&graph),
+                "--adapter",
+                "embedded",
+                "--data-dir",
+                utf8(store),
+            ],
+        ] {
+            let output = eg(&args);
+            assert!(output.status.success(), "{args:?}: {output:?}");
+        }
+    });
+    let head = served.commits().pop().expect("a head commit");
+    for name in ["user", "old::legacy"] {
+        let result = served.verb("symbol_by_name", &json!({ "name": name }));
+        let rows = result["records"].as_array().expect("records");
+        assert_eq!(rows.len(), 1, "{result}");
+        assert_eq!(rows[0]["git_commit"], json!(head), "{result}");
+        assert_eq!(rows[0].get("status"), None, "{name} is live: {result}");
+    }
+    for args in [["symbol", "user"], ["file", "src/lib.rs"]] {
+        let (code, local) = served.query(&args, false);
+        assert_eq!(code, Some(0), "{args:?}");
+        let (daemon_code, daemon) = served.query(&args, true);
+        assert_eq!(daemon_code, code, "{args:?}");
+        assert_eq!(disclosed_rows(&daemon), disclosed_rows(&local), "{args:?}");
+    }
+}

@@ -630,6 +630,60 @@ pub fn put_head_versions_last(records: &mut Vec<GraphRecord>) {
     records.rotate_right(count);
 }
 
+/// Which of two versions of one ID speaks for the current state.
+///
+/// [`non_head_current_record_ids`] keeps every version of an ID that is live
+/// at HEAD. A lane that wants one of them must take the version of HEAD, not
+/// the newest: a store can also hold a branch whose commits are newer than
+/// HEAD (issue #779).
+#[derive(Debug)]
+pub(super) struct VersionRanks<'r> {
+    index: &'r RepositoryIndex,
+    repo_heads: HashMap<&'r str, &'r str>,
+}
+
+/// A version's rank; the greatest one of an ID is current.
+pub(super) type VersionRank<'r> = (u8, Option<DateTime<chrono::FixedOffset>>, &'r str);
+
+impl<'r> VersionRanks<'r> {
+    /// The ranks at HEAD of the versions in `records`.
+    pub(super) fn at_head(records: &'r [GraphRecord], index: &'r RepositoryIndex) -> Self {
+        Self {
+            index,
+            repo_heads: collect_anchor_heads(records, index),
+        }
+    }
+
+    /// The ranks by age alone, for a lane that is pinned to a commit.
+    pub(super) fn by_age(index: &'r RepositoryIndex) -> Self {
+        Self {
+            index,
+            repo_heads: HashMap::new(),
+        }
+    }
+
+    /// The rank of `record`. A version with no commit stamp (a working-tree
+    /// scan) comes first, then the one at HEAD, then the others by valid time.
+    ///
+    /// Valid times compare as instants, not as text: history keeps the
+    /// committer's local offset. One that does not parse ranks lowest, and the
+    /// commit SHA breaks a tie.
+    pub(super) fn of<'v>(&self, record: &'v GraphRecord) -> VersionRank<'v> {
+        record_temporal(record).map_or((2, None, ""), |t| {
+            (
+                u8::from(version_at_head(
+                    record.id(),
+                    t,
+                    self.index,
+                    &self.repo_heads,
+                )),
+                DateTime::parse_from_rfc3339(&t.valid_time).ok(),
+                t.git_commit.as_str(),
+            )
+        })
+    }
+}
+
 /// Whether a temporal version of `id` was recorded at its owning repository's
 /// stamped HEAD commit (any repository's HEAD when no owner resolves; a
 /// repository with no stamped HEAD counts every version as current).

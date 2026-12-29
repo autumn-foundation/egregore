@@ -746,7 +746,9 @@ fn candidate_handles(
 }
 
 /// True when the frame is a standard-library or dependency frame.
-fn is_external(frame: &StackFrame) -> bool {
+/// Whether a frame is in the standard library or a dependency.
+#[must_use]
+pub fn is_external(frame: &StackFrame) -> bool {
     if let Some(module) = frame.module_path.as_deref() {
         let root = module.split("::").next().unwrap_or(module);
         if STDLIB_MODULE_ROOTS.contains(&root) {
@@ -767,7 +769,7 @@ fn is_external(frame: &StackFrame) -> bool {
 
 /// Recency ordering for two versions of one stable record ID in the
 /// current-state view, mirroring `location_context`'s selection
-/// (`file_at_point::version_recency_key`): a non-temporal (current-scan) record
+/// (`query::as_of::VersionRanks`): a non-temporal (current-scan) record
 /// outranks every history-backed snapshot; history-backed snapshots order by
 /// parsed valid time (unparseable valid times sort oldest), with the commit SHA
 /// as a deterministic tiebreak for equal-time commits (e.g. rebases).
@@ -786,7 +788,8 @@ fn version_recency_key(record: &GraphRecord) -> (u8, Option<DateTime<chrono::Fix
 
 /// The last `::`-delimited segment of a frame's module path (the simple symbol
 /// name), stripped of any trailing hash disambiguator (`::h1a2b3c`).
-fn simple_name(frame: &StackFrame) -> Option<&str> {
+#[must_use]
+pub fn simple_name(frame: &StackFrame) -> Option<&str> {
     let module = frame.module_path.as_deref()?;
     let last = module.rsplit("::").next()?;
     if last.is_empty() { None } else { Some(last) }

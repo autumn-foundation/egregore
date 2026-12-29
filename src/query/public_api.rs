@@ -375,10 +375,11 @@ pub fn public_api_surface<'a>(
     // re-emits the full graph at every commit with `temporal` provenance and no
     // tombstone for a between-commit deletion, so a symbol deleted at HEAD would
     // otherwise resurface. The drop-set groups by stable ID (an ID with any
-    // HEAD-current version is retained whole) and the recency keep-last below
+    // HEAD-current version is retained whole) and the version ranks below
     // selects its HEAD version. Snapshot-less stores (plain current-tree `scan`)
     // yield an empty drop-set: nodes resolve by keep-last dedupe by stable ID.
     let non_head_current = super::non_head_current_record_ids(records, index);
+    let ranks = super::as_of::VersionRanks::at_head(records, index);
 
     // Current-state view: keep-last dedupe by stable ID so history graphs
     // resolve to their newest (HEAD) version deterministically.
@@ -410,14 +411,13 @@ pub fn public_api_surface<'a>(
         if let Some(path) = repo_relative_path {
             crates.note(path);
         }
-        // Keep-last dedupe by recency so a retained ID's HEAD (newest-valid-time)
-        // version wins — the shared drop-set keeps every version of a
+        // Rank the versions so that a retained ID's HEAD version
+        // wins — the shared drop-set keeps every version of a
         // HEAD-current ID, and this selects the same version the removed
         // per-record HEAD gate did.
-        let replace = nodes.get(id.as_str()).is_none_or(|existing| {
-            super::file_at_point::version_recency_key(record)
-                >= super::file_at_point::version_recency_key(existing)
-        });
+        let replace = nodes
+            .get(id.as_str())
+            .is_none_or(|existing| ranks.of(record) >= ranks.of(existing));
         if replace {
             nodes.insert(id.as_str(), record);
         }

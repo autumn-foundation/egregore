@@ -22,7 +22,10 @@ use super::{
     is_replay_edge_label, is_replay_owned_node,
 };
 use crate::{
-    ir::{EdgeLabel, FirstKeyIsTag, GraphRecordTag, NodeKind, refuse_duplicate_record_type},
+    ir::{
+        EdgeLabel, FirstKeyIsTag, GraphRecordTag, NodeKind, SnapshotHead,
+        refuse_duplicate_record_type,
+    },
     schema_version::{edge_domain, is_accepted_version, node_domain, tombstone_domain},
 };
 
@@ -64,6 +67,12 @@ impl From<TemporalLine<'_>> for TemporalMetadata {
     }
 }
 
+/// The planning field of a `source_snapshot`.
+#[derive(Deserialize)]
+struct SnapshotLine {
+    head: SnapshotHead,
+}
+
 #[derive(Deserialize)]
 struct NodeLine<'a> {
     #[serde(borrow)]
@@ -75,6 +84,7 @@ struct NodeLine<'a> {
     #[serde(borrow)]
     temporal: Option<TemporalLine<'a>>,
     history_delta: Option<Box<HistoryDeltaPayload>>,
+    source_snapshot: Option<SnapshotLine>,
     #[serde(
         default,
         rename = "record_type",
@@ -182,12 +192,19 @@ pub(super) fn stub_from_line(line: &str, shas: &mut SharedShas) -> Option<ChainS
                 .temporal
                 .as_ref()
                 .map(|temporal| shas.share(&temporal.git_commit.0));
+            let head = node
+                .source_snapshot
+                .and_then(|snapshot| match snapshot.head {
+                    SnapshotHead::Commit { sha } => Some(shas.share(&sha)),
+                    SnapshotHead::NoGit | SnapshotHead::UnbornHead => None,
+                });
             Some(ChainStub {
                 commit_node: node.kind == NodeKind::Commit,
                 replay_owned: is_replay_owned_node(node.kind, domain),
                 kind: RecordKind::Node(node.kind),
                 kept_when_retired: true,
                 commit,
+                head,
                 contains: None,
                 marker: node
                     .history_delta
@@ -211,6 +228,7 @@ pub(super) fn stub_from_line(line: &str, shas: &mut SharedShas) -> Option<ChainS
                 commit: edge
                     .temporal
                     .map(|temporal| shas.share(&temporal.git_commit.0)),
+                head: None,
                 contains: (edge.label == EdgeLabel::Contains)
                     .then(|| Box::new((edge.source.0.into(), edge.target.0.into()))),
                 marker: None,
@@ -230,6 +248,7 @@ pub(super) fn stub_from_line(line: &str, shas: &mut SharedShas) -> Option<ChainS
                 kind: RecordKind::Tombstone,
                 kept_when_retired: true,
                 commit: None,
+                head: None,
                 contains: None,
                 marker: None,
                 id: tombstone.id.0.into(),

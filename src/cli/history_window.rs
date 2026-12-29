@@ -20,7 +20,7 @@
 //! whose window left commits out reads `corpus_mode: windowed_union`.
 
 use super::{
-    AsyncBlockingArgs, DroppedErrorsArgs, HistoryRead, QuerySubcommand, WindowCheck,
+    AsyncBlockingArgs, DroppedErrorsArgs, HistoryRead, LockOrderArgs, QuerySubcommand, WindowCheck,
     head_view_eligible,
 };
 use crate::history_delta::{
@@ -613,6 +613,7 @@ const fn repo_selector(subcommand: &QuerySubcommand) -> Option<&String> {
         | Q::Uses { repo, .. }
         | Q::Suppressions { repo, .. }
         | Q::AsyncBlocking(AsyncBlockingArgs { repo, .. })
+        | Q::LockOrder(LockOrderArgs { repo, .. })
         | Q::DroppedErrors(DroppedErrorsArgs { repo, .. })
         | Q::Effects { repo, .. }
         | Q::CallHabits { repo, .. }

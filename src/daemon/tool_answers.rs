@@ -21,6 +21,7 @@ use crate::{
         blast_radius::{parse_range, range_anchors},
     },
     current_view::current_view,
+    evidence_answers,
     explore::{BrowseQuery, Explorer, ListedPage},
     ir::{GraphRecord, NodeKind},
     mcp::{self, SymbolAtSelector},
@@ -316,11 +317,11 @@ fn about_code(
     over(Question::Evidence { handle }, args, state, |stored, _| {
         let records = current_view(stored);
         let mut payload = payload(&records);
-        if mcp::is_bare_miss(&payload) {
+        if evidence_answers::is_bare_miss(&payload) {
             let retired = query_sink_read(state, args.started, args.budget)?
                 .read_retired_code_nodes()
                 .map_err(|error| unreadable(&error))?;
-            mcp::tell_deleted_code(&mut payload, &records, &retired, handle, scope);
+            evidence_answers::tell_deleted_code(&mut payload, &records, &retired, handle, scope);
         }
         Ok(tool_answer(payload, records))
     })?

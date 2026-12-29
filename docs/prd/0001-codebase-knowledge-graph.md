@@ -134,6 +134,8 @@ Rust `CALLS` edges are produced by two deterministic passes:
    removed, so a name that appears only inside a comment or string literal never
    produces a `CALLS`, `REFERENCES`, or `MENTIONS` edge, and a name occurring only
    as a substring of a longer identifier never classifies as a call (issue #134).
+   The names that a function declares, its own included, are removed too: a
+   declaration is not a call (issue #738).
 2. A repo-wide resolution pass links call sites to definitions in **other files of the
    same scanned repository**, using only facts the scan already extracts (Tree-sitter
    call expressions, module paths, qualified names, impl owners). Call sites come from

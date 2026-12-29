@@ -203,7 +203,7 @@ fn failure_history_records() -> Vec<GraphRecord> {
 
 // ── Schema validation helper ────────────────────────────────────────────────
 
-fn assert_valid(schema: &Value, instance: &Value, what: &str) {
+pub fn assert_valid(schema: &Value, instance: &Value, what: &str) {
     let validator =
         jsonschema::validator_for(schema).expect("published schema must be a valid JSON Schema");
     let errors: Vec<String> = validator
@@ -282,6 +282,7 @@ fn every_shipped_tool_has_a_published_schema() {
             "browse_nodes",
             "node_neighbors",
             "hot_paths",
+            "query",
             "record_failure",
             "record_decision"
         ],

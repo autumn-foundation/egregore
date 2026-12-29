@@ -18,8 +18,8 @@
 //! Order is byte-stable: verdict, hop, path, function start, function name,
 //! record ID, site ordinal.
 
-mod flow;
-mod types;
+pub(super) mod flow;
+pub(super) mod types;
 
 use std::collections::BTreeMap;
 
@@ -258,7 +258,10 @@ fn lookup_error(error: EffectsError, handle: &str) -> HashOrderError {
 }
 
 /// Every live Rust struct and type alias with a stored body, by repository and last name.
-fn read_type_decls<'a>(graph: &ReachGraph<'a, '_>, index: &'a RepositoryIndex) -> TypeDecls<'a> {
+pub(super) fn read_type_decls<'a>(
+    graph: &ReachGraph<'a, '_>,
+    index: &'a RepositoryIndex,
+) -> TypeDecls<'a> {
     let mut decls: TypeDecls<'a> = BTreeMap::new();
     for (id, record) in &graph.nodes {
         if let GraphRecord::Node {
@@ -291,7 +294,7 @@ fn read_type_decls<'a>(graph: &ReachGraph<'a, '_>, index: &'a RepositoryIndex) -
 /// The type the function `caller` gets back from a call written with the last
 /// segment `callee`: what every resolved target of that name declares, when
 /// they agree on the kind of type.
-fn returned_by_callee<'a>(
+pub(super) fn returned_by_callee<'a>(
     callee: &str,
     targets: &[OutEdge<'a>],
     functions: &BTreeMap<&'a str, Function<'a>>,

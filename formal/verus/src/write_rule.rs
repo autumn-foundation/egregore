@@ -2,7 +2,7 @@
 //! write does to one key, and what any run of writes leaves behind.
 //!
 //! `choose`, `next_time` and `version_time` mirror
-//! `crates/egregore-store/src/rule.rs`. The
+//! `src/engine/store/rule.rs`. The
 //! bodies between the mirror markers must match that file token for token.
 
 use vstd::prelude::*;
@@ -41,7 +41,7 @@ pub open spec fn rule(stored: Stored, wanted: Wanted, same: bool) -> Action {
     }
 }
 
-// mirror: crates/egregore-store/src/rule.rs choose
+// mirror: src/engine/store/rule.rs choose
 pub const fn choose(stored: Stored, wanted: Wanted, same: bool) -> (r: Action)
     ensures
         r == rule(stored, wanted, same),
@@ -63,7 +63,7 @@ pub const fn choose(stored: Stored, wanted: Wanted, same: bool) -> (r: Action)
     // mirror-end choose
 }
 
-// mirror: crates/egregore-store/src/rule.rs next_time
+// mirror: src/engine/store/rule.rs next_time
 pub const fn next_time(asked: i64, now: i64, before: Option<i64>) -> (r: i64)
     ensures
         // Each version starts after the one before it.
@@ -89,7 +89,7 @@ pub const fn next_time(asked: i64, now: i64, before: Option<i64>) -> (r: i64)
     // mirror-end next_time
 }
 
-// mirror: crates/egregore-store/src/rule.rs version_time
+// mirror: src/engine/store/rule.rs version_time
 pub const fn version_time(
     corrects: bool,
     stored: Stored,

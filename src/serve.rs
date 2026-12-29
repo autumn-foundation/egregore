@@ -19,7 +19,9 @@
 //! - `/health` answers `{"ok":true}` with no token, for a readiness probe.
 //!   It reads nothing from the store.
 //!
-//! `eg serve` is a client of the local daemon, as `eg mcp` is.
+//! `eg serve` is a client of the local daemon, as `eg mcp` is. With `--engine`
+//! it opens the store itself ([`crate::engine::service`]), in the new layout,
+//! and no daemon runs (ADR `the-database-is-the-engine`).
 
 use std::{
     convert::Infallible,
@@ -38,6 +40,9 @@ use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::never::NeverSessionManager,
 };
 
+use crate::engine::service::Engine;
+#[cfg(feature = "embeddings")]
+use crate::engine::service::Loader;
 use crate::mcp::{EgregoreMcpServer, ServedPins};
 use crate::own_binary::own_binary;
 use crate::records_cache::RecordsCache;
@@ -62,9 +67,26 @@ pub const MCP_PATH: &str = "/mcp";
 /// The path that answers a readiness probe.
 pub const HEALTH_PATH: &str = "/health";
 
+/// Which process has the store of `eg serve` open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreOwner {
+    /// The local daemon, which `eg serve` calls.
+    Daemon,
+    /// `eg serve` itself, in the new layout (`--engine`).
+    Engine,
+    /// `eg serve` itself, with vectors of the code for `search_code`
+    /// (`--engine --embed`).
+    #[cfg(feature = "embeddings")]
+    EngineWithVectors,
+}
+
 /// Settings for one `eg serve` process.
 #[derive(Clone, Debug)]
 pub struct ServeConfig {
+    /// Who has the store open.
+    pub owner: StoreOwner,
+    /// An old store whose reports come along. For the engine only.
+    pub copy_from: Option<PathBuf>,
     /// The store every call reads and writes.
     pub data_dir: PathBuf,
     /// The working tree freshness verdicts read.
@@ -220,6 +242,7 @@ fn allowed_hosts(extra: &[String]) -> Vec<String> {
 fn mcp_service(
     config: &ServeConfig,
     records: Arc<RecordsCache>,
+    engine: Option<Arc<Engine>>,
 ) -> StreamableHttpService<EgregoreMcpServer, NeverSessionManager> {
     let server = EgregoreMcpServer::served(
         config.data_dir.clone(),
@@ -228,7 +251,8 @@ fn mcp_service(
         },
     )
     .with_records_cache(records)
-    .release_records_when_idle();
+    .release_records_when_idle()
+    .with_engine(engine);
     let rmcp_config = StreamableHttpServerConfig::default()
         .with_stateful_mode(false)
         .with_json_response(true);
@@ -426,7 +450,18 @@ pub fn run_serve(config: &ServeConfig) -> anyhow::Result<()> {
     // On a Sprite, served calls and feed runs hold the Sprite running.
     sprite_task::install(sprite_task::SERVE_TASK);
     let record = RunRecord::start("eg-serve", &config.feeds_dir.join(SERVE_RUN_FILE));
-    let result = runtime.block_on(serve(config, token, &record));
+    // Before the address goes out: a server that answers has its store.
+    let engine = match open_engine(config) {
+        Ok(engine) => engine,
+        Err(error) => {
+            record.stop(StopReason::Failed);
+            return Err(error);
+        }
+    };
+    let result = runtime.block_on(serve(config, engine.clone(), token, &record));
+    if let Some(engine) = engine {
+        engine.stop();
+    }
     // A drop of the runtime waits for every blocking call, and a tool call on
     // a daemon that does not answer lasts minutes.
     runtime.shutdown_timeout(EXIT_GRACE);
@@ -434,8 +469,25 @@ pub fn run_serve(config: &ServeConfig) -> anyhow::Result<()> {
     result.map(drop)
 }
 
+/// Opens the store when this process owns it.
+fn open_engine(config: &ServeConfig) -> anyhow::Result<Option<Arc<Engine>>> {
+    let loader = match config.owner {
+        StoreOwner::Daemon => return Ok(None),
+        StoreOwner::Engine => None,
+        #[cfg(feature = "embeddings")]
+        StoreOwner::EngineWithVectors => {
+            let load: Loader = Box::new(|| Ok(Arc::new(crate::code_search::CodeModel::load()?)));
+            Some(load)
+        }
+    };
+    let engine = Engine::open(&config.data_dir, loader)
+        .with_context(|| format!("failed to open the store {}", config.data_dir.display()))?;
+    Ok(Some(engine))
+}
+
 async fn serve(
     config: &ServeConfig,
+    engine: Option<Arc<Engine>>,
     token: String,
     record: &RunRecord,
 ) -> anyhow::Result<StopReason> {
@@ -452,7 +504,7 @@ async fn serve(
     println!("{}", serde_json::json!({ "listening": bound.to_string() }));
     let token: Arc<str> = Arc::from(token);
     let records = Arc::new(RecordsCache::new());
-    let mcp = mcp_service(config, Arc::clone(&records));
+    let mcp = mcp_service(config, Arc::clone(&records), engine.clone());
     let feed_config = FeedConfig {
         data_dir: config.data_dir.clone(),
         feeds_dir: config.feeds_dir.clone(),
@@ -460,9 +512,13 @@ async fn serve(
         eg: own_binary().context("failed to find the eg binary")?,
         limits: config.feed_limits,
         records,
+        engine,
     };
     let data = Arc::new(DataFeeds::new(feed_config.clone()));
     let feeds = Arc::new(Feeds::new(feed_config));
+    if let Some(old) = &config.copy_from {
+        feeds.start_copy(old.clone());
+    }
     // `open` counts the live connections: each one holds a clone, and
     // `closed` ends when the last one drops. `stop` tells each to finish.
     let (open, mut closed) = tokio::sync::mpsc::channel::<()>(1);

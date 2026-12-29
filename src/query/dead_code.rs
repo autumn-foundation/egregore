@@ -159,6 +159,7 @@ pub fn dead_code_candidates<'a>(
     let is_owned =
         |id: &str| -> bool { repo_scope.is_none_or(|scope| index.owner_of(id) == Some(scope)) };
     let non_head_current = super::non_head_current_record_ids(records, index);
+    let ranks = super::as_of::VersionRanks::at_head(records, index);
 
     // Externally reachable symbols under the issue #213 rule (top-level
     // `pub`, visibility-widening `pub use` re-exports). Both the declaring
@@ -202,10 +203,9 @@ pub fn dead_code_candidates<'a>(
         if symbol_kind.as_deref() == Some("impl") {
             continue;
         }
-        let replace = symbols.get(id.as_str()).is_none_or(|existing| {
-            super::file_at_point::version_recency_key(record)
-                >= super::file_at_point::version_recency_key(existing)
-        });
+        let replace = symbols
+            .get(id.as_str())
+            .is_none_or(|existing| ranks.of(record) >= ranks.of(existing));
         if replace {
             symbols.insert(id.as_str(), record);
         }
