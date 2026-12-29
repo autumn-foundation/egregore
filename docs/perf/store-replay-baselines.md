@@ -54,3 +54,13 @@ Same harness, machine and session. The digests of the stored history are equal.
 
 A commit that changes one function still resolves every call of the tree
 (`Tree::new`, 13.7% on ripgrep after this change). That is the largest part left.
+
+The numbers above are of the crate `egregore-extract`. The code is now in
+`src/engine`. Built there, on trunk `ee74e28` without and with this change, the
+result is the same, and so are the digests:
+
+| Ir | Before | After | Δ |
+|---|---:|---:|---:|
+| ripgrep, 20 commits | 22,299,110,889 | 17,210,882,757 | −22.8% |
+| serde_json, 20 commits | 10,919,778,781 | 10,118,022,177 | −7.3% |
+| caddy, 10 commits | 12,002,192,152 | 10,917,760,033 | −9.0% |
