@@ -138,6 +138,27 @@ pub fn error_schema() -> Value {
                     // `ambiguous_symbol` (issue #192) carries one object per
                     // distinct identity (record_id + file:span handle).
                     "candidates": { "type": "array", "items": { "type": ["string", "object"] } },
+                    // `no_match` and `stale_handle` of `symbol_context` and
+                    // `failure_history` (issue #756) name the deleted code
+                    // behind the handle.
+                    "deleted": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": true,
+                            "required": ["record_id", "kind", "status", "deletion"],
+                            "properties": {
+                                "record_id": { "type": "string" },
+                                "kind": { "type": "string" },
+                                "name": str_or_null(),
+                                "repo_relative_path": str_or_null(),
+                                "span": { "type": ["object", "null"] },
+                                "git_commit": str_or_null(),
+                                "status": { "const": "deleted" },
+                                "deletion": deletion_schema()
+                            }
+                        }
+                    },
                     // `ambiguous_commit_prefix` (issue #181) carries the
                     // offending prefix and the distinct-SHA count.
                     "commit_prefix": { "type": "string" },
@@ -263,6 +284,36 @@ fn source_fact_schema() -> Value {
         "required": ["record_id", "kind", "trust"],
         "properties": props
     })
+}
+
+/// How a code record left the current code.
+fn deletion_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["basis", "note"],
+        "properties": {
+            "basis": { "type": "string", "enum": ["commit", "refresh", "absent_at_head"] },
+            "deleted_in_commit": { "type": "string" },
+            "deleted_at": { "type": "string" },
+            "scanned_head_commit": { "type": "string" },
+            "tombstone_record_id": { "type": "string" },
+            "note": { "type": "string" }
+        },
+        "description": "How the record was deleted. Present with `status`."
+    })
+}
+
+/// A `source_facts` row of `task_evidence`: a deleted record is marked
+/// (issue #767).
+fn task_source_fact_schema() -> Value {
+    let mut schema = source_fact_schema();
+    schema["properties"]["status"] = json!({
+        "const": "deleted",
+        "description": "Present only when the current code no longer has the record."
+    });
+    schema["properties"]["deletion"] = deletion_schema();
+    schema
 }
 
 fn observation_schema() -> Value {
@@ -724,12 +775,17 @@ fn task_evidence_schema() -> Value {
         "properties": {
             "ok": { "const": true },
             "task_id": { "type": "string" },
+            "corpus_mode": {
+                "type": "string",
+                "enum": ["head_anchored", "single_snapshot"],
+                "description": "The corpus that `source_facts` was read from."
+            },
             "tasks": { "type": "array", "items": linked_item_schema() },
             "acceptance_criteria": {
                 "type": "array",
                 "items": acceptance_criterion_schema()
             },
-            "source_facts": { "type": "array", "items": source_fact_schema() },
+            "source_facts": { "type": "array", "items": task_source_fact_schema() },
             "observations": { "type": "array", "items": observation_schema() },
             "decisions": { "type": "array", "items": decision_schema() },
             "artifacts": { "type": "array", "items": linked_item_schema() },

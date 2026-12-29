@@ -1363,8 +1363,8 @@ reads `agent_observation` for any agent claim whatever its evidence), the daemon
 `symbol_context` / `task_evidence` tools (the primary agentic consumption path).
 All three transports call the SAME derivation, so the RULE cannot drift; the one
 caveat is that CLI lanes derive over their corpus-filtered slice while the daemon's
-cross-domain verbs have no corpus selector (`observations_for_symbol` reads the
-HEAD-anchored corpus, the CLI default). Records already carry a `domain` namespace (#3), but `domain` is WHERE a
+`observations_for_symbol` has no corpus selector (it reads the HEAD-anchored
+corpus, the CLI default). Records already carry a `domain` namespace (#3), but `domain` is WHERE a
 record lives, not HOW MUCH it should be trusted: an `agent_memory` Observation
 may be an unverified guess, a guess backed by a passing verification record, or
 one since contradicted — all three sit in one domain, and an answer that mixes
@@ -1999,6 +1999,24 @@ rows as a `status: "deleted"` row with the same `deletion` object, `--all-histor
 for the every-version union, `--at-head` to make the default explicit, and
 `corpus_mode` disclosed on every row. Identical on `--graph` and `--data-dir`.
 See `docs/cli/query.md` § `eg query symbols`.
+
+### Task answers HEAD-anchor the code they cite (#767)
+
+`eg query task`, the daemon verb `criteria_for_task` and the MCP tool
+`task_evidence` used to list every stored commit version of a cited record in
+`source_facts` (one function gave 11 rows over 11 commits), and deleted code as
+if live. They now list each cited record once at HEAD, then each one that the
+current code no longer has as a `status: "deleted"` row with the `deletion`
+object of `eg query symbol`, for files, modules and imports too. A link to code
+that `eg refresh` retired is such a row and no longer an `unresolved` link over
+`--data-dir` and in `criteria_for_task`; `task_evidence` reads a part of the
+store without the retired nodes, so there it stays `unresolved`. `eg query task`
+gains `--at-head` / `--all-history` (`params.all_history` on the verb), reads
+the head view by default, and discloses its corpus. The rows come from
+`query::task_code_facts` on every transport. A `criteria_for_task` call with
+`as_of.valid_time` still lists every version up to that instant, and reports no
+`corpus_mode`. Tests: `tests/integration/task_corpus.rs`. See
+`docs/cli/task-queries.md`.
 
 ### `eg query lifeline` (#96, #215)
 
@@ -3494,7 +3512,18 @@ records that the answer can need, and runs the same renderer over them, so the
 answer is the one a full read gives. A store in which two repositories share a
 commit is read whole. One read of more than 50,000 records runs at a time.
 What the freshness stamp reads is kept until the next write, so a burst of
-`search_code` calls reads it once.
+`search_code` calls reads it once. `symbol_context` and `failure_history` read
+the corpus that `eg query context` and `eg query failures` read by default, one
+version per live ID at `HEAD` (issue #756).
+
+A handle to deleted code is a miss in `eg query context`, `eg query failures`
+and those two tools, and the refusal says so: `error.deleted` has one row per
+deleted record with its last path, span and commit, `status: "deleted"` and the
+`deletion` object of `eg query symbol`. It covers symbols, files (`failures`)
+and code that `eg refresh` retired, by name, path, record ID or `file:span`
+candidate. The codes and exit codes are as before. `--all-history` marks
+nothing, and an evicted repository is never named. The rows come from
+`query::deleted_code_of_handle`. Tests: `tests/integration/mcp_head_view.rs`.
 
 `eg write decision` (and the MCP `record_decision` tool) records a
 live-authored `Decision` (decision, rationale, scope, confidence, evidence

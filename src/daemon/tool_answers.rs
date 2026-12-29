@@ -24,7 +24,7 @@ use crate::{
     explore::{self, BrowseQuery, ListedPage},
     ir::{GraphRecord, NodeKind},
     mcp::{self, SymbolAtSelector},
-    query::{BLAST_RADIUS_DEFAULT_DEPTH, BLAST_RADIUS_MAX_DEPTH, RepositoryIndex},
+    query::{BLAST_RADIUS_DEFAULT_DEPTH, BLAST_RADIUS_MAX_DEPTH, HandleScope, RepositoryIndex},
 };
 
 /// A read of more record IDs than this is large.
@@ -274,10 +274,8 @@ pub(super) fn symbol_context(args: &QueryVerbArgs<'_>, state: &ServerState) -> H
             Some(_) => optional(args, "name")?.unwrap_or_default(),
             None => required(args, "name")?,
         };
-        let question = Question::Evidence {
-            handle: candidate.unwrap_or(name),
-        };
-        answer(question, args, state, |records| {
+        let handle = candidate.unwrap_or(name);
+        about_code(handle, HandleScope::Symbols, args, state, |records| {
             mcp::tool_symbol_context_from_records_with_candidate(records, name, candidate)
         })
     })
@@ -299,10 +297,33 @@ pub(super) fn task_evidence(args: &QueryVerbArgs<'_>, state: &ServerState) -> Ht
 pub(super) fn failure_history(args: &QueryVerbArgs<'_>, state: &ServerState) -> HttpResponse {
     respond("failure_history", args, || {
         let handle = required(args, "handle")?;
-        answer(Question::Evidence { handle }, args, state, |records| {
+        about_code(handle, HandleScope::AnyCode, args, state, |records| {
             mcp::tool_failure_history_from_records(records, handle)
         })
     })
+}
+
+/// [`answer`] about the code that `handle` names. A refusal names the code
+/// that a refresh retired, which a store read leaves out. Only a refusal
+/// reads it.
+fn about_code(
+    handle: &str,
+    scope: HandleScope,
+    args: &QueryVerbArgs<'_>,
+    state: &ServerState,
+    payload: impl FnOnce(&[GraphRecord]) -> Value,
+) -> Result<ToolAnswer, ApiError> {
+    over(Question::Evidence { handle }, args, state, |stored, _| {
+        let records = current_view(stored);
+        let mut payload = payload(&records);
+        if mcp::is_bare_miss(&payload) {
+            let retired = query_sink_read(state, args.started, args.budget)?
+                .read_retired_code_nodes()
+                .map_err(|error| unreadable(&error))?;
+            mcp::tell_deleted_code(&mut payload, &records, &retired, handle, scope);
+        }
+        Ok(tool_answer(payload, records))
+    })?
 }
 
 /// What a client needs to judge whether the store is fresh.

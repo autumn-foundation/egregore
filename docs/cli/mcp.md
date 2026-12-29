@@ -185,7 +185,14 @@ Citation handles per item:
   "unresolved"`
 
 Stable error codes: `missing_argument` (empty `symbol_name`),
-`no_match` (symbol absent), plus the daemon codes below.
+`no_match` (symbol absent), `ambiguous_symbol` (with `candidates`), plus the
+daemon codes below.
+
+Over a store that holds Git history the answer is about the code at `HEAD`,
+like `eg query context`: a live symbol is listed once, at its current span. A
+deleted one is `no_match`, and `error.deleted` says where it was and which
+commit or refresh removed it (issue #756). Use `symbol_at` for code that is
+gone.
 
 ### `task_evidence`
 
@@ -199,6 +206,8 @@ Stable `ok: true` fields: `task_id`, then sections `tasks`,
 `source_facts`, `observations`, `artifacts`, `verification_evidence`,
 `reviews`, `external_links`, `unresolved`,
 plus the `freshness` object (issue #220) — see [Freshness stamping](#freshness-stamping).
+`source_facts` lists each cited code record once, at `HEAD`. A record that the
+current code no longer has carries `status: "deleted"` and `deletion` (#767).
 
 Stable error codes: `no_match`, `ambiguous_handle` (with `candidates`),
 `unsupported_handle` (with `message`), plus the daemon codes below.
@@ -252,7 +261,8 @@ unresolvable handle.
 
 Stable error codes: `missing_argument` (empty `handle`), `unsupported_handle`
 (malformed canonical ID), `ambiguous_handle` (cross-repository collision, with
-`candidates`), `no_match` (handle resolved to nothing live),
+`candidates`), `no_match` (handle resolved to nothing live, which includes code
+deleted or moved away before `HEAD`; `error.deleted` then names the deletion),
 `stale_handle` (handle named only tombstoned records), plus the daemon codes
 below.
 

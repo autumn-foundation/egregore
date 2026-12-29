@@ -144,6 +144,8 @@ mod mcp;
 mod mcp_contract;
 mod mcp_failure_history;
 mod mcp_freshness;
+#[cfg(feature = "embedded-aletheiadb")]
+mod mcp_head_view;
 mod mcp_record_observation;
 mod mcp_search_code;
 mod mcp_stdio;
@@ -280,6 +282,8 @@ mod stored_record_repair;
 mod supersede_write;
 mod symbol_latency;
 mod symbol_metadata;
+#[cfg(feature = "embedded-aletheiadb")]
+mod task_corpus;
 mod task_evidence_gate;
 mod task_list_cli;
 mod task_overlap_cli;
