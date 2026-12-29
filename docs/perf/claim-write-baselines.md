@@ -139,3 +139,55 @@ holds all of it.
 Every write reads every edge of the store. `write_chunk_bulk_pass`, where
 `build_edge_index` does it, is 86.9% of `plain`, 66.9% of `cited`, 43.2% of
 `batch` and 41.8% of `resent` at h100.
+
+## Classify an edge through the open store's index
+
+An open store already holds every edge by record ID (`edge_ids_by_record`), and
+each write keeps it exact. A bulk write now compares an edge with those of its
+ID, as a write of one record does, so `build_edge_index` is gone.
+
+| Store | Write | Instructions | | Edges | Decoded | Allocator calls |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| h100 | plain | 130,235,947 → 1,141,218 | −99.1% | 54,496 → 1 | 11 → 11 | |
+| h100 | cited | 175,671,170 → 41,341,748 | −76.5% | 54,797 → 301 | 217 → 217 | 232,543 → 110,636 |
+| h100 | pinned | 168,607,179 → 33,703,692 | −80.0% | 54,798 → 301 | 217 → 217 | 148,113 → 26,205 |
+| h100 | batch | 283,382,521 → 147,294,233 | −48.0% | 54,818 → 320 | 434 → 434 | 229,839 → 107,886 |
+| h100 | resent | 276,816,757 → 145,727,393 | −47.4% | 54,878 → 360 | 472 → 472 | 220,531 → 98,575 |
+| h100 | place | 2,425,896,677 → 2,301,752,394 | −5.1% | 163,444 → 108,926 | 70,759 → 70,759 | 1,825,976 → 1,710,314 |
+| h100 | kept | 162,005,969 → 16,903,382 | −89.6% | | | |
+| h200 | plain | 140,772,015 → 1,124,855 | −99.2% | 58,827 → 1 | 11 → 11 | |
+| h200 | cited | 214,966,606 → 69,145,069 | −67.8% | 59,428 → 601 | 418 → 418 | 276,323 → 145,021 |
+| h200 | pinned | 200,903,054 → 55,251,217 | −72.5% | 59,429 → 601 | 418 → 418 | 178,563 → 47,260 |
+| h200 | batch | 392,347,853 → 243,030,271 | −38.1% | 59,449 → 620 | 655 → 655 | 310,187 → 178,280 |
+| h200 | resent | 381,675,476 → 240,023,489 | −37.1% | 59,509 → 660 | 693 → 693 | 298,976 → 167,625 |
+| h200 | place | 2,697,996,460 → 2,549,652,664 | −5.5% | 176,437 → 117,588 | 76,695 → 76,695 | 2,050,756 → 1,926,400 |
+| h200 | kept | 174,918,327 → 25,488,693 | −85.4% | | | |
+| h400 | plain | 200,470,110 → 1,115,095 | −99.4% | 82,538 → 1 | 11 → 11 | |
+| h400 | cited | 387,092,620 → 177,009,460 | −54.3% | 83,739 → 1,201 | 822 → 822 | 477,956 → 294,949 |
+| h400 | pinned | 340,609,171 → 129,359,284 | −62.0% | 83,740 → 1,201 | 822 → 822 | 301,568 → 118,557 |
+| h400 | batch | 692,547,025 → 480,772,553 | −30.6% | 83,760 → 1,220 | 1,171 → 1,171 | 461,240 → 278,184 |
+| h400 | resent | 682,187,420 → 476,294,985 | −30.2% | 83,820 → 1,260 | 1,209 → 1,209 | 450,718 → 267,659 |
+| h400 | place | 4,595,143,707 → 4,391,167,368 | −4.4% | 247,568 → 165,008 | 116,220 → 116,220 | 3,533,435 → 3,363,306 |
+| h400 | kept | 268,949,483 → 58,288,016 | −78.3% | | | |
+
+A plain claim no longer grows with the store. Calls outside `apply_write` are in
+the first dump too, so `plain` has no count of allocator calls.
+
+What it does not improve:
+
+- `place` still reads every record (see above), and that is nearly all of it.
+- The rest of `cited` is the commit chain, which grows with the history.
+- `eg ingest` opens the store for each call, and that costs far more: a fresh
+  ingest of the 100-commit history takes 0.4% fewer instructions, the same
+  ingest again 0.5% fewer, and five stored records into h100 1.4% fewer.
+
+The harness posted 990 writes to the four stores above, before and after. All
+answers, and all records of the stores after them, are byte-identical (sha256
+`7388fc7a…`). Stores that the new binary built from the same graphs gave the
+same bytes too, but for the churn store: its refreshes stamp the time, and hash
+it into the IDs of their tombstones. With both masked, its records are the same.
+
+One answer changed on purpose. `build_edge_index` left out edges that start at a
+symbol of a versioned history (`eg ingest --history-versions`). A batch that
+brought such an edge again wrote it again each time. It is now `unchanged`, as a
+write of that one record was before.
