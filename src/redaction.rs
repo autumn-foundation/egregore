@@ -1240,26 +1240,25 @@ fn find_api_token_span(value: &str) -> Option<(usize, usize)> {
 type SpanFinder = fn(&str) -> Option<(usize, usize)>;
 
 /// The API-token detector running only the parts whose anchor bit (see
-/// [`secret_anchors`]) is set in `anchors`; a skipped part cannot match. The
-/// parts are combined in a fixed order (prefix, bearer, HTTP credential, URL
-/// login), so the earliest match, a tie kept by the earlier part, is the same
-/// as with every part run.
+/// [`secret_anchors`]) is set in `anchors`; a skipped part cannot match, so the
+/// answer is the same as with every part run.
+///
+/// Two parts can match overlapping text: in `https://ghp_…:password@host` the
+/// user name is a token by itself. The span covers both, because the rest of a
+/// login is no longer seen without its start.
 fn find_api_token_span_gated(value: &str, anchors: u16) -> Option<(usize, usize)> {
-    let mut best = None;
     let parts: [(u16, SpanFinder); 4] = [
         (ANCHOR_API_PREFIX, find_api_prefix_span),
         (ANCHOR_API_BEARER, find_bearer_token_span),
         (ANCHOR_API_HTTP, find_http_credential_span),
         (ANCHOR_API_USER_INFO, find_url_user_info_span),
     ];
-    for (bit, find) in parts {
-        if anchors & bit != 0
-            && let Some(found) = find(value)
-        {
-            keep_earlier(&mut best, found);
-        }
-    }
-    best
+    let found = parts
+        .into_iter()
+        .filter(|(bit, _)| anchors & bit != 0)
+        .filter_map(|(_, find)| find(value))
+        .map(|(start, len)| (SecretClass::ApiToken, start, len));
+    earliest_whole(found).map(|(_, start, len)| (start, len))
 }
 
 /// The earliest well-known API token prefix followed by at least 20 token bytes.
@@ -1787,14 +1786,14 @@ fn starts_with_ignore_ascii_case(rest: &[u8], pattern: &[u8]) -> bool {
 /// skipped, which cannot change the answer: it would have returned `None`.
 #[must_use]
 pub fn detect_secret_span(value: &str) -> Option<(SecretClass, usize, usize)> {
-    earliest_whole(detector_matches(value))
+    earliest_whole(detector_matches(value).into_iter().flatten())
 }
 
 /// The earliest of `matches`, widened over each one that overlaps it.
 fn earliest_whole(
-    matches: [Option<(SecretClass, usize, usize)>; 8],
+    matches: impl Iterator<Item = (SecretClass, usize, usize)>,
 ) -> Option<(SecretClass, usize, usize)> {
-    let mut found: Vec<_> = matches.into_iter().flatten().collect();
+    let mut found: Vec<_> = matches.collect();
     // The sort is stable, so a tie stays with the higher-priority class listed
     // earlier.
     found.sort_by_key(|(_, start, _)| *start);
@@ -1858,7 +1857,7 @@ fn detector_matches(value: &str) -> [Option<(SecretClass, usize, usize)>; 8] {
 /// reference the gated version is tested against.
 #[cfg(test)]
 fn detect_secret_span_ungated(value: &str) -> Option<(SecretClass, usize, usize)> {
-    earliest_whole(detector_matches_ungated(value))
+    earliest_whole(detector_matches_ungated(value).into_iter().flatten())
 }
 
 /// [`detector_matches`] without the anchor gate.
@@ -3099,7 +3098,7 @@ mod secret_anchor_gate_tests {
             }
             password.push('~');
             for (scheme, slashes) in [("https", "://"), ("s3+x", "://"), ("http", ":\\/\\/")] {
-                for user in ["", "bot"] {
+                for user in ["", "bot", "ghp_abcdefghijklmnopqrstuvwxyz0123"] {
                     let text = format!("go {scheme}{slashes}{user}:{password}@db:80/x end");
                     let (masked, _) = redact_secret_spans(&text);
                     assert!(detect_secret(&text).is_some(), "{text:?}");
