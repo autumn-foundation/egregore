@@ -116,9 +116,8 @@ The enclosing symbol is resolved by innermost span containment in the same
 file version — the `DEFINES` owner of the region. The extractor emits no
 edge from a symbol to a macro diagnostic, so there is no `DEFINES` edge to
 cite; containment is the structural equivalent the lane (like
-`eg query debt-markers`) uses, and it is deterministic. When the query is
-repository-scoped, a candidate symbol positively owned by a *different*
-repository is excluded, so a colliding path in another repository can never
+`eg query debt-markers`) uses, and it is deterministic. A candidate symbol
+owned by a *different* repository than the marker's is excluded, so a colliding path in another repository can never
 be cited as the owner.
 
 ## Scoping
@@ -126,10 +125,10 @@ be cited as the owner.
 - `--repo <SELECTOR>` — the standard repository selector (record ID, display
   name, basename/override, remote URL, root commit SHA, or canonical path). An
   unknown or ambiguous selector exits 1 with the standard machine-readable
-  diagnostic on stderr; it never yields a silent empty result. Repository
-  attribution is **file-mediated**: the scanner wires no containment edges
-  for `Diagnostic` nodes, so a marker belongs to the selected repository
-  when its `File` does — the marker textually lives in that file. Under
+  diagnostic on stderr; it never yields a silent empty result. The scanner
+  wires no containment edges for `Diagnostic` nodes, so a marker belongs to
+  the repository that has a `File` at its path. When several have one, the
+  marker's stable ID proves which repository produced it (issue #783). Under
   `--repo`, every returned row carries the selected repository's stable ID in
   `repository_id`.
 - `--path <PREFIX>` — restrict to a repo-relative directory/module path

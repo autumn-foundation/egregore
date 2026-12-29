@@ -76,8 +76,7 @@ pub(crate) struct TxPage {
 pub(crate) fn tx_symbol_row<'a>(
     record: &'a GraphRecord,
     index: &'a query::RepositoryIndex,
-    all_records: &'a [GraphRecord],
-    deleted: &std::collections::BTreeSet<&str>,
+    diagnostics: &FileDiagnostics<'_, '_>,
 ) -> Option<TxSymbolRow<'a>> {
     let GraphRecord::Node {
         id,
@@ -95,11 +94,6 @@ pub(crate) fn tx_symbol_row<'a>(
     else {
         return None;
     };
-    let (completeness, _) = repo_relative_path
-        .as_deref()
-        .map_or(("complete", None), |path| {
-            get_file_diagnostics(all_records, path, deleted)
-        });
     // Prefer the explicit node `domain` field; otherwise fall back to the
     // kind-derived domain (a `'static str`).
     let domain_str = domain
@@ -127,7 +121,8 @@ pub(crate) fn tx_symbol_row<'a>(
         transaction_time: query::record_transaction_time(record).unwrap_or(""),
         repository_id,
         repository: repository_id.and_then(|repo| index.display_of(repo)),
-        extraction_completeness: completeness,
+        extraction_completeness: diagnostics
+            .completeness(repo_relative_path.as_deref(), repository_id),
         diagnostics: None,
         role: record.role(),
         // Conditional-compilation gates (issue #190): the row IS the
@@ -198,7 +193,7 @@ pub(crate) fn query_symbol_tx_as_of(
             std::process::exit(1);
         }
         Ok(result) => {
-            let deleted = current_deleted_ids(records);
+            let diagnostics = FileDiagnostics::build(records, index, &current_deleted_ids(records));
             // Role scope (issue #238) narrows the projected rows, order
             // preserved; unknown roles survive only `RoleFilter::All`. A
             // filter that empties the answer is the lane's no-match, reported
@@ -206,7 +201,7 @@ pub(crate) fn query_symbol_tx_as_of(
             let projected: Vec<TxSymbolRow<'_>> = result
                 .records
                 .iter()
-                .filter_map(|r| tx_symbol_row(r, index, records, &deleted))
+                .filter_map(|r| tx_symbol_row(r, index, &diagnostics))
                 .collect();
             let projected_count = projected.len();
             let rows: Vec<TxSymbolRow<'_>> = projected
