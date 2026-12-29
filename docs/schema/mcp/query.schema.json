@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The rows of a question that an agent wrote, or the labels of the store when the call names none (eg serve --engine).",
+  "oneOf": [
+    {
+      "additionalProperties": true,
+      "properties": {
+        "cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "disclaimer": {
+          "type": "string"
+        },
+        "ok": {
+          "const": true
+        },
+        "rows": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "store_changed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "rows",
+        "cursor",
+        "store_changed",
+        "disclaimer"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": true,
+      "properties": {
+        "links": {
+          "type": "object"
+        },
+        "nodes": {
+          "type": "object"
+        },
+        "notes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "ok": {
+          "const": true
+        }
+      },
+      "required": [
+        "ok",
+        "nodes",
+        "links",
+        "notes"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "Egregore MCP tool response: query"
+}

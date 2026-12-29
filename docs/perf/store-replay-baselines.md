@@ -6,7 +6,7 @@ rest of a commit is `Extractor::write_commit`.
 
 ```bash
 CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
-  cargo build --release -p egregore-extract --example replay
+  cargo build --release --example engine_replay
 scripts/perf/store-replay-callgrind.sh /path/to/ripgrep 20
 ```
 

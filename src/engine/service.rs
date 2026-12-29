@@ -1,0 +1,380 @@
+//! The store of one `eg serve --engine`, open in the process that serves.
+//!
+//! The feeds write to it and the tools ask it, with no second process in
+//! between. Several calls read at a time, also while a feed writes.
+
+use std::fmt;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use thiserror::Error;
+
+use crate::code_search::Embed;
+use crate::engine::extract::feeds::{self, FeedError};
+use crate::engine::extract::{
+    Copied, ExtractError, Extractor, Replayed, Reported, Repository, copy_reports,
+};
+use crate::engine::store::{Receipt, Store, StoreError};
+use crate::engine::tools::{Asked, CodeVectors, Cursors, ToolError, VectorError, stamp_freshness};
+use crate::github::import::ImportOptions;
+use crate::github::state::State;
+use crate::idle_release::{KEEP_IDLE, ReleaseIdle, release_when_idle};
+use crate::ir::GraphRecord;
+
+/// After this many new versions the indexes are saved. An open reads the log
+/// after the last save again, so this limits how long an open takes after a
+/// process was killed.
+const SAVE_AFTER: usize = 20_000;
+
+/// How long the vectors wait after the model or the store failed, at first and
+/// at most. The wait doubles in between.
+const FIRST_RETRY: Duration = Duration::from_secs(15);
+const LAST_RETRY: Duration = Duration::from_mins(15);
+
+/// Loads the model that turns code into vectors.
+pub type Loader = Box<dyn Fn() -> Result<Arc<dyn Embed>, String> + Send + Sync>;
+
+/// Why the store of a server does not open.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum EngineError {
+    /// It is no store, it is damaged, or another process has it.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// The thread that makes the vectors does not start.
+    #[error("the thread of the code vectors: {0}")]
+    Thread(#[from] std::io::Error),
+}
+
+/// An open store, its open queries and its code vectors.
+pub struct Engine {
+    store: Store,
+    cursors: Cursors,
+    search: Option<Search>,
+    /// The versions written since the last save.
+    unsaved: AtomicUsize,
+}
+
+impl fmt::Debug for Engine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let search = self.search.as_ref().map(|search| &search.vectors);
+        f.debug_struct("Engine")
+            .field("unsaved", &self.unsaved)
+            .field("search", &search)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The vectors of the code and the model that makes them.
+struct Search {
+    vectors: CodeVectors,
+    loader: Loader,
+    /// The model with its last use. Loaded, it takes about 80 MB, so it goes
+    /// once nothing has used it for a while.
+    model: Mutex<Option<(Arc<dyn Embed>, Instant)>>,
+    work: Mutex<Work>,
+    wake: Condvar,
+}
+
+/// What the thread of the vectors has to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Work {
+    /// Nothing until the code changes.
+    None,
+    /// The code changed.
+    Follow,
+    /// The server stops.
+    Stop,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Search {
+    fn model(&self) -> Result<Arc<dyn Embed>, String> {
+        let mut kept = lock(&self.model);
+        let model = match kept.take() {
+            Some((model, _)) => model,
+            None => (self.loader)()?,
+        };
+        *kept = Some((Arc::clone(&model), Instant::now()));
+        drop(kept);
+        Ok(model)
+    }
+
+    fn set(&self, work: Work) {
+        let mut now = lock(&self.work);
+        if *now != Work::Stop {
+            *now = work;
+        }
+        drop(now);
+        self.wake.notify_all();
+    }
+
+    fn stopped(&self) -> bool {
+        *lock(&self.work) == Work::Stop
+    }
+
+    /// Waits for work, and takes it. No answer is a stop.
+    fn next(&self) -> Option<()> {
+        let mut work = lock(&self.work);
+        loop {
+            match *work {
+                Work::Stop => return None,
+                Work::Follow => {
+                    *work = Work::None;
+                    return Some(());
+                }
+                Work::None => {
+                    work = self.wake.wait(work).unwrap_or_else(PoisonError::into_inner);
+                }
+            }
+        }
+    }
+
+    /// Waits after a failure, or until the server stops.
+    fn pause(&self, wait: Duration) {
+        let work = lock(&self.work);
+        let going_on = |work: &mut Work| *work != Work::Stop;
+        drop(self.wake.wait_timeout_while(work, wait, going_on));
+    }
+
+    fn follow(&self, store: &Store) -> Result<(), VectorError> {
+        let model = self.model().map_err(VectorError::Model)?;
+        self.vectors
+            .follow(store, model.as_ref(), || !self.stopped())
+            .map(drop)
+    }
+}
+
+impl Engine {
+    /// Opens the store in `dir`, or makes one. With `loader`, a thread makes a
+    /// vector for each symbol, now and after each change of the code.
+    ///
+    /// # Errors
+    ///
+    /// When `dir` holds something else, or another process has it open.
+    pub fn open(dir: &Path, loader: Option<Loader>) -> Result<Arc<Self>, EngineError> {
+        let search = loader.map(|loader| Search {
+            vectors: CodeVectors::default(),
+            loader,
+            model: Mutex::new(None),
+            work: Mutex::new(Work::Follow),
+            wake: Condvar::new(),
+        });
+        let engine = Arc::new(Self {
+            store: Store::open(dir)?,
+            cursors: Cursors::default(),
+            search,
+            unsaved: AtomicUsize::new(0),
+        });
+        if engine.search.is_some() {
+            let engine = Arc::clone(&engine);
+            std::thread::Builder::new()
+                .name("code-vectors".to_owned())
+                .spawn(move || engine.make_vectors())?;
+        }
+        release_when_idle(&engine, KEEP_IDLE);
+        Ok(engine)
+    }
+
+    fn make_vectors(&self) {
+        let Some(search) = &self.search else {
+            return;
+        };
+        let mut retry = FIRST_RETRY;
+        while search.next().is_some() {
+            // Work that no request waits for holds the Sprite, or the Sprite
+            // would pause in the middle.
+            let busy = crate::sprite_task::busy();
+            let done = search.follow(&self.store);
+            drop(busy);
+            match done {
+                Ok(()) => retry = FIRST_RETRY,
+                Err(problem) => {
+                    eprintln!("eg serve: search by meaning waits: {problem}");
+                    search.pause(retry);
+                    retry = (retry * 2).min(LAST_RETRY);
+                    search.set(Work::Follow);
+                }
+            }
+        }
+    }
+
+    /// The answer of a tool, as text. A good one says how fresh it is against
+    /// the working tree in `repo_path`.
+    pub fn answer(
+        &self,
+        repo_path: &Path,
+        ask: impl FnOnce(&Store) -> Result<Value, ToolError>,
+    ) -> String {
+        let answer = ask(&self.store).and_then(|mut answer| {
+            stamp_freshness(&self.store, &mut answer, repo_path)?;
+            Ok(answer)
+        });
+        said(answer)
+    }
+
+    /// Writes what an agent says, and answers it as text.
+    pub fn record(&self, write: impl FnOnce(&Store) -> Result<Value, ToolError>) -> String {
+        let answer = write(&self.store);
+        if answer.as_ref().is_ok_and(|answer| answer["ok"] == true) {
+            self.wrote(1);
+        }
+        said(answer)
+    }
+
+    /// Answers the `query` tool.
+    pub fn query(&self, asked: &Asked<'_>) -> String {
+        said(self.cursors.query(&self.store, asked))
+    }
+
+    /// Answers `search_code`.
+    pub fn search_code(
+        &self,
+        repo_path: &Path,
+        query: &str,
+        limit: Option<u64>,
+        repo: Option<&str>,
+    ) -> String {
+        let off = |message: &str| {
+            let error = json!({ "code": "embeddings_unavailable", "message": message });
+            json!({ "ok": false, "error": error }).to_string()
+        };
+        let Some(search) = &self.search else {
+            return off("this server runs without --embed, so it has no vectors");
+        };
+        match search.model() {
+            Ok(model) => self.answer(repo_path, |store| {
+                let vectors = &search.vectors;
+                vectors.search(store, model.as_ref(), query, limit, repo)
+            }),
+            Err(problem) => off(&format!("the model does not load: {problem}")),
+        }
+    }
+
+    /// Writes the commits of the clone in `root` that the store does not have
+    /// ([`Extractor::replay`]). `name` is its `owner/name`.
+    ///
+    /// # Errors
+    ///
+    /// When Git or the store refuses. The commits before that stay.
+    pub fn code(
+        &self,
+        root: &Path,
+        name: &str,
+        newest: Option<usize>,
+        go_on: impl FnMut(usize) -> bool,
+    ) -> Result<Replayed, ExtractError> {
+        let repository = Repository::of(root, Some(name));
+        let done = Extractor::new(&self.store, repository).replay(root, newest, go_on);
+        if let Some(search) = &self.search {
+            search.set(Work::Follow);
+        }
+        // Also after a failure, because the commits before it stay.
+        self.save();
+        done
+    }
+
+    /// Writes what changed on GitHub since `state` ([`feeds::github`]).
+    ///
+    /// # Errors
+    ///
+    /// When GitHub or the store refuses.
+    pub fn github(
+        &self,
+        options: &ImportOptions<'_>,
+        state: State,
+    ) -> Result<(Reported, State), FeedError> {
+        let done = feeds::github(&self.store, options, state)?;
+        self.wrote(versions(&done.0.receipt));
+        Ok(done)
+    }
+
+    /// Writes the reports of an old store ([`copy_reports`]).
+    ///
+    /// # Errors
+    ///
+    /// When the store refuses.
+    pub fn copy(&self, records: &[GraphRecord], copied: &Copied) -> Result<Reported, ExtractError> {
+        let done = copy_reports(&self.store, records, copied)?;
+        self.wrote(versions(&done.receipt));
+        Ok(done)
+    }
+
+    /// Writes a batch with one of the [`feeds`], and answers how many versions
+    /// of nodes and links are new.
+    ///
+    /// # Errors
+    ///
+    /// When a line breaks the format, or the store refuses.
+    pub fn feed(
+        &self,
+        write: impl FnOnce(&Store) -> Result<Reported, FeedError>,
+    ) -> Result<usize, FeedError> {
+        let new = versions(&write(&self.store)?.receipt);
+        self.wrote(new);
+        Ok(new)
+    }
+
+    /// Counts new versions, and saves the indexes when there are many.
+    fn wrote(&self, new: usize) {
+        if self.unsaved.fetch_add(new, Ordering::Relaxed) + new >= SAVE_AFTER {
+            self.save();
+        }
+    }
+
+    /// Saves the indexes. Without this, no write is lost and the next open
+    /// takes longer, so a failure is only told.
+    fn save(&self) {
+        self.unsaved.store(0, Ordering::Relaxed);
+        if let Err(error) = self.store.save() {
+            eprintln!("eg serve: the indexes are not saved: {error}");
+        }
+    }
+
+    /// Ends the thread of the vectors and saves the indexes.
+    pub fn stop(&self) {
+        if let Some(search) = &self.search {
+            search.set(Work::Stop);
+        }
+        if self.unsaved.load(Ordering::Relaxed) > 0 {
+            self.save();
+        }
+    }
+}
+
+impl ReleaseIdle for Engine {
+    fn release_idle(&self, cutoff: Instant) {
+        // An open query holds a part of the store in memory.
+        self.cursors.end_old();
+        let Some(search) = &self.search else {
+            return;
+        };
+        // A call that uses the model now is no reason to wait.
+        if let Ok(mut kept) = search.model.try_lock() {
+            let idle = kept.take_if(|(_, used)| *used < cutoff);
+            drop(kept);
+            drop(idle);
+        }
+    }
+}
+
+/// The new versions of nodes and links in a receipt.
+#[must_use]
+pub const fn versions(receipt: &Receipt) -> usize {
+    receipt.nodes.versions() + receipt.edges.versions()
+}
+
+/// An answer as text. A store that cannot be read is an answer too.
+fn said(answer: Result<Value, ToolError>) -> String {
+    let answer = answer.unwrap_or_else(|error| {
+        let error = json!({ "code": "store_failed", "message": error.to_string() });
+        json!({ "ok": false, "error": error })
+    });
+    answer.to_string()
+}

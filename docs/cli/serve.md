@@ -12,6 +12,9 @@ eg serve --data-dir /data/.egregore --listen 127.0.0.1:8080 \
   --repo-path /data/checkout --allowed-host eg.example.com
 ```
 
+With [`--engine`](#one-service---engine) it opens the store itself and needs no
+daemon.
+
 On start it prints one line, `{"listening":"127.0.0.1:8080"}`. With
 `--listen 127.0.0.1:0` the line names the port the OS chose.
 
@@ -22,6 +25,74 @@ On start it prints one line, `{"listening":"127.0.0.1:8080"}`. With
 | `/mcp` | required | MCP over streamable HTTP. Stateless, JSON responses, no session |
 | `/health` | none | `{"ok":true}`. Reads nothing from the store |
 | anything else | n/a | 404 `not_found` |
+
+## One service: `--engine`
+
+```sh
+eg serve --engine --embed --data-dir /data/index --listen 127.0.0.1:8080
+```
+
+`eg serve --engine` has the store open in its own process, in
+[the new layout](../schema/store.md), and no daemon runs. The feeds write to it
+and the tools ask it. This is step 5 of ADR
+[`the-database-is-the-engine`](../adr/the-database-is-the-engine.md). The rest
+of this page is about both ways, unless a section names the daemon. These are
+the differences:
+
+- **The directory.** `--data-dir` names a new directory, or one that `--engine`
+  made. A store of the daemon is refused, and stays as it is. No other `eg`
+  command reads the new layout yet.
+- **The tools.** They answer as [tools.md](../schema/tools.md) says. A fifteenth
+  tool, `query`, takes a question in Cypher or AQL. A server without `--engine`
+  does not list it, and answers `query_unavailable` to a call.
+- **Search by meaning.** `--embed` makes a vector for each function and type, in
+  the background and in memory only. Without it `search_code` answers
+  `embeddings_unavailable`. `search_code` with `tx_as_of` answers
+  `unsupported_combination`.
+- **The code feed.** It reads the commits from Git and writes each one as it goes,
+  with no child process and no files of records. A run that stops early keeps
+  its commits, and the next one goes on after the last. `max_commits` and
+  `--feed-max-commits` cut only the start of a history that the store does not
+  have yet. `--feed-max-rss-mib` counts for the whole process. After the commit
+  that passes it, or that leaves the host with too little memory, the run fails
+  with `feed_memory_exceeded` and keeps what it wrote. `--feed-timeout-secs` is
+  the time of a run.
+- **The GitHub feed.** The token of the request stays in this process.
+- **The data feeds.** There is no queue, so there is no `429 queue_full`, `503`
+  or `504`. A line that breaks its format still stops the batch before any
+  write. When the store refuses a write, the reports before it stay, and the same
+  batch sent again adds the rest. A log text that is no log answers
+  `400 invalid_log`.
+- **`records_sent`** counts the new versions of nodes and links.
+- **The indexes** are saved after a code feed, after 20,000 new versions and at
+  the stop. A process that is killed loses no write: the next start reads the
+  log after the last save, which takes longer.
+
+### The reports of an old store: `--copy-from`
+
+```sh
+eg serve --engine --data-dir /data/index --copy-from /data/.egregore
+```
+
+No feed can send again what an agent recorded with `record_decision`,
+`record_failure` or `record_observation`. With `--copy-from` the first start
+copies it from a store of the old layout, with every other record that is not
+code. The code feed reads the code again from Git.
+
+- The old store is only read, through `eg export`, and stays where it is. Stop its
+  daemon first, or a report that it takes later is not copied.
+- The copy runs beside the server. `GET /feed/status` has it under `old-store`.
+  The code and GitHub feeds answer `feed_busy` until it ends.
+- An ID of an old record still finds its report, and the ID of an old symbol finds
+  the symbol.
+- A report whose code is not in the new store yet gets its link after a code
+  feed that brings the code, for 14 days.
+- A report that a feed has already given a newer state stays as it is.
+- Kinds that have no place in the new store yet, such as an `Artifact`, are not
+  copied. The log names them with their counts. Keep the old store until step 6 of
+  the ADR brings them.
+- A copy that failed is tried again at the next start. One that is done never runs
+  again, so the flag can stay. A path that is not there copies nothing.
 
 ## Slow calls and `/health`
 

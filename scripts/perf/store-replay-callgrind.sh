@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Deterministic-counter harness for the history replay into the new store
-# (`Extractor::replay` of crates/egregore-extract, docs/schema/extractor.md).
+# (`Extractor::replay` of src/engine/extract.rs, docs/schema/extractor.md).
 #
-# Runs the `replay` example over the newest N commits of a repository under
+# Runs the `engine_replay` example over the newest N commits of a repository under
 # valgrind callgrind and prints the instructions of the whole process, of
 # `Extractor::write_commit` (all that a commit costs after its files are read)
 # and of the parts of it. Then one run without valgrind prints a digest of what
@@ -19,14 +19,14 @@
 #
 # Build the example with line tables:
 #   CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
-#     cargo build --release -p egregore-extract --example replay
+#     cargo build --release --example engine_replay
 #
 # Recorded baselines live in docs/perf/store-replay-baselines.md.
 set -euo pipefail
 
 repo=""
 newest=""
-replay="target/release/examples/replay"
+replay="target/release/examples/engine_replay"
 out_dir="${TMPDIR:-/tmp}/eg-store-replay-perf"
 usage="usage: $0 <repo-dir> <newest> [--replay <path>] [--out-dir <dir>]"
 while [[ $# -gt 0 ]]; do
@@ -52,18 +52,18 @@ echo "callgrind repo=$name head=$head_sha Ir=$ir"
 callgrind_annotate --inclusive=yes --threshold=100 "$cg_out" 2>/dev/null \
   >"$out_dir/annotate.$name.txt"
 for fn in \
-  'egregore_extract::Extractor::write_commit' \
-  'egregore_extract::wants::Tree::new' \
-  'egregore_extract::wants::Tree::file' \
-  'egregore_extract::wants::Tree::shared' \
-  'egregore_extract::write::Write::file' \
-  'egregore_extract::write::apply_all'; do
+  'aletheia_egregore::engine::extract::Extractor::write_commit' \
+  'aletheia_egregore::engine::extract::wants::Tree::new' \
+  'aletheia_egregore::engine::extract::wants::Tree::file' \
+  'aletheia_egregore::engine::extract::wants::Tree::shared' \
+  'aletheia_egregore::engine::extract::write::Write::file' \
+  'aletheia_egregore::engine::extract::write::apply_all'; do
   awk -v fn="$fn" -v total="$ir" '
     { line = $0; sub(/ \[[^][]*\]$/, "", line) }
     /^ *[0-9,]+ \(/ && substr(line, length(line) - length(fn)) == ":" fn {
       cost = $1; gsub(",", "", cost); if (cost + 0 > most) most = cost + 0
     }
-    END { printf "  %-45s Ir=%.0f share=%.2f%%\n", fn, most, 100 * most / total }
+    END { printf "  %-58s Ir=%.0f share=%.2f%%\n", fn, most, 100 * most / total }
   ' "$out_dir/annotate.$name.txt"
 done
 

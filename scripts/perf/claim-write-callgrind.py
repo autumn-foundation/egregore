@@ -17,6 +17,7 @@ For each size this script:
        check_ir  inclusive Ir of `validate_and_synthesize_evidence_edges`;
        decoded   records decoded from the store: calls of
                  `read_node_record_internal` and its two siblings;
+       edges     edges read from the engine: calls of `AletheiaDB::get_edge`;
        allocs    calls into the allocator.
      For `kept`, a claim right after a question that read the store, only the
      instructions mean something.
@@ -290,6 +291,8 @@ class Harness:
         batch = {record["id"]: record for n in range(20) for record in
                  self.linked(f"batch{n}", ids[n * len(ids) // 20])}
         yield "batch", list(batch.values())
+        # What a feed does each time it catches up: the store holds all of it.
+        yield "resent", list(batch.values())
         yield "place", self.linked(
             "place", symbol, target_repo_relative_path=node["repo_relative_path"],
             target_span=node["span"], target_git_commit=at)
@@ -320,7 +323,7 @@ class Harness:
     # ---- the two reports --------------------------------------------------
 
     def counters(self, sizes, only):
-        print(f"{'store':<8} {'write':<8} {'Ir':>15} {'check_ir':>15} {'decoded':>9} {'allocs':>10}")
+        print(f"{'store':<8} {'write':<8} {'Ir':>15} {'check_ir':>15} {'decoded':>9} {'edges':>9} {'allocs':>10}")
         for size in sizes:
             store, graph = self.store(f"h{size}")
             writes = [write for write in self.writes(graph) if not only or write[0] in only]
@@ -388,7 +391,7 @@ def report(profile):
             elif re.search(r"::validate_and_synthesize_evidence_edges( |$)", line):
                 check = max(check, spent)
     # Callees carry a number and, once, a name: "cfn=(12) name", then "calls=N ...".
-    names, callee, decoded, allocs = {}, "", 0, 0
+    names, callee, decoded, edges, allocs = {}, "", 0, 0, 0
     with open(profile) as body:
         for line in body:
             if fn := re.match(r"c?fn=\((\d+)\)(?: (.*))?", line):
@@ -399,9 +402,12 @@ def report(profile):
                 calls = int(line[6:].split()[0])
                 if re.search(r"::read_(node|edge|tombstone)_record_internal$", callee):
                     decoded += calls
+                elif callee.endswith("::AletheiaDB>::get_edge") or callee.endswith(
+                        "::AletheiaDB::get_edge"):
+                    edges += calls
                 elif re.search(r"__rust_alloc(_zeroed)?$", callee):
                     allocs += calls
-    return f"{total:>15} {check:>15} {decoded:>9} {allocs:>10}"
+    return f"{total:>15} {check:>15} {decoded:>9} {edges:>9} {allocs:>10}"
 
 
 def main():

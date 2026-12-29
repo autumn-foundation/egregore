@@ -15,9 +15,10 @@ This file is deliberately short. Detailed behavior lives in docs; read the relev
 - `docs/cli/<command>.md` — the per-command reference (one file per `eg` subcommand or query lane, e.g. `docs/cli/deps.md`, `docs/cli/who-imports.md`). `docs/cli/query.md` is the query-lane overview and `docs/cli/query-lanes.md` the lane catalog.
 - `docs/feature-contracts.md` — the full behavioral contract for every shipped surface (exit codes, determinism, trust labels, honest limits, issue history), grouped by area. This is where the long-form notes that used to live in this file went.
 - `docs/schema/` — persisted record contracts; `docs/schema/schema-versioning.md` owns `SCHEMA_VERSION` / `CACHE_SCHEMA_VERSION` bump rules.
-- `docs/schema/store.md` — the new store (`crates/egregore-store`, ADR `the-database-is-the-engine`). `eg` does not use it yet. Its write rule is proved in `formal/verus`; change the rule and the proof in one commit.
-- `docs/schema/extractor.md` — how `crates/egregore-extract` reads code into that store, where each fact goes, and the comparison with `eg scan`. A change of what `eg scan` extracts needs the same change there: `cargo xtask store` compares the two.
-- `docs/schema/tools.md` — the code tools on that store (`crates/egregore-tools`) and how each answer differs from the one that `eg serve` gives today. A query of a tool is a constant in `questions.rs`; a test fails when its plan reads a whole label.
+- `docs/schema/store.md` — the new store (`src/engine/store`, ADR `the-database-is-the-engine`). Only `eg serve --engine` uses it (`src/engine/service.rs`). Its write rule is proved in `formal/verus`; change the rule and the proof in one commit.
+- `docs/schema/extractor.md` — how `src/engine/extract` reads code into that store, where each fact goes, and the comparison with `eg scan`. A change of what `eg scan` extracts needs the same change there: `cargo xtask store` compares the two.
+- `docs/schema/reports.md` — tasks, reviews, checks, claims, posts, errors and spans in that store, and the feeds that write them.
+- `docs/schema/tools.md` — the tools on that store (`src/engine/tools`) and how each answer differs from the one of a server without `--engine`. A query of a tool is a constant in `questions.rs`; a test fails when its plan reads a whole label.
 - `docs/adr/` — architecture decisions (e.g. ADR-0004 symbol identity). `docs/prd/`, `docs/rfcs/`, `docs/design/`, `docs/plans/` hold product and design history.
 - `docs/cli/store-upgrade.md` — AletheiaDB upgrade notes and store compatibility.
 - `docs/ci/test-health.md` — CI verdict path timings, the flake census, the quarantine ledger and the `cargo xtask rerun` protocol.
@@ -55,7 +56,7 @@ Every command is here; a test (`src/cli/doc_surface_map.rs`) fails when one is m
 | Store | `ingest`, `inspect`, `repos`, `freshness`, `export`, `export scip`, `index`, `validate`, `forget`, `forget-repo`, `repair preflight` / `repair run` (`repair.md`), `re-embed`, `keygen` (`encrypted-store.md`), `bundle export` / `bundle verify` / `bundle inspect` (`bundle.md`), `schema export` / `schema list` (`schema.md`), `daemon start`, `daemon status`, `daemon stop` (`docs/schema/daemon-runtime.md`) | `embedded-concurrency.md`, `store-upgrade.md` |
 | Structural queries (eg query …) | `symbol` / `symbols` / `context` / `file` / `at` / `locate` / `subsystem` / `implementors` / `uses` / `resolve` / `cost` (`query.md`), `orient`, `deps`, `tests`, `diagram`, `transitive-callers`, `transitive-callees`, `path`, `who-imports`, `who-constructs`, `change-impact`, `blast-radius`, `cycles`, `evidence-path`, `load-bearing`, `stability`, `lanes` (`query-lanes.md`) | `corpus-modes.md` |
 | History queries (eg query …) | `deltas`, `public-api-deltas`, `lifeline`, `since`, `origin`, `who` / `changes` / `drift` (`query.md`), `coupling`, `hidden-coupling`, `churn`, `recency`, `ownership`, `hotspots`, `clone-divergence` | |
-| Inventory queries (eg query …) | `public-api`, `undocumented`, `unreferenced`, `dead-code`, `deprecated-symbols`, `complexity`, `diagnostics`, `blind-spots`, `risk-markers`, `suppressions`, `unsafe-sites`, `unsafe-reach`, `panic-reach`, `effects`, `async-blocking`, `dropped-errors`, `test-hazards`, `hash-order`, `call-habits`, `unwrap-expect`, `debt-markers`, `manifest-deps`, `advisories`, `advisory-paths`, `producer-drift`, `clones`, `near-clones`, `rename-slips`, `stale-mentions` | |
+| Inventory queries (eg query …) | `public-api`, `undocumented`, `unreferenced`, `dead-code`, `deprecated-symbols`, `complexity`, `diagnostics`, `blind-spots`, `risk-markers`, `suppressions`, `unsafe-sites`, `unsafe-reach`, `panic-reach`, `effects`, `async-blocking`, `lock-order`, `dropped-errors`, `test-hazards`, `hash-order`, `call-habits`, `unwrap-expect`, `debt-markers`, `manifest-deps`, `advisories`, `advisory-paths`, `producer-drift`, `clones`, `near-clones`, `rename-slips`, `stale-mentions` | |
 | Semantic (eg query …) | `semantic` / `similar` (`query.md`), `semantic-memory` (`semantic-memory-recall.md`), `semantic-context` (`semantic-search-guidance.md`), `drift-reach` | `semantic-index-identity.md` |
 | Runtime logs and spans | `query log-deltas` (`log-deltas.md`), `query error-context` (`error-context.md`), `query error-owners` (`error-owners.md`), `query hot-paths` (`hot-paths.md`), `import span-rollups` (`docs/schema/span-rollup.md`) | `docs/schema/log-graph.md` |
 | Agent memory: record | `import-claude-code` / `import-codex` / `import-traj` / `import-antigravity` (`agent-sessions.md`), `watch` (`--help`), `link-evidence`, `write observation` (`supersede-write.md`), `write decision`, `write failure`, `write artifact` (`five-domain-join.md`), `write command-evidence` / `write verification` (`criteria-coverage.md`), `decide` (`policy-context.md`), `retire` / `reinstate` (`retire.md`) | `redaction.md`, `docs/schema/agent-memory.md` |
@@ -113,6 +114,7 @@ Then answer questions against `target/egregore/self.graph.jsonl` (`G` below). Ro
 | Biggest / most depended-on files | `eg query load-bearing --limit 10 --graph G --format text` | ~12 s |
 | What touches processes, network, files, env, clock? | `eg query effects --kind process --graph G --format text` (`--from <name>` for one function's reach) | ~10 s |
 | Which async code blocks its thread? | `eg query async-blocking --graph G --format text` (`--entry <name>` for a function that async code is about to call) | ~8 s |
+| Which locks are taken under this one, and can the order deadlock? | `eg query lock-order --lock <Type.field> --graph G --format text` | ~8 s |
 | Which failed writes does nobody hear of? | `eg query dropped-errors --effect fs_write --graph G --format text` (`--from <name>` for what one command can swallow) | ~8 s |
 | Why might a test be flaky? | `eg query test-hazards --test <name as CI prints it> --graph G --format text` | ~8 s |
 | Can hash-map order leak into an output? | `eg query hash-order --graph G --format text` (`--from <name>` for one function's reach) | ~8 s |
@@ -145,7 +147,7 @@ cargo xtask fmt --fix        # cargo fmt --all
 cargo xtask lint             # fmt check + clippy -D warnings + the xtask's own tests
 cargo xtask test             # cargo test --all-targets for all four feature configs
 cargo xtask test --config nova   # one config: default | no-default-features | nova | all-features
-cargo xtask store            # tests, memory budget and eg-scan comparison of the new store
+cargo xtask store            # memory budget and eg-scan comparison of the new store
 cargo xtask verus            # Verus proofs in formal/verus (downloads Verus, or set VERUS)
 cargo xtask rerun --config nova    # same-commit rerun protocol + shuffle canary (20 runs); docs/ci/test-health.md
 ```

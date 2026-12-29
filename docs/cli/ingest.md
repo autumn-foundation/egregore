@@ -20,10 +20,9 @@ For `--adapter embedded`, records are committed in **multi-record
 transactions** by default — the JSONL analog of `AletheiaDB`'s bulk CSV
 import path (`nodes_from_csv` / `edges_from_csv`, which commit
 `batch_size`-row chunks through a single `db.write`). The embedded sink
-classifies each record against shared snapshots (one active-tombstone set
-per chunk; one edge index per ingest, maintained as chunks commit) instead
-of paying one transaction commit per record plus — for edges — one full
-store scan per record. A chunk whose transaction fails is redone through
+classifies each record against one active-tombstone set per chunk and, for
+edges, the index of edges by record ID that an open store keeps, instead of
+paying one transaction commit per record. A chunk whose transaction fails is redone through
 the per-record path, and a record that fails inside a chunk fails alone
 with the same message it would have produced per-record. An edge whose
 endpoint resolution could depend on a node write pending in the same
