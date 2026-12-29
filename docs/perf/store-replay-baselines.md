@@ -1,0 +1,34 @@
+# History replay into the new store: instruction counts
+
+`Extractor::replay` ([docs/schema/extractor.md](../schema/extractor.md)) writes
+one commit after the other. It reads only the files that a commit changed. The
+rest of a commit is `Extractor::write_commit`.
+
+```bash
+CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
+  cargo build --release -p egregore-extract --example replay
+scripts/perf/store-replay-callgrind.sh /path/to/ripgrep 20
+```
+
+The counter is callgrind `Ir`. Two runs of one binary differ by up to about
+0.2%. The digest covers all that the store holds after each commit, with the
+past of each node.
+
+## Baseline (2026-12-29, trunk `e4fb2a4`)
+
+ripgrep at `3e85c6c` and serde_json at `fb0e084`, the newest 20 commits; caddy at
+`e3716ae`, the newest 10.
+
+| | ripgrep | serde_json | caddy |
+|---|---:|---:|---:|
+| All, Ir | 22,265,501,405 | 10,888,945,315 | 11,945,494,810 |
+| `write_commit` | 10,568,768,280 (47.47%) | 4,001,752,364 (36.75%) | 2,794,717,300 (23.40%) |
+| – `Tree::new`: resolve all calls | 4,286,527,638 (19.25%) | 1,148,346,043 (10.55%) | 204,474,226 (1.71%) |
+| – `Tree::file`: the wants of each file | 1,957,336,849 (8.79%) | 768,322,762 (7.06%) | 683,283,625 (5.72%) |
+| – `Tree::shared`: the wants that files share | 554,817,875 (2.49%) | 233,191,895 (2.14%) | 228,298,969 (1.91%) |
+| – `Write::file`: hash them, compare | 2,420,176,397 (10.87%) | 1,086,393,259 (9.98%) | 1,057,382,934 (8.85%) |
+| – `apply_all`: write what differs | 918,366,420 (4.12%) | 534,894,586 (4.91%) | 560,973,465 (4.70%) |
+
+Each commit works out what the store must hold for the whole tree, and hashes
+it to find the files that differ. Only `apply_all` depends on the size of the
+change.
