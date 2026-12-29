@@ -142,6 +142,7 @@ mod lint_suppression_embedded;
 mod load_bearing;
 mod local_project;
 mod local_project_jsonl_doc;
+mod lock_order;
 mod log_deltas;
 mod manifest_deps;
 mod mcp;

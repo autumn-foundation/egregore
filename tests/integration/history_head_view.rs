@@ -249,6 +249,7 @@ pub const LANES: &[&[&str]] = &[
     &["load-bearing"],
     &["stability"],
     &["async-blocking"],
+    &["lock-order"],
     &["dropped-errors"],
     &["effects"],
     &["call-habits", "--min-support", "2"],

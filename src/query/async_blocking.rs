@@ -20,7 +20,7 @@
 //! Order is byte-stable: kind, hop, path, function start, function name,
 //! context, operation, record ID, edge ID.
 
-mod regions;
+pub(super) mod regions;
 
 use std::collections::{BTreeMap, BTreeSet};
 

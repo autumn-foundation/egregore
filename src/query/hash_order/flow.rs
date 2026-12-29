@@ -160,23 +160,42 @@ struct Place {
     bound_at: Option<usize>,
 }
 
+/// Reads the lock expression off an expression that yields its guard.
+pub(in crate::query) type GuardedBy = for<'n> fn(Node<'n>, &str) -> Option<Node<'n>>;
+
+/// Where the value of a name comes from.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::query) enum Origin<'t> {
+    /// A parameter of the function: its pattern.
+    Parameter(Node<'t>),
+    /// A `let`: the value it is given.
+    Value(Node<'t>),
+    /// Bound another way, such as by a pattern.
+    Other,
+    /// Not bound in the function.
+    Free,
+}
+
 /// One function body under analysis.
-pub(super) struct Body<'t, 'a, 'g> {
-    pub(super) source: &'t str,
-    pub(super) function: Node<'t>,
-    pub(super) file: FileKey<'a>,
+pub(in crate::query) struct Body<'t, 'a, 'g> {
+    pub(in crate::query) source: &'t str,
+    pub(in crate::query) function: Node<'t>,
+    pub(in crate::query) file: FileKey<'a>,
     /// The method's qualified name, for `self`.
-    pub(super) name: &'a str,
-    pub(super) types: &'t TypeReader<'a, 'g>,
+    pub(in crate::query) name: &'a str,
+    pub(in crate::query) types: &'t TypeReader<'a, 'g>,
     /// The return type of a repository function this one calls, by the last
     /// segment of the callee.
-    pub(super) returned: &'t dyn Fn(&str) -> Option<Ty<'a>>,
+    pub(in crate::query) returned: &'t dyn Fn(&str) -> Option<Ty<'a>>,
     /// Every name the function binds. Read on the first lookup: most
     /// functions iterate over nothing and never ask.
     bindings: OnceCell<Vec<Binding<'t>>>,
     /// Every place that is sorted, and the call that sorts it. Read when the
     /// first list in random order needs it.
     sorts: OnceCell<Vec<(Place, Node<'t>)>>,
+    /// The lock that an expression guards, when it is a lock guard. Set, types
+    /// are read through guards; [`Self::new`] leaves it out.
+    pub(in crate::query) guarded: Option<GuardedBy>,
 }
 
 /// Calls `visit` on every node of `root` in source order, children only where
@@ -252,7 +271,7 @@ fn enclosing_callable(node: Node<'_>) -> Option<Node<'_>> {
 }
 
 /// `node` without the parentheses, references and dereferences around it.
-fn bare(mut node: Node<'_>) -> Node<'_> {
+pub(in crate::query) fn bare(mut node: Node<'_>) -> Node<'_> {
     loop {
         let inner = match node.kind() {
             "reference_expression" => node.child_by_field_name("value"),
@@ -321,7 +340,7 @@ fn is_tail(node: Node<'_>, block: Node<'_>) -> bool {
 
 impl<'t, 'a, 'g> Body<'t, 'a, 'g> {
     /// Prepares the function `tree` holds, or `None` when it holds none.
-    pub(super) fn new(
+    pub(in crate::query) fn new(
         tree: &'t Tree,
         source: &'t str,
         file: FileKey<'a>,
@@ -338,6 +357,7 @@ impl<'t, 'a, 'g> Body<'t, 'a, 'g> {
             returned,
             bindings: OnceCell::new(),
             sorts: OnceCell::new(),
+            guarded: None,
         })
     }
 
@@ -502,6 +522,31 @@ impl<'t, 'a, 'g> Body<'t, 'a, 'g> {
             .max_by_key(|b| b.from)
     }
 
+    /// Where the value of the name at `node` comes from.
+    pub(in crate::query) fn origin(&self, node: Node<'t>) -> Origin<'t> {
+        let Some(binding) = self.lookup(self.text(node), node.start_byte()) else {
+            return Origin::Free;
+        };
+        match binding.stated {
+            Stated::Value(value) => Origin::Value(value),
+            Stated::Type(ty) => match ty.parent() {
+                Some(parent) if parent.kind() == "let_declaration" => parent
+                    .child_by_field_name("value")
+                    .map_or(Origin::Other, Origin::Value),
+                Some(parent)
+                    if parent.kind() == "parameter"
+                        && enclosing_callable(parent) == Some(self.function) =>
+                {
+                    parent
+                        .child_by_field_name("pattern")
+                        .map_or(Origin::Other, Origin::Parameter)
+                }
+                _ => Origin::Other,
+            },
+            _ => Origin::Other,
+        }
+    }
+
     /// The place an expression names, read at its own position.
     fn place(&self, node: Node<'t>) -> Option<Place> {
         let node = bare(node);
@@ -641,13 +686,18 @@ impl<'t, 'a, 'g> Body<'t, 'a, 'g> {
 
     // ── types ───────────────────────────────────────────────────────────────
 
-    fn type_of(&self, node: Node<'t>) -> Option<Ty<'a>> {
+    pub(in crate::query) fn type_of(&self, node: Node<'t>) -> Option<Ty<'a>> {
         self.type_within(node, MAX_TYPE_STEPS)
     }
 
     fn type_within(&self, node: Node<'t>, steps: usize) -> Option<Ty<'a>> {
         let steps = steps.checked_sub(1)?;
         let node = bare(node);
+        if let Some(lock) = self.lock_behind(node)
+            && let Some((_, guarded)) = self.type_within(lock, steps).as_ref().and_then(Ty::lock)
+        {
+            return guarded.cloned();
+        }
         match node.kind() {
             "self" => Some(self.types.owner_of(self.name, self.file)),
             "identifier" => {
@@ -657,6 +707,10 @@ impl<'t, 'a, 'g> Body<'t, 'a, 'g> {
                     Stated::Value(value) => self.type_within(value, steps),
                     Stated::TypePart(ty, at) => read(ty).part(at),
                     Stated::ValuePart(value, at) => self.type_within(value, steps)?.part(at),
+                    // `Ok(guard)` of a lock: the guard is read through already.
+                    Stated::Inside(value, _) if self.lock_behind(value).is_some() => {
+                        self.type_within(value, steps)
+                    }
                     Stated::Inside(value, levels) => {
                         (0..levels).try_fold(self.type_within(value, steps)?, |ty, _| ty.inside())
                     }
@@ -688,6 +742,11 @@ impl<'t, 'a, 'g> Body<'t, 'a, 'g> {
             }
             _ => None,
         }
+    }
+
+    /// The lock whose guard `node` is, when guards are read through.
+    fn lock_behind(&self, node: Node<'t>) -> Option<Node<'t>> {
+        self.guarded?(node, self.source)
     }
 
     fn type_of_call(&self, call: Node<'t>, steps: usize) -> Option<Ty<'a>> {

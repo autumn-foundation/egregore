@@ -40,7 +40,7 @@ const POINTERS: [&str; 9] = [
 
 /// How a type treats the order in which items reach it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Class {
+pub(in crate::query) enum Class {
     /// Iterates in a random order.
     Hash,
     /// Named like a [`Class::Hash`] type, with no import that proves it.
@@ -67,18 +67,45 @@ pub(super) enum Class {
 
 /// A type read from source.
 #[derive(Debug, Clone)]
-pub(super) struct Ty<'a> {
+pub(in crate::query) struct Ty<'a> {
     pub(super) class: Class,
     /// Full path for [`Class::Hash`], else the last segment as written.
-    pub(super) name: String,
-    pub(super) args: Vec<Self>,
+    pub(in crate::query) name: String,
+    pub(in crate::query) args: Vec<Self>,
     /// The file whose names the type is written in.
     file: &'a str,
     /// What states the type.
     pub(super) basis: &'static str,
 }
 
+/// How a lock admits its holders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::query) enum LockKind {
+    /// One holder at a time.
+    Mutex,
+    /// One writer, or many readers.
+    RwLock,
+    /// One thread at a time, as often as that thread likes.
+    Reentrant,
+}
+
+/// Cells that hold one value, made on first use.
+const LAZY_CELLS: [&str; 5] = ["LazyLock", "OnceLock", "Lazy", "OnceCell", "OnceBox"];
+
 impl Ty<'_> {
+    /// The kind of lock this is, itself or in a lazy cell, and the type of
+    /// what it guards.
+    pub(in crate::query) fn lock(&self) -> Option<(LockKind, Option<&Self>)> {
+        let kind = match self.name.as_str() {
+            "Mutex" | "FairMutex" => LockKind::Mutex,
+            "RwLock" => LockKind::RwLock,
+            "ReentrantMutex" | "ReentrantLock" => LockKind::Reentrant,
+            name if LAZY_CELLS.contains(&name) => return self.args.first()?.lock(),
+            _ => return None,
+        };
+        Some((kind, self.args.last()))
+    }
+
     const fn stated_by(mut self, basis: &'static str) -> Self {
         self.basis = basis;
         self
@@ -124,19 +151,19 @@ impl Ty<'_> {
 
 /// One struct or type alias declaration.
 #[derive(Clone, Copy)]
-pub(super) struct TypeDecl<'a> {
-    pub(super) path: &'a str,
+pub(in crate::query) struct TypeDecl<'a> {
+    pub(in crate::query) path: &'a str,
     pub(super) body: &'a str,
     pub(super) is_alias: bool,
 }
 
 /// Declarations by repository and last name segment.
-pub(super) type TypeDecls<'a> = BTreeMap<(Option<&'a str>, &'a str), Vec<TypeDecl<'a>>>;
+pub(in crate::query) type TypeDecls<'a> = BTreeMap<(Option<&'a str>, &'a str), Vec<TypeDecl<'a>>>;
 
 type Fields<'a> = BTreeMap<String, Ty<'a>>;
 
 /// Reads types out of syntax trees, through each file's imports.
-pub(super) struct TypeReader<'a, 'g> {
+pub(in crate::query) struct TypeReader<'a, 'g> {
     imports: &'g Imports<'a>,
     decls: TypeDecls<'a>,
     parser: RefCell<Parser>,
@@ -147,7 +174,7 @@ pub(super) struct TypeReader<'a, 'g> {
 }
 
 impl<'a, 'g> TypeReader<'a, 'g> {
-    pub(super) const fn new(
+    pub(in crate::query) const fn new(
         imports: &'g Imports<'a>,
         decls: TypeDecls<'a>,
         parser: Parser,
@@ -164,13 +191,13 @@ impl<'a, 'g> TypeReader<'a, 'g> {
     }
 
     /// The tree of a stored body, or `None` when it does not parse cleanly.
-    pub(super) fn parse(&self, body: &str) -> Option<Tree> {
+    pub(in crate::query) fn parse(&self, body: &str) -> Option<Tree> {
         let syntax = parse_rust(&mut self.parser.borrow_mut(), body)?;
         (!syntax.tree.root_node().has_error()).then_some(syntax.tree)
     }
 
     /// Reads the type at `node`, written in `source`, a body of `file`.
-    pub(super) fn read(&self, node: Node<'_>, source: &str, file: FileKey<'a>) -> Ty<'a> {
+    pub(in crate::query) fn read(&self, node: Node<'_>, source: &str, file: FileKey<'a>) -> Ty<'a> {
         let ty = |class, name: String, args| Ty {
             class,
             name,
@@ -290,7 +317,7 @@ impl<'a, 'g> TypeReader<'a, 'g> {
     }
 
     /// The type a method's `Self` is, from the `impl` header in its name.
-    pub(super) fn owner_of(&self, method: &str, file: FileKey<'a>) -> Ty<'a> {
+    pub(in crate::query) fn owner_of(&self, method: &str, file: FileKey<'a>) -> Ty<'a> {
         let name = owner_name(method);
         Ty {
             class: self.classify(&name, file).0,
@@ -333,8 +360,17 @@ impl<'a, 'g> TypeReader<'a, 'g> {
         read
     }
 
+    /// The declaration of the struct `owner` in `repo`.
+    pub(in crate::query) fn declared(
+        &self,
+        owner: &Ty<'a>,
+        repo: Option<&'a str>,
+    ) -> Option<TypeDecl<'a>> {
+        self.declaration(&owner.name, (repo, owner.file))
+    }
+
     /// The type of `owner.field`.
-    pub(super) fn field(
+    pub(in crate::query) fn field(
         &self,
         owner: &Ty<'a>,
         field: &str,
@@ -381,7 +417,7 @@ impl<'a, 'g> TypeReader<'a, 'g> {
 
     /// The return type of the function `id`, called `name`, whose stored body
     /// is `body`.
-    pub(super) fn returned(
+    pub(in crate::query) fn returned(
         &self,
         id: &'a str,
         name: &str,
@@ -433,7 +469,7 @@ fn class_of_name(name: &str) -> Class {
 
 /// The type name in a method's qualified name: `Store` in
 /// `store::impl<'a, T> Store<'a, T>::names`.
-fn owner_name(method: &str) -> String {
+pub(in crate::query) fn owner_name(method: &str) -> String {
     let mut depth = 0_usize;
     let mut plain = String::new();
     for c in method.chars() {
@@ -458,7 +494,7 @@ pub(super) fn text<'s>(node: Node<'_>, source: &'s str) -> &'s str {
 }
 
 /// The function a stored body holds.
-pub(super) fn function_node(tree: &Tree) -> Option<Node<'_>> {
+pub(in crate::query) fn function_node(tree: &Tree) -> Option<Node<'_>> {
     let root = tree.root_node();
     let mut cursor = root.walk();
     root.named_children(&mut cursor)
