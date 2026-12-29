@@ -852,6 +852,35 @@ glob import supplies the name in the other configuration. No record shape
 changed, so `SCHEMA_VERSION` is unchanged; `CACHE_SCHEMA_VERSION` went 42 → 43.
 Tests: `tests/integration/call_callee_identity.rs`.
 
+### A declared name is no call (#738)
+
+The same-file textual pass reads the text of a function to find the calls that
+have no call fact. That text no longer holds the names that it declares: the
+function's own, and those of items nested in it (functions, methods, types). So
+`fn go(` in `A::go` is no call of `B::go`, a Python decorator that returns its inner
+function `REFERENCES` it and does not call it, and `interface{ Close() error }` in a
+Go signature calls no `Close`. A computed TypeScript method name `[KEY]` still
+references `KEY`.
+
+Measured on 2026-12-28 with `eg scan` before and after:
+
+| Repository | `CALLS` edges before | removed | of them now `REFERENCES` |
+| --- | ---: | ---: | ---: |
+| ripgrep 15.1.0 | 24,933 | 901 | 56 |
+| flask 3.1.0 | 1,319 | 870 | 165 |
+| zod v4.1.0 | 548 | 64 | 5 |
+| cobra v1.10.1 | 606 | 0 | 0 |
+
+A text search of the caller found no call of the name for any removed edge. No
+edge with a `resolution` changed.
+
+Honest limits: names that a function binds with `let`, a parameter or `const go = …`
+still match a same-named definition, and so does an `fn go(` inside a macro's
+arguments. A real call is still matched by name alone here, so it can link the
+file's last definition of that name. No record shape changed, so `SCHEMA_VERSION`
+is unchanged; `CACHE_SCHEMA_VERSION` went 50 → 51. Tests:
+`tests/integration/declared_names.rs`.
+
 ### Attribute-macro route registration (#445)
 
 `eg scan` makes attribute-macro route registration visible to the graph (issue
