@@ -230,19 +230,35 @@ pub(super) fn callee(call: Node<'_>) -> Option<Node<'_>> {
 }
 
 /// The call whose error `node` carries: without parentheses, `.await` and the
-/// adapters that hand an error on.
-pub(super) fn carried_call<'t>(mut node: Node<'t>, source: &str) -> Option<Node<'t>> {
+/// adapters that hand an error on. The flag says whether its result is awaited.
+pub(super) fn carried_call<'t>(mut node: Node<'t>, source: &str) -> Option<(Node<'t>, bool)> {
+    let mut awaited = false;
     loop {
+        awaited |= node.kind() == "await_expression";
         node = match node.kind() {
             "parenthesized_expression" | "await_expression" => *parts(node).first()?,
             "reference_expression" => node.child_by_field_name("value")?,
             "call_expression" => match method_call(node, source) {
                 Some((receiver, name, _)) if ADAPTERS.contains(&name) => receiver,
-                _ => return Some(node),
+                _ => return Some((node, awaited)),
             },
             _ => return None,
         };
     }
+}
+
+/// Whether a function item is an `async fn`.
+pub(super) fn is_async(function: Node<'_>) -> bool {
+    let mut cursor = function.walk();
+    function
+        .children(&mut cursor)
+        .filter(|child| child.kind() == "function_modifiers")
+        .any(|modifiers| {
+            let mut cursor = modifiers.walk();
+            modifiers
+                .children(&mut cursor)
+                .any(|modifier| modifier.kind() == "async")
+        })
 }
 
 /// Whether an adapter that `node` hands its error through may tell somebody of
