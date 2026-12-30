@@ -1235,7 +1235,9 @@ pub(crate) fn readonly_audit_store(
 ) -> Result<(PathBuf, Option<ReadOnlyStoreGuard>)> {
     #[cfg(feature = "embedded-aletheiadb")]
     {
-        validate_existing_embedded_store(data_dir)?;
+        if engine_read::selected(data_dir).is_none() {
+            validate_existing_embedded_store(data_dir)?;
+        }
         let temp = crate::adapters::read_copy::ReadCopyDir::claim(data_dir)
             .context("failed to create temporary read-only store copy")?;
         let copy_root = temp.path().join("store");

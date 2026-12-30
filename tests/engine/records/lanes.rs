@@ -55,10 +55,14 @@ impl Both {
         }
     }
 
+    /// Asks a lane of `eg query`, or another command when the first word is `eg`.
     pub fn ask(from: &str, path: &Path, lane: &[&str]) -> Answer {
+        let words = match lane {
+            ["eg", command @ ..] => command.to_vec(),
+            lane => [&["query"], lane].concat(),
+        };
         let output = Command::new(env!("CARGO_BIN_EXE_eg"))
-            .arg("query")
-            .args(lane)
+            .args(words)
             .arg(from)
             .arg(path)
             .output()
@@ -116,8 +120,10 @@ impl Both {
 /// What `docs/schema/lanes.md` lists as different: the time from which
 /// code is as it is, where a scan gives its own time, and the count of guessed
 /// calls, where a scan overlooks some inside a file.
-const DIFFERENT: [&str; 8] = [
+const DIFFERENT: [&str; 9] = [
     "valid_time",
+    // Why there is no search by meaning.
+    "disabled_reason",
     "valid_time_source",
     "calls_ambiguous_excluded",
     // About `--data-dir` as such.

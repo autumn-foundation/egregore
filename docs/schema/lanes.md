@@ -54,15 +54,30 @@ answer.
 
 ## Lanes that refuse the new store
 
-Every other lane, and `ingest`, `refresh`, `export` and the audits, say that they
-do not read the new store yet, and end with an error. They never give an empty
-answer. The same is true for `--tx-as-of`, for `--max-commits` and
-`--commits-since`, for a handle of a task in a lane about code, such as
-`deps '#12'`, and for `--all-history` of a lane that reads reports. The tools of `eg serve` answer most of these questions today
-([tools.md](tools.md)).
+These say that they do not read the new store yet, and end with an error. They never
+give an empty answer:
 
-`since` reads every domain, and comes with
-the audits. `drift` and `drift-reach` need records that no `eg` command writes.
+- `producer-drift`, because the store does not say for a record which `eg` wrote it.
+- `drift` and `drift-reach`, which need records that no `eg` command writes.
+- The lanes that search by meaning, `eg audit semantic-relevance` and
+  `eg audit schema-constraints`, which are about the layout of the old store.
+- `--tx-as-of`, `--max-commits` and `--commits-since`, a handle of a task in a lane about
+  code, such as `deps '#12'`, and `--all-history` of a lane that reads reports.
+- Every command that writes to a store, such as `ingest`, `refresh`, `write`, `decide`
+  and `retire`, and `inspect`, `link-logs` and `resolve-frames`.
+
+The tools of `eg serve` answer most of these questions today ([tools.md](tools.md)).
+
+## The other commands that read a store
+
+The audits, `repos`, `freshness`, `brief`, `bundle export`, `export` and `export scip`
+read the commits, all the code of now, and the reports. `since` reads the same.
+
+- **`export`** writes the code of now and the reports, and not the code of the past. Git
+  has that, and the code feed reads it again.
+- **`since`** gives reports only. The store does not say when it learned of the code, and
+  `changes` answers that question from Git. The answer counts the records without a time.
+- **`audit citations`** does not check the search by meaning.
 
 ## What a merge brought in
 

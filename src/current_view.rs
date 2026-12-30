@@ -12,6 +12,7 @@
 //! front of the head view ([`join_snapshots`]), so the version at `HEAD` still
 //! speaks for an ID.
 
+#[cfg(feature = "embedded-aletheiadb")]
 use crate::graph_index::Selector;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -238,6 +239,7 @@ impl SpanPins {
     }
 
     /// The commits that the spans name, each with the code that they name.
+    #[cfg(feature = "embedded-aletheiadb")]
     pub(crate) fn selectors(&self) -> impl Iterator<Item = (String, Vec<Selector>)> + '_ {
         let paths = self.paths.iter().cloned().map(Selector::ByPath);
         let names = self.names.iter().cloned().map(Selector::ByName);

@@ -8195,12 +8195,30 @@ pub fn run() -> Result<()> {
     run_cli(parse_args())
 }
 
+/// Whether a command reads a whole store and never writes to one.
+#[cfg(feature = "embedded-aletheiadb")]
+const fn reads_all(command: &Commands) -> bool {
+    matches!(
+        command,
+        Commands::Audit { .. }
+            | Commands::Brief { .. }
+            | Commands::Bundle { .. }
+            | Commands::Export { .. }
+            | Commands::Freshness { .. }
+            | Commands::Repos { .. }
+    )
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn run_cli(cli: Cli) -> Result<()> {
     // `eg risk` takes its scope and rules from the base commit, never from the
     // config in the working tree, which the reviewed change may have edited.
     if !matches!(cli.command, Commands::Risk { .. }) {
         apply_scan_scope()?;
+    }
+    #[cfg(feature = "embedded-aletheiadb")]
+    if reads_all(&cli.command) {
+        engine_read::select_all();
     }
     match cli.command {
         Commands::Scan {

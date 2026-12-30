@@ -59,7 +59,7 @@ pub(super) enum Beside {
     /// The commits and the files that each one changed.
     Changes,
     /// The commits, the files that each one changed, and all the code.
-    Owners,
+    Whole,
     /// The commits, and code of the past.
     Past(Past),
     /// All of the code at a commit, and at each commit what the frames of
@@ -87,6 +87,14 @@ pub(super) fn held() -> Held {
 pub(super) fn select(subcommand: &QuerySubcommand, windowed: bool) {
     if let Ok(mut selected) = SELECTED.lock() {
         *selected = plan(subcommand).filter(|_| !windowed);
+    }
+}
+
+/// Lets this command read all that a new store holds: the commits, the code and
+/// the reports. This is for a command that only reads.
+pub(super) fn select_all() {
+    if let Ok(mut selected) = SELECTED.lock() {
+        *selected = Some(EngineRead::Reports(Beside::Whole));
     }
 }
 
@@ -306,7 +314,8 @@ fn plan_reports(subcommand: &QuerySubcommand) -> Option<Beside> {
         // `--as-of` is about the time of the runs.
         Q::Bench { .. } => Some(Beside::Changes),
         Q::LogDeltas { .. } => Some(Beside::Frames(Trees::Head)),
-        Q::ErrorOwners { .. } => Some(Beside::Owners),
+        // The code has no time of writing, so `since` gives reports.
+        Q::ErrorOwners { .. } | Q::Since { .. } => Some(Beside::Whole),
         Q::HotPaths { .. }
         | Q::BlastRadius {
             range: None,
@@ -529,7 +538,7 @@ fn reports(store: &Store, beside: &Beside) -> Result<Vec<GraphRecord>> {
         Beside::Code => records::read(store, &[Selector::Whole])?,
         Beside::At(trees) => records::at(store, trees, &[Selector::Whole])?,
         Beside::Changes => records::changes(store, &Trees::Head)?,
-        Beside::Owners => {
+        Beside::Whole => {
             let mut code = records::changes(store, &Trees::Head)?;
             code.extend(records::read(store, &[Selector::Whole])?);
             code

@@ -360,6 +360,100 @@ fn questions(made: &Made, open: &str) -> Vec<Vec<String>> {
     lanes
 }
 
+/// The audits and the other commands that read a whole store.
+fn commands(both: &Both, made: &Made) {
+    let year = [
+        "--from",
+        "2026-01-01T00:00:00Z",
+        "--to",
+        "2027-01-01T00:00:00Z",
+    ];
+    let review = [&["eg", "audit", "review-coverage"][..], &year].concat();
+    let pack = [
+        "eg",
+        "audit",
+        "evidence-pack",
+        "assemble",
+        "--control",
+        "CC8.1",
+    ];
+    let pack = [&pack[..], &year].concat();
+    let mut wrong = Vec::new();
+    for command in [
+        &["eg", "audit", "memory-health"][..],
+        &["eg", "audit", "criteria-coverage"],
+        &["eg", "audit", "evidence-links"],
+        &["eg", "audit", "memory-evidence-health"],
+        &["eg", "audit", "citations"],
+        &review,
+        &pack,
+    ] {
+        assert_ne!(Both::ask("--data-dir", &both.store, command).0, Some(2));
+        wrong.extend(both.differs(command));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let (status, said) = Both::ask("--data-dir", &both.store, &["eg", "repos"]);
+    assert!(status == Some(0) && said.concat().contains("\"selector\": \"demo\""));
+    // The store does not say when it learned of the code.
+    let since = [
+        "since",
+        "--tx-after",
+        "2020-01-01T00:00:00Z",
+        "--limit",
+        "1000",
+    ];
+    let written = |from, path| -> BTreeSet<String> {
+        let (_, said) = Both::ask(from, path, &since);
+        let ids = said.into_iter().filter(|line| line.contains("record_id"));
+        ids.filter(|line| !line.contains("codegraph:")).collect()
+    };
+    let store = written("--data-dir", &both.store);
+    assert!(store.len() > 20, "{store:?}");
+    assert_eq!(written("--graph", &both.graph), store);
+    let bundle = made.dir.path().join("bundle.json");
+    let task = format!("id:{}", id_of(&both.scan, NodeKind::Task));
+    let bundle = [
+        "eg",
+        "bundle",
+        "export",
+        "--root-selector",
+        &task,
+        "--out",
+        bundle.to_str().unwrap(),
+    ];
+    let (status, said) = Both::ask("--data-dir", &both.store, &bundle);
+    assert_eq!(status, Some(0), "{said:?}");
+    let out = made.dir.path().join("export.jsonl");
+    let done = std::process::Command::new(env!("CARGO_BIN_EXE_eg"))
+        .args(["export", "--data-dir"])
+        .arg(&both.store)
+        .arg("--out")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{done:?}");
+    let text = std::fs::read_to_string(&out).unwrap();
+    let there: BTreeSet<String> = text
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<GraphRecord>(line)
+                .unwrap()
+                .id()
+                .to_owned()
+        })
+        .collect();
+    for record in made.batches.iter().flatten() {
+        let is_problem = matches!(
+            record,
+            GraphRecord::Node {
+                kind: NodeKind::Diagnostic,
+                ..
+            }
+        );
+        assert!(is_problem || there.contains(record.id()), "{record:?}");
+    }
+}
+
 #[test]
 fn a_lane_about_reports_answers_from_the_store_as_from_a_file() {
     let root = tempfile::tempdir().unwrap();
@@ -386,6 +480,7 @@ fn a_lane_about_reports_answers_from_the_store_as_from_a_file() {
     comes_back(&made, &pair.store);
     let both = Both::of(pair);
     let lanes = questions(&made, &symbol(&both.scan, "open"));
+    commands(&both, &made);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let wrong = std::sync::Mutex::new(Vec::new());
     let answered = std::sync::Mutex::new(BTreeSet::new());
@@ -423,6 +518,16 @@ fn a_lane_about_reports_answers_from_the_store_as_from_a_file() {
         .filter(|lane| !answered.contains(*lane))
         .collect();
     assert!(silent.is_empty(), "{silent:?}");
+}
+
+/// `freshness` and `brief` know the commit of the store.
+fn fresh(both: &Both, root: &Path) {
+    let here = root.to_str().unwrap();
+    let fresh = ["eg", "freshness", here, "--repo-id-override", "demo"];
+    let (_, said) = Both::ask("--data-dir", &both.store, &fresh);
+    assert!(said.concat().contains("freshness: fresh"), "{said:?}");
+    let (status, said) = Both::ask("--data-dir", &both.store, &["eg", "brief", here]);
+    assert_eq!(status, Some(0), "{said:?}");
 }
 
 /// A lane that joins reports with the history gives one answer too.
@@ -498,6 +603,7 @@ fn a_lane_about_reports_and_old_code_answers_from_the_store_as_from_a_file() {
         assert_eq!(status, Some(0), "{lane:?}: {said:?}");
         wrong.extend(both.differs(lane));
     }
+    fresh(&both, root.path());
     // A scan gives these the code of every commit, also what was new later. The
     // store gives them the code of the commits that they name. Of several links
     // to one file, each answer cites another one.
