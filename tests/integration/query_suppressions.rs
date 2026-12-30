@@ -598,20 +598,8 @@ fn suppressions_moved_use_does_not_veto_from_its_old_position() {
     let appended = temp.path().join("ab.jsonl");
     let both = [first, second.clone()].map(|path| fs::read_to_string(path).expect("graph"));
     fs::write(&appended, both.concat()).expect("appended graph");
-    let store = temp.path().join("store");
-    egregore()
-        .arg("ingest")
-        .arg(&appended)
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(&store)
-        .assert()
-        .success();
 
-    for (flag, source) in [
-        ("--graph", &second),
-        ("--graph", &appended),
-        ("--data-dir", &store),
-    ] {
+    let assert_target = |flag: &str, source: &Path| {
         let output = egregore()
             .args(["query", "suppressions", "--all-history", flag])
             .arg(source)
@@ -625,5 +613,20 @@ fn suppressions_moved_use_does_not_veto_from_its_old_position() {
             .map(|row| &row["enclosing_symbol"]["name"])
             .collect();
         assert_eq!(names, ["target"], "{flag} {}", source.display());
+    };
+    assert_target("--graph", &second);
+    assert_target("--graph", &appended);
+
+    #[cfg(feature = "embedded-aletheiadb")]
+    {
+        let store = temp.path().join("store");
+        egregore()
+            .arg("ingest")
+            .arg(&appended)
+            .args(["--adapter", "embedded", "--data-dir"])
+            .arg(&store)
+            .assert()
+            .success();
+        assert_target("--data-dir", &store);
     }
 }
