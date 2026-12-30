@@ -1130,6 +1130,21 @@ fn a_lazy_closure_runs_where_the_iterator_is_consumed() {
             row,
         ),
         (
+            "let text = one.map(|p| std::fs::read(p)); \
+             spawn_blocking(move || { for t in text {} }).await;",
+            row,
+        ),
+        (
+            "let text = one.map(|p| std::fs::read(p)); \
+             spawn_blocking(move || other.iter().chain(text).count()).await;",
+            row,
+        ),
+        (
+            "let text = one.map(|p| std::fs::read(p)); let all = other.iter().chain(text); \
+             spawn_blocking(move || all.count()).await;",
+            row,
+        ),
+        (
             "let text = paths.iter().next().map(|p| std::fs::read(p)); \
              spawn_blocking(move || store(text)).await;",
             row,

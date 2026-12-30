@@ -6,8 +6,9 @@
 //! through `let` bindings to the places that use it.
 //!
 //! `Option` and `Result` have a `map` too, which runs at once, and a body names
-//! no types. So a chain counts as lazy only when something in it or done with
-//! it exists on iterators alone.
+//! no types. So a chain counts as lazy only when a method in it or called on it
+//! exists on iterators alone. A `for` loop and `other.chain(it)` say nothing:
+//! they take an `Option` as well.
 
 use tree_sitter::Node;
 
@@ -103,7 +104,11 @@ pub(super) struct Uses {
 struct Chain<'t> {
     /// The outermost expression that still is the iterator.
     end: Node<'t>,
+    /// Whether a method called on the value says that it is an iterator.
     is_iterator: bool,
+    /// Whether `end` pulls the value from inside another iterator, whose
+    /// methods say nothing about the value.
+    is_inside: bool,
 }
 
 /// Follows `node` outwards while it stays the same lazy iterator.
@@ -111,6 +116,7 @@ fn chain_from<'t>(node: Node<'t>, source: &str) -> Chain<'t> {
     let mut chain = Chain {
         end: node,
         is_iterator: false,
+        is_inside: false,
     };
     while let Some(parent) = chain.end.parent() {
         match parent.kind() {
@@ -126,7 +132,8 @@ fn chain_from<'t>(node: Node<'t>, source: &str) -> Chain<'t> {
                 }) else {
                     break;
                 };
-                chain.is_iterator |= ITERATOR_ADAPTERS.contains(&name) || CONSUMERS.contains(&name);
+                chain.is_iterator |= !chain.is_inside
+                    && (ITERATOR_ADAPTERS.contains(&name) || CONSUMERS.contains(&name));
                 if !ITERATOR_ADAPTERS.contains(&name) && !SHARED_ADAPTERS.contains(&name) {
                     break;
                 }
@@ -140,12 +147,8 @@ fn chain_from<'t>(node: Node<'t>, source: &str) -> Chain<'t> {
                 }) else {
                     break;
                 };
-                chain.is_iterator = true;
+                chain.is_inside = true;
                 chain.end = call;
-            }
-            "for_expression" => {
-                chain.is_iterator |= parent.child_by_field_name("value") == Some(chain.end);
-                break;
             }
             _ => break,
         }
@@ -256,9 +259,9 @@ pub(super) fn uses(
     let chain = chain_from(adapter, source);
     let mut is_iterator = chain.is_iterator || is_made_as_iterator(adapter, source);
     let mut uses = Uses::default();
-    let mut bindings = vec![binding_of(chain.end, source)?];
+    let mut bindings = vec![(binding_of(chain.end, source)?, chain.is_inside)];
     let mut followed = 0;
-    while let Some((binding, name)) = bindings.pop() {
+    while let Some(((binding, name), is_inside)) = bindings.pop() {
         followed += 1;
         if followed > MAX_BINDINGS {
             return None;
@@ -273,9 +276,9 @@ pub(super) fn uses(
                 continue;
             }
             let chain = chain_from(mention, source);
-            is_iterator |= chain.is_iterator;
+            is_iterator |= chain.is_iterator && !is_inside;
             match binding_of(chain.end, source) {
-                Some(next) => bindings.push(next),
+                Some(next) => bindings.push((next, is_inside || chain.is_inside)),
                 None => uses.at.push(mention.start_byte()),
             }
         }

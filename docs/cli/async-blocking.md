@@ -92,8 +92,9 @@ An iterator calls its closures when its items are pulled. The calls in
 so `spawn_blocking(move || reads.count())` moves them off the worker. The lane
 follows the variable through further `let` bindings. When any use is on the
 worker, the row stays. `Option` and `Result` have a `map` too, which runs at once,
-so this needs a method that only iterators have (`iter`, `rev`, `count`, a `for`
-loop, ...), in the chain or on the variable. A variable that is never used runs
+so this needs a method that only iterators have (`iter`, `rev`, `count`, ...), in
+the chain or on the variable. A `for` loop takes an `Option` too, so it is no proof.
+A variable that is never used runs
 nothing. An iterator that is put into a struct, given to a function or returned
 counts as used at that place.
 
