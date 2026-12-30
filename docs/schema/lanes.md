@@ -16,10 +16,19 @@ IDs**. `src/cli/engine_read.rs` says what each lane needs:
 |---|---|
 | One symbol or file and what its answer needs, found by index and link | `symbol`, `file`, `at`, `deps`, `transitive-callers`, `transitive-callees`, `tests`, `change-impact` |
 | The files that have imports | `who-imports` |
+| The commits and the files that each one changed | `churn`, `coupling`, `hidden-coupling` (and all the code of now), `ownership` |
+| The versions of one symbol | `lifeline`, `who` |
+| The code at two commits, and what differs between them | `deltas`, `public-api-deltas` |
+| Each version of every symbol | `recency`, `hotspots`, `clone-divergence` |
 | All the code | `symbols`, `diagram`, `path`, `who-constructs`, `implementors`, `uses`, `cycles`, `load-bearing`, `stability`, `orient`; and `symbol --package`, `who-imports --repo` |
 
 A handle that names nothing makes a lane of the first group read all the code,
 because its answer then suggests names.
+
+A scan of the history has each symbol again at each commit. The store has a version
+for each change. So `recency`, `hotspots` and `clone-divergence` read one record
+for a version, and `Held` (`src/query/held.rs`) says for which commits it stands. No
+lane needs `--max-commits` or `--history-budget` to fit into memory.
 
 A lane reads a private copy of the store, as with the old layout
 ([embedded-concurrency.md](../cli/embedded-concurrency.md)). So it works next to a
@@ -33,10 +42,45 @@ answer.
 Every other lane, and `ingest`, `refresh`, `export` and the audits, say that they
 do not read the new store yet, and end with an error. They never give an empty
 answer. The same is true for `--at`, `--as-of`, `--tx-as-of` and `--all-history`
-of the lanes above, and for a handle of a task, such as `#12`. `context`, `locate`,
+of the lanes about the code of now, for `--max-commits` and `--commits-since`, and
+for a handle of a task, such as `#12`. `context`, `locate`,
 `subsystem`, `blast-radius`, `evidence-path`, `cost` and `resolve` are about code,
 but they join tasks, claims or runtime data, so they come with that group. The
 tools of `eg serve` answer most of these questions today ([tools.md](tools.md)).
+
+`origin` joins pull requests, `changes` joins evidence and `since` reads every
+domain, so they come with those groups. `drift` and `drift-reach` need records that no
+`eg` command writes.
+
+## What a merge brought in
+
+The store has the code of the commits along the first parents of `HEAD`, the main
+line. Of a commit that a merge brought in, it has the author, the dates, the subject
+and the changed files ([extractor.md](extractor.md#how-history-is-read)).
+
+- `churn`, `coupling`, `hidden-coupling` and `ownership` count files, so they count
+  these commits too, as with a scan.
+  A **merge** counts for a file that differs from its first parent, as
+  `git log --diff-merges=first-parent` has it. A scan also counts it for each file
+  that differs from the other parent, and that is every file that the main line
+  changed while the branch was open. The history of zerg has 733 commits. The file
+  `web/pages.rs` has 199 of them in a scan and 117 here. The other 82 are merges that
+  did not touch it.
+- For `recency`, `hotspots`, `clone-divergence`, `lifeline`, `deltas` and
+  `public-api-deltas`, what a merge brought in is **one change, made by the merge**.
+  With a scan it is one change for each commit on the branch, and `recency` can name
+  the merge as well.
+- `who` names the last of the merged commits that changed the file of the symbol, and
+  passes over merges on the branch. When several of them changed the file, that one can
+  have changed another part of it, and the answer has
+  `last_change_basis: last_in_merge`. For 50 functions of zerg, it was the commit that
+  `git log -L` gives for 39, and its author for 49. A scan compares the symbol
+  itself, and cannot read the history of zerg for that: it asks for 128 million records.
+- A question that names a merged commit, such as `who --at` or an end of `deltas`,
+  ends with an error that says why.
+
+A repository without merges, or one that squashes them, gives the answers of a scan.
+`tests/engine/records/lanes.rs` compares both kinds.
 
 ## Cost
 
@@ -46,6 +90,16 @@ This repository on 2026-12-29, about 812,000 records, 4 cores:
 |---|---|---|
 | `symbol`, `file`, `deps`, `change-impact`, `who-imports` | 30 to 33 s, 3.3 to 3.5 GB | 2.4 to 2.7 s, 0.5 GB |
 | `cycles`, `load-bearing` | 28 to 30 s, 3.4 to 3.5 GB | 11 to 12 s, 3.7 to 3.9 GB |
+
+The whole history of zerg on 2026-12-30, 733 commits. The new store has 73 MB on disk,
+and the scan in JSONL has 6.2 GB:
+
+| Lane | Scan of the history | New store |
+|---|---|---|
+| `churn`, `ownership` | 43 to 50 s, 8.0 GB | 1.7 s, 0.6 GB |
+| `deltas` over 20 commits | 35 s, 4.6 GB | 2.1 s, 0.5 GB |
+| `deltas` over 195 commits, `recency`, `hotspots`, `clone-divergence` | | 1.9 to 3.1 s, 0.5 to 0.6 GB |
+| `hidden-coupling`, which also reads all the code | | 5.1 s, 1.3 GB |
 
 `tests` and `transitive-callees` follow guessed calls too, which reach a large part
 of this repository: 7 to 8 s and about 2 GB.
@@ -86,6 +140,16 @@ looked for file by file. A mark is not found by its name.
 
 A deleted symbol comes back as `status: deleted`. When the store has the commit
 that deleted it, the basis is `commit`; when not, it is `refresh`.
+
+Of the history:
+
+- **Author emails.** The store hides an address behind a marker,
+  `<REDACTED:email:…>`. One address always has the same marker, so counts agree.
+- **Times** are in UTC. A scan keeps the offset that Git has.
+- **A deleted symbol** has no tombstone.
+
+A store of an `eg` that did not keep the merged commits cannot answer these lanes. The
+error says to start an empty store and send the code again.
 
 A store that `eg serve --engine` made before this page needs the next code feed
 before a lane can read it. Until then the error says that the repository has no

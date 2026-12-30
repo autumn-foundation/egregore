@@ -7,6 +7,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use crate::engine::store::pack::{MergedCommit, pack_merged};
 use crate::engine::store::{Found, NodeLabel, NodeRef, Properties, Receipt, ValidTime, Value};
 use crate::extract::language_of;
 use crate::manifest_deps::{scan_dependency_records, scan_manifest_package_facts};
@@ -116,7 +117,7 @@ impl Extractor<'_> {
         let Some(first) = commits.first() else {
             return Ok(replayed);
         };
-        let mut before = match &first.parent {
+        let mut before = match first.parent() {
             Some(parent) if git::has(root, parent) => git::listing(root, parent)?,
             _ => Listing::new(),
         };
@@ -125,7 +126,8 @@ impl Extractor<'_> {
         for commit in &commits {
             let files = git::listing(root, &commit.sha)?;
             let snapshot = tree.read(self, &commit.sha, &files)?;
-            let point = self.point(commit, &before, &files)?;
+            let merged = git::merged(root, commit)?;
+            let point = self.point(commit, merged, &before, &files)?;
             let report = self.write_commit(&snapshot, point)?;
             before = files;
             replayed.written += 1;
@@ -184,6 +186,7 @@ impl Extractor<'_> {
     fn point(
         &self,
         commit: &Commit,
+        merged: Vec<(Commit, String)>,
         before: &Listing,
         files: &Listing,
     ) -> Result<Point, ExtractError> {
@@ -194,12 +197,35 @@ impl Extractor<'_> {
             ("author", clean(&commit.author)),
             ("email", clean(&commit.email)),
             ("summary", clean(&commit.subject)),
+            ("parents", Value::from(commit.parents.join(" "))),
+            (
+                "authored",
+                Value::from(ValidTime::from_seconds(commit.authored).micros()),
+            ),
         ]);
+        if !merged.is_empty() {
+            let clean = |text: &str| redact_secret_spans(text).0;
+            let merged = merged.into_iter().map(|(commit, changed)| MergedCommit {
+                author: clean(&commit.author),
+                email: clean(&commit.email),
+                summary: clean(&commit.subject),
+                sha: commit.sha,
+                parents: commit.parents,
+                committed: commit.time,
+                authored: commit.authored,
+                changed,
+            });
+            let merged: Vec<MergedCommit> = merged.collect();
+            properties.insert(
+                "merged",
+                Value::from(pack_merged(&merged).map_err(ExtractError::Merged)?),
+            );
+        }
         let changed = changed(before, files);
         if !changed.is_empty() {
             properties.insert("changed", Value::from(changed));
         }
-        let parent = commit.parent.as_deref().map(|p| self.repository.commit(p));
+        let parent = commit.parent().map(|p| self.repository.commit(p));
         let parent = match parent {
             Some(parent) => self.store.get(&parent)?.map(|_| parent),
             None => None,

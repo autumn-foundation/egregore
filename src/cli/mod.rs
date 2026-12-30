@@ -9363,7 +9363,9 @@ pub(crate) struct WhoResult<'a> {
     freshness: Option<&'a str>,
     /// `at_or_before_window_start` when the commit changed the file but its
     /// parent is outside the indexed history, so the symbol itself may have
-    /// last changed earlier. Absent when the last change is known.
+    /// last changed earlier. `last_in_merge` when several commits of one merge
+    /// changed the file, and this is the last of them. Absent when the last
+    /// change is known.
     #[serde(skip_serializing_if = "Option::is_none")]
     last_change_basis: Option<&'static str>,
     /// Corpus this answer was read from (issue #427): `commit_pinned` under
@@ -10247,6 +10249,8 @@ fn run_query(
     subcommand: QuerySubcommand,
     window: &history_window::HistoryWindowArgs,
 ) -> Result<()> {
+    #[cfg(feature = "embedded-aletheiadb")]
+    let windowed = window.max_commits.is_some() || window.commits_since.is_some();
     let read = match history_window::resolve_history_read(&subcommand, window) {
         Ok(read) => read,
         Err(refusal) => {
@@ -10266,7 +10270,7 @@ fn run_query(
     history_window::note_requested(&read);
     select_history_read(read);
     #[cfg(feature = "embedded-aletheiadb")]
-    engine_read::select(&subcommand);
+    engine_read::select(&subcommand, windowed);
     let result = query_cmd(subcommand);
     if let Err(error) = &result
         && let Some(refused) = error.downcast_ref::<HistoryWindowGap>()
@@ -11074,6 +11078,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
 
                     let (corpus_mode, corpus_mode_source, corpus_disclaimer) =
                         disclose_head_anchored_corpus(&records, at.is_some() || as_of.is_some());
+                    let window_start = at_window_start.then_some(query::RECENCY_BASIS_WINDOW_START);
                     let result = WhoResult {
                         symbol_name: &name,
                         commit_sha,
@@ -11082,8 +11087,8 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                         valid_time,
                         repo_relative_path,
                         freshness,
-                        last_change_basis: at_window_start
-                            .then_some(query::RECENCY_BASIS_WINDOW_START),
+                        last_change_basis: window_start
+                            .or_else(|| held_snapshots().basis(commit_sha)),
                         corpus_mode,
                         corpus_mode_source,
                         corpus_disclaimer,

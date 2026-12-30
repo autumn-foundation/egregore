@@ -89,6 +89,9 @@ not have, the oldest first.
 - A commit is one `Commit` node, with `PARENT_OF` from the commit before it.
   `changed` lists each file that differs, code or not. The subject and the author
   go through the mask for secrets.
+- `Commit.merged` has the other commits that a merge brought in, with their author,
+  dates, subject and changed files, each against its first parent. They are packed
+  into the merge, because a node costs about 4 KB and the store has no code for them.
 - The code of a commit and its node are true from `Commit.time`. When a clock
   goes back, that is one microsecond after the commit before it, and `committed`
   has the time that Git gives. A commit from the future is true from now.

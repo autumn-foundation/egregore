@@ -289,6 +289,13 @@ const COMMIT: &[Property] = &[
     // `A path`, `M path` or `D path` for each file that differs from the first
     // parent, code or not.
     plain("changed", Kind::Text),
+    // All parents, with a space between them. The first one leads to the commit
+    // before it.
+    plain("parents", Kind::Text),
+    plain("authored", Kind::Integer),
+    // The other commits that a merge brought in, packed: the store has no code
+    // for them. See `engine::store::pack::MergedCommit`.
+    plain("merged", Kind::Text),
 ];
 
 const INGEST: &[Property] = &[

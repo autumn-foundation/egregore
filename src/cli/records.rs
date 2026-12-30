@@ -27,6 +27,16 @@ pub(crate) fn load_query_records(
     }
 }
 
+/// For which commits the snapshots that this command loaded stand. Only a read
+/// of the new store has one for several commits.
+pub(crate) fn held_snapshots() -> query::Held {
+    #[cfg(feature = "embedded-aletheiadb")]
+    let held = engine_read::held();
+    #[cfg(not(feature = "embedded-aletheiadb"))]
+    let held = query::Held::default();
+    held
+}
+
 /// Loads the head view of a history graph (ADR 0015) whatever read the
 /// command selected: for a lane that joins a narrow history rebuild with the
 /// code facts at `HEAD` (`hidden-coupling`). A snapshot store reads as is.
@@ -34,6 +44,12 @@ pub(crate) fn load_head_view_records(
     graph: Option<&Path>,
     data_dir: Option<&Path>,
 ) -> Result<Vec<GraphRecord>> {
+    #[cfg(feature = "embedded-aletheiadb")]
+    if let (None, Some(dir)) = (graph, data_dir)
+        && engine_read::selected(dir).is_some()
+    {
+        return Ok(engine_read::EngineRead::Whole.load(dir, false)?.0);
+    }
     load_records_with_view(graph, data_dir, HistoryView::Head, None)
 }
 

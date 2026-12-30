@@ -2100,6 +2100,7 @@ to the HEAD lineage — the same valid-time semantics as `eg query symbol`
 | `valid_time` | string | yes | Committer timestamp of that commit (valid-time axis). |
 | `repo_relative_path` | string or null | yes | Repository-relative file path of the symbol — the citable file handle. |
 | `freshness` | string | with `--repo-path` | Non-fatal store-freshness code (`fresh` / `stale_head` / `stale_dirty` / `unknown`). |
+| `last_change_basis` | string | when not known | `at_or_before_window_start`: the parent of the commit is outside the indexed history. `last_in_merge`: several commits of one merge changed the file, and this is the last of them (a store of [the new engine](../schema/lanes.md) only). In both cases an earlier commit can be the last change. |
 
 ### Example
 

@@ -13,10 +13,11 @@ use anyhow::{Context, Result};
 
 use super::{QuerySubcommand, RetiredCode, head_view_eligible, symbol_handle_selector};
 use crate::adapters::read_copy::{ReadCopyDir, copy_store_tree};
-use crate::engine::records;
-use crate::engine::store::Store;
+use crate::engine::records::{self, Past, Trees};
+use crate::engine::store::{Store, ValidTime};
 use crate::graph_index::Selector;
 use crate::ir::{GraphRecord, NodeKind};
+use crate::query::Held;
 
 /// What a lane reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +26,10 @@ pub(super) enum EngineRead {
     Whole,
     /// These records.
     Only(Vec<Selector>),
+    /// The commits, and the files that each one changed.
+    Changes(Trees),
+    /// The commits, and code of the past.
+    Past(Past),
     /// These records when they have a symbol with this ID or name, and what is
     /// in its file. Every record when not: the answer then suggests names.
     Symbol(String),
@@ -34,11 +39,21 @@ pub(super) enum EngineRead {
 }
 
 static SELECTED: Mutex<Option<EngineRead>> = Mutex::new(None);
+/// For which commits the records of this command stand, set by the load.
+static HELD: Mutex<Option<Held>> = Mutex::new(None);
+
+/// For which commits the snapshots of this command stand. A scan has one for
+/// each commit.
+pub(super) fn held() -> Held {
+    let held = HELD.lock().ok().and_then(|mut held| held.take());
+    held.unwrap_or_default()
+}
 
 /// Keeps what this command reads from a new store.
-pub(super) fn select(subcommand: &QuerySubcommand) {
+/// The new store has no windows yet, so a command with one gets nothing.
+pub(super) fn select(subcommand: &QuerySubcommand, windowed: bool) {
     if let Ok(mut selected) = SELECTED.lock() {
-        *selected = plan(subcommand);
+        *selected = plan(subcommand).filter(|_| !windowed);
     }
 }
 
@@ -56,6 +71,34 @@ pub(super) fn selected(data_dir: &Path) -> Option<EngineRead> {
 /// code at an earlier time or what agents wrote.
 fn plan(subcommand: &QuerySubcommand) -> Option<EngineRead> {
     use QuerySubcommand as Q;
+    match subcommand {
+        Q::Churn { .. } | Q::Coupling { .. } | Q::HiddenCoupling { .. } => {
+            return Some(EngineRead::Changes(Trees::Head));
+        }
+        Q::Ownership { at, as_of, .. } => {
+            return Some(EngineRead::Changes(trees(at.as_ref(), as_of.as_ref())));
+        }
+        Q::Recency { .. } | Q::Hotspots { .. } | Q::CloneDivergence { .. } => {
+            return Some(EngineRead::Past(Past::Versions));
+        }
+        Q::Lifeline { symbol, .. } => {
+            return Some(EngineRead::Past(Past::Symbol(symbol.clone())));
+        }
+        Q::Deltas { base, head, .. } => return Some(range(base, head, false)),
+        Q::PublicApiDeltas {
+            base,
+            head,
+            callers,
+            ..
+        } => return Some(range(base, head, *callers)),
+        Q::Who {
+            name, at, as_of, ..
+        } => {
+            let trees = trees(at.as_ref(), as_of.as_ref());
+            return Some(EngineRead::Past(Past::Who(name.clone(), trees)));
+        }
+        _ => {}
+    }
     if !reads_current_code(subcommand) {
         return None;
     }
@@ -117,6 +160,27 @@ fn plan(subcommand: &QuerySubcommand) -> Option<EngineRead> {
     Some(read)
 }
 
+/// The commit that `--at` or `--as-of` names, or that of now.
+fn trees(at: Option<&String>, as_of: Option<&String>) -> Trees {
+    let until = |as_of: &String| {
+        // The lane itself says what is wrong with another text.
+        let time = chrono::DateTime::parse_from_rfc3339(as_of).ok()?;
+        let time = ValidTime::from_micros(time.timestamp_micros());
+        Some(Trees::Until(time))
+    };
+    let trees = at.cloned().map(Trees::Sha);
+    let trees = trees.or_else(|| as_of.and_then(until));
+    trees.unwrap_or(Trees::Head)
+}
+
+fn range(base: &str, head: &str, callers: bool) -> EngineRead {
+    EngineRead::Past(Past::Range {
+        base: base.to_owned(),
+        head: head.to_owned(),
+        callers,
+    })
+}
+
 /// Whether this use of a lane is about the code as it is now.
 fn reads_current_code(subcommand: &QuerySubcommand) -> bool {
     match subcommand {
@@ -159,6 +223,14 @@ impl EngineRead {
         let whole = || Ok(records::read(store, &[Selector::Whole])?);
         match self {
             Self::Whole => whole(),
+            Self::Changes(trees) => Ok(records::changes(store, trees)?),
+            Self::Past(past) => {
+                let (records, held) = records::past(store, past)?;
+                if let Ok(mut slot) = HELD.lock() {
+                    *slot = Some(held);
+                }
+                Ok(records)
+            }
             Self::Only(selectors) => Ok(records::read(store, selectors)?),
             Self::Symbol(handle) => {
                 let found = records::read(store, &[symbol_handle_selector(handle)])?;

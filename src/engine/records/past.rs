@@ -1,0 +1,639 @@
+//! How symbols and files changed, as records.
+//!
+//! A line is the commits that lead to the code of now along the first parents:
+//! the store has the code of these, and of no commit that a merge brought in. So
+//! what a merge brought in is one change, made by the merge.
+//!
+//! A scan of the history has each symbol again at each commit. Here a record
+//! stands for all commits of a version, and [`Held`] says which they are. A
+//! question about one symbol or a few commits still gets a record for each
+//! commit.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
+
+use crate::engine::store::pack::{MergedCommit, Places, Span};
+use crate::engine::store::read::{Entry, EntryId};
+use crate::engine::store::{EdgeLabel, NodeLabel, ValidTime};
+use crate::engine::tools::ToolError;
+use crate::ir::{EdgeLabel as Said, GraphRecord, TemporalMetadata};
+use crate::query::Held;
+
+use super::code::{Code, Outcome};
+use super::history::{self, Trees};
+
+/// Which code of the past an answer needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Past {
+    /// Each version of every symbol.
+    Versions,
+    /// The symbols with this ID or name, at each commit.
+    Symbol(String),
+    /// Each version of the symbols and files from one commit to another. The
+    /// start of a SHA is enough.
+    Range {
+        /// The older one.
+        base: String,
+        /// The newer one.
+        head: String,
+        /// Whether to say what called the symbols that differ.
+        callers: bool,
+    },
+    /// The symbols with this ID or name at some commits, and every commit that
+    /// leads to these, also those that a merge brought in, with the files that
+    /// it changed.
+    Who(String, Trees),
+}
+
+/// One commit of a line.
+struct Step {
+    commit: MergedCommit,
+    /// The last moment of its code.
+    until: ValidTime,
+    temporal: TemporalMetadata,
+    /// The other commits that it brought in, the oldest first. The store has no
+    /// code for them.
+    merged: Vec<MergedCommit>,
+}
+
+/// A commit on a line, its time, and what it brought in.
+type Written = (ValidTime, MergedCommit, Vec<MergedCommit>);
+
+/// Where a record of a node goes.
+#[derive(Debug, Clone, Copy)]
+struct Place {
+    /// The place of a commit on the line.
+    at: usize,
+    /// The place of one of the commits that it brought in.
+    merged: Option<usize>,
+    version: usize,
+}
+
+impl Place {
+    const fn on_line(at: usize, version: usize) -> Self {
+        Self {
+            at,
+            merged: None,
+            version,
+        }
+    }
+}
+
+/// The commits of a repository that lead to its code, the oldest first.
+struct Line {
+    /// The record ID of the repository.
+    repository: String,
+    steps: Vec<Step>,
+}
+
+impl Line {
+    fn of(repository: String, head: Option<&str>, commits: Vec<Written>) -> Self {
+        let mut times: Vec<ValidTime> = commits.iter().map(|(time, ..)| *time).collect();
+        times.sort_unstable();
+        let newest = commits.iter().max_by_key(|(time, ..)| *time);
+        let newest = newest.map(|(_, commit, _)| commit.sha.clone());
+        let mut by_sha: HashMap<String, Written> = commits
+            .into_iter()
+            .map(|written| (written.1.sha.clone(), written))
+            .collect();
+        let head = head.filter(|head| by_sha.contains_key(*head));
+        let mut next = head.map(str::to_owned).or(newest);
+        let mut steps: Vec<Step> = Vec::new();
+        while let Some((time, commit, merged)) = next.and_then(|sha| by_sha.remove(&sha)) {
+            // The code of the last one is that of now. A push that went back to
+            // it can have written the code again, after other commits.
+            let after = times.partition_point(|other| *other <= time);
+            let after = times.get(after).filter(|_| !steps.is_empty());
+            let until = after.map_or(i64::MAX, |after| after.micros() - 1);
+            next = commit.parents.first().cloned();
+            steps.push(Step {
+                until: ValidTime::from_micros(until),
+                temporal: TemporalMetadata {
+                    git_parent_commits: commit.parents.first().cloned().into_iter().collect(),
+                    ..history::temporal(&commit)
+                },
+                commit,
+                merged,
+            });
+        }
+        steps.reverse();
+        Self { repository, steps }
+    }
+
+    /// The place of the commit whose SHA starts with this, when it is the only
+    /// one.
+    fn find(&self, prefix: &str) -> Option<usize> {
+        let prefix = prefix.to_lowercase();
+        let mut found = (0..self.steps.len())
+            .filter(|place| self.steps[*place].commit.sha.starts_with(&prefix));
+        let one = found.next();
+        one.filter(|_| found.next().is_none())
+    }
+
+    /// Whether a commit of it has a SHA that starts with this, in lower case.
+    fn has(&self, prefix: &str) -> bool {
+        self.steps
+            .iter()
+            .any(|step| step.commit.sha.starts_with(prefix))
+    }
+
+    /// The commit whose code an answer is about.
+    fn end(&self, trees: &Trees) -> Option<usize> {
+        match trees {
+            Trees::Head => self.steps.len().checked_sub(1),
+            Trees::Sha(prefix) => self.find(prefix),
+            Trees::Until(time) => self
+                .steps
+                .iter()
+                .rposition(|step| ValidTime::from_seconds(step.commit.committed) <= *time),
+        }
+    }
+
+    /// Where a symbol of the file `path` was up to a commit, for the question
+    /// who changed it last.
+    ///
+    /// The store has no code for what a merge brought in. So the last one of
+    /// these commits that changed the file counts as the one that changed the
+    /// symbol, and those after it have the symbol as the merge has it.
+    /// `held` gets each commit that counts for several.
+    fn up_to(&self, end: usize, runs: &[Run], path: &str, held: &mut Held) -> Vec<Place> {
+        let mut places = Vec::new();
+        for run in runs.iter().filter(|run| run.first <= end) {
+            for at in run.first..=run.last.min(end) {
+                places.push(Place::on_line(at, run.version));
+            }
+            let merged = &self.steps[run.first].merged;
+            let changed = |commit: &MergedCommit| commit.changes().any(|(_, own)| own == path);
+            // A merge on the branch brings changes of others into it.
+            let wrote = |commit: &MergedCommit| commit.parents.len() < 2 && changed(commit);
+            let last = merged.iter().rposition(wrote);
+            let Some(last) = last.or_else(|| merged.iter().rposition(changed)) else {
+                continue;
+            };
+            let one = &merged[last];
+            let is_other = |commit: &&MergedCommit| {
+                commit.sha != one.sha && changed(commit) && commit.parents.len() < 2
+            };
+            if one.parents.len() > 1 || merged.iter().any(|commit| is_other(&commit)) {
+                held.guess(one.sha.clone());
+            }
+            let mut after = HashSet::new();
+            for (place, commit) in merged.iter().enumerate().skip(last) {
+                if place == last || commit.parents.iter().any(|parent| after.contains(parent)) {
+                    after.insert(&commit.sha);
+                    places.push(Place {
+                        merged: Some(place),
+                        ..Place::on_line(run.first, run.version)
+                    });
+                }
+            }
+        }
+        places
+    }
+
+    /// The commits at which each version was there: the first and the last one,
+    /// and the place of the version. `versions` are in the order of their time.
+    fn runs(&self, versions: &[Entry]) -> Vec<Run> {
+        let mut runs: Vec<Run> = Vec::new();
+        for (place, step) in self.steps.iter().enumerate() {
+            let after = versions.partition_point(|version| version.since <= step.until);
+            let Some(version) = after.checked_sub(1).filter(|at| versions[*at].live) else {
+                continue;
+            };
+            match runs.last_mut() {
+                Some(run) if run.version == version && run.last + 1 == place => run.last = place,
+                _ => runs.push(Run {
+                    first: place,
+                    last: place,
+                    version,
+                }),
+            }
+        }
+        runs
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Run {
+    first: usize,
+    last: usize,
+    version: usize,
+}
+
+/// The parts of `runs` from one commit to another. The last commit is a part of
+/// its own.
+fn between(runs: &[Run], start: usize, end: usize) -> Vec<Run> {
+    let mut parts = Vec::new();
+    for run in runs {
+        let (first, last) = (run.first.max(start), run.last.min(end));
+        if first > last {
+            continue;
+        }
+        if last == end && first < end {
+            let before = end - 1;
+            parts.push(Run {
+                first,
+                last: before,
+                ..*run
+            });
+            parts.push(Run {
+                first: end,
+                last: end,
+                ..*run
+            });
+        } else {
+            parts.push(Run {
+                first,
+                last,
+                ..*run
+            });
+        }
+    }
+    parts
+}
+
+/// The versions of a file, with the places of its symbols.
+struct FileLine {
+    versions: Vec<Entry>,
+    places: HashMap<usize, Places>,
+}
+
+impl FileLine {
+    /// The place of a symbol at a moment.
+    fn span(&mut self, key: &str, at: ValidTime) -> Outcome<Option<Span>> {
+        let after = self.versions.partition_point(|version| version.since <= at);
+        let Some(version) = after.checked_sub(1) else {
+            return Ok(None);
+        };
+        if !self.places.contains_key(&version) {
+            let lines = self.versions[version].stored.bytes("lines");
+            let places = Places::unpack(lines.unwrap_or_default())?;
+            self.places.insert(version, places);
+        }
+        Ok(self.places.get(&version).and_then(|places| places.of(key)))
+    }
+}
+
+/// The records of a question about the past.
+struct Writer<'c, 's> {
+    code: &'c Code<'s>,
+    lines: Vec<Line>,
+    records: Vec<GraphRecord>,
+}
+
+/// The commits of every line and the code that `past` names.
+pub fn past(code: &Code<'_>, past: &Past) -> Outcome<(Vec<GraphRecord>, Held)> {
+    let mut held = Held::default();
+    let mut writer = Writer {
+        code,
+        lines: Vec::new(),
+        records: Vec::new(),
+    };
+    writer.lines()?;
+    for line in &writer.lines {
+        let shas = line.steps.iter().map(|step| step.commit.sha.clone());
+        held.add_line(shas.collect());
+    }
+    if !matches!(past, Past::Who(..)) {
+        writer.commits();
+    }
+    match past {
+        Past::Versions => {
+            let whole = |line: &Line| {
+                let last = line.steps.len().saturating_sub(1);
+                (line.repository.clone(), (0, last))
+            };
+            let within = writer.lines.iter().map(whole).collect();
+            let symbols = code.every(NodeLabel::Symbol)?;
+            writer.versions(symbols, &within, &mut held)?;
+        }
+        Past::Symbol(handle) => {
+            writer.write(symbols(code, handle)?, |_, runs, _| {
+                let each = |run: &Run| {
+                    let version = run.version;
+                    (run.first..=run.last).map(move |at| Place::on_line(at, version))
+                };
+                runs.iter().flat_map(each).collect()
+            })?;
+        }
+        Past::Range {
+            base,
+            head,
+            callers,
+        } => {
+            for prefix in [base, head] {
+                writer.has_code(prefix)?;
+            }
+            writer.range(base, head, *callers, &mut held)?;
+        }
+        Past::Who(handle, trees) => {
+            if let Trees::Sha(prefix) = trees {
+                writer.has_code(prefix)?;
+            }
+            let ends: HashMap<String, usize> = writer
+                .lines
+                .iter()
+                .filter_map(|line| Some((line.repository.clone(), line.end(trees)?)))
+                .collect();
+            writer.commits_before(&ends);
+            writer.write(symbols(code, handle)?, |line, runs, path| {
+                let end = ends.get(&line.repository);
+                end.map_or_else(Vec::new, |end| line.up_to(*end, runs, path, &mut held))
+            })?;
+        }
+    }
+    Ok((writer.records, held))
+}
+
+/// The symbols with an ID or a name, deleted or not.
+fn symbols(code: &Code<'_>, handle: &str) -> Outcome<Vec<Entry>> {
+    let mut found = code.named(handle)?;
+    found.extend(code.with_id(handle)?);
+    found.retain(|entry| entry.label == NodeLabel::Symbol);
+    Ok(found)
+}
+
+impl Writer<'_, '_> {
+    /// Finds the lines, and writes the repositories.
+    fn lines(&mut self) -> Outcome<()> {
+        let mut own: HashMap<String, Vec<Written>> = HashMap::new();
+        for (repository, entry) in self.code.commits()? {
+            let time = entry.stored.integer("time").unwrap_or_default();
+            // The node itself is the last one, after those that it brought in.
+            let mut commits = history::commits(&entry)?;
+            if let Some(commit) = commits.pop() {
+                let own = own.entry(repository).or_default();
+                own.push((ValidTime::from_micros(time), commit, commits));
+            }
+        }
+        for (repository, head) in self.code.repositories()? {
+            let id = repository.id().to_owned();
+            let commits = own.remove(&id).unwrap_or_default();
+            self.records.push(repository);
+            self.lines.push(Line::of(id, head.as_deref(), commits));
+        }
+        Ok(())
+    }
+
+    /// Refuses a commit that has no code.
+    fn has_code(&self, prefix: &str) -> Outcome<()> {
+        let prefix = prefix.to_lowercase();
+        if self.lines.iter().any(|line| line.has(&prefix)) {
+            return Ok(());
+        }
+        let steps = self.lines.iter().flat_map(|line| &line.steps);
+        let mut others = steps.flat_map(|step| &step.merged);
+        let found = others.find(|commit| commit.sha.starts_with(&prefix));
+        found.map_or(Ok(()), |commit| Err(ToolError::NoCode(commit.sha.clone())))
+    }
+
+    /// Writes the commits of the lines, each with one parent.
+    fn commits(&mut self) {
+        for line in &self.lines {
+            let known: HashSet<&str> = line.steps.iter().map(|step| &*step.commit.sha).collect();
+            for step in &line.steps {
+                let commit = MergedCommit {
+                    changed: String::new(),
+                    parents: step.temporal.git_parent_commits.clone(),
+                    ..step.commit.clone()
+                };
+                let files = HashMap::new();
+                let known = |parent: &str| known.contains(parent);
+                history::write(&line.repository, &commit, known, &files, &mut self.records);
+            }
+        }
+    }
+
+    /// Writes the commits that lead to one commit of each line, itself
+    /// included, and those of the line after it.
+    fn commits_before(&mut self, ends: &HashMap<String, usize>) {
+        for line in &self.lines {
+            let Some(end) = ends.get(&line.repository) else {
+                continue;
+            };
+            let mut own: HashMap<&str, &MergedCommit> = HashMap::new();
+            for step in &line.steps {
+                let all = step.merged.iter().chain([&step.commit]);
+                own.extend(all.map(|commit| (&*commit.sha, commit)));
+            }
+            let mut before = BTreeSet::new();
+            let mut next = vec![line.steps[*end].commit.sha.as_str()];
+            while let Some(sha) = next.pop() {
+                if let Some(commit) = own.get(sha).filter(|_| before.insert(sha)) {
+                    next.extend(commit.parents.iter().map(String::as_str));
+                }
+            }
+            for sha in &before {
+                let known = |parent: &str| before.contains(parent);
+                let files = HashMap::new();
+                history::write(&line.repository, own[sha], known, &files, &mut self.records);
+            }
+            // `--as-of` walks back from the last commit. What a merge brought in
+            // after `end` has no part in that.
+            for step in &line.steps[*end + 1..] {
+                let commit = MergedCommit {
+                    parents: step.temporal.git_parent_commits.clone(),
+                    ..step.commit.clone()
+                };
+                let files = HashMap::new();
+                let known = |_: &str| true;
+                history::write(&line.repository, &commit, known, &files, &mut self.records);
+            }
+        }
+    }
+
+    /// The nodes of a file together, and the place of the line of each.
+    fn by_file(&self, mut nodes: Vec<Entry>) -> Outcome<Vec<(usize, Vec<Entry>)>> {
+        let path = |node: &Entry| node.stored.text("path").unwrap_or_default().to_owned();
+        nodes.sort_by_cached_key(|node| (path(node), node.key().to_owned()));
+        nodes.dedup_by_key(|node| node.id());
+        let mut files: Vec<(usize, Vec<Entry>)> = Vec::new();
+        for node in nodes {
+            let owner = self.code.owner_id(&node)?;
+            let Some(line) = self.lines.iter().position(|line| line.repository == owner) else {
+                continue;
+            };
+            match files.last_mut() {
+                Some((own, group)) if *own == line && path(&group[0]) == path(&node) => {
+                    group.push(node);
+                }
+                _ => files.push((line, vec![node])),
+            }
+        }
+        Ok(files)
+    }
+
+    /// The versions of the file that has a symbol.
+    fn file_line(&self, symbol: &Entry) -> Outcome<FileLine> {
+        Ok(FileLine {
+            versions: self.code.file_versions(symbol)?,
+            places: HashMap::new(),
+        })
+    }
+
+    /// A node as it was at a commit.
+    fn record(
+        &self,
+        version: &Entry,
+        step: &Step,
+        merged: Option<usize>,
+        file: &mut FileLine,
+    ) -> Outcome<GraphRecord> {
+        let record = if version.label == NodeLabel::File {
+            self.code.whole_file(version)?
+        } else {
+            let span = file.span(version.key(), step.until)?;
+            self.code.record(version, span)?
+        };
+        let merged = merged.and_then(|place| step.merged.get(place));
+        let temporal = merged.map_or_else(|| step.temporal.clone(), history::temporal);
+        Ok(record.with_temporal(temporal))
+    }
+
+    /// Says which repository and file hold a symbol.
+    fn hold(&mut self, repository: &str, node: &Entry) -> Outcome<()> {
+        let edge = |label, source: &str, target: &str| {
+            let words = format!("{source} holds {target}");
+            GraphRecord::edge(label, source.to_owned(), target.to_owned(), None, words)
+        };
+        let file = self.code.file_id(node)?;
+        self.records.push(edge(Said::Contains, repository, &file));
+        if node.label != NodeLabel::File {
+            let id = self.code.id(node)?;
+            self.records.push(edge(Said::Defines, &file, &id));
+        }
+        Ok(())
+    }
+
+    /// Writes nodes at the commits that `choose` takes from their runs and
+    /// the path of their file.
+    fn write(
+        &mut self,
+        nodes: Vec<Entry>,
+        mut choose: impl FnMut(&Line, &[Run], &str) -> Vec<Place>,
+    ) -> Outcome<()> {
+        for (line, group) in self.by_file(nodes)? {
+            let mut file = self.file_line(&group[0])?;
+            let path = self.code.path_of(&group[0])?;
+            for node in group {
+                let versions = self.code.versions(node.id())?;
+                let line = &self.lines[line];
+                let chosen = choose(line, &line.runs(&versions), &path);
+                if chosen.is_empty() {
+                    continue;
+                }
+                let mut found = Vec::with_capacity(chosen.len());
+                for place in chosen {
+                    let (version, step) = (&versions[place.version], &line.steps[place.at]);
+                    found.push(self.record(version, step, place.merged, &mut file)?);
+                }
+                let repository = line.repository.clone();
+                self.records.extend(found);
+                self.hold(&repository, &node)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes one record for each version of each node from one commit of its
+    /// line to another, and one for the last commit, because the place of a
+    /// symbol is that of its last commit. `within` has the two commits.
+    fn versions(
+        &mut self,
+        nodes: Vec<Entry>,
+        within: &HashMap<String, (usize, usize)>,
+        held: &mut Held,
+    ) -> Outcome<()> {
+        for (at, group) in self.by_file(nodes)? {
+            let Some((start, end)) = within.get(&self.lines[at].repository).copied() else {
+                continue;
+            };
+            let mut file = self.file_line(&group[0])?;
+            for node in group {
+                let versions = self.code.versions(node.id())?;
+                let line = &self.lines[at];
+                let runs = between(&line.runs(&versions), start, end);
+                if runs.is_empty() {
+                    continue;
+                }
+                let repository = line.repository.clone();
+                let mut found = Vec::with_capacity(runs.len());
+                for run in &runs {
+                    let step = &line.steps[run.first];
+                    found.push(self.record(&versions[run.version], step, None, &mut file)?);
+                }
+                let runs = runs.iter().map(|run| (run.first, run.last)).collect();
+                held.hold(self.code.id(&node)?.to_string(), at, runs);
+                self.records.extend(found);
+                self.hold(&repository, &node)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the symbols and files at two commits and between them.
+    fn range(&mut self, base: &str, head: &str, callers: bool, stands: &mut Held) -> Outcome<()> {
+        let mut nodes = self.code.every(NodeLabel::Symbol)?;
+        nodes.extend(self.code.source_files()?);
+        let mut ends = HashMap::new();
+        for line in &self.lines {
+            if let (Some(base), Some(head)) = (line.find(base), line.find(head))
+                && base < head
+            {
+                ends.insert(line.repository.clone(), (base, head));
+            }
+        }
+        let is_called = |node: &&Entry| callers && node.label == NodeLabel::Symbol;
+        let called: Vec<Entry> = nodes.iter().filter(is_called).cloned().collect();
+        self.versions(nodes, &ends, stands)?;
+        for symbol in called {
+            let owner = self.code.owner_id(&symbol)?;
+            let line = self.lines.iter().find(|line| line.repository == owner);
+            if let (Some(line), Some((base, head))) = (line, ends.get(&owner)) {
+                let versions = self.code.versions(symbol.id())?;
+                let runs = line.runs(&versions);
+                let at = |place: usize| {
+                    let run = runs.iter().find(|r| r.first <= place && place <= r.last);
+                    run.map(|run| run.version)
+                };
+                if at(*base).is_some() && at(*base) != at(*head) {
+                    let step = &line.steps[*base];
+                    let edges = self.callers(&symbol, step)?;
+                    self.records.extend(edges);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The calls of a symbol at a commit, guessed ones too, as a scan has them.
+    fn callers(&self, symbol: &Entry, step: &Step) -> Outcome<Vec<GraphRecord>> {
+        let to = |id: EntryId, label: EdgeLabel| self.code.sources_at(id, label, step.until);
+        let mut callers: BTreeSet<EntryId> =
+            to(symbol.id(), EdgeLabel::Calls)?.into_iter().collect();
+        for set in to(symbol.id(), EdgeLabel::Candidate)? {
+            if self.code.is_guess(set)? {
+                callers.extend(to(set, EdgeLabel::MayCall)?);
+            }
+        }
+        let target = self.code.id(symbol)?;
+        let mut edges = Vec::new();
+        for caller in callers {
+            if let Some(source) = self.code.id_of(caller)? {
+                let words = format!("{source} calls {target}");
+                let (source, target): (Rc<str>, Rc<str>) = (source, Rc::clone(&target));
+                edges.push(
+                    GraphRecord::edge(
+                        Said::Calls,
+                        source.to_string(),
+                        target.to_string(),
+                        None,
+                        words,
+                    )
+                    .with_temporal(step.temporal.clone()),
+                );
+            }
+        }
+        Ok(edges)
+    }
+}

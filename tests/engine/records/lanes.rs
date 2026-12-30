@@ -6,7 +6,12 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use aletheia_egregore::engine::extract::{Extractor, Repository};
+use aletheia_egregore::engine::store::Store;
+use aletheia_egregore::git_command::git;
 use aletheia_egregore::ir::{GraphRecord, NodeKind};
+use aletheia_egregore::redaction::redact_secret_spans;
+use aletheia_egregore::scan_repository_history_with_override;
 use serde_json::Value;
 
 use super::Pair;
@@ -31,9 +36,14 @@ impl Both {
         let graph = dir.path().join("scan.jsonl");
         let mut file = std::fs::File::create(&graph).unwrap();
         // A scan writes some edges twice, and a count then counts them twice.
+        // The history has a record once for each commit.
         let mut seen = HashSet::new();
-        for record in scan.iter().filter(|record| seen.insert(record.id())) {
-            writeln!(file, "{}", serde_json::to_string(record).unwrap()).unwrap();
+        for record in &scan {
+            let value = serde_json::to_value(record).unwrap();
+            let commit = value["temporal"]["git_commit"].to_string();
+            if seen.insert((record.id(), commit)) {
+                writeln!(file, "{value}").unwrap();
+            }
         }
         Self {
             graph,
@@ -116,6 +126,11 @@ fn told(mut value: Value) -> Value {
                 && detail.contains("ambiguous CALLS edge(s)")
             {
                 fields.remove("detail");
+            }
+            // The store has a marker for each address, and one address always
+            // has the same one.
+            if let Some(Value::String(email)) = fields.get_mut("author_email") {
+                *email = redact_secret_spans(email).0;
             }
             for field in fields.values_mut() {
                 *field = told(field.take());
@@ -299,4 +314,324 @@ fn a_lane_that_cannot_read_the_store_says_so() {
         let said = lines.join("\n");
         assert!(said.contains("docs/schema/lanes.md"), "{lane:?}: {said}");
     }
+}
+
+/// Runs Git in a directory as an author, at a time.
+fn commit_as(root: &Path, author: &str, seconds: i64, args: &[&str]) {
+    let date = format!("@{seconds} +0000");
+    let output = git()
+        .arg("-C")
+        .arg(root)
+        .args(["-c", &format!("user.name={author}")])
+        .args(["-c", &format!("user.email={author}@example.com")])
+        .args(args)
+        .env("GIT_COMMITTER_DATE", &date)
+        .env("GIT_AUTHOR_DATE", &date)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{args:?}: {output:?}");
+}
+
+/// A repository in which one person writes and another one merges.
+fn with_merges(root: &Path) {
+    let put = |name: &str, n: usize| {
+        let text = format!("pub fn {name}() -> usize {{ {n} }}\n");
+        std::fs::write(root.join(format!("{name}.rs")), text).unwrap();
+    };
+    let save = |author: &str, seconds, subject: &str| {
+        commit_as(root, author, seconds, &["add", "-A"]);
+        commit_as(root, author, seconds, &["commit", "-q", "-m", subject]);
+    };
+    commit_as(root, "mia", 100, &["init", "-q", "-b", "trunk"]);
+    put("one", 0);
+    put("two", 0);
+    put("gone", 0);
+    std::fs::write(root.join("README.md"), "hello\n").unwrap();
+    let manifest = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n";
+    std::fs::write(root.join("Cargo.toml"), manifest).unwrap();
+    save("mia", 100, "start");
+    for branch in 1..4 {
+        let at = 1_000 * i64::try_from(branch).unwrap();
+        let name = format!("work-{branch}");
+        commit_as(root, "ann", at, &["checkout", "-q", "-b", &name]);
+        put("one", branch * 10);
+        put("two", branch * 10);
+        save("ann", at + 1, "both");
+        put("one", branch * 10 + 1);
+        if branch == 2 {
+            std::fs::remove_file(root.join("gone.rs")).unwrap();
+        }
+        save("ann", at + 2, "one more");
+        commit_as(root, "mia", at + 3, &["checkout", "-q", "trunk"]);
+        let merge = ["merge", "-q", "--no-ff", "-m", "bring it in", &name];
+        commit_as(root, "mia", at + 4, &merge);
+    }
+}
+
+/// Both a scan of the history and a store of it.
+fn replayed(root: &Path) -> Both {
+    let data = tempfile::tempdir().unwrap();
+    let store = Store::open(data.path()).unwrap();
+    let repository = Repository::of(root, Some("demo"));
+    Extractor::new(&store, repository)
+        .replay(root, None, |_| true)
+        .unwrap();
+    let scan = scan_repository_history_with_override(root, Some("demo")).unwrap();
+    let scan = scan.records().to_vec();
+    Both::of(Pair { store, scan, data })
+}
+
+/// The SHAs of the first parents of `HEAD`, the oldest first.
+fn main_line(root: &Path) -> Vec<String> {
+    let output = git()
+        .arg("-C")
+        .arg(root)
+        .args(["rev-list", "--first-parent", "--reverse", "HEAD"])
+        .output()
+        .unwrap();
+    let shas = String::from_utf8(output.stdout).unwrap();
+    shas.lines().map(str::to_owned).collect()
+}
+
+/// A repository without merges, in which code changes, moves, goes and comes
+/// back.
+fn without_merges(root: &Path) {
+    let twin = |name: &str, extra: &str| {
+        let lines = (0..12).map(|n| format!("    let v{n} = input.step({n}) + {n};\n"));
+        let body = lines.collect::<Vec<_>>().concat();
+        format!("pub fn {name}(input: &Input) -> usize {{\n{body}{extra}    v0 + v11\n}}\n")
+    };
+    let nested = "pub mod inner {\n    pub struct Kept;\n    impl Kept {\n        \
+                  pub fn go(&self) -> usize { super::helper() }\n    }\n}\n";
+    let versions: [&[(&str, Option<String>)]; 8] = [
+        &[
+            (
+                "lib.rs",
+                Some("pub fn helper() -> usize { 1 }\n".to_owned() + nested),
+            ),
+            (
+                "twins.rs",
+                Some(twin("left", "") + &twin("right", "    // same\n")),
+            ),
+            ("note.txt", Some("no code".to_owned())),
+        ],
+        // Only the place of the code changes.
+        &[(
+            "lib.rs",
+            Some("\n\npub fn helper() -> usize { 1 }\n".to_owned() + nested),
+        )],
+        &[
+            (
+                "lib.rs",
+                Some("pub fn helper() -> usize { 2 }\n".to_owned() + nested),
+            ),
+            (
+                "more.rs",
+                Some("pub fn more(n: u8) -> u8 { if n > 1 { n } else { 1 } }\n".to_owned()),
+            ),
+        ],
+        // Only one twin changes.
+        &[(
+            "twins.rs",
+            Some(twin("left", "    let v0 = v0 * 7;\n") + &twin("right", "    // same\n")),
+        )],
+        &[("more.rs", None)],
+        &[("note.txt", Some("still no code".to_owned()))],
+        &[(
+            "more.rs",
+            Some("pub fn more(n: u16) -> u16 { n }\n".to_owned()),
+        )],
+        &[(
+            "lib.rs",
+            Some("fn helper() -> usize { 3 }\npub fn new_one() -> usize { helper() }\n".to_owned()),
+        )],
+    ];
+    commit_as(root, "mia", 100, &["init", "-q", "-b", "trunk"]);
+    for (day, files) in (1..).zip(versions) {
+        for (path, text) in files {
+            match text {
+                Some(text) => std::fs::write(root.join(path), text).unwrap(),
+                None => std::fs::remove_file(root.join(path)).unwrap(),
+            }
+        }
+        let author = if day % 2 == 0 { "ann" } else { "mia" };
+        commit_as(root, author, 86_400 * day, &["add", "-A"]);
+        let commit = ["commit", "-q", "-m", "a change"];
+        commit_as(root, author, 86_400 * day, &commit);
+    }
+}
+
+#[test]
+fn a_lane_about_the_past_answers_from_the_store_as_from_a_scan() {
+    let root = tempfile::tempdir().unwrap();
+    without_merges(root.path());
+    let both = replayed(root.path());
+    let shas = main_line(root.path());
+    let mut lanes: Vec<Vec<&str>> = vec![
+        vec!["recency"],
+        vec!["recency", "--limit", "2"],
+        vec!["recency", "--repo", "demo"],
+        vec!["hotspots"],
+        vec!["hotspots", "--repo", "demo"],
+        vec!["clone-divergence"],
+        vec![
+            "clone-divergence",
+            "--min-similarity",
+            "50",
+            "--min-tokens",
+            "5",
+        ],
+        vec!["clone-divergence", "--under", "no-such-directory"],
+        vec!["deltas", &shas[0], &shas[0]],
+        vec!["deltas", &shas[3], &shas[1]],
+        vec!["deltas", "0123abc", &shas[1]],
+        vec!["who", "helper", "--at", "0123abc"],
+    ];
+    for name in [
+        "helper",
+        "more",
+        "left",
+        "inner::Kept::go",
+        "new_one",
+        "inner",
+        "no_such",
+    ] {
+        lanes.push(vec!["lifeline", name]);
+        lanes.push(vec!["who", name]);
+        lanes.push(vec!["who", name, "--at", &shas[2]]);
+        lanes.push(vec!["who", name, "--as-of", "1970-01-05T12:00:00Z"]);
+    }
+    for (base, head) in [(0, 1), (0, 7), (2, 4), (3, 6), (4, 5), (5, 7)] {
+        let (base, head) = (shas[base].as_str(), shas[head].as_str());
+        lanes.push(vec!["deltas", base, &head[..10]]);
+        lanes.push(vec!["public-api-deltas", base, head]);
+        let all = ["--callers", "--include-internal"];
+        lanes.push([&["public-api-deltas", base, head][..], &all].concat());
+    }
+    let found: Vec<String> = lanes.iter().filter_map(|lane| both.differs(lane)).collect();
+    assert!(found.is_empty(), "{}", found.join("\n"));
+}
+
+/// What a merge brought in is one change of the main line, and `who` still
+/// names the one who wrote it.
+#[test]
+fn a_merge_is_one_change_of_a_symbol() {
+    let root = tempfile::tempdir().unwrap();
+    with_merges(root.path());
+    let both = replayed(root.path());
+    let shas = main_line(root.path());
+    let ask = |lane: &[&str]| {
+        let (status, lines) = Both::ask("--data-dir", &both.store, lane);
+        assert_eq!(status, Some(0), "{lane:?}: {lines:?}");
+        lines.join("\n")
+    };
+    let life = ask(&["lifeline", "one"]);
+    for sha in &shas {
+        assert!(life.contains(sha), "{sha} is not in {life}");
+    }
+    assert_eq!(life.matches("\"modified\"").count(), 3, "{life}");
+    let gone = ask(&["lifeline", "gone"]);
+    assert!(
+        gone.contains("removed") && gone.contains(&shas[2]),
+        "{gone}"
+    );
+    let spots = ask(&["hotspots"]);
+    assert!(spots.contains("\"change_count\": 3"), "{spots}");
+    let recent = ask(&["recency"]);
+    assert!(recent.contains(&shas[3]), "{recent}");
+    let deltas = ask(&["deltas", &shas[1], &shas[3]]);
+    assert!(
+        deltas.contains(&shas[2]) && deltas.contains(&shas[3]),
+        "{deltas}"
+    );
+    for lane in [
+        &["who", "one"][..],
+        &["who", "one", "--at", &shas[1]],
+        &["who", "one", "--as-of", "1970-01-01T00:40:00Z"],
+    ] {
+        let (_, mut lines) = Both::ask("--data-dir", &both.store, lane);
+        // Two commits of the branch changed the file.
+        let basis = |line: &String| line.contains("last_in_merge");
+        assert_eq!(lines.iter().filter(|line| basis(line)).count(), 1);
+        lines.retain(|line| !basis(line));
+        assert!(lines.concat().contains("ann"), "{lane:?}");
+        assert_eq!(Both::ask("--graph", &both.graph, lane).1, lines);
+    }
+    // A branch that takes in the main line did not write what that brings.
+    commit_as(root.path(), "ann", 9_000, &["checkout", "-q", "-b", "late"]);
+    std::fs::write(root.path().join("two.rs"), "pub fn two() -> usize { 7 }\n").unwrap();
+    commit_as(root.path(), "ann", 9_001, &["commit", "-qam", "seven"]);
+    commit_as(root.path(), "mia", 9_002, &["checkout", "-q", "trunk"]);
+    let text = "pub fn one() -> usize { 32 }\n\npub fn three() {}\n";
+    std::fs::write(root.path().join("one.rs"), text).unwrap();
+    commit_as(root.path(), "mia", 9_003, &["commit", "-qam", "other"]);
+    commit_as(root.path(), "bob", 9_004, &["checkout", "-q", "late"]);
+    let merge = ["merge", "-q", "--no-ff", "-m", "take it in", "trunk"];
+    commit_as(root.path(), "bob", 9_005, &merge);
+    let more = "pub fn two() -> usize { 7 }\n\npub fn four() {}\n";
+    std::fs::write(root.path().join("two.rs"), more).unwrap();
+    commit_as(
+        root.path(),
+        "bob",
+        9_006,
+        &["commit", "-qa", "--amend", "--no-edit"],
+    );
+    commit_as(root.path(), "mia", 9_007, &["checkout", "-q", "trunk"]);
+    let merge = ["merge", "-q", "--no-ff", "-m", "bring it in", "late"];
+    commit_as(root.path(), "mia", 9_008, &merge);
+    let late = replayed(root.path());
+    let (_, said) = Both::ask("--data-dir", &late.store, &["who", "two", "--repo", "demo"]);
+    assert!(said.concat().contains("ann"), "{said:?}");
+    // A commit that a merge brought in has no code in the store.
+    let is_commit = |record: &GraphRecord| match record {
+        GraphRecord::Node {
+            kind: NodeKind::Commit,
+            name: Some(sha),
+            ..
+        } => Some(sha.clone()).filter(|sha| !shas.contains(sha)),
+        _ => None,
+    };
+    let inner = both.scan.iter().find_map(is_commit).unwrap();
+    for lane in [
+        &["who", "one", "--at", &inner][..],
+        &["deltas", &shas[0], &inner],
+    ] {
+        let (status, lines) = Both::ask("--data-dir", &both.store, lane);
+        assert_ne!(status, Some(0), "{lane:?}");
+        let said = lines.join("\n");
+        assert!(said.contains("commit of the main line"), "{lane:?}: {said}");
+    }
+}
+
+#[test]
+fn a_change_lane_counts_the_commits_that_a_merge_brought_in() {
+    let root = tempfile::tempdir().unwrap();
+    with_merges(root.path());
+    let both = replayed(root.path());
+    let lanes: [&[&str]; 9] = [
+        &["churn"],
+        &["ownership"],
+        &["ownership", "one.rs"],
+        &["ownership", "--as-of", "1970-01-01T00:20:00Z"],
+        &["coupling", "one.rs"],
+        &["coupling", "one.rs", "--min-support", "1"],
+        &["coupling", "gone.rs", "--min-support", "1"],
+        &["hidden-coupling", "--min-support", "1"],
+        &["hidden-coupling", "--repo", "demo"],
+    ];
+    let mut found: Vec<String> = lanes.iter().filter_map(|lane| both.differs(lane)).collect();
+    // The files at each commit, also at one that a merge brought in.
+    for record in &both.scan {
+        if let GraphRecord::Node {
+            kind: NodeKind::Commit,
+            name: Some(sha),
+            ..
+        } = record
+        {
+            found.extend(both.differs(&["ownership", "--at", &sha[..10]]));
+        }
+    }
+    assert!(found.is_empty(), "{}", found.join("\n"));
+    let (_, said) = Both::ask("--data-dir", &both.store, &["ownership"]);
+    assert!(said.iter().any(|line| line.contains("\"ann\"")), "{said:?}");
 }

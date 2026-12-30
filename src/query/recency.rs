@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::DateTime;
 
+use super::held::{Held, Snaps};
 use super::lifeline::{BodyStep, body_step};
 use super::window_anchor::{CommitFacts, IndexedCommits, history_lines, is_zero};
 use super::{CommitOrder, RepositoryIndex};
@@ -202,6 +203,20 @@ pub fn symbol_recency(
     repo_id: Option<&str>,
     limit: usize,
 ) -> Result<RecencyReport, RecencyError> {
+    symbol_recency_held(records, &Held::default(), repo_id, limit)
+}
+
+/// [`symbol_recency`] of snapshots that can stand for several commits.
+///
+/// # Errors
+///
+/// As [`symbol_recency`].
+pub fn symbol_recency_held(
+    records: &[GraphRecord],
+    stands: &Held,
+    repo_id: Option<&str>,
+    limit: usize,
+) -> Result<RecencyReport, RecencyError> {
     let index = RepositoryIndex::build(records);
     let is_owned =
         |id: &str| -> bool { repo_id.is_none_or(|r_id| index.owner_of(id) == Some(r_id)) };
@@ -228,7 +243,7 @@ pub fn symbol_recency(
     let mut parent_map: BTreeMap<&str, &[String]> = BTreeMap::new();
     let mut commits_by_owner: BTreeMap<Option<&str>, IndexedCommits<'_>> = BTreeMap::new();
     // Symbol record ID → its per-commit snapshots (keyed by commit SHA).
-    let mut symbol_snaps: BTreeMap<&str, BTreeMap<&str, SnapInfo>> = BTreeMap::new();
+    let mut symbol_snaps: BTreeMap<&str, Snaps<'_, SnapInfo>> = BTreeMap::new();
 
     for record in records {
         let GraphRecord::Node {
@@ -267,7 +282,8 @@ pub fn symbol_recency(
                     // cannot be dated against history; they are ignored here.
                     continue;
                 };
-                symbol_snaps.entry(id.as_str()).or_default().insert(
+                let snaps = symbol_snaps.entry(id.as_str());
+                snaps.or_insert_with(|| Snaps::new(stands, id)).insert(
                     t.git_commit.as_str(),
                     SnapInfo {
                         summary: summary.as_str(),
@@ -318,7 +334,7 @@ pub fn symbol_recency(
             continue;
         };
         let anchor_sha = line.anchor;
-        if replayed_history && !snaps.contains_key(anchor_sha) {
+        if replayed_history && snaps.get(anchor_sha).is_none() {
             continue;
         }
         let Some(anchor_vt) = valid_time(anchor_sha) else {
@@ -337,7 +353,7 @@ pub fn symbol_recency(
                     |parent| snaps.get(parent).map(|snap| snap.summary),
                     |parent| commit_valid_times.contains_key(parent),
                 );
-                (*sha, step)
+                (sha, step)
             })
             .filter(|(_, step)| *step != BodyStep::Unchanged)
             .collect();

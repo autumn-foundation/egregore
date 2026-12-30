@@ -23,7 +23,7 @@ use crate::ir::{
 
 use super::make::{self, Home, Unknown};
 
-type Outcome<T> = Result<T, ToolError>;
+pub type Outcome<T> = Result<T, ToolError>;
 
 /// What a file holds that has no node of its own in the store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -268,7 +268,7 @@ impl<'s> Code<'s> {
 
     /// The record ID of a node. It is computed again from its parts, and must
     /// start with the key of the node.
-    fn id(&self, entry: &Entry) -> Outcome<Rc<str>> {
+    pub fn id(&self, entry: &Entry) -> Outcome<Rc<str>> {
         if let Some(id) = self.ids.borrow().get(&entry.id()) {
             return Ok(Rc::clone(id));
         }
@@ -953,6 +953,128 @@ impl<'s> Code<'s> {
                 .visit(questions::every(label).text, &[], deleted)?;
         }
         self.owned(found)
+    }
+
+    /// The repositories, each with the commit of its code.
+    pub fn repositories(&self) -> Outcome<Vec<(GraphRecord, Option<String>)>> {
+        let of = |repo: &Entry| {
+            let head = repo.stored.text("head").map(str::to_owned);
+            Ok((self.record(repo, None)?, head))
+        };
+        self.view.repos().iter().map(of).collect()
+    }
+
+    /// Every node with a label, deleted or not.
+    pub fn every(&self, label: NodeLabel) -> Outcome<Vec<Entry>> {
+        self.owned(questions::every(label).ask(self.store, &[])?)
+    }
+
+    /// Every source file, deleted or not.
+    pub fn source_files(&self) -> Outcome<Vec<Entry>> {
+        let mut files = self.every(NodeLabel::File)?;
+        files.retain(|file| file.stored.text("language").is_some());
+        Ok(files)
+    }
+
+    /// Each version of a node, the oldest first.
+    pub fn versions(&self, id: EntryId) -> Outcome<Vec<Entry>> {
+        Ok(self.store.past(id)?)
+    }
+
+    /// Each version of the file that has a symbol, the oldest first.
+    pub fn file_versions(&self, symbol: &Entry) -> Outcome<Vec<Entry>> {
+        let path = symbol.stored.text("path").unwrap_or_default();
+        let owner = self.repository_of(symbol)?;
+        let mut versions = Vec::new();
+        for file in self.view.files(path)?.iter() {
+            if self.repository_of(file)? == owner {
+                versions.extend(self.versions(file.id())?);
+            }
+        }
+        versions.sort_by_key(|version| version.since);
+        Ok(versions)
+    }
+
+    /// The record ID of the file that has a node.
+    pub fn file_id(&self, entry: &Entry) -> Outcome<String> {
+        let home = self.home(entry)?;
+        Ok(crate::ir::stable_id(&[
+            "node",
+            "file",
+            &home.repository,
+            &home.path,
+        ]))
+    }
+
+    /// The path of a symbol or file in its repository.
+    pub fn path_of(&self, entry: &Entry) -> Outcome<String> {
+        Ok(self.home(entry)?.path.clone())
+    }
+
+    /// The record of a version of a file. Its summary has the hash of the code
+    /// without its layout, so two versions with other code have other summaries.
+    pub fn whole_file(&self, file: &Entry) -> Outcome<GraphRecord> {
+        let mut record = self.record(file, self.view.span(file)?)?;
+        if let (GraphRecord::Node { summary, .. }, Some(hash)) =
+            (&mut record, file.stored.text("code_hash"))
+        {
+            summary.push('\n');
+            summary.push_str(hash);
+        }
+        Ok(record)
+    }
+
+    /// The nodes that had a link to a node at a time.
+    pub fn sources_at(
+        &self,
+        id: EntryId,
+        label: EdgeLabel,
+        at: ValidTime,
+    ) -> Outcome<Vec<EntryId>> {
+        let arrows = self.store.arrows_at(id, Way::In, label, at)?;
+        Ok(arrows.into_iter().map(|arrow| arrow.other).collect())
+    }
+
+    /// Whether a scan guesses calls from a candidate set.
+    pub fn is_guess(&self, set: EntryId) -> Outcome<bool> {
+        Ok(!is_macros(&*self.view.entry(set)?))
+    }
+
+    /// The record ID of a symbol or file. `None` when it has no repository.
+    pub fn id_of(&self, id: EntryId) -> Outcome<Option<Rc<str>>> {
+        let entry = self.view.entry(id)?;
+        match self.view.owner(&entry)? {
+            Some(_) => self.id(&entry).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Every source file with the ID of its repository. A deleted one is as it
+    /// was last. A manifest is no source file: the history of a scan has none.
+    pub fn files(&self) -> Outcome<Vec<(String, GraphRecord)>> {
+        let files = self.source_files()?;
+        let of = |file: &Entry| {
+            let record = if file.live {
+                self.record(file, self.view.span(file)?)?
+            } else {
+                self.last_record(file)?
+            };
+            Ok((self.owner_id(file)?, record))
+        };
+        files.iter().map(of).collect()
+    }
+
+    /// Every commit with the ID of its repository.
+    pub fn commits(&self) -> Outcome<Vec<(String, Entry)>> {
+        let commits = self.live(questions::every(NodeLabel::Commit), &[])?;
+        let of = |commit: Entry| Ok((self.owner_id(&commit)?, commit));
+        commits.into_iter().map(of).collect()
+    }
+
+    pub fn owner_id(&self, entry: &Entry) -> Outcome<String> {
+        let owner = self.view.owner(entry)?;
+        let owner = owner.ok_or_else(|| unnamed(entry.key()))?;
+        Ok(Self::repository_id(owner)?.to_string())
     }
 
     /// What held a deleted node just before, by record ID, up to the

@@ -207,6 +207,26 @@ impl Store {
             .map(ValidTime::from_micros))
     }
 
+    /// Each version of a node, the oldest first. A deletion is one. A version
+    /// that a [correction](crate::engine::store::Batch::correcting) replaced
+    /// is not.
+    ///
+    /// # Errors
+    ///
+    /// When the store is damaged.
+    pub fn past(&self, id: EntryId) -> Result<Vec<Entry>, StoreError> {
+        let node = self.db.get_node(id.0)?;
+        let label = label_of(|name| node.has_label_str(name))?;
+        let mut past: Vec<Entry> = Vec::new();
+        for version in self.db.get_node_history(id.0)?.versions {
+            let version = entry(id.0, label, version.properties)?;
+            // Only a correction has the time of the version before it.
+            past.pop_if(|last| last.since == version.since);
+            past.push(version);
+        }
+        Ok(past)
+    }
+
     /// How many versions a node has, a deletion included.
     ///
     /// # Errors

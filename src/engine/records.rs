@@ -8,7 +8,12 @@
 //! `docs/schema/lanes.md` lists the differences from a scan.
 
 mod code;
+mod history;
 mod make;
+mod past;
+
+pub use history::Trees;
+pub use past::Past;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -16,6 +21,7 @@ use crate::engine::store::Store;
 use crate::engine::tools::{ToolError, time};
 use crate::graph_index::{IndexView, Selector, Table, closure_offsets_in};
 use crate::ir::{GraphRecord, NodeKind, SCHEMA_VERSION, stable_id};
+use crate::query::Held;
 
 use code::Code;
 
@@ -39,6 +45,27 @@ pub fn read(store: &Store, selectors: &[Selector]) -> Result<Vec<GraphRecord>, T
         }
     }
     code.take(&offsets)
+}
+
+/// The commits of every repository and the files that they changed, with the
+/// commits that merges brought in. The commits of `trees` have their files too.
+///
+/// # Errors
+///
+/// As [`read`], and when an older `eg` wrote a commit.
+pub fn changes(store: &Store, trees: &Trees) -> Result<Vec<GraphRecord>, ToolError> {
+    history::changes(&Code::new(store)?, trees)
+}
+
+/// The commits of every repository that have code in the store, and the code
+/// that `past` names as it was at them. The second part says for which commits
+/// each record stands.
+///
+/// # Errors
+///
+/// As [`changes`], and when a merge brought in a commit that `past` names.
+pub fn past(store: &Store, past: &Past) -> Result<(Vec<GraphRecord>, Held), ToolError> {
+    past::past(&Code::new(store)?, past)
 }
 
 /// Deleted code, as its last records.
