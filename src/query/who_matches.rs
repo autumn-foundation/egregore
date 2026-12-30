@@ -358,7 +358,7 @@ fn sites_of(
     enum_name: &str,
     names: &dyn Fn(&str) -> Name,
     constructors: &dyn Fn(&str) -> String,
-    is_constant: &dyn Fn(&str, &[BlockItem]) -> bool,
+    is_constant: &dyn Fn(&str, &[Vec<BlockItem>]) -> bool,
     parse: &dyn Fn(&str) -> Option<Tree>,
 ) -> Option<BodySites> {
     // A masked secret may be part of a name, which then no longer parses.
@@ -456,7 +456,7 @@ pub fn who_matches(
         let names = |written: &str| paths.name(written, item);
         let constructors = |written: &str| paths.constructor(written, item);
         let is_constant =
-            |name: &str, nearby: &[BlockItem]| constants.is_in_scope(name, nearby, item);
+            |name: &str, nearby: &[Vec<BlockItem>]| constants.is_in_scope(name, nearby, item);
         let Some(found) = sites_of(body, enum_name, &names, &constructors, &is_constant, &parse)
         else {
             coverage.unreadable_item_count += 1;

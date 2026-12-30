@@ -79,6 +79,10 @@ the place, or brought in by a `use`, a rename, a glob or a re-export. A constant
 that name elsewhere, an associated constant, and an imported function or module
 change nothing.
 
+The nearest value of the name decides, as in rustc. A function that the module
+declares or imports by name hides a constant behind a glob of that module, and the
+name is a binding. A module or a type of that name hides nothing.
+
 A path is followed through `use` declarations, renames, `use Enum::*`, `Self` and
 re-exports, of the enum or of one variant, to the enum it means. When the repository has several types of that
 name and the source does not say which one is meant, the place is counted in
@@ -150,7 +154,10 @@ A missing row is no proof that nothing changes. The lane does not see:
 - places that a macro generates, and the arms of a `macro_rules!`;
 - a type alias of the enum (`type K = Kind; K::A`);
 - a lowercase constant that a macro declares, or that comes from another repository:
-  its name in a pattern is read as a catch-all;
+  its name in a pattern is read as a catch-all. Any name that is imported from
+  another repository is taken for a value, so it hides a constant behind a glob;
+- a function in an `extern` block: the graph has no record of it, so it does not hide a
+  constant behind a glob;
 - function and closure parameters and `for` patterns that take the enum apart;
 - derived code, `as` casts, `#[serde]` names and strings that spell a variant;
 - a `HashMap` or an array with an entry for each variant;

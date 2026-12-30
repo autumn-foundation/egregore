@@ -222,9 +222,9 @@ pub(super) struct SiteReader<'r> {
     pub(super) constructors: &'r dyn Fn(&str) -> String,
     /// Whether a lowercase name is a constant, given the items of the blocks
     /// around it.
-    pub(super) is_constant: &'r dyn Fn(&str, &[BlockItem]) -> bool,
-    /// The items of the blocks around the place that is read, the nearest last.
-    pub(super) nearby: Vec<BlockItem>,
+    pub(super) is_constant: &'r dyn Fn(&str, &[Vec<BlockItem>]) -> bool,
+    /// The items of each block around the place that is read, the nearest last.
+    pub(super) nearby: Vec<Vec<BlockItem>>,
     /// The last segment of the enum's own name.
     pub(super) enum_name: &'r str,
     pub(super) parse: &'r dyn Fn(&str) -> Option<Tree>,
@@ -267,19 +267,24 @@ impl SiteReader<'_> {
         }
         let outside = self.nearby.len();
         if node.kind() == "block" {
+            let mut items = Vec::new();
             for item in children(node) {
                 match (item.kind(), item.child_by_field_name("name")) {
                     ("const_item", Some(name)) => {
                         let name = text(name, source).to_owned();
-                        self.nearby.push(BlockItem::Constant(name));
+                        items.push(BlockItem::Constant(name));
+                    }
+                    ("function_item", Some(name)) => {
+                        items.push(BlockItem::Function(text(name, source).to_owned()));
                     }
                     ("use_declaration", _) => {
                         let written = text(item, source).trim_end_matches(';').to_owned();
-                        self.nearby.push(BlockItem::Use(written));
+                        items.push(BlockItem::Use(written));
                     }
                     _ => {}
                 }
             }
+            self.nearby.push(items);
         }
         for child in children(node) {
             self.walk(child, source);

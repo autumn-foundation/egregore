@@ -1055,6 +1055,82 @@ fn a_binding_named_like_a_constant_elsewhere_is_a_catch_all() {
     }
 }
 
+/// The files around `source`: the constant, a function and a module of the same
+/// name, and modules that open a glob beside a function of their own.
+fn beside_a_glob(source: &str) -> Vec<String> {
+    let constants = format!("use crate::k::K; {FALLBACK} pub mod fallback {{}}");
+    let root = format!("mod k; mod c; mod d; mod e; mod t; use k::K; {source}");
+    lowercase_arm(&[
+        ("src/lib.rs", &root),
+        ("src/c.rs", &constants),
+        (
+            "src/d.rs",
+            "pub fn fallback() {} pub fn other() {} pub mod inner { pub mod fallback {} }",
+        ),
+        (
+            "src/e.rs",
+            "pub mod public { pub use crate::c::*; pub fn fallback() {} }
+             pub mod private { pub use crate::c::*; fn fallback() {} }
+             pub mod constant { pub use crate::c::*; const fallback: u8 = 1; }
+             pub mod import { pub use crate::c::*; use crate::d::fallback; }",
+        ),
+        (
+            "src/t.rs",
+            "pub struct fallback { pub x: u8 } pub enum other {}",
+        ),
+    ])
+}
+
+#[test]
+fn a_function_hides_a_lowercase_constant_behind_a_glob() {
+    for source in [
+        format!("use c::*; fn fallback() {{}} {G}"),
+        format!("use c::*; use d::fallback; {G}"),
+        format!("use {{c::*, d::fallback}}; {G}"),
+        format!("use c::*; use d::other as fallback; {G}"),
+        format!("use c::*; use std::mem::swap as fallback; {G}"),
+        format!("use e::public::*; {G}"),
+        format!("use e::public::fallback; {G}"),
+        format!("use e::private::*; {G}"),
+        format!("use e::constant::*; {G}"),
+        format!("use e::import::*; {G}"),
+        in_the_body("fn fallback() {} use crate::c::*;"),
+        in_the_body("use crate::d::fallback; use crate::c::*;"),
+        format!("use c::*; {}", in_the_body("fn fallback() {}")),
+        format!("{FALLBACK} {}", in_the_body("use crate::d::*;")),
+    ] {
+        assert_eq!(beside_a_glob(&source), ["absorbed"], "{source}");
+    }
+}
+
+#[test]
+fn what_is_no_nearer_value_does_not_hide_a_lowercase_constant() {
+    for source in [
+        format!("use c::*; mod fallback {{}} {G}"),
+        format!("use c::*; use d::inner::fallback; {G}"),
+        format!("use c::*; use t::fallback; {G}"),
+        format!("use c::*; use t::other as fallback; {G}"),
+        format!("use c::*; pub struct S; impl S {{ pub fn fallback() {{}} }} {G}"),
+        format!("use c::*; pub trait T {{ fn fallback(); }} {G}"),
+        format!("use c::*; pub fn h() {{ fn fallback() {{}} }} {G}"),
+        format!("use c::*; pub mod m {{ pub fn fallback() {{}} }} {G}"),
+        format!("fn fallback() {{}} mod m {{ use crate::c::*; use crate::k::K; {G} }}"),
+        format!("fn fallback() {{}} {}", in_the_body("use crate::c::*;")),
+        format!(
+            "{FALLBACK} {}",
+            in_the_body("use crate::d::inner::fallback;")
+        ),
+        format!("use c::*; {}", in_the_body("{ fn fallback() {} }")),
+    ] {
+        assert_eq!(beside_a_glob(&source), ["stops_compiling"], "{source}");
+    }
+}
+
+/// `g` with `items` at the top of its body.
+fn in_the_body(items: &str) -> String {
+    format!("pub fn g(k: K) {{ {items} match k {{ K::A => {{}}, fallback => {{}} }} }}")
+}
+
 #[test]
 fn a_lowercase_constant_of_another_target_is_not_in_scope() {
     let library = format!("pub mod k; use k::K; {FALLBACK}");
