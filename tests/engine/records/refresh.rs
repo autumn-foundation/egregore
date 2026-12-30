@@ -5,6 +5,7 @@ use std::process::{Command, Output};
 
 use aletheia_egregore::engine::extract::{Extractor, Repository};
 use aletheia_egregore::engine::store::{Batch, Store, ValidTime};
+use aletheia_egregore::engine::tools::Sightings;
 use serde_json::{Value, json};
 
 use super::lanes::commit_as;
@@ -329,4 +330,70 @@ fn a_question_about_what_the_store_knew_gets_that() {
         assert!(!said.contains("\"name\":\"two\""), "{said}");
         assert_eq!(ask(&before).0, Some(2));
     }
+}
+
+/// Edits that nobody has committed belong to no commit.
+#[test]
+fn a_question_about_a_commit_does_not_see_the_edits_after_it() {
+    let work = Work::new();
+    work.put("one.rs", "pub fn one() -> u8 { 2 }\npub fn gone() {}\n");
+    save(work.root.path(), 200);
+    work.refresh(&[]);
+    let sha = |work: &Work| {
+        let mut command = Command::new("git");
+        command.current_dir(work.root.path());
+        let output = command.args(["rev-parse", "HEAD"]).output().unwrap();
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let second = sha(&work);
+    let ask = || {
+        let questions: [&[&str]; 7] = [
+            &["symbol", "one", "--at", &second],
+            &["symbol", "gone", "--at", &second],
+            &["symbol", "five", "--at", &second],
+            &["file", "one.rs", "--at", &second],
+            &["deps", "two", "--at", &second],
+            &["lifeline", "one"],
+            &["lifeline", "five"],
+        ];
+        questions.map(|words| {
+            let output = work.run(&[&["query"], words].concat());
+            let said = String::from_utf8(output.stdout).unwrap();
+            (words.join(" "), output.status.code(), said)
+        })
+    };
+    let committed = ask();
+    assert_eq!(committed[0].1, Some(0), "{committed:?}");
+    work.put("one.rs", "\npub fn one() -> u16 { 5 }\npub fn five() {}\n");
+    work.refresh(&[]);
+    assert!(work.has("five"));
+    assert_eq!(ask(), committed);
+    // So a claim about it at that commit is about nothing.
+    let row = work.run(&["query", "symbol", "five"]);
+    let row: Value = serde_json::from_slice(&row.stdout).unwrap();
+    let id = row["record_id"].as_str().unwrap();
+    let store = Store::open(work.store.path()).unwrap();
+    let seen = Sightings::new(&store).unwrap().at(id, &second).unwrap();
+    assert_eq!(seen, Some(false));
+    drop(store);
+    // The working tree is that of the commit again.
+    work.put("one.rs", "pub fn one() -> u8 { 2 }\npub fn gone() {}\n");
+    work.refresh(&[]);
+    assert_eq!(ask(), committed);
+    // The next commit has the edits, and the one before it still does not.
+    work.put("one.rs", "\npub fn one() -> u16 { 5 }\npub fn five() {}\n");
+    work.refresh(&[]);
+    save(work.root.path(), 300);
+    work.refresh(&[]);
+    assert_eq!(ask()[..5], committed[..5]);
+    let third = sha(&work);
+    let output = work.run(&["query", "symbol", "five", "--at", &third]);
+    assert!(output.status.success(), "{output:?}");
+    // A refresh without the history leaves a commit out, and its code is not
+    // that of the one before it.
+    work.put("one.rs", "pub fn six() {}\n");
+    save(work.root.path(), 400);
+    work.refresh(&["--no-history"]);
+    let output = work.run(&["query", "symbol", "five", "--at", &third]);
+    assert!(output.status.success(), "{output:?}");
 }

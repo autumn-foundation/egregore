@@ -14,7 +14,7 @@ use chrono::DateTime;
 use serde_json::{Value, json};
 
 use crate::engine::tools::error::ToolError;
-use crate::engine::tools::view::{View, id_of, record_key};
+use crate::engine::tools::view::{View, id_of, is_clean, record_key};
 use crate::engine::tools::{handle, questions, row};
 
 /// A question about the past of a symbol. It needs `commit`, `as_of` or
@@ -319,12 +319,18 @@ pub fn commits(store: &Store, prefix: &str) -> Result<Vec<Entry>, ToolError> {
 pub fn commits_with(view: &View<'_>, code: &Entry, prefix: &str) -> Result<Vec<String>, ToolError> {
     let owner = view.owner(code)?;
     let mut found = Vec::new();
-    // A store without the history of the repository knows its last scan.
-    let head = owner.and_then(|repo| repo.stored.text("head"));
-    if let Some(head) = head.filter(|head| code.live && head.starts_with(prefix)) {
+    let commits = commits(view.store, prefix)?;
+    // A store without the history of the repository knows its last scan. One
+    // with the commit knows it without the edits of the working tree.
+    let head = owner.and_then(|repo| Some((is_clean(repo), repo.stored.text("head")?)));
+    if let Some((is_clean, head)) = head
+        && code.live
+        && head.starts_with(prefix)
+        && (is_clean || commits.iter().all(|c| c.stored.text("sha") != Some(head)))
+    {
         found.push(head.to_owned());
     }
-    for commit in commits(view.store, prefix)? {
+    for commit in commits {
         let time = ValidTime::from_micros(commit.stored.integer("time").unwrap_or_default());
         let then = view.store.entry_at(&code.node(), time, None)?;
         if commit.stored.text("repo") == owner.map(Entry::key) && then.is_some_and(|then| then.live)

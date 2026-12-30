@@ -14,7 +14,7 @@ use crate::engine::store::read::{Arrow, Entry, EntryId, Stored, Way};
 use crate::engine::store::{EdgeLabel, NodeLabel, NodeRef, Store, ValidTime, Value};
 use crate::engine::tools::ToolError;
 use crate::engine::tools::questions::{self, Question};
-use crate::engine::tools::view::{View, inside, record_key, repo_name};
+use crate::engine::tools::view::{View, inside, is_clean, record_key, repo_name};
 use crate::graph_index::{IndexView, Table};
 use crate::ir::{
     CallResolution, EdgeLabel as Said, GraphRecord, ImportScope, NodeKind, SymbolRole,
@@ -1030,6 +1030,39 @@ impl<'s> Code<'s> {
             Ok((self.record(repo, None)?, head))
         };
         self.view.repos().iter().map(of).collect()
+    }
+
+    /// By the ID of its repository, when each write began that did not only
+    /// correct the last one. The write of a commit is one of them.
+    pub fn writes(&self) -> Outcome<HashMap<String, Vec<ValidTime>>> {
+        let mut writes: HashMap<String, Vec<ValidTime>> = HashMap::new();
+        for write in self.live(questions::every(NodeLabel::Ingest), &[])? {
+            if write.stored.flag("corrects") != Some(true)
+                && let Some(time) = write.stored.integer("time")
+            {
+                let own = writes.entry(self.owner_id(&write)?).or_default();
+                own.push(ValidTime::from_micros(time));
+            }
+        }
+        // A write that stopped half way has no node.
+        for repo in self.view.repos() {
+            if !is_clean(repo)
+                && let Some(time) = repo.stored.integer("ingested")
+            {
+                let own = writes.entry(Self::repository_id(repo)?.to_string());
+                own.or_default().push(ValidTime::from_micros(time));
+            }
+        }
+        Ok(writes)
+    }
+
+    /// The repositories whose code of now is that of a commit.
+    pub fn clean(&self) -> Outcome<HashSet<String>> {
+        let repos = self.view.repos().iter();
+        let clean = repos.filter(|repo| is_clean(repo));
+        clean
+            .map(|repo| Ok(Self::repository_id(repo)?.to_string()))
+            .collect()
     }
 
     /// Every node with a label, deleted or not.

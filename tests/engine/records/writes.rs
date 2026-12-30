@@ -277,6 +277,16 @@ fn the_new_store_says_what_it_does_not_take() {
         done.status.success() && said.contains("codegraph:v7:gone"),
         "{said}"
     );
+    // The record still says what it cites, and an audit says that this is gone.
+    let audit = ["audit", "evidence-links", "--data-dir"];
+    let mut command = Command::new(env!("CARGO_BIN_EXE_eg"));
+    let audit = command.args(audit).arg(&stores.new.store).output().unwrap();
+    let said = String::from_utf8_lossy(&audit.stdout).into_owned();
+    assert_eq!(audit.status.code(), Some(1), "{said}");
+    assert!(
+        said.contains("agent_memory:v1:lone") && said.contains("codegraph:v7:gone"),
+        "{said}"
+    );
     // One process at a time has it open.
     let open = Store::open(&stores.new.store).unwrap();
     let done = Stores::ingest(&file, &stores.new.store);

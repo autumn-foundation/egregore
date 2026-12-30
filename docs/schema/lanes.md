@@ -59,6 +59,9 @@ older one. `eg refresh` of a tree with an uncommitted edit reads every file agai
 repository, and a file that an `eg` from before this wrote, says nothing, and counts as
 `legacy_pre_v1`.
 
+An edit that nobody has committed belongs to no commit. So `--at HEAD` answers with the
+code of the commit, also after a refresh of a tree with edits.
+
 A scan of the history has each symbol again at each commit. The store has a version
 for each change. So `recency`, `hotspots` and `clone-divergence` read one record
 for a version, and `Held` (`src/query/held.rs`) says for which commits it stands. No
@@ -119,8 +122,9 @@ that `--data-dir` names, of either kind, and `write` checks a claim that a new o
 
 - **`ingest` takes reports only.** It refuses a file with symbols or commits, because the
   store reads the code from the repository, with facts that a scan file does not have.
-- A **link to nothing** is left out, and the report is written. The command says so on
-  stderr. The old store leaves out the report. `--dangling-citation-policy reject-batch`
+- A **link to nothing** is left out of the graph, and the report is written. The
+  command says so on stderr. The record still says what it cites, so `eg audit
+  evidence-links` shows a citation of nothing. The old store leaves out the report. `--dangling-citation-policy reject-batch`
   writes nothing, in both.
 - A **link to a commit** at which the store does not have the target refuses its report, and
   so do two links to one target that disagree. The codes are those of the old store. The new

@@ -109,8 +109,17 @@ struct Line {
 }
 
 impl Line {
-    fn of(repository: String, head: Option<&str>, commits: Vec<Written>) -> Self {
-        let mut times: Vec<ValidTime> = commits.iter().map(|written| written.time).collect();
+    /// `writes` are the times of every write, also of those of the working tree.
+    /// What such a write has belongs to no commit. `is_clean` says that the code
+    /// of now is that of `head`.
+    fn of(
+        repository: String,
+        head: Option<&str>,
+        is_clean: bool,
+        commits: Vec<Written>,
+        mut times: Vec<ValidTime>,
+    ) -> Self {
+        times.extend(commits.iter().map(|written| written.time));
         times.sort_unstable();
         let newest = commits.iter().max_by_key(|written| written.time);
         let newest = newest.map(|written| written.commit.sha.clone());
@@ -119,6 +128,7 @@ impl Line {
             .map(|written| (written.commit.sha.clone(), written))
             .collect();
         let head = head.filter(|head| by_sha.contains_key(*head));
+        let is_now = is_clean && head.is_some();
         let mut next = head.map(str::to_owned).or(newest);
         let mut steps: Vec<Step> = Vec::new();
         while let Some(written) = next.and_then(|sha| by_sha.remove(&sha)) {
@@ -128,10 +138,11 @@ impl Line {
                 merged,
                 learned,
             } = written;
-            // The code of the last one is that of now. A push that went back to
-            // it can have written the code again, after other commits.
+            // The code of the last one is that of now, when the working tree has
+            // no edits. A push that went back to it can have written the code
+            // again, after other commits.
             let after = times.partition_point(|other| *other <= time);
-            let after = times.get(after).filter(|_| !steps.is_empty());
+            let after = times.get(after).filter(|_| !(is_now && steps.is_empty()));
             let until = after.map_or(i64::MAX, |after| after.micros() - 1);
             next = commit.parents.first().cloned();
             steps.push(Step {
@@ -592,11 +603,14 @@ impl<'c, 's> Writer<'c, 's> {
                 });
             }
         }
+        let (mut writes, clean) = (self.code.writes()?, self.code.clean()?);
         for (repository, head) in self.code.repositories()? {
             let id = repository.id().to_owned();
             let commits = own.remove(&id).unwrap_or_default();
+            let writes = writes.remove(&id).unwrap_or_default();
             self.records.push(repository);
-            let mut line = Line::of(id, head.as_deref(), commits);
+            let is_clean = clean.contains(&id);
+            let mut line = Line::of(id, head.as_deref(), is_clean, commits, writes);
             if let Some(window) = self.window {
                 line.keep(window);
             }

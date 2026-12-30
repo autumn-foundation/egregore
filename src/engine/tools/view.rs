@@ -330,6 +330,12 @@ pub fn by_id(store: &Store, id: &str) -> Result<Option<Entry>, ToolError> {
     }
 }
 
+/// Whether the code that the store has of a repository is that of its commit,
+/// without edits of the working tree.
+pub fn is_clean(repo: &Entry) -> bool {
+    repo.stored.flag("dirty") == Some(false) && repo.stored.flag("edited") != Some(true)
+}
+
 /// The key in a record ID of the old store, such as `codegraph:v12:<hash>`.
 /// `None` when it is not one.
 pub fn record_key(id: &str) -> Option<&str> {
