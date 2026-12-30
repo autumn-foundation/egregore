@@ -328,6 +328,23 @@ fn an_assignment_works_out_its_right_side_first() {
             "*self.a.lock().unwrap() += *self.b.lock().unwrap();",
             &[A_THEN_B],
         ),
+        (
+            "*self.b.lock().unwrap() += self.a.lock().unwrap().len();",
+            &[A_THEN_B],
+        ),
+        // A number plus something else is a method call too.
+        (
+            "*self.b.lock().unwrap() += R(self.a.lock().unwrap()[0]);",
+            &[B_THEN_A],
+        ),
+        (
+            "*self.b.lock().unwrap() += &self.a.lock().unwrap()[0];",
+            &[B_THEN_A],
+        ),
+        (
+            "*self.b.lock().unwrap() += *self.a.lock().unwrap();",
+            &[B_THEN_A],
+        ),
     ]);
     assert!(wrong.is_empty(), "{wrong:#?}");
 }

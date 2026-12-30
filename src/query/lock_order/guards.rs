@@ -791,8 +791,8 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
             // call, which works out its left side first.
             "compound_assignment_expr"
                 if field("left")
-                    .and_then(|left| self.body.type_of(left))
-                    .is_some_and(|ty| ty.is_number()) =>
+                    .zip(field("right"))
+                    .is_some_and(|(left, right)| self.adds_numbers(left, right)) =>
             {
                 for side in [field("right"), field("left")].into_iter().flatten() {
                     self.visit(side);
@@ -805,6 +805,20 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
                 }
             }
         }
+    }
+
+    /// Whether `left += right` is the operator of the language and no method of
+    /// a trait: both are numbers. A reference, a constructor or a stated other
+    /// type on the right makes it a method; an unknown type does not, because
+    /// few traits add something else to a number.
+    fn adds_numbers(&self, left: Node<'t>, right: Node<'t>) -> bool {
+        let builds = callee(right).is_some_and(|path| {
+            last_name(self.text(path)).starts_with(|first: char| first.is_ascii_uppercase())
+        });
+        self.body.type_of(left).is_some_and(|ty| ty.is_number())
+            && right.kind() != "reference_expression"
+            && !builds
+            && self.body.type_of(right).is_none_or(|ty| ty.is_number())
     }
 
     /// Of the guards after the first `base`, keeps those from `sources`.

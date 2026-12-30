@@ -86,8 +86,9 @@ Each stored body is read in the order it runs, with Rust's own scopes:
 | `m.lock()` of an async lock (`tokio`, `async_lock`, `async_std`, `futures`) | only with an `.await` around it in the same expression |
 
 An assignment works out its right side first: `*a.lock().unwrap() =
-*b.lock().unwrap()` takes `b`, then `a`. So does `+=` on numbers. On another type,
-or one that the source does not state, `+=` is read left side first.
+*b.lock().unwrap()` takes `b`, then `a`. So does `+=` on a number, unless the source
+shows something else than a number on its right (a reference counts). On another
+type, or one that the source does not state, `+=` is read left side first.
 
 Where branches meet, a guard counts as held only when every branch that goes on
 still holds it. After `if done { drop(g); return; }` it is held; after
