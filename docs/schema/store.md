@@ -1,9 +1,10 @@
 # The new store
 
 The store of ADR [the-database-is-the-engine](../adr/the-database-is-the-engine.md),
-in `src/engine/store`. `eg serve --engine` uses it, and no other command yet. [The
+in `src/engine/store`. `eg serve --engine` writes it, and [some lanes of `eg query`](lanes.md) read
+it. [The
 extractor](extractor.md) writes code to it, the feeds write
-[reports](reports.md), and [the tools](tools.md) read both. Everywhere else `--data-dir` means a store
+[reports](reports.md), and [the tools](tools.md) read both. For the other commands `--data-dir` means a store
 of the old layout ([schema-versioning.md](schema-versioning.md)).
 
 ## What it holds
@@ -87,9 +88,10 @@ and opens the store in a new process. CI fails past these limits:
 
 | | Limit | Measured 2026-12-27, 4 cores | Old layout, same size |
 |---|---:|---:|---:|
-| Memory at rest | 450 MB | 369 MB | 1,593 MB |
+| Memory at rest | 520 MB | 369 MB | 1,593 MB |
 | Open | 5 s | 1.6 s | 17.3 s |
 | Most memory of a scan | 1,300 MB | 982 MB | 3,400 MB |
 
 The scan had 882 files, 31,768 nodes and 180,290 edges. The repository grows, so
-look at these counts first when a limit is passed.
+look at these counts first when a limit is passed. On 2026-12-30 it had 34,643 nodes
+and 204,980 edges, and took 449 MB at rest. The first limit was 450 MB.

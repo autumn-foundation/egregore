@@ -297,6 +297,17 @@ fn receiver_of(argument: Node<'_>, source: &str) -> Option<Receiver> {
     })
 }
 
+/// `node` with the parentheses around it.
+fn out_of_parentheses(mut node: Node<'_>) -> Node<'_> {
+    while let Some(parent) = node
+        .parent()
+        .filter(|parent| parent.kind() == "parenthesized_expression")
+    {
+        node = parent;
+    }
+    node
+}
+
 /// What the code around a closure does with it.
 #[derive(Debug, Default)]
 struct Handed {
@@ -313,24 +324,20 @@ struct Handed {
 impl Handed {
     fn of(closure: Node<'_>, source: &str) -> Self {
         let mut handed = Self::default();
-        let mut inner = closure;
+        let mut inner = out_of_parentheses(closure);
         while let Some(receiver) = receiver_of(inner, source) {
             let by_method = receiver.by_method;
             handed.receivers.push(receiver);
             let call = inner.parent().and_then(|arguments| arguments.parent());
             match call {
-                Some(call) if !by_method => inner = call,
+                Some(call) if !by_method => inner = out_of_parentheses(call),
                 _ => return handed,
             }
         }
-        while let Some(parent) = inner.parent() {
-            if parent.kind() != "parenthesized_expression" {
-                handed.called_here = parent.kind() == "call_expression"
-                    && parent.child_by_field_name("function") == Some(inner);
-                break;
-            }
-            inner = parent;
-        }
+        handed.called_here = inner.parent().is_some_and(|parent| {
+            parent.kind() == "call_expression"
+                && parent.child_by_field_name("function") == Some(inner)
+        });
         handed
     }
 
@@ -749,6 +756,7 @@ mod tests {
             ("AssertUnwindSafe(|| x())()", "x: async_fn"),
             ("(AssertUnwindSafe(|| x()))()", "x: async_fn"),
             ("(|| x())()", "x: async_fn"),
+            ("catch_unwind((AssertUnwindSafe((|| x()))))", "x: async_fn"),
             ("register(|| x())()", "x: unjudged"),
             ("spawn_blocking(|| (|| x())())", "x: offloaded"),
             (

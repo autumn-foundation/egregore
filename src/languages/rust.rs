@@ -35,7 +35,7 @@ use crate::{
             DefinitionFact, FileFacts, ImplTargetFact, ImplTraitRelationFact, MacroDefinitionFact,
             MacroInvocationFact, ModuleImportFact, OutOfLineModFact, PathBinding, PendingImplFact,
             RouteRegistrationFact, SelfForm, UseImportFact, Visibility, bind_glob_path,
-            bind_import_path, crate_root_id, is_free_function,
+            bind_import_path, crate_root_id, is_crate_entry_file, is_free_function,
         },
         rust_parse::{RustSyntax, parse_rust, with_attribute_node},
     },
@@ -388,6 +388,9 @@ struct RustExtractor<'graph, 'source> {
     /// Written paths to bind once the whole file is indexed, because a module
     /// sees its items and imports whatever their order.
     unbound_paths: Vec<UnboundPath>,
+    /// `(caller ID, callee name)` of each path call that has no call-site fact:
+    /// `<B as T>::f()`, `Set::<u8>::new()`. Only the textual pass sees these.
+    factless_calls: BTreeSet<(String, String)>,
 }
 
 /// A written path whose [`PathBinding`] waits for the end of the walk.
@@ -522,6 +525,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             glob_import_modules: BTreeSet::new(),
             inherent_impl_types: BTreeSet::new(),
             unbound_paths: Vec::new(),
+            factless_calls: BTreeSet::new(),
         }
     }
 
@@ -1191,6 +1195,8 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 if let Some(fact) = self.call_site_fact(child, caller_id, caller_name) {
                     let receiver_scope = self.call_receiver_scope(child);
                     self.record_call_site(fact, receiver_scope);
+                } else if let Some(name) = self.path_call_name(child) {
+                    self.factless_calls.insert((caller_id.to_owned(), name));
                 }
                 self.collect_call_sites_at(cursor, caller_id, caller_name);
             }
@@ -1357,11 +1363,20 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                     self.facts.definitions[index].owner_path = binding;
                 }
                 PathUser::CallSite(index) => {
-                    let own_functions = self.own_functions(&unbound, &module_functions);
-                    let call = &mut self.facts.call_sites[index];
-                    if call.call_kind == CallKind::Direct {
-                        call.own_functions = own_functions.to_vec();
+                    let call = &self.facts.call_sites[index];
+                    let own_functions = match (call.call_kind, call.callee_segments.last()) {
+                        (CallKind::Direct, _) => self.own_functions(&unbound, &module_functions),
+                        (CallKind::Path, Some(name)) => self.functions_at_path(
+                            &unbound,
+                            binding.as_ref(),
+                            name,
+                            &module_functions,
+                        ),
+                        _ => &[],
                     }
+                    .to_vec();
+                    let call = &mut self.facts.call_sites[index];
+                    call.own_functions = own_functions;
                     call.callee_path = binding;
                 }
             }
@@ -1419,16 +1434,74 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         module_functions: &'functions BTreeMap<String, Vec<String>>,
     ) -> &'functions [String] {
         let module = &unbound.module_names;
-        let is_imported = self
-            .module_imports
-            .get(module)
-            .is_some_and(|imports| imports.contains_key(&unbound.path));
-        if unbound.local.is_some() || unbound.in_glob_block || is_imported {
+        if unbound.local.is_some()
+            || unbound.in_glob_block
+            || self.module_binds(module, &unbound.path)
+        {
             return &[];
         }
         module_functions
             .get(&qualify_in(module, &unbound.path))
             .map_or(&[], Vec::as_slice)
+    }
+
+    /// The functions of this file that the call `<path>::name()` certainly means
+    /// (issue #739), empty when the path leads out of the file or an import
+    /// can bind one of its segments. `binding` is what `<path>` refers to.
+    fn functions_at_path<'functions>(
+        &self,
+        unbound: &UnboundPath,
+        binding: Option<&PathBinding>,
+        name: &str,
+        module_functions: &'functions BTreeMap<String, Vec<String>>,
+    ) -> &'functions [String] {
+        let head = unbound.path.split("::").next().unwrap_or_default();
+        let written = if matches!(head, "self" | "super") {
+            bind_import_path(&format!("{}::{name}", unbound.path), &unbound.module_names)
+        } else if head == "crate" {
+            self.knows_crate_root()
+                .then(|| bind_import_path(&format!("{}::{name}", unbound.path), &[]))
+                .flatten()
+        } else if unbound.local.is_some() || self.module_binds(&unbound.module_names, head) {
+            // `binding` has followed the import of the first segment.
+            match binding {
+                Some(PathBinding::InCrate(module)) if self.knows_crate_root() => {
+                    Some(PathBinding::InCrate(format!("{module}::{name}")))
+                }
+                _ => None,
+            }
+        } else if unbound.in_glob_block {
+            None
+        } else {
+            // A child module: it shadows a crate of the same name.
+            let module = qualify_in(&unbound.module_names, &unbound.path);
+            Some(PathBinding::InCrate(format!("{module}::{name}")))
+        };
+        let Some(PathBinding::InCrate(path)) = written else {
+            return &[];
+        };
+        let segments: Vec<String> = path.split("::").map(ToOwned::to_owned).collect();
+        let is_imported =
+            (0..segments.len()).any(|at| self.module_binds(&segments[..at], &segments[at]));
+        if is_imported {
+            return &[];
+        }
+        module_functions.get(&path).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether a module-level import of `module` binds `name`.
+    fn module_binds(&self, module: &[String], name: &str) -> bool {
+        self.module_imports
+            .get(module)
+            .is_some_and(|imports| imports.contains_key(name))
+    }
+
+    /// Whether this file's module path starts at the crate root. A helper such
+    /// as `tests/common/mod.rs` has an empty path although it is not the root,
+    /// so `crate::` there does not name its own items.
+    fn knows_crate_root(&self) -> bool {
+        let path = &self.file.repo_relative_path;
+        !file_module_path(path).is_empty() || is_crate_entry_file(path)
     }
 
     /// What a written path refers to, or `None` when this file does not decide
@@ -1510,6 +1583,15 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             _ => return None,
         };
         callee.into_fact(caller_id, caller_name, span(node))
+    }
+
+    /// The last segment of the path that `call` calls, `None` for another form.
+    fn path_call_name(&self, call: Node<'_>) -> Option<String> {
+        let function = call.child_by_field_name("function")?;
+        let function = function.child_by_field_name("function").unwrap_or(function);
+        (function.kind() == "scoped_identifier")
+            .then(|| node_name(function, self.source))
+            .flatten()
     }
 
     /// The callee of a bare call `name()`.
@@ -3071,17 +3153,29 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     }
 
     fn emit_reference_edges(&mut self) {
-        // (body ID, simple callee name) pairs that a name match would get wrong
-        // (`FileFacts::textually_unmatchable_calls`) are repo-wide owned: the cross-file pass emits those
-        // pairs with their resolution labels (same-file included). The textual
-        // pass stays silent for them so its unlabeled edges never collide with
-        // (shadow) the owning pass's stable edge IDs. A call inside a macro has
-        // a call-site fact too, so the owning pass sees every call of the pair.
-        let suppressed: BTreeSet<(String, String)> = self
+        // The (body, callee name) pairs that a name match would get wrong
+        // (`FileFacts::textually_unmatchable_calls`) are repo-wide owned: the
+        // cross-file pass emits every call of such a pair with its resolution
+        // label, same-file targets included. The textual pass stays silent for
+        // each key with that last segment (`now` and `a::now`), so its unlabeled
+        // edges never collide with the owning pass's stable edge IDs. A call
+        // inside a macro has a call-site fact too. A call without one
+        // (`<B as T>::f()`) keeps its textual edge where the owning pass
+        // certainly makes no edge to the same target.
+        let kept = self
             .facts
-            .textually_unmatchable_calls()
-            .filter_map(|call| Some((call.caller_id.clone(), call.callee_segments.last()?.clone())))
-            .collect();
+            .never_linked(&self.factless_calls, &self.definitions);
+        let mut suppressed: BTreeSet<(String, String)> = BTreeSet::new();
+        for call in self.facts.textually_unmatchable_calls() {
+            let Some(name) = call.callee_segments.last() else {
+                continue;
+            };
+            suppressed.insert((call.caller_id.clone(), format!("::{name}")));
+            let bare = (call.caller_id.clone(), name.clone());
+            if !kept.contains(&bare) {
+                suppressed.insert(bare);
+            }
+        }
         // A block-local `fn` shadows its bare simple name for the enclosing
         // body (issue #422): the text pass must not emit an edge from the
         // enclosing body to the shadowed module-level definition — the bare

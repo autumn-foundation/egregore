@@ -1,5 +1,8 @@
 //! What a write leaves behind when it stops half way.
 
+use std::collections::BTreeMap;
+
+use crate::crate_attribution::{ManifestPackageFact, ManifestParseOutcome};
 use crate::engine::store::{EdgeLabel, Found, NodeLabel, Properties, Receipt, Store, ValidTime};
 use crate::git_command::git;
 
@@ -265,5 +268,80 @@ fn a_write_that_stops_half_way_is_completed_as_what_it_was() {
             stops += 1;
         }
         assert!(stops > 5);
+    }
+}
+
+fn package(name: &str) -> Vec<ManifestPackageFact> {
+    vec![ManifestPackageFact {
+        manifest_repo_relative_path: "Cargo.toml".to_owned(),
+        outcome: ManifestParseOutcome::Package {
+            name: name.to_owned(),
+        },
+    }]
+}
+
+enum Edit {
+    Nothing,
+    Read(&'static str, String),
+    Unreadable(&'static str),
+    Gone(&'static str),
+}
+
+/// An extractor does not work out the same tree again. After each write, a new
+/// one, which works out all of it, must find nothing to add.
+#[test]
+fn a_write_of_the_same_code_leaves_what_a_new_extractor_would() {
+    const PET: &str = "use crate::Dog;\npub fn pet(dog: &Dog) { dog.name(); }\n";
+    let code = || Edit::Read("src/lib.rs", CODE.to_owned());
+    let edited = CODE.replace("other()", "another()");
+    // Whether it is the same code, and the name of the package.
+    let writes = [
+        (false, "one", code()),
+        (true, "one", Edit::Nothing),
+        (true, "one", code()),
+        (true, "one", Edit::Gone("src/never.rs")),
+        (false, "two", Edit::Nothing),
+        (false, "two", Edit::Read("src/pet.rs", PET.to_owned())),
+        (false, "two", Edit::Read("src/lib.rs", edited)),
+        (false, "two", Edit::Unreadable("src/pet.rs")),
+        (false, "two", Edit::Gone("src/pet.rs")),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let mut kept = Extractor::new(&store, repository(&dir));
+    let mut tree: BTreeMap<&str, Option<String>> = BTreeMap::new();
+    for (number, (same, name, edit)) in (1..).zip(writes) {
+        match edit {
+            Edit::Nothing => {}
+            Edit::Read(path, text) => {
+                kept.read(path, Some(text.as_bytes())).unwrap();
+                tree.insert(path, Some(text));
+            }
+            Edit::Unreadable(path) => {
+                kept.read(path, None).unwrap();
+                tree.insert(path, None);
+            }
+            Edit::Gone(path) => {
+                kept.forget(path);
+                tree.remove(path);
+            }
+        }
+        let snapshot = Snapshot {
+            commit: Some(format!("c{number}")),
+            manifests: package(name),
+            ..Snapshot::default()
+        };
+        let knows = kept.written.manifests.as_ref() == Some(&snapshot.manifests);
+        assert_eq!(knows, same, "write {number}");
+        let at = ValidTime::from_seconds(number);
+        let done = kept.write(&snapshot, at).unwrap();
+        assert_eq!(done.at, Some(at), "write {number}");
+
+        let mut new = Extractor::new(&store, repository(&dir));
+        for (path, text) in &tree {
+            new.read(path, text.as_ref().map(String::as_bytes)).unwrap();
+        }
+        let found = new.write(&snapshot, at).unwrap();
+        assert_eq!(found.at, None, "write {number}: {found:?}");
     }
 }

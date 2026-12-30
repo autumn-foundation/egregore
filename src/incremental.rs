@@ -216,12 +216,15 @@ use crate::{
 /// 50 -> 51: a declared name is no use of that name (issue #738). A cache
 /// written before would replay the `CALLS` and `REFERENCES` edges from a
 /// function to a same-named one in its file; caches must rebuild.
-/// 51 -> 52: redaction masks the login in `https://user:password@host`. A cache
+/// 51 -> 52: a path call carries the functions of its own file that it names
+/// (issue #739). A cache written before would keep the missing and wrong
+/// same-file edges of `super::f()`; caches must rebuild.
+/// 53 -> 54: redaction masks the login in `https://user:password@host`. A cache
 /// written before would replay the password; caches must rebuild.
 /// Independent of this version, the cache records the writing binary's
 /// producer signature (issue #234): a signature mismatch invalidates reuse
 /// without a schema bump, and caches missing the signature always rebuild.
-pub(crate) const CACHE_SCHEMA_VERSION: u32 = 52;
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 54;
 
 /// Result of an incremental repository scan.
 #[derive(Debug, Clone, Eq, PartialEq)]

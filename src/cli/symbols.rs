@@ -394,7 +394,10 @@ fn push_deleted_symbol_rows_matching<'a>(
                     diagnostics.completeness(row.repo_relative_path, row.repository_id);
             }
             row.status = Some("deleted");
-            row.deletion = Some(deleted.deletion);
+            row.deletion = Some(match retired.commits.get(row.record_id) {
+                Some((commit, at)) => query::SymbolDeletion::by_commit(commit, at),
+                None => deleted.deletion,
+            });
             results.push(row);
         }
     }

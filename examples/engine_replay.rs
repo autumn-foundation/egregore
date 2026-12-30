@@ -1,13 +1,16 @@
 //! Reads the commits of a repository into a new store, and reports.
 //!
 //! `cargo run --release --example engine_replay -- DIR [NEWEST]`
+//!
+//! `--digest` after `NEWEST` prints one hash of what the store holds after each
+//! commit instead. Two builds that print the same hash wrote the same history.
 
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use aletheia_egregore::engine::extract::{Extractor, Repository};
-use aletheia_egregore::engine::store::Store;
+use aletheia_egregore::engine::store::{NodeLabel, Store, StoreError, Value};
 
 #[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))]
 #[global_allocator]
@@ -53,13 +56,69 @@ fn run(root: &Path, newest: Option<usize>) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
+/// Feeds all that the store holds of `repository` now, with the past of each
+/// node, into `hash`.
+fn feed(
+    store: &Store,
+    repository: &Repository,
+    hash: &mut blake3::Hasher,
+) -> Result<(), StoreError> {
+    let root = repository.node();
+    let repo = Value::from(root.key.as_str());
+    let mut seen = std::collections::BTreeSet::from([root]);
+    for label in [
+        NodeLabel::Candidates,
+        NodeLabel::Outside,
+        NodeLabel::Import,
+        NodeLabel::Ingest,
+        NodeLabel::Commit,
+    ] {
+        seen.extend(store.with(label, "repo", &repo)?);
+    }
+    let mut open: Vec<_> = seen.iter().cloned().collect();
+    while let Some(node) = open.pop() {
+        let mut links = store.links(&node)?;
+        links.sort();
+        for link in links {
+            hash.update(format!("{link:?} {:?}\n", store.edge(&link)?).as_bytes());
+            if seen.insert(link.target.clone()) {
+                open.push(link.target);
+            }
+        }
+        hash.update(format!("{node:?} {:?}\n", store.history(&node)?).as_bytes());
+    }
+    hash.update(format!("{:?}\n", store.totals()).as_bytes());
+    Ok(())
+}
+
+fn digest(root: &Path, newest: Option<usize>) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(dir.path())?;
+    let repository = Repository::of(root, None);
+    let mut hash = blake3::Hasher::new();
+    let mut fed = Ok(());
+    let done = Extractor::new(&store, repository.clone()).replay(root, newest, |_| {
+        fed = feed(&store, &repository, &mut hash);
+        fed.is_ok()
+    })?;
+    fed?;
+    feed(&store, &repository, &mut hash)?;
+    println!("{} commits, digest {}", done.written, hash.finalize());
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let Some(root) = args.next() else {
-        eprintln!("usage: replay DIR [NEWEST]");
+        eprintln!("usage: replay DIR [NEWEST] [--digest]");
         return ExitCode::FAILURE;
     };
     let newest = args.next().and_then(|newest| newest.parse().ok());
+    let run = if args.next().as_deref() == Some("--digest") {
+        digest
+    } else {
+        run
+    };
     match run(Path::new(&root), newest) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

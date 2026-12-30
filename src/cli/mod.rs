@@ -69,6 +69,8 @@ mod drift;
 mod drift_reach;
 mod dropped_errors;
 mod effects;
+#[cfg(feature = "embedded-aletheiadb")]
+mod engine_read;
 mod error_context;
 mod error_owners;
 mod eval;
@@ -177,6 +179,7 @@ mod path;
 mod who_imports;
 // Appended (issue #471); kept at the end to minimize cross-lane merge conflicts.
 mod who_constructs;
+mod who_matches;
 // Appended (issue #248); kept at the end to minimize cross-lane merge conflicts.
 mod forget_repo;
 // Appended (issue #112); kept at the end to minimize cross-lane merge conflicts.
@@ -338,6 +341,7 @@ pub(crate) use path::*;
 pub(crate) use who_imports::*;
 // Appended (issue #471); kept at the end to minimize cross-lane merge conflicts.
 pub(crate) use who_constructs::*;
+pub(crate) use who_matches::*;
 // Appended (issue #248); kept at the end to minimize cross-lane merge conflicts.
 #[cfg(feature = "embedded-aletheiadb")]
 pub(crate) use forget_repo::*;
@@ -6602,6 +6606,24 @@ pub(crate) enum QuerySubcommand {
         #[arg(long, default_value = "json")]
         format: OutputFormat,
     },
+    /// List the places in Rust code that tell the values of one enum apart, and
+    /// what each would do with one more variant.
+    ///
+    /// The compiler finds every `match` without a catch-all arm. It says nothing
+    /// about the rest: `_ =>` takes the new variant (`absorbed`), and `if let`,
+    /// `matches!` and `==` say no (`unmatched`). Those come first, the ones that
+    /// name nearly every variant on top. `--names <variant>` keeps the places
+    /// that name an existing variant, to add one like it.
+    ///
+    /// Leads, not proof (`disclaimer`): many catch-all arms are meant. Read-only
+    /// and byte-identical across runs. Documented in `docs/cli/who-matches.md`.
+    ///
+    /// Exit codes: 0 answer; 1 out-of-range bound, a name that several enums
+    /// share (`ambiguous_symbol`) or that is no enum (`not_an_enum`), or a
+    /// `--names` it does not have (`unknown_variant`); 2 typed absence: no such
+    /// enum (`no_match`), no stored variants (`no_variants`), `--under` matches
+    /// nothing (`scope_not_found`), or no place to list (`no_match_sites`).
+    WhoMatches(WhoMatchesArgs),
     /// Digest the recent agent sessions recorded for one repository (issue #112).
     ///
     /// Answers "what did agents recently do in this repository?" from records
@@ -10229,6 +10251,7 @@ fn head_view_eligible(subcommand: &QuerySubcommand) -> bool {
         | Q::BlindSpots { .. }
         | Q::AsyncBlocking(_)
         | Q::LockOrder(_)
+        | Q::WhoMatches(_)
         | Q::DroppedErrors(_)
         | Q::Effects { .. }
         | Q::CallHabits { .. }
@@ -10263,6 +10286,8 @@ fn run_query(
     };
     history_window::note_requested(&read);
     select_history_read(read);
+    #[cfg(feature = "embedded-aletheiadb")]
+    engine_read::select(&subcommand);
     let result = query_cmd(subcommand);
     if let Err(error) = &result
         && let Some(refused) = error.downcast_ref::<HistoryWindowGap>()
@@ -11454,6 +11479,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
         }
         QuerySubcommand::AsyncBlocking(args) => query_async_blocking_cmd(&args),
         QuerySubcommand::LockOrder(args) => query_lock_order_cmd(&args),
+        QuerySubcommand::WhoMatches(args) => query_who_matches_cmd(&args),
         QuerySubcommand::DroppedErrors(args) => query_dropped_errors_cmd(&args),
         QuerySubcommand::TestHazards {
             graph,

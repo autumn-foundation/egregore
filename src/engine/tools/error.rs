@@ -16,4 +16,7 @@ pub enum ToolError {
     /// Packed data in the store cannot be read.
     #[error(transparent)]
     Pack(#[from] PackError),
+    /// The store has code from before it kept the record ID of a repository.
+    #[error("the code of {0} came from an older eg: send its code again")]
+    Unnamed(String),
 }
