@@ -26,9 +26,8 @@
 //!
 //! Deviations from the documents, recorded rather than hidden:
 //!
-//! - commands that need the embedding model (`pip`, `python`, and anything on
-//!   the `.egregore-semantic` store) are logged as `skipped`: the model is a
-//!   network download and this harness runs offline;
+//! - commands that need the embedding model (`query semantic`) are logged as
+//!   `skipped`: the model is a network download and this harness runs offline;
 //! - steps the documents mark optional are skipped, as a reader without the
 //!   model would, so no later recipe can lean on them unnoticed;
 //! - `<sha>` becomes the fixture's previous commit, `<hex>` the handle that
@@ -36,8 +35,7 @@
 //!   is the reader's own file.
 //!
 //! The run is unix-only because a recipe may be a shell pipeline, and needs the
-//! `embeddings` feature because the skill describes that build (`eg init` has
-//! no `--no-embed` flag without it). Check 3 runs everywhere.
+//! `embeddings` feature because the skill describes that build. Check 3 runs everywhere.
 
 #![allow(missing_docs)]
 // The journey ingests into an embedded store, which needs the embedded adapter.
@@ -285,9 +283,7 @@ mod journey {
     }
 
     fn needs_model(command: &str) -> bool {
-        command.contains(".egregore-semantic")
-            || command.starts_with("pip ")
-            || command.starts_with("python ")
+        command.starts_with("egregore query semantic ")
     }
 
     /// Why this answer would mislead the reader, or `None` when it answers.

@@ -50,12 +50,9 @@ every subsequent edit cycle.
 
 ## How It Differs from `eg init`
 
-| | `eg init` | `eg refresh` |
-|---|---|---|
-| **Files processed** | Every file in the repository | Only changed/added/removed files |
-| **Cost** | O(repository size) | O(diff size) |
-| **Use case** | First-time build or full rebuild | Subsequent updates from working-tree edits |
-| **Cache required** | No | Built automatically on first refresh; fails with `no_prior_scan` if the embedded store does not yet exist |
+[`eg init`](init.md) makes the store when it is not there, and prints a report for a first start.
+`eg refresh` needs the directory, and fails with `no_prior_scan` without it. Over a store that is
+there, both write what changed.
 
 ---
 
