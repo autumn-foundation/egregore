@@ -1405,7 +1405,7 @@ fn time_of(record: &GraphRecord) -> Option<ValidTime> {
 }
 
 /// A moment in RFC 3339.
-fn moment(text: &str) -> Option<ValidTime> {
+pub(super) fn moment(text: &str) -> Option<ValidTime> {
     let time = DateTime::parse_from_rfc3339(text).ok()?;
     Some(ValidTime::from_micros(time.timestamp_micros()))
 }
