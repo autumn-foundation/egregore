@@ -1235,6 +1235,97 @@ fn qualified_trait_call_survives_a_path_call_of_the_same_name() {
     assert_eq!(edges("T for B::f"), 1);
 }
 
+/// The issue #847 repro: a bare call under `use super::*` means the parent's
+/// function, whatever else has that name further down the file.
+#[test]
+fn bare_call_through_a_glob_means_the_function_it_brings_in() {
+    const TESTS: &str = "\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use proptest::prelude::*;\n\n    #[test]\n    fn t() {\n        load();\n    }\n\n    #[test]\n    fn in_macro() {\n        assert_eq!(load(), ());\n    }\n}\n";
+    for (later, other) in [
+        (
+            "pub struct T;\n\nimpl T {\n    pub fn load(&self) {}\n}\n",
+            "T::load",
+        ),
+        ("pub mod other {\n    pub fn load() {}\n}\n", "other::load"),
+    ] {
+        let source = format!("pub fn load() {{}}\n\n{later}{TESTS}");
+        let scan = scan(&[
+            ("src/lib.rs", source.as_str()),
+            ("src/far.rs", "pub fn load() {}\n"),
+        ]);
+        for caller in ["tests::t", "tests::in_macro"] {
+            assert_eq!(scan.call(caller, "load"), Some("resolved"), "{other}");
+            assert_eq!(scan.call(caller, other), None, "{other}");
+            assert_eq!(scan.call(caller, "far::load"), None, "{other}");
+        }
+    }
+}
+
+/// The same with a trait method, which has the function's name in the graph.
+#[test]
+fn bare_call_through_a_glob_does_not_mean_a_trait_method() {
+    let scan = scan(&[(
+        "src/lib.rs",
+        "pub fn load() {}\n\npub trait T {\n    fn load(&self) {}\n}\n\nmod tests {\n    use super::*;\n\n    fn t() {\n        load();\n    }\n}\n",
+    )]);
+    let source = scan.id("tests::t");
+    let lines: Vec<&Value> = scan
+        .0
+        .iter()
+        .filter(|record| record["label"] == "CALLS" && record["source"] == source)
+        .flat_map(|edge| scan.0.iter().filter(|node| node["id"] == edge["target"]))
+        .map(|node| &node["span"]["start_line"])
+        .collect();
+    assert_eq!(lines, [1]);
+}
+
+/// Every way to write a glob of a module of the same file, and globs of globs.
+#[test]
+fn glob_paths_within_one_file_lead_to_their_module() {
+    let scan = scan(&[(
+        "src/lib.rs",
+        "mod a {\n    pub fn load() {}\n}\n\nmod relay {\n    pub use super::a::*;\n}\n\nmod absolute {\n    use crate::a::*;\n\n    fn go() {\n        load();\n    }\n}\n\nmod grouped {\n    use super::{a::{*}};\n\n    fn go() {\n        load();\n    }\n}\n\nmod relayed {\n    use super::relay::*;\n\n    fn go() {\n        load();\n    }\n}\n\nmod outer {\n    use inner::*;\n\n    mod inner {\n        pub fn store() {}\n    }\n\n    fn go() {\n        store();\n    }\n\n    mod tests {\n        use super::*;\n\n        fn t() {\n            store();\n        }\n    }\n}\n\nmod z {\n    pub fn load() {}\n\n    pub fn store() {}\n}\n",
+    )]);
+    for caller in ["absolute::go", "grouped::go", "relayed::go"] {
+        assert_eq!(scan.call(caller, "a::load"), Some("resolved"), "{caller}");
+        assert_eq!(scan.call(caller, "z::load"), None, "{caller}");
+    }
+    for caller in ["outer::go", "outer::tests::t"] {
+        assert_eq!(
+            scan.call(caller, "outer::inner::store"),
+            Some("resolved"),
+            "{caller}"
+        );
+        assert_eq!(scan.call(caller, "z::store"), None, "{caller}");
+    }
+}
+
+/// Where the globs of the file do not decide the callee, every function of the
+/// name is a candidate, and a method never is.
+#[test]
+fn glob_that_does_not_decide_the_callee_leaves_every_function_a_candidate() {
+    let scan = scan(&[
+        (
+            "src/lib.rs",
+            "mod far;\n\nmod a {\n    fn load() {}\n\n    pub fn cfg() {}\n\n    pub fn block() {}\n}\n\nmod b {\n    pub fn cfg() {}\n\n    pub fn block() {}\n}\n\nmod private {\n    use crate::a::*;\n    use crate::far::*;\n\n    fn go() {\n        load();\n    }\n}\n\nmod alternatives {\n    #[cfg(unix)]\n    use crate::a::*;\n    #[cfg(not(unix))]\n    use crate::b::*;\n\n    fn go() {\n        cfg();\n    }\n}\n\nmod in_block {\n    fn go() {\n        use crate::a::*;\n        block();\n    }\n}\n\nmod imported {\n    use crate::far::only_far;\n\n    mod tests {\n        use super::*;\n\n        fn t() {\n            only_far();\n        }\n    }\n}\n\npub struct T;\n\nimpl T {\n    pub fn load(&self) {}\n\n    pub fn only_far(&self) {}\n\n    pub fn external(&self) {}\n}\n\nmod outside {\n    use dep::*;\n\n    fn go() {\n        external();\n    }\n}\n",
+        ),
+        ("src/far.rs", "pub fn load() {}\n\npub fn only_far() {}\n"),
+    ]);
+    for (caller, callees) in [
+        ("private::go", ["a::load", "far::load"]),
+        ("alternatives::go", ["a::cfg", "b::cfg"]),
+        ("in_block::go", ["a::block", "b::block"]),
+    ] {
+        for callee in callees {
+            assert_eq!(scan.call(caller, callee), Some("ambiguous"), "{callee}");
+        }
+    }
+    assert_eq!(scan.call("private::go", "T::load"), None);
+    assert!(scan.call("imported::tests::t", "far::only_far").is_some());
+    assert_eq!(scan.call("imported::tests::t", "T::only_far"), None);
+    assert_eq!(scan.call("outside::go", "T::external"), None);
+    assert!(scan.has_unresolved_call("outside::go"));
+}
+
 /// A same-named function in a child module does not hide the root's import.
 #[test]
 fn child_module_function_does_not_hide_an_import() {

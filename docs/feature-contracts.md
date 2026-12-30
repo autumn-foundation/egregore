@@ -914,6 +914,45 @@ changed, so `SCHEMA_VERSION` is unchanged; `CACHE_SCHEMA_VERSION` went
 51 → 52.
 Tests: `tests/integration/call_callee_identity.rs`.
 
+### A glob import brings a function of the same file into scope (#847)
+
+`use super::*;` in `mod tests` puts the parent's functions in scope. A bare `load()`
+there has no function of its own module to mean, so the per-file text pass linked it
+to the file's last definition named `load`, a method included. Now:
+
+- The extractor follows the module-level globs of the caller's module within the file:
+  `super::*`, `self::a::*`, `crate::a::*`, a child module's `a::*`, and the globs of
+  the modules that they open. The function that they bring in is recorded on the call
+  (`own_functions`, as for #716), and the edge is `resolved`. A glob of another crate
+  next to it changes nothing, because two globs with one name do not compile.
+- When the file does not decide the callee, every function of that name is a
+  candidate, as the `resolution` contract says. Before, only the file's last one was.
+- A bare call never has an edge to a method or a trait method. `drop(x)` is no call of
+  a `Drop::drop` in the file.
+
+A private function passes only the globs inside the module that can see it (#728). The
+older `ambiguous` answer stays when the module has several globs and one is under a
+`cfg`, when an opened module imports the name, and when the glob is in a block.
+
+Measured with `eg scan` before and after (2026-12-30), `CALLS` edges:
+
+| Repository | before | wrong candidates gone | `drop(x)` to a method gone | newly `resolved` |
+| --- | ---: | ---: | ---: | ---: |
+| this repository | 569,560 | 1,475 | 85 | 253 |
+| aletheiadb 0.6.0 | 589,563 | 1,378 | 35 | 177 |
+| tokio 1.53.4 | 101,501 | 38 | 223 | 6 |
+| hyper 1.13.1 | 4,651 | 6 | 11 | 3 |
+
+aho-corasick, bstr, jsonschema, rayon-core, serde_json, syn and url did not change. In
+tokio, one test lost its seven candidates and has no `CALLS` edge now: it calls
+`channel::<i32>(16)`, and the text pass reads a call with type arguments as a
+`REFERENCES` edge, as it does for a function of the caller's own module.
+
+Honest limits: `use super::*` in an out-of-line `tests.rs` opens another file, so its
+calls stay `ambiguous`. A function that a macro generates is not in the graph. No
+record shape changed, so `SCHEMA_VERSION` is unchanged; `CACHE_SCHEMA_VERSION` went
+52 → 53. Tests: `tests/integration/call_callee_identity.rs`.
+
 ### Attribute-macro route registration (#445)
 
 `eg scan` makes attribute-macro route registration visible to the graph (issue
