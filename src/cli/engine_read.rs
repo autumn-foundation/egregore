@@ -523,7 +523,7 @@ impl EngineRead {
 }
 
 /// Every report, and the code that goes with them.
-fn reports(store: &Store, beside: &Beside) -> Result<Vec<GraphRecord>> {
+pub(super) fn reports(store: &Store, beside: &Beside) -> Result<Vec<GraphRecord>> {
     let records::Reports {
         mut records,
         unkept,

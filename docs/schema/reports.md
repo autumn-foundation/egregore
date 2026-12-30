@@ -52,7 +52,8 @@ whole batch and nothing is written.
 
 - `ABOUT` goes from a report to the code, commit or report that it is about.
   `relation` has the names of today, such as `FAILED_ON`. It stays when the code
-  is deleted, because the claim was made.
+  is deleted, because the claim was made. A `Note` has none: its links are only in the
+  records that it and the other report keep.
 - A report says all of its links each time. A link that it no longer says ends.
 - A key is the start of the hash in the record ID of `eg`.
 - The time of a report is when it happened, not when it came.

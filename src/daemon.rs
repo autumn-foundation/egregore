@@ -4785,7 +4785,7 @@ fn validate_artifact_domain_records(
             "PatchArtifact.producer_session_id",
             producer_session_id,
             records,
-            &sink_guard,
+            &*sink_guard,
         )?;
         let valid_time = required_str(valid_time.as_deref(), "valid_time")?;
         if DateTime::parse_from_rfc3339(valid_time).is_err() {
@@ -4972,7 +4972,7 @@ fn validate_project_domain_records(
                             labels.as_deref(),
                             priority.as_deref(),
                             records,
-                            &sink_guard,
+                            &*sink_guard,
                         )?;
                         let link_id = required_str(
                             source_external_link_id.as_deref(),
@@ -4994,7 +4994,7 @@ fn validate_project_domain_records(
                             status.as_deref(),
                             verification_link_id.as_deref(),
                             records,
-                            &sink_guard,
+                            &*sink_guard,
                         )?;
                         let parent_id = required_str(
                             parent_task_id.as_deref(),
@@ -5050,12 +5050,13 @@ fn validate_project_domain_records(
                     target,
                     confidence.as_deref(),
                     records,
-                    &sink_guard,
+                    &*sink_guard,
                 )?;
             }
             _ => {}
         }
     }
+    drop(sink_guard);
     Ok(synthesized_edges)
 }
 
@@ -5129,7 +5130,7 @@ fn validate_semantic_domain_records(
                 let sink_guard = sink
                     .read()
                     .map_err(|_| ApiError::internal("embedded sink lock poisoned"))?;
-                validate_semantic_edge(id, *label, source, target, records, &sink_guard)?;
+                validate_semantic_edge(id, *label, source, target, records, &*sink_guard)?;
             }
             _ => {}
         }
@@ -5213,16 +5214,16 @@ fn validate_semantic_drift_node(
         "SemanticDrift.target_record_id",
         &drift.target_record_id,
         records,
-        &sink_guard,
+        &*sink_guard,
     )?;
     validate_semantic_drift_endpoint(
         "SemanticDrift.prior_record_id",
         &drift.prior_record_id,
         records,
-        &sink_guard,
+        &*sink_guard,
     )?;
     validate_semantic_drift_edges(id, drift, records, store_records)?;
-    validate_semantic_drift_immutable(id, drift, &sink_guard)
+    validate_semantic_drift_immutable(id, drift, &*sink_guard)
 }
 
 fn validate_semantic_drift_edges(
@@ -5261,7 +5262,7 @@ fn validate_semantic_drift_edges(
 fn validate_semantic_drift_immutable(
     id: &str,
     drift: &crate::ir::SemanticDriftMetadata,
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<()> {
     match sink.read_back(id) {
         Ok(Some(GraphRecord::Node {
@@ -5325,7 +5326,7 @@ fn validate_semantic_drift_endpoint(
     field: &'static str,
     value: &str,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<()> {
     if !value.starts_with("codegraph:") {
         return Err(ApiError::new(
@@ -5375,7 +5376,7 @@ fn validate_semantic_edge(
     source: &str,
     target: &str,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<()> {
     if !matches!(
         label,
@@ -5488,7 +5489,7 @@ fn validate_project_task(
     labels: Option<&[String]>,
     priority: Option<&str>,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<()> {
     required_str(title, "Task.title")?;
     let handle = body_handle.ok_or_else(|| ApiError::missing_field("Task.body_handle"))?;
@@ -5523,7 +5524,7 @@ fn validate_project_acceptance_criterion(
     status: Option<&str>,
     verification_link_id: Option<&str>,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<()> {
     let parent_id = required_str(parent_task_id, "AcceptanceCriterion.parent_task_id")?;
     validate_project_ref(
@@ -5610,7 +5611,7 @@ fn validate_project_ref(
     expected_kind: &'static str,
     allowed_kinds: &[NodeKind],
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<()> {
     if !value.starts_with(expected_prefix) {
         return Err(ApiError::bad_request(format!(
@@ -5634,7 +5635,7 @@ fn validate_project_verification_ref(
     field: &'static str,
     value: &str,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<()> {
     validate_project_ref(
         field,
@@ -5660,7 +5661,7 @@ fn validate_project_edge(
     target: &str,
     confidence: Option<&str>,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<()> {
     if schema_version != PROJECT_SCHEMA_VERSION {
         return Err(ApiError::bad_request(format!(
@@ -5836,7 +5837,7 @@ fn require_project_edge_source_kind(
     source: &str,
     expected: &str,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<()> {
     match lookup_node_source_kind(source, records, sink)?.as_deref() {
         Some(kind) if kind == expected => Ok(()),
@@ -6101,11 +6102,11 @@ fn validate_user_context_domain_records(
                             evidence_quality.as_deref(),
                             user_context,
                             records,
-                            &sink_guard,
+                            &*sink_guard,
                         )?);
                     }
                     NodeKind::PromotionPrompt => {
-                        validate_promotion_prompt(id, user_context, records, &sink_guard)?;
+                        validate_promotion_prompt(id, user_context, records, &*sink_guard)?;
                         synthesized_edges.push(user_context_edge(
                             EdgeLabel::PromptedFor,
                             id,
@@ -6118,7 +6119,7 @@ fn validate_user_context_domain_records(
                         ));
                     }
                     NodeKind::PromotionDecision => {
-                        validate_promotion_decision(id, user_context, records, &sink_guard)?;
+                        validate_promotion_decision(id, user_context, records, &*sink_guard)?;
                         let candidate_id = required_str(
                             user_context.candidate_id.as_deref(),
                             "PromotionDecision.candidate_id",
@@ -6141,7 +6142,7 @@ fn validate_user_context_domain_records(
                             if promotion_decision_uses_revocation_candidate(
                                 user_context,
                                 records,
-                                &sink_guard,
+                                &*sink_guard,
                             )? {
                                 synthesized_edges.push(user_context_edge(
                                     EdgeLabel::RevokedBy,
@@ -6170,7 +6171,7 @@ fn validate_user_context_domain_records(
                             *kind,
                             user_context,
                             records,
-                            &sink_guard,
+                            &*sink_guard,
                         )?;
                     }
                     _ => {}
@@ -6193,12 +6194,13 @@ fn validate_user_context_domain_records(
                     target,
                     confidence.as_deref(),
                     records,
-                    &sink_guard,
+                    &*sink_guard,
                 )?;
             }
             _ => {}
         }
     }
+    drop(sink_guard);
     Ok(synthesized_edges)
 }
 
@@ -6247,7 +6249,7 @@ fn validate_promote_candidate(
     evidence_quality: Option<&str>,
     user_context: &UserContextFields,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<Vec<GraphRecord>> {
     required_str(
         user_context.proposed_rule_text.as_deref(),
@@ -6343,7 +6345,7 @@ fn validate_promote_candidate(
 pub(crate) fn validate_promote_candidate_for_cli(
     candidate: &GraphRecord,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> Result<Vec<GraphRecord>> {
     let GraphRecord::Node {
         id,
@@ -6394,7 +6396,7 @@ pub(crate) fn validate_promote_candidate_for_cli(
 pub fn validate_user_context_record_for_cli(
     record: &GraphRecord,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> Result<Vec<GraphRecord>> {
     let mut synthesized_edges = Vec::new();
     match record {
@@ -6500,7 +6502,7 @@ pub fn validate_user_context_record_for_cli(
 pub fn validate_agent_memory_record_for_cli(
     record: &GraphRecord,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> Result<()> {
     let GraphRecord::Node {
         id,
@@ -6764,7 +6766,7 @@ fn validate_supporting_evidence_link(
     candidate_id: &str,
     link: &EvidenceLink,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
     sessions: &mut BTreeSet<String>,
 ) -> WriteResult<()> {
     if link.target_domain != "agent_memory" || link.relation != EdgeLabel::ProposedBy.as_str() {
@@ -6804,7 +6806,7 @@ fn validate_contradicting_evidence_link(
     candidate_id: &str,
     link: &EvidenceLink,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<String> {
     if link.target_domain != "user_context" || link.relation != EdgeLabel::Contradicts.as_str() {
         return Err(ApiError::bad_request(format!(
@@ -6839,7 +6841,7 @@ fn validate_promotion_prompt(
     id: &str,
     user_context: &UserContextFields,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<()> {
     let candidate_id = required_str(
         user_context.candidate_id.as_deref(),
@@ -6884,7 +6886,7 @@ fn validate_promotion_decision(
     id: &str,
     user_context: &UserContextFields,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<()> {
     let candidate_id = required_str(
         user_context.candidate_id.as_deref(),
@@ -6971,7 +6973,7 @@ fn require_prompt_for_candidate(
     prompt_id: &str,
     candidate_id: &str,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<()> {
     let prompt = lookup_record(prompt_id, records, sink)?.ok_or_else(|| {
         ApiError::new(
@@ -7014,7 +7016,7 @@ fn validate_durable_user_context(
     kind: NodeKind,
     user_context: &UserContextFields,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<()> {
     let approval_id = user_context
         .approval_decision_id
@@ -7120,7 +7122,7 @@ fn validate_durable_approval_body(
     approval_id: &str,
     decision_fields: &UserContextFields,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<()> {
     let outcome = decision_fields.outcome.as_deref();
     let approval_candidate = if matches!(outcome, Some("approved" | "edited_then_approved")) {
@@ -7321,7 +7323,7 @@ fn validate_user_context_edge(
     target: &str,
     confidence: Option<&str>,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<()> {
     if schema_version != USER_CONTEXT_SCHEMA_VERSION {
         return Err(ApiError::bad_request(format!(
@@ -7420,7 +7422,7 @@ fn validate_prompted_for_edge_payload(
     source_prompt_id: &str,
     target_candidate_id: &str,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<()> {
     let prompt_fields = lookup_user_context_fields_for_kind(
         source_prompt_id,
@@ -7447,7 +7449,7 @@ fn validate_decided_on_edge_payload(
     source_decision_id: &str,
     target_candidate_id: &str,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<()> {
     let decision_fields = lookup_user_context_fields_for_kind(
         source_decision_id,
@@ -7474,7 +7476,7 @@ fn validate_materialized_as_edge_payload(
     source_decision_id: &str,
     target_durable_id: &str,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<()> {
     let decision_fields = lookup_user_context_fields_for_kind(
         source_decision_id,
@@ -7504,7 +7506,7 @@ fn validate_revoked_by_edge_payload(
     source_durable_id: &str,
     target_decision_id: &str,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<()> {
     let decision_fields = lookup_user_context_fields_for_kind(
         target_decision_id,
@@ -7538,7 +7540,7 @@ fn validate_scoped_to_repo_edge_payload(
     source_durable_id: &str,
     target_repo_id: &str,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<()> {
     let (_, durable_fields) =
         lookup_user_context_node_fields(source_durable_id, records, sink, "SCOPED_TO_REPO source")?;
@@ -7597,7 +7599,7 @@ fn require_decision_materialized_target(
 fn promotion_decision_uses_revocation_candidate(
     decision_fields: &UserContextFields,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<bool> {
     let candidate_fields = promotion_decision_candidate_fields(decision_fields, records, sink)?;
     let proposed_rule_kind = required_str(
@@ -7610,7 +7612,7 @@ fn promotion_decision_uses_revocation_candidate(
 fn promotion_decision_candidate_fields(
     decision_fields: &UserContextFields,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<UserContextFields> {
     let candidate_id = required_str(
         decision_fields.candidate_id.as_deref(),
@@ -7629,7 +7631,7 @@ fn lookup_user_context_fields_for_kind(
     id: &str,
     expected_kind: NodeKind,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
     context: &str,
 ) -> WriteResult<UserContextFields> {
     let (actual_kind, fields) = lookup_user_context_node_fields(id, records, sink, context)?;
@@ -7646,7 +7648,7 @@ fn lookup_user_context_fields_for_kind(
 fn lookup_user_context_node_fields(
     id: &str,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
     context: &str,
 ) -> WriteResult<(NodeKind, UserContextFields)> {
     let record = lookup_record(id, records, sink)?.ok_or_else(|| {
@@ -7710,7 +7712,7 @@ fn validate_enum(field: &'static str, value: &str, allowed: &[&str]) -> WriteRes
 fn lookup_record(
     id: &str,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<Option<GraphRecord>> {
     if let Some(record) = records.iter().rfind(|record| record.id() == id) {
         return Ok(Some(record.clone()));
@@ -7723,7 +7725,7 @@ fn require_kind(
     id: &str,
     expected: NodeKind,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<()> {
     match lookup_node_kind(id, records, sink)? {
         Some(actual) if actual == expected => Ok(()),
@@ -7744,7 +7746,7 @@ fn require_kind_in(
     id: &str,
     expected: &[NodeKind],
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<()> {
     match lookup_node_kind(id, records, sink)? {
         Some(actual) if expected.contains(&actual) => Ok(()),
@@ -7770,7 +7772,7 @@ fn validate_superseded_rejection(
     candidate_id: &str,
     rejected_candidate_id: &str,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<()> {
     require_kind(
         rejected_candidate_id,
@@ -7887,7 +7889,7 @@ const FILE_EDIT_KIND_VALUES: &[&str] = &["create", "modify", "delete", "rename"]
 fn validate_agent_action_record(
     record: &GraphRecord,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<()> {
     let GraphRecord::Node {
         id,
@@ -7974,7 +7976,7 @@ fn validate_tool_call_record(
     finished_at: Option<&str>,
     status: Option<&str>,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<()> {
     validate_agent_action_domain("ToolCall", domain)?;
     validate_agent_action_source_artifact("ToolCall", source_artifact_path, source_artifact_hash)?;
@@ -8058,7 +8060,7 @@ fn validate_file_edit_record(
     linked_patch_id: Option<&str>,
     linked_turn_id: Option<&str>,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<()> {
     validate_agent_action_domain("FileEdit", domain)?;
     validate_agent_action_source_artifact("FileEdit", source_artifact_path, source_artifact_hash)?;
@@ -8207,7 +8209,7 @@ fn validate_agent_turn_ref(
     field: &'static str,
     value: &str,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<()> {
     validate_record_kind_ref(
         field,
@@ -8224,7 +8226,7 @@ fn validate_agent_session_ref(
     field: &'static str,
     value: &str,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<()> {
     validate_record_kind_ref(
         field,
@@ -8253,7 +8255,7 @@ fn validate_verification_evidence_ref(
     field: &'static str,
     value: &str,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<()> {
     validate_record_kind_ref(
         field,
@@ -8270,7 +8272,7 @@ fn validate_patch_artifact_ref(
     field: &'static str,
     value: &str,
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<()> {
     validate_record_kind_ref(
         field,
@@ -8290,7 +8292,7 @@ fn validate_record_kind_ref(
     expected_kind: &'static str,
     allowed_kinds: &[NodeKind],
     records: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<()> {
     if !value.starts_with(expected_prefix) {
         return Err(ApiError::bad_request(format!(
@@ -8411,7 +8413,7 @@ fn validate_evidence_target_domain(id: &str, target_domain: &str) -> WriteResult
 #[allow(clippy::too_many_lines)]
 fn resolve_evidence_target(
     link: &EvidenceLink,
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
     batch: &[GraphRecord],
     store: &StoreRecordsOnce<'_>,
 ) -> WriteResult<(String, Option<String>)> {
@@ -8622,7 +8624,7 @@ struct ResolvedLink {
 fn lookup_node_kind(
     id: &str,
     batch: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<Option<NodeKind>> {
     // In-batch resolution is delegated to the shared last-write-wins helper so
     // this daemon path and the offline `eg validate` kind gates (issue #391) can
@@ -8644,7 +8646,7 @@ fn lookup_node_kind(
 fn lookup_node_source_kind(
     id: &str,
     batch: &[GraphRecord],
-    sink: &EmbeddedAletheiaSink,
+    sink: &dyn StoredLookup,
 ) -> WriteResult<Option<String>> {
     // In-batch resolution is delegated to the shared last-write-wins helper so
     // this daemon path and the offline `eg validate` reviewer-identity parity
@@ -9165,7 +9167,7 @@ fn validate_and_synthesize_evidence_edges(
         let sink_guard = sink
             .read()
             .map_err(|_| ApiError::internal("embedded sink lock poisoned"))?;
-        let store = StoreRecordsOnce::new(&sink_guard, prefetched).citing(records);
+        let store = StoreRecordsOnce::new(&*sink_guard, prefetched).citing(records);
         let mut resolved = Vec::new();
         for record in records {
             if let GraphRecord::Edge { id, label, .. } = record
@@ -9220,8 +9222,8 @@ fn validate_and_synthesize_evidence_edges(
                         "artifact SUPERSEDES edge '{id}' requires artifact:v1: source and target; got source '{source}' target '{target}'"
                     )));
                 }
-                let source_kind = lookup_node_kind(source, records, &sink_guard)?;
-                let target_kind = lookup_node_kind(target, records, &sink_guard)?;
+                let source_kind = lookup_node_kind(source, records, &*sink_guard)?;
+                let target_kind = lookup_node_kind(target, records, &*sink_guard)?;
                 if !matches!(
                     (source_kind, target_kind),
                     (Some(NodeKind::PatchArtifact), Some(NodeKind::PatchArtifact))
@@ -9277,8 +9279,8 @@ fn validate_and_synthesize_evidence_edges(
                 // requires specific endpoint kinds beyond domain-prefix checks.
                 match label {
                     EdgeLabel::SessionOf => {
-                        let source_kind = lookup_node_kind(source, records, &sink_guard)?;
-                        let target_kind = lookup_node_kind(target, records, &sink_guard)?;
+                        let source_kind = lookup_node_kind(source, records, &*sink_guard)?;
+                        let target_kind = lookup_node_kind(target, records, &*sink_guard)?;
                         let valid_documented = matches!(source_kind, Some(NodeKind::AgentSession))
                             && matches!(target_kind, Some(NodeKind::Agent));
                         let valid_legacy_traj = matches!(source_kind, Some(NodeKind::AgentRun))
@@ -9305,7 +9307,7 @@ fn validate_and_synthesize_evidence_edges(
                         )));
                     }
                     EdgeLabel::AuthoredBy => {
-                        let target_kind = lookup_node_kind(target, records, &sink_guard)?;
+                        let target_kind = lookup_node_kind(target, records, &*sink_guard)?;
                         if !matches!(
                             target_kind,
                             Some(NodeKind::AgentSession | NodeKind::AgentRun | NodeKind::AgentTurn)
@@ -9323,8 +9325,8 @@ fn validate_and_synthesize_evidence_edges(
                     // used by the evidence_links validator so direct-edge submissions cannot
                     // bypass schema endpoint checks.
                     other if other.is_evidence_link_label() => {
-                        let source_kind = lookup_node_kind(source, records, &sink_guard)?;
-                        let target_kind = lookup_node_kind(target, records, &sink_guard)?;
+                        let source_kind = lookup_node_kind(source, records, &*sink_guard)?;
+                        let target_kind = lookup_node_kind(target, records, &*sink_guard)?;
                         validate_evidence_endpoint_constraints(
                             source_kind,
                             *label,
@@ -9492,7 +9494,7 @@ fn validate_and_synthesize_evidence_edges(
                             kind.as_str()
                         )));
                     }
-                    validate_agent_action_record(record, records, &sink_guard)?;
+                    validate_agent_action_record(record, records, &*sink_guard)?;
                 }
                 for (link_index, link) in links.iter().enumerate() {
                     let was_triple_resolved = link.target_record_id.is_none();
@@ -9502,7 +9504,7 @@ fn validate_and_synthesize_evidence_edges(
                     // handles it. Other validation errors (bad domain,
                     // non-node target, etc.) still fail fast.
                     let (target_id, routing_commit) =
-                        match resolve_evidence_target(link, &sink_guard, records, &store) {
+                        match resolve_evidence_target(link, &*sink_guard, records, &store) {
                             Ok(resolved) => resolved,
                             // A pinned `as_of_commit` the target has no
                             // observation at is invisible to that policy
@@ -9634,7 +9636,7 @@ fn validate_and_synthesize_evidence_edges(
                         // RELATES_TO: any target domain is permitted.
                         _ => {}
                     }
-                    let target_kind = lookup_node_kind(&target_id, records, &sink_guard)?;
+                    let target_kind = lookup_node_kind(&target_id, records, &*sink_guard)?;
                     validate_evidence_endpoint_constraints(
                         Some(*kind),
                         edge_label,
@@ -10749,6 +10751,64 @@ fn sink_read(
         .map_err(|_| ApiError::internal("embedded sink lock poisoned"))
 }
 
+/// What the checks of a new record ask of the store that takes it.
+pub trait StoredLookup {
+    /// The live record with this ID.
+    ///
+    /// # Errors
+    ///
+    /// When the store cannot be read.
+    fn read_back(&self, id: &str) -> crate::adapters::AdapterResult<Option<GraphRecord>>;
+    /// Whether the store has seen the record at a commit.
+    fn has_commit_observation(&self, id: &str) -> bool;
+    /// Whether two repositories have one commit.
+    ///
+    /// # Errors
+    ///
+    /// When the store cannot be read.
+    fn repositories_share_a_commit(&self) -> crate::adapters::AdapterResult<bool>;
+    /// Each version of these nodes, and the commits.
+    ///
+    /// # Errors
+    ///
+    /// When the store cannot be read.
+    fn read_with_commits(
+        &self,
+        ids: &BTreeSet<String>,
+    ) -> crate::adapters::AdapterResult<Vec<GraphRecord>>;
+    /// Every record as it was written.
+    ///
+    /// # Errors
+    ///
+    /// When the store cannot be read.
+    fn read_all_records_physical(&self) -> crate::adapters::AdapterResult<Vec<GraphRecord>>;
+}
+
+impl StoredLookup for EmbeddedAletheiaSink {
+    fn read_back(&self, id: &str) -> crate::adapters::AdapterResult<Option<GraphRecord>> {
+        Self::read_back(self, id)
+    }
+
+    fn has_commit_observation(&self, id: &str) -> bool {
+        Self::has_commit_observation(self, id)
+    }
+
+    fn repositories_share_a_commit(&self) -> crate::adapters::AdapterResult<bool> {
+        Self::repositories_share_a_commit(self)
+    }
+
+    fn read_with_commits(
+        &self,
+        ids: &BTreeSet<String>,
+    ) -> crate::adapters::AdapterResult<Vec<GraphRecord>> {
+        Self::read_with_commits(self, ids)
+    }
+
+    fn read_all_records_physical(&self) -> crate::adapters::AdapterResult<Vec<GraphRecord>> {
+        Self::read_all_records_physical(self)
+    }
+}
+
 /// The stored records for the write path, with a read error as the write
 /// path reports it.
 fn read_stored_records_for_write(
@@ -10831,7 +10891,7 @@ fn needs_every_store_record(
 /// write worker. A pass now shares one read: the snapshot fetched before
 /// the pass when it has one, else one read on first use.
 struct StoreRecordsOnce<'a> {
-    sink: &'a EmbeddedAletheiaSink,
+    sink: &'a dyn StoredLookup,
     prefetched: Option<Arc<StoredRecords>>,
     read: std::cell::OnceCell<StoredRecords>,
     /// The record IDs that the pass cites and the store saw at a commit.
@@ -10841,7 +10901,7 @@ struct StoreRecordsOnce<'a> {
 }
 
 impl<'a> StoreRecordsOnce<'a> {
-    const fn new(sink: &'a EmbeddedAletheiaSink, prefetched: Option<Arc<StoredRecords>>) -> Self {
+    const fn new(sink: &'a dyn StoredLookup, prefetched: Option<Arc<StoredRecords>>) -> Self {
         Self {
             sink,
             prefetched,
@@ -10902,7 +10962,9 @@ impl<'a> StoreRecordsOnce<'a> {
         if let Some(records) = self.read.get() {
             return Ok(records);
         }
-        let records = read_stored_records_for_write(self.sink)?;
+        let read = self.sink.read_all_records_physical();
+        let records = read.map_err(|error| ApiError::internal(error.to_string()))?;
+        let records = StoredRecords::part(records);
         Ok(self.read.get_or_init(|| records))
     }
 }

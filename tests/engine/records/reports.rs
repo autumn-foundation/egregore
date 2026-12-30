@@ -21,7 +21,7 @@ use aletheia_egregore::log_graph::scan_log_records;
 use super::Pair;
 use super::lanes::{Both, history, main_line, without_merges};
 
-const CODE: &str =
+pub const CODE: &str =
     "//! A crate.\n\n/// Opens it.\npub fn open() -> u8 { read() }\n\nfn read() -> u8 { 1 }\n";
 const RUNS: &str = r#"{"format":"littleguy-run/1","agent":"vesper","session":"chat-42","run":"4bf92f3577b34da6a3ce929d0e0e4736","trigger":"chat","started_at":"2026-12-07T10:00:00Z","finished_at":"2026-12-07T10:01:30Z","outcome":"error","tools":[{"name":"board__post","calls":2,"errors":1},{"name":"run_code","calls":1,"errors":0}],"error_kinds":["tool_error"]}
 {"format":"littleguy-run/1","agent":"vesper","session":"chat-42","run":"5bf92f3577b34da6a3ce929d0e0e4736","trigger":"tick","started_at":"2026-12-07T11:00:00Z","finished_at":"2026-12-07T11:01:30Z","outcome":"ok","tools":[{"name":"run_code","calls":3,"errors":0}],"error_kinds":[]}"#;
@@ -40,17 +40,17 @@ const PROJECT: &str = r#"{"kind":"header","schema_version":1,"project_slug":"dem
 {"kind":"acceptance_criterion","local_id":"fix-1","parent_task_local_id":"fix","ordinal":1,"text":"It ends.","status":"unverified","updated_at":"2026-09-16T05:30:00Z"}
 "#;
 
-const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+pub const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 /// Batches of records, and the files that made them.
-struct Made {
-    dir: tempfile::TempDir,
-    batches: Vec<Vec<GraphRecord>>,
+pub struct Made {
+    pub dir: tempfile::TempDir,
+    pub batches: Vec<Vec<GraphRecord>>,
 }
 
 impl Made {
     /// Runs a command of `eg` that writes records to a file.
-    fn eg(&mut self, args: &[&str]) -> Vec<GraphRecord> {
+    pub fn eg(&mut self, args: &[&str]) -> Vec<GraphRecord> {
         let out = self.dir.path().join("out.jsonl");
         let output = Command::new(env!("CARGO_BIN_EXE_eg"))
             .args(args)
@@ -99,19 +99,19 @@ impl Made {
     }
 }
 
-fn lines_of<'r>(records: impl Iterator<Item = &'r GraphRecord>) -> String {
+pub fn lines_of<'r>(records: impl Iterator<Item = &'r GraphRecord>) -> String {
     let lines = records.map(|record| serde_json::to_string(record).unwrap());
     lines.collect::<Vec<_>>().join("\n")
 }
 
-fn id_of(records: &[GraphRecord], wanted: NodeKind) -> String {
+pub fn id_of(records: &[GraphRecord], wanted: NodeKind) -> String {
     let found = records
         .iter()
         .find(|record| matches!(record, GraphRecord::Node { kind, .. } if *kind == wanted));
     found.unwrap().id().to_owned()
 }
 
-fn symbol(scan: &[GraphRecord], wanted: &str) -> String {
+pub fn symbol(scan: &[GraphRecord], wanted: &str) -> String {
     let found = scan.iter().find(|record| {
         matches!(record, GraphRecord::Node { kind: NodeKind::Symbol, name: Some(name), .. } if name.ends_with(wanted))
     });
@@ -119,7 +119,7 @@ fn symbol(scan: &[GraphRecord], wanted: &str) -> String {
 }
 
 /// What the feeds send. It answers the ID of the first task.
-fn feed(made: &mut Made, root: &Path, scan: &[GraphRecord]) -> String {
+pub fn feed(made: &mut Made, root: &Path, scan: &[GraphRecord]) -> String {
     let repository = id_of(scan, NodeKind::Repository);
     made.batches
         .push(import_littleguy_runs(RUNS).unwrap().records().to_vec());
@@ -147,7 +147,7 @@ fn feed(made: &mut Made, root: &Path, scan: &[GraphRecord]) -> String {
 }
 
 /// What an agent writes about the code and the task.
-fn claims(made: &mut Made, scan: &[GraphRecord], task: &str) {
+pub fn claims(made: &mut Made, scan: &[GraphRecord], task: &str) {
     let open = symbol(scan, "open");
     let first = made.write("observation", "2026-12-01T10:00:00Z", &format!("--text|open reads twice|--confidence|0.9|--evidence-target|{open}|--evidence-domain|codegraph"));
     let first = id_of(&first, NodeKind::Observation);
@@ -178,7 +178,7 @@ fn join(made: &mut Made, scan: &[GraphRecord]) {
 }
 
 /// What an agent did.
-fn work(made: &mut Made) {
+pub fn work(made: &mut Made) {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/agent_memory");
     let transcript = fixtures.join("claude_code_session/transcript.jsonl");
     made.eg(&["import-claude-code", transcript.to_str().unwrap()]);

@@ -71,6 +71,8 @@ mod dropped_errors;
 mod effects;
 #[cfg(feature = "embedded-aletheiadb")]
 mod engine_read;
+#[cfg(feature = "embedded-aletheiadb")]
+mod engine_write;
 mod error_context;
 mod error_owners;
 mod eval;
@@ -8195,7 +8197,8 @@ pub fn run() -> Result<()> {
     run_cli(parse_args())
 }
 
-/// Whether a command reads a whole store and never writes to one.
+/// Whether a command reads a whole store and never writes to one. `write` makes
+/// a file, and reads the store to check what its record replaces.
 #[cfg(feature = "embedded-aletheiadb")]
 const fn reads_all(command: &Commands) -> bool {
     matches!(
@@ -8206,6 +8209,7 @@ const fn reads_all(command: &Commands) -> bool {
             | Commands::Export { .. }
             | Commands::Freshness { .. }
             | Commands::Repos { .. }
+            | Commands::Write { .. }
     )
 }
 

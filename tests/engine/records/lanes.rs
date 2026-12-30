@@ -84,7 +84,8 @@ impl Both {
             // The database says on stderr what it loaded.
             let own = said
                 .lines()
-                .filter(|line| !line.contains(" index") && !line.contains("Index "));
+                .filter(|line| !line.contains(" index") && !line.contains("Index "))
+                .filter(|line| !line.contains("persisted adjacency entries"));
             lines.extend(own.map(str::to_owned));
         }
         (output.status.code(), lines)

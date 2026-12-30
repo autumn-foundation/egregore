@@ -727,6 +727,10 @@ impl Writer<'_> {
             let Some((edge, here)) = self.edge(&nodes, &link)? else {
                 continue;
             };
+            // The links of a note are in its records only.
+            if !edge.label.joins(edge.source.label, edge.target.label) {
+                continue;
+            }
             let edges = if here {
                 &mut joined
             } else {

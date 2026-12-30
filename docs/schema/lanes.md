@@ -63,8 +63,7 @@ give an empty answer:
   `eg audit schema-constraints`, which are about the layout of the old store.
 - `--tx-as-of`, `--max-commits` and `--commits-since`, a handle of a task in a lane about
   code, such as `deps '#12'`, and `--all-history` of a lane that reads reports.
-- Every command that writes to a store, such as `ingest`, `refresh`, `write`, `decide`
-  and `retire`, and `inspect`, `link-logs` and `resolve-frames`.
+- `refresh`, `forget-repo`, `inspect`, `link-logs` and `resolve-frames`.
 
 The tools of `eg serve` answer most of these questions today ([tools.md](tools.md)).
 
@@ -78,6 +77,23 @@ read the commits, all the code of now, and the reports. `since` reads the same.
 - **`since`** gives reports only. The store does not say when it learned of the code, and
   `changes` answers that question from Git. The answer counts the records without a time.
 - **`audit citations`** does not check the search by meaning.
+
+## The commands that write
+
+`ingest --adapter embedded`, `retire`, `reinstate`, `forget` and `decide` write to the store
+that `--data-dir` names, of either kind, and `write` checks a claim that a new one replaces
+(`src/cli/engine_write.rs`). The answers are the same, and
+`tests/engine/records/writes.rs` compares them. In the new store:
+
+- **`ingest` takes reports only.** It refuses a file with symbols or commits, because the
+  store reads the code from the repository, with facts that a scan file does not have.
+- A **link to nothing** is left out, and the report is written. The command says so on
+  stderr. The old store leaves out the report. `--dangling-citation-policy reject-batch`
+  writes nothing, in both.
+- `--embed`, `--encrypted`, `--history-versions` and `--bulk-batch-size` are about the
+  old layout. The first three are refused.
+- **One process** has the store open. While `eg serve` has it, these commands end with
+  `store_contended`: send the records to its tools and feeds instead.
 
 ## What a merge brought in
 

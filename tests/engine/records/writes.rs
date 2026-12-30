@@ -1,0 +1,264 @@
+//! Each command that writes reports does to the new store what it does to one
+//! of the old layout.
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+use aletheia_egregore::engine::store::Store;
+use aletheia_egregore::ir::{GraphRecord, NodeKind};
+
+use super::Pair;
+use super::lanes::Both;
+use super::reports::{CODE, HASH, Made, claims, feed, id_of, lines_of, symbol, work};
+
+const AT: &str = "2026-12-20T10:00:00Z";
+
+/// A store of each kind with the same records.
+struct Stores {
+    old: tempfile::TempDir,
+    new: Both,
+    made: Made,
+}
+
+fn eg(words: &[&str], store: &Path) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_eg"));
+    command.args(words).arg("--data-dir").arg(store);
+    command.output().unwrap()
+}
+
+impl Stores {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(root.path().join("src/lib.rs"), CODE).unwrap();
+        let pair = Pair::of(&[(root.path(), "demo")]);
+        let mut made = Made {
+            dir: tempfile::tempdir().unwrap(),
+            batches: Vec::new(),
+        };
+        let task = feed(&mut made, root.path(), &pair.scan);
+        claims(&mut made, &pair.scan, &task);
+        work(&mut made);
+        let stores = Self {
+            old: tempfile::tempdir().unwrap(),
+            new: Both::of(pair),
+            made,
+        };
+        let all = stores.file("scan.jsonl", &stores.new.scan);
+        assert!(Self::ingest(&all, stores.old.path()).status.success());
+        for (number, batch) in stores.made.batches.iter().enumerate() {
+            let file = stores.file(&format!("{number}.jsonl"), batch);
+            for store in [stores.old.path(), &stores.new.store] {
+                let done = Self::ingest(&file, store);
+                assert!(done.status.success(), "{number}: {done:?}");
+            }
+        }
+        stores
+    }
+
+    fn file(&self, name: &str, records: &[GraphRecord]) -> String {
+        let file = self.made.dir.path().join(name);
+        std::fs::write(&file, lines_of(records.iter())).unwrap();
+        file.to_str().unwrap().to_owned()
+    }
+
+    fn ingest(file: &str, store: &Path) -> Output {
+        eg(&["ingest", file, "--adapter", "embedded"], store)
+    }
+
+    /// Runs a command on both, and gives its one answer.
+    #[track_caller]
+    fn both(&self, words: &[&str]) -> (Option<i32>, String) {
+        let ask = |store: &Path| Both::ask("--data-dir", store, words);
+        let (old, new) = (ask(self.old.path()), ask(&self.new.store));
+        assert_eq!(old, new, "{words:?}");
+        (old.0, old.1.concat())
+    }
+
+    fn records(&self, wanted: NodeKind) -> String {
+        id_of(&self.made.batches.concat(), wanted)
+    }
+}
+
+#[test]
+fn a_report_retires_and_comes_back_as_in_the_old_store() {
+    let stores = Stores::new();
+    let seen = stores.records(NodeKind::Observation);
+    let memory = ["memory", &seen];
+    let before = stores.both(&memory);
+    let retire = [
+        "eg",
+        "retire",
+        &seen,
+        "--reason",
+        "operator-decision",
+        "--transaction-time",
+        AT,
+    ];
+    assert!(stores.both(&retire).1.contains("\"retired\""));
+    // The same again changes nothing.
+    assert!(stores.both(&retire).1.contains("already_retired"));
+    let (_, said) = stores.both(&["retirement", &seen]);
+    assert!(said.contains(AT), "{said}");
+    let back = ["eg", "reinstate", &seen, "--reason", "it was right"];
+    let back = [&back[..], &["--transaction-time", "2026-12-21T10:00:00Z"]].concat();
+    assert!(stores.both(&back).1.contains("\"reinstated\""));
+    stores.both(&["retirement", &seen]);
+    assert_eq!(stores.both(&memory).0, before.0);
+    let nothing = ["eg", "retire", "agent_memory:v1:none", "--reason"];
+    let nothing = [&nothing[..], &["operator-decision"]].concat();
+    assert_eq!(stores.both(&nothing).0, Some(2));
+}
+
+#[test]
+fn a_forgotten_report_is_gone_as_in_the_old_store() {
+    let stores = Stores::new();
+    let failure = stores.records(NodeKind::Failure);
+    let forget = ["eg", "forget", &failure, "--reason", "a secret"];
+    let forget = [&forget[..], &["--transaction-time", AT]].concat();
+    assert!(stores.both(&forget).1.contains("\"retracted\""));
+    assert!(stores.both(&forget).1.contains("already_retracted"));
+    let (_, said) = stores.both(&["failures", "--symbol", "open"]);
+    assert!(!said.contains(&failure), "{said}");
+    let code = symbol(&stores.new.scan, "open");
+    let (status, _) = stores.both(&["eg", "forget", &code, "--reason", "no"]);
+    assert_eq!(status, Some(1));
+}
+
+/// A candidate that an owner can decide on.
+fn candidate(stores: &Stores, own: &str) -> GraphRecord {
+    let known = format!("user_context:v1:{HASH}");
+    let batches = stores.made.batches.iter().flatten();
+    let mut found = batches.filter(|record| record.id() == known);
+    let mut candidate = found.next().unwrap().clone();
+    if let GraphRecord::Node {
+        id,
+        domain,
+        valid_time,
+        valid_time_source,
+        ..
+    } = &mut candidate
+    {
+        own.clone_into(id);
+        *domain = Some("user_context".into());
+        *valid_time = Some(AT.into());
+        *valid_time_source = Some("observed_at".into());
+    }
+    candidate
+}
+
+#[test]
+fn an_owner_decides_in_the_store() {
+    let stores = Stores::new();
+    let id = format!("user_context:v1:{}", HASH.replace('0', "f"));
+    let file = stores.file("other.jsonl", &[candidate(&stores, &id)]);
+    for store in [stores.old.path(), &stores.new.store] {
+        assert!(Stores::ingest(&file, store).status.success());
+    }
+    let decide = ["eg", "decide", &id, "--outcome", "rejected"];
+    let decide = [&decide[..], &["--rationale", "not a rule"]].concat();
+    let done = stores.both(&decide);
+    assert_eq!(done.0, Some(0), "{}", done.1);
+    let (_, said) = Both::ask("--data-dir", &stores.new.store, &["candidates"]);
+    assert!(!said.concat().contains(&id), "{said:?}");
+    // The decision left the claims that it copied alone.
+    let first = stores.records(NodeKind::Observation);
+    for lane in [
+        &["conflicts"][..],
+        &["memory", &first],
+        &["belief-timeline", "open"],
+    ] {
+        stores.both(lane);
+    }
+    // From a file, into the store.
+    let from = ["eg", "decide", &id, "--outcome", "approved", "--graph"];
+    let from = [&from[..], &[&file]].concat();
+    assert_eq!(stores.both(&from).0, stores.both(&from).0);
+}
+
+#[test]
+fn a_write_checks_what_it_replaces_in_the_store() {
+    let stores = Stores::new();
+    let (seen, open) = (
+        stores.records(NodeKind::Observation),
+        symbol(&stores.new.scan, "open"),
+    );
+    let out = stores.made.dir.path().join("write.jsonl");
+    let write = |target: &str, store: &Path| {
+        let words = [
+            "write",
+            "observation",
+            "--agent-id",
+            "ann",
+            "--agent-kind",
+            "claude-code",
+            "--session-id",
+            "s-2",
+            "--observed-at",
+            AT,
+            "--source-handle",
+            "notes",
+            "--text",
+            "open does not read",
+            "--confidence",
+            "0.9",
+            "--evidence-target",
+            &open,
+            "--evidence-domain",
+            "codegraph",
+            "--supersedes",
+            target,
+            "--out",
+            out.to_str().unwrap(),
+        ];
+        eg(&words, store).status.code()
+    };
+    for target in [seen.as_str(), open.as_str(), "agent_memory:v1:none"] {
+        let old = write(target, stores.old.path());
+        assert_eq!(old, write(target, &stores.new.store), "{target}");
+    }
+}
+
+#[test]
+fn the_new_store_says_what_it_does_not_take() {
+    let stores = Stores::new();
+    let code = stores.file("code.jsonl", &stores.new.scan);
+    let done = Stores::ingest(&code, &stores.new.store);
+    let said = String::from_utf8_lossy(&done.stderr).into_owned();
+    assert!(
+        !done.status.success() && said.contains("eg refresh"),
+        "{said}"
+    );
+    // A link to nothing: the report without it, or nothing at all.
+    let mut lone = stores.made.batches.concat();
+    let seen = stores.records(NodeKind::Decision);
+    lone.retain(|record| record.id() == seen);
+    if let Some(GraphRecord::Node {
+        id, evidence_links, ..
+    }) = lone.first_mut()
+    {
+        *id = "agent_memory:v1:lone".to_owned();
+        for link in evidence_links.iter_mut().flatten() {
+            link.target_record_id = Some("codegraph:v7:gone".to_owned());
+        }
+    }
+    let file = stores.file("lone.jsonl", &lone[..1]);
+    let refuse = ["ingest", &file, "--adapter", "embedded"];
+    let refuse = [&refuse[..], &["--dangling-citation-policy", "reject-batch"]].concat();
+    assert!(!eg(&refuse, &stores.new.store).status.success());
+    let done = Stores::ingest(&file, &stores.new.store);
+    let said = String::from_utf8_lossy(&done.stderr).into_owned();
+    assert!(
+        done.status.success() && said.contains("codegraph:v7:gone"),
+        "{said}"
+    );
+    // One process at a time has it open.
+    let open = Store::open(&stores.new.store).unwrap();
+    let done = Stores::ingest(&file, &stores.new.store);
+    let said = String::from_utf8_lossy(&done.stdout).into_owned();
+    assert!(
+        !done.status.success() && said.contains("store_contended"),
+        "{said}"
+    );
+    drop(open);
+}

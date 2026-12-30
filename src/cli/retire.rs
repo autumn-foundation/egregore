@@ -1,3 +1,5 @@
+#[cfg(feature = "embedded-aletheiadb")]
+use super::engine_write::WriteStore;
 use super::*;
 
 #[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
@@ -41,7 +43,7 @@ pub(crate) struct ReinstateCmdArgs<'a> {
 #[cfg(feature = "embedded-aletheiadb")]
 enum Backend {
     Graph(PathBuf),
-    Embedded(Box<EmbeddedAletheiaSink>, PathBuf),
+    Store(WriteStore),
 }
 
 /// Default embedded store when neither `--graph` nor `--data-dir` is given.
@@ -71,13 +73,9 @@ fn load_backend(
         }
         (None, data_dir) => {
             let dir = data_dir.unwrap_or_else(|| Path::new(DEFAULT_EMBEDDED_DATA_DIR));
-            validate_existing_embedded_store(dir)?;
-            let sink = EmbeddedAletheiaSink::open(dir)
-                .with_context(|| format!("failed to open embedded store {}", dir.display()))?;
-            let records = sink
-                .read_all_records()
-                .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))?;
-            Ok((records, Backend::Embedded(Box::new(sink), dir.to_owned())))
+            let mut store = WriteStore::open(dir)?;
+            let records = store.records()?;
+            Ok((records, Backend::Store(store)))
         }
     }
 }
@@ -87,17 +85,7 @@ fn load_backend(
 #[cfg(feature = "embedded-aletheiadb")]
 fn persist_generated(backend: Backend, generated: &[GraphRecord]) -> Result<()> {
     match backend {
-        Backend::Embedded(mut sink, dir) => {
-            let report = ingest_records(generated, sink.as_mut());
-            if !report.is_success() {
-                for failure in &report.failures {
-                    eprintln!("{}: {}", failure.record_id, failure.message);
-                }
-                anyhow::bail!("failed to write retirement records to store");
-            }
-            sink.persist_indexes()
-                .with_context(|| format!("failed to persist embedded store {}", dir.display()))?;
-        }
+        Backend::Store(mut store) => store.write(generated, "retirement records")?,
         Backend::Graph(path) => {
             let mut file = fs::OpenOptions::new()
                 .create(true)

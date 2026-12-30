@@ -7,6 +7,7 @@ mod inventory;
 mod lanes;
 mod reports;
 mod same;
+mod writes;
 
 use std::path::Path;
 
