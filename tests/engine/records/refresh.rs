@@ -397,3 +397,29 @@ fn a_question_about_a_commit_does_not_see_the_edits_after_it() {
     let output = work.run(&["query", "symbol", "five", "--at", &third]);
     assert!(output.status.success(), "{output:?}");
 }
+
+#[test]
+fn a_changed_scope_that_nobody_committed_counts() {
+    let work = Work::new();
+    std::fs::create_dir(work.root.path().join("b")).unwrap();
+    work.put("b/three.rs", "pub fn three() {}\n");
+    save(work.root.path(), 200);
+    work.refresh(&[]);
+    assert!(work.has("three"));
+
+    // A new file, then the same file in a commit with an edit, then its removal.
+    work.put("egregore.toml", "[scan]\nexclude = [\"b/**\"]\n");
+    work.refresh(&[]);
+    assert!(!work.has("three"));
+    save(work.root.path(), 300);
+    work.refresh(&[]);
+    work.put("egregore.toml", "[scan]\nexclude = []\n");
+    work.refresh(&[]);
+    assert!(work.has("three"));
+    work.put("egregore.toml", "[scan]\nexclude = [\"b/**\"]\n");
+    work.refresh(&[]);
+    assert!(!work.has("three"));
+    std::fs::remove_file(work.root.path().join("egregore.toml")).unwrap();
+    work.refresh(&[]);
+    assert!(work.has("three"));
+}

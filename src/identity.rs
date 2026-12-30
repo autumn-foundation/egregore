@@ -403,7 +403,8 @@ pub fn working_tree_snapshot_excluding(
 /// Whether the working tree has something besides `HEAD` that a scan reads.
 ///
 /// The dirty probe is about cited source. It leaves out Cargo manifests, and a
-/// scan reads them. It reads a `Cargo.lock` also when Git does not track it.
+/// scan reads them. It reads a `Cargo.lock` also when Git does not track it, and
+/// it takes its scope from `egregore.toml`, which counts in each state too.
 /// An unknown state counts as an edit.
 #[must_use]
 pub fn working_tree_has_edits(repo_root: &Path) -> bool {
@@ -424,6 +425,9 @@ pub fn working_tree_has_edits(repo_root: &Path) -> bool {
     }
     let is_read = |state: &[u8], path: &str| {
         let name = path.rsplit('/').next().unwrap_or_default();
+        if name == crate::project_config::CONFIG_FILE_NAME {
+            return true;
+        }
         let is_read = if state == b"??" {
             name == "Cargo.lock"
         } else {
