@@ -35,7 +35,11 @@ pub struct Line {
 
 /// The last moment of a deleted node.
 pub const fn before(entry: &Entry) -> ValidTime {
-    ValidTime::from_micros(entry.since.micros() - 1)
+    just_before(entry.since)
+}
+
+const fn just_before(time: ValidTime) -> ValidTime {
+    ValidTime::from_micros(time.micros() - 1)
 }
 
 /// What a deleted symbol or file was, and what deleted it. `None` when no
@@ -108,30 +112,56 @@ fn placed(
 ///
 /// The write that ended the node can be of another line: a push replaced its
 /// commit, or it was a scan of uncommitted work. Then the first commit of the
-/// line after it removed the node, when its parent had it.
+/// line after it removed the node, when its parent had it. When the node came
+/// back on another line only, an earlier end of it is the one that counts.
 fn removal(
     view: &View<'_>,
     repo: &Entry,
     entry: &Entry,
 ) -> Result<Option<(ValidTime, Rc<Entry>)>, ToolError> {
-    let ended = entry.since.micros();
-    let Some((commit, parent)) = first_from(view, repo, ended)? else {
-        return Ok(None);
+    let then = |at| view.store.entry_at(&entry.node(), at, None);
+    // A newer `eg` made this write, and no change of the code.
+    let corrects = |at| -> Result<bool, ToolError> {
+        let write = view.written(repo, at)?;
+        Ok(write.is_some_and(|write| write.stored.flag("corrects") == Some(true)))
     };
-    if time_of(&commit) == ended {
-        return Ok(Some((before(entry), commit)));
+    let mut ended = entry.since;
+    loop {
+        // The node was there from `began` to `ended`.
+        let (mut began, mut earlier) = (ended, None);
+        while let Some(version) = then(just_before(began))? {
+            if !version.live {
+                earlier = Some(version.since);
+                break;
+            }
+            began = version.since;
+        }
+        if let Some((commit, parent)) = first_from(view, repo, ended.micros())? {
+            let exact = time_of(&commit) == ended.micros();
+            let last = parent.map(|parent| ValidTime::from_micros(time_of(&parent)));
+            let had = match last {
+                Some(last) => then(last)?.is_some_and(|then| then.live),
+                None => false,
+            };
+            if exact && (had || last.is_none() || corrects(began)?) {
+                return Ok(Some((just_before(ended), commit)));
+            }
+            if let Some(last) = last.filter(|_| had && !exact)
+                && !corrects(ended)?
+            {
+                return Ok(Some((last, commit)));
+            }
+        }
+        let Some(earlier) = earlier else {
+            return Ok(None);
+        };
+        // A commit of the line had it since then, so the earlier end is over.
+        let next = first_from(view, repo, began.micros())?;
+        if next.is_some_and(|(commit, _)| time_of(&commit) < ended.micros()) {
+            return Ok(None);
+        }
+        ended = earlier;
     }
-    // A newer `eg` ended it, and no change of the code.
-    let write = view.written(repo, entry.since)?;
-    if write.is_some_and(|write| write.stored.flag("corrects") == Some(true)) {
-        return Ok(None);
-    }
-    let Some(parent) = parent else {
-        return Ok(None);
-    };
-    let at = ValidTime::from_micros(time_of(&parent));
-    let then = view.store.entry_at(&entry.node(), at, None)?;
-    Ok(then.is_some_and(|then| then.live).then_some((at, commit)))
 }
 
 /// What to say about a node that no commit on the line of `HEAD` removed.

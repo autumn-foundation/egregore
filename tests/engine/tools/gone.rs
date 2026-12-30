@@ -202,6 +202,50 @@ fn a_scan_of_uncommitted_work_names_no_commit() {
     assert_eq!(deletion["tombstone_record_id"], Value::Null);
 }
 
+/// The code came back on another line only, so its first end still counts.
+#[test]
+fn code_that_came_back_on_another_line_keeps_its_first_removal() {
+    let (work, data) = (Work::new(), Data::new());
+    let made = work.commit(100, "pub fn stays() {}\npub fn goes() {}\n");
+    let removed = work.commit(200, "pub fn stays() {}\n");
+    work.commit(300, "pub fn stays() {}\npub fn goes() {}\n");
+    work.replay(&data.store, Some("demo"));
+    work.git(300, &["reset", "-q", "--hard", &removed]);
+    let check = || {
+        let row = told(&data.store, "goes");
+        assert_eq!(row["git_commit"], made.as_str());
+        assert_eq!(row["deletion"]["deleted_in_commit"], removed.as_str());
+        assert_eq!(row["deletion"]["deleted_at"], "1970-01-01T00:03:20Z");
+    };
+    // `HEAD` is the commit that removed it, and then one after that.
+    work.replay(&data.store, Some("demo"));
+    check();
+    work.commit(400, "pub fn stays() {}\npub fn new() {}\n");
+    work.replay(&data.store, Some("demo"));
+    check();
+}
+
+/// Without a replay in between, the next commit ends the code that another
+/// line brought back, and did not remove it.
+#[test]
+fn a_commit_whose_parent_had_no_such_code_is_not_blamed() {
+    let (work, data) = (Work::new(), Data::new());
+    work.commit(100, "pub fn stays() {}\npub fn goes() {}\n");
+    let removed = work.commit(200, "pub fn stays() {}\n");
+    work.commit(
+        300,
+        "pub fn stays() {}\npub fn goes() {}\npub fn wip() {}\n",
+    );
+    work.replay(&data.store, Some("demo"));
+    work.git(300, &["reset", "-q", "--hard", &removed]);
+    work.commit(400, "pub fn stays() {}\npub fn new() {}\n");
+    work.replay(&data.store, Some("demo"));
+    let goes = &told(&data.store, "goes")["deletion"];
+    assert_eq!(goes["deleted_in_commit"], removed.as_str(), "{goes}");
+    let wip = &told(&data.store, "wip")["deletion"];
+    assert_eq!(wip["basis"], "absent_at_head", "{wip}");
+}
+
 /// The history of `eg scan-history` is the oracle: one line, the same commits.
 #[test]
 fn a_replaced_push_gives_the_answer_of_a_fresh_history() {
