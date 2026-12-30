@@ -1075,9 +1075,9 @@ pub(crate) struct RetiredCode {
     pub nodes: Vec<GraphRecord>,
     /// See `EmbeddedAletheiaSink::tombstoned_record_parents`.
     pub parents: BTreeMap<String, String>,
-    /// The commit that deleted a node, and its time, by record ID. Only the
-    /// new store knows it without the history of the node.
-    pub commits: BTreeMap<String, (String, String)>,
+    /// What deleted a node, by record ID. Only the new store knows it without
+    /// the history of the node.
+    pub deletions: BTreeMap<String, crate::query::SymbolDeletion>,
 }
 
 /// [`load_records_selected`] plus, when `want_retired`, the [`RetiredCode`]
@@ -1132,7 +1132,7 @@ fn load_records_with_retired_from_db(
             RetiredCode {
                 nodes: sink.read_retired_code_nodes().map_err(read_err)?,
                 parents: sink.tombstoned_record_parents().map_err(read_err)?,
-                commits: BTreeMap::new(),
+                deletions: BTreeMap::new(),
             }
         } else {
             RetiredCode::default()

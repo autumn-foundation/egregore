@@ -16,7 +16,7 @@ use crate::ir::{
     TemporalMetadata, project_stable_id,
 };
 use crate::local_project::percent_decode;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::engine::tools::error::ToolError;
 use crate::engine::tools::explore::domain;
@@ -32,6 +32,9 @@ pub struct Records {
     pub list: Vec<GraphRecord>,
     /// The ID of each node in an answer, by its record ID.
     ids: BTreeMap<String, String>,
+    /// How the deleted code left, by record ID. The rules of `eg query` know
+    /// only that it did.
+    gone: BTreeMap<String, crate::engine::tools::gone::Gone>,
 }
 
 /// The record ID that stands for a node. It has the shape that `eg` checks: a
@@ -123,7 +126,8 @@ impl Records {
         rows
     }
 
-    /// Puts the IDs of the store in place of record IDs.
+    /// Puts the IDs of the store in place of record IDs, and says in the row
+    /// of deleted code what deleted it.
     pub fn show(&self, answer: &mut Value) {
         match answer {
             Value::String(text) => {
@@ -132,7 +136,16 @@ impl Records {
                 }
             }
             Value::Array(rows) => rows.iter_mut().for_each(|row| self.show(row)),
-            Value::Object(row) => row.values_mut().for_each(|value| self.show(value)),
+            Value::Object(row) => {
+                if row.contains_key("deletion")
+                    && let Some(gone) = row.get("record_id").and_then(Value::as_str)
+                    && let Some(gone) = self.gone.get(gone)
+                {
+                    row.insert("git_commit".to_owned(), json!(gone.commit));
+                    row.insert("deletion".to_owned(), json!(gone.deletion));
+                }
+                row.values_mut().for_each(|value| self.show(value));
+            }
             _ => {}
         }
     }
@@ -272,6 +285,8 @@ fn code(
     entry: &Entry,
     owners: &mut BTreeSet<EntryId>,
 ) -> Result<(), ToolError> {
+    use crate::engine::tools::gone;
+
     if !owners.insert(entry.id()) {
         return Ok(());
     }
@@ -282,10 +297,24 @@ fn code(
         NodeLabel::File => NodeKind::File,
         _ => NodeKind::Repository,
     };
-    let path = view.path(entry)?.map(str::to_owned);
+    // The links of deleted code ended with it.
+    let at = (!entry.live).then(|| gone::before(entry));
+    let path = view.path_at(entry, at)?.map(str::to_owned);
     let name = words("name").or_else(|| path.clone());
     let summary = format!("{} {}", kind.as_str(), name.as_deref().unwrap_or_default());
-    let place = view.span(entry)?.map(|span| place(&span));
+    let gone = if entry.live || entry.label == NodeLabel::Repo {
+        None
+    } else {
+        gone::gone(view, entry)?
+    };
+    let span = match &gone {
+        Some(gone) => gone.span,
+        None => view.span(entry)?,
+    };
+    let place = span.map(|span| place(&span));
+    if let Some(gone) = gone {
+        records.gone.insert(id.clone(), gone);
+    }
     let mut record = GraphRecord::node(id.clone(), kind, path, place, name, summary);
     let commit = view.commit(entry)?;
     if let GraphRecord::Node {
@@ -320,7 +349,10 @@ fn code(
         }
     }
     records.add(entry, record);
-    let Some(owner) = view.owner(entry)?.filter(|owner| owner.id() != entry.id()) else {
+    let Some(owner) = view
+        .owner_at(entry, at)?
+        .filter(|owner| owner.id() != entry.id())
+    else {
         return Ok(());
     };
     code(records, view, owner, owners)?;

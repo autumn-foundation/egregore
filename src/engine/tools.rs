@@ -13,6 +13,7 @@ mod context;
 mod error;
 mod evidence;
 mod explore;
+pub(in crate::engine) mod gone;
 mod handle;
 mod known;
 mod places;
