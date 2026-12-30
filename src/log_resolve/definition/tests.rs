@@ -86,7 +86,10 @@ fn types_fit_as_the_compiler_prints_them() {
         ("app::Pool<u32>", "Pool<u32>", Fit::Exact),
         ("app::Pool<u32>", "Pool<T>", Fit::General),
         ("app::Pool<u32>", "Pool<u64>", Fit::No),
-        ("app::Pool<u32, std::A>", "Pool<u32>", Fit::General),
+        ("app::Pool<u32, std::A>", "Pool<u32>", Fit::Unknown),
+        ("app::Pool<u32, std::A>", "Pool<u64>", Fit::No),
+        ("app::Pool", "Pool<u8>", Fit::Unknown),
+        ("app::Eq", "Eq<Y<T>>", Fit::General),
         ("&mut app::Pool", "&'a mut Pool", Fit::Exact),
         ("&app::Pool", "&T", Fit::General),
         ("&app::Pool", "Pool", Fit::No),
@@ -95,6 +98,34 @@ fn types_fit_as_the_compiler_prints_them() {
         ("std::io::error::Error", "io::Error", Fit::Exact),
         ("std::io::error::Error", "std::fmt::Error", Fit::Unknown),
         ("app::Ref", "Ref<'_>", Fit::Exact),
+    ] {
+        assert_eq!(fit(shown, written), expected, "{shown} and {written}");
+    }
+}
+
+#[test]
+fn a_trait_is_told_from_another_with_its_name() {
+    let block = Block::parse("impl X for Y").unwrap();
+    let fit = |shown: &str, written: &str| text_fit(&tight(shown), &tight(written), true, &block);
+    for (shown, written, expected) in [
+        ("core::fmt::Write", "std::fmt::Write", Fit::Exact),
+        ("core::fmt::Write", "Write", Fit::Bare),
+        ("std::io::Write", "std::fmt::Write", Fit::Unknown),
+        ("std::io::Write", "fmt::Write", Fit::Unknown),
+        (
+            "serde_core::ser::Serialize",
+            "serde::Serialize",
+            Fit::General,
+        ),
+        (
+            "tokio::io::async_read::AsyncRead",
+            "futures::io::AsyncRead",
+            Fit::Unknown,
+        ),
+        ("core::cmp::PartialEq", "PartialEq<u8>", Fit::Unknown),
+        ("core::cmp::PartialEq", "PartialEq<Y>", Fit::General),
+        ("core::cmp::PartialEq<u8>", "PartialEq", Fit::Unknown),
+        ("core::cmp::PartialEq", "PartialEq", Fit::Bare),
     ] {
         assert_eq!(fit(shown, written), expected, "{shown} and {written}");
     }

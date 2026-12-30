@@ -190,8 +190,10 @@ enum Fit {
     No,
     /// The scan cannot tell whether both mean the same type.
     Unknown,
-    /// A parameter stands for it, or one side leaves arguments out.
+    /// A parameter stands for it, or the source writes a default argument.
     General,
+    /// The source writes a trait without its path.
+    Bare,
     Exact,
 }
 
@@ -486,13 +488,11 @@ fn text_fit(shown: &str, written: &str, is_trait: bool, block: &Block) -> Fit {
             return Fit::No;
         }
         let args = args_fit(split_args(shown).1, split_args(written).1, block);
-        // `fmt::Error` is not `std::io::error::Error`. A crate often shows a
-        // trait of another one under its own path, and two traits with one
-        // name rarely have one method.
-        let relative = ["crate", "self", "super", "std", "core", "alloc"];
-        names.retain(|name| !relative.contains(&name.as_str()));
-        let other = names.iter().any(|name| !path.contains(name));
-        return if other && !is_trait {
+        if is_trait {
+            return args.min(trait_path_fit(&path, &names));
+        }
+        // `fmt::Error` is not `std::io::error::Error`.
+        return if other_path(&path, &names) {
             args.min(Fit::Unknown)
         } else {
             args
@@ -507,6 +507,37 @@ fn text_fit(shown: &str, written: &str, is_trait: bool, block: &Block) -> Fit {
         return Fit::General;
     }
     Fit::No
+}
+
+/// Whether the source writes a path that the shown one does not have. Both are
+/// without their last names.
+fn other_path(shown: &[String], written: &[String]) -> bool {
+    let relative = ["crate", "self", "super", "std", "core", "alloc"];
+    let mut names = written.iter();
+    names.any(|name| !relative.contains(&name.as_str()) && !shown.contains(name))
+}
+
+/// Compares the paths before two traits with one name.
+fn trait_path_fit(shown: &[String], written: &[String]) -> Fit {
+    let (Some(krate), Some(first)) = (shown.first(), written.first()) else {
+        return if written.is_empty() {
+            Fit::Bare
+        } else {
+            Fit::Unknown
+        };
+    };
+    if !other_path(shown, written) {
+        return Fit::Exact;
+    }
+    // A crate shows the traits of its parts under its own name:
+    // `serde::Serialize` is `serde_core::ser::Serialize`.
+    let part = krate.strip_prefix(first.as_str());
+    if part.is_some_and(|part| part.starts_with('_')) {
+        Fit::General
+    } else {
+        // `std::fmt::Write` is not `std::io::Write`.
+        Fit::Unknown
+    }
 }
 
 /// A type with only the last part of each path.
@@ -530,19 +561,28 @@ fn args_fit(shown: Option<&str>, written: Option<&str>, block: &Block) -> Fit {
         let parts = split_outside(inner, ",")?;
         Some(parts.into_iter().map(str::to_owned).collect())
     };
-    match (shown, written) {
-        (None, None) => Fit::Exact,
-        (Some(shown), Some(written)) => match (list(shown), list(written)) {
-            (Some(shown), Some(written)) if shown.len() == written.len() => {
-                let fits = shown.iter().zip(&written);
-                let fits = fits.map(|(shown, written)| text_fit(shown, written, false, block));
-                fits.min().unwrap_or(Fit::Exact)
-            }
-            // A default argument is printed, and the source leaves it out.
-            _ => Fit::General,
-        },
-        _ => Fit::General,
-    }
+    let (Some(shown), Some(written)) = (
+        shown.map_or_else(|| Some(Vec::new()), list),
+        written.map_or_else(|| Some(Vec::new()), list),
+    ) else {
+        return Fit::Unknown;
+    };
+    let both = shown.iter().zip(&written);
+    let both = both.map(|(shown, written)| text_fit(shown, written, false, block));
+    // The compiler leaves a default argument out. The one of `PartialEq` is the
+    // type itself. Any other that only the source writes may not be a default,
+    // and one that only the frame shows is not.
+    let self_type = without_paths(&tight(&block.self_type));
+    let more = written.iter().skip(shown.len()).map(|written| {
+        let is_parameter = block.parameters.contains(written);
+        if is_parameter || written == "Self" || without_paths(written) == self_type {
+            Fit::General
+        } else {
+            Fit::Unknown
+        }
+    });
+    let longer = (shown.len() > written.len()).then_some(Fit::Unknown);
+    both.chain(more).chain(longer).min().unwrap_or(Fit::Exact)
 }
 
 #[cfg(test)]

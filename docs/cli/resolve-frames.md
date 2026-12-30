@@ -88,6 +88,8 @@ and no `at file:line` (issue #839). The name is matched as a whole:
   frame is `unresolved`. So is a function that a macro or a `derive` makes, a
   trait object whose type the compiler spells in another way, a function in a
   submodule of a test target, and a name that is cut off at 200 characters.
+- A trait that the source writes without a path (`impl Write for Pool`) is taken
+  for the one in the frame. The scan does not follow the import to its crate.
 
 To get lines in a release build, set `debug = "line-tables-only"` in
 `[profile.release]`.

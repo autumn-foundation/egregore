@@ -449,6 +449,36 @@ fn a_type_is_told_from_another_with_its_name() {
 }
 
 #[test]
+fn a_method_that_the_scan_does_not_have_is_not_another_one() {
+    let files = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "#[derive(PartialEq)]\npub struct P(u8);\nimpl PartialEq<u8> for P {\n    fn eq(&self, _: &u8) -> bool { true }\n}\nimpl std::fmt::Write for P {\n    fn write_fmt(&mut self, _: std::fmt::Arguments<'_>) -> std::fmt::Result { Ok(()) }\n}\n",
+        ),
+    ];
+    check(
+        &files,
+        &[
+            (
+                "<app::P as core::cmp::PartialEq<u8>>::eq",
+                "resolved src/lib.rs:4",
+            ),
+            // The derive makes this one.
+            ("<app::P as core::cmp::PartialEq>::eq", "unresolved"),
+            (
+                "<app::P as core::fmt::Write>::write_fmt",
+                "resolved src/lib.rs:7",
+            ),
+            ("<app::P as std::io::Write>::write_fmt", "unresolved"),
+        ],
+    );
+}
+
+#[test]
 fn a_python_function_is_never_a_rust_frame() {
     let files = [
         (
