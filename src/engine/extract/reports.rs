@@ -17,6 +17,7 @@ use crate::ir::{
     SpanCode, SpanSignaturePayload, StackFrame,
 };
 use crate::log_resolve::{is_external, simple_name};
+use crate::query::is_verification_domain_record;
 use chrono::DateTime;
 
 use crate::engine::extract::error::ExtractError;
@@ -295,6 +296,7 @@ fn report_labels(id: &str) -> &'static [NodeLabel] {
             NodeLabel::Failure,
             NodeLabel::Run,
             NodeLabel::Post,
+            // Only a `CommandEvidence`.
             NodeLabel::Check,
         ],
         Some("log") => &[NodeLabel::ErrorSignature, NodeLabel::SpanSignature],
@@ -408,7 +410,17 @@ fn place_of(record: &GraphRecord) -> Option<Place> {
         // The records of `eg` have a post as an observation and an artifact.
         (NodeKind::Observation, true) => Place::Node(NodeLabel::Post),
         (NodeKind::Artifact, true) => Place::Part,
-        _ => place(*kind),
+        _ => match place(*kind) {
+            // A command in the transcript of an agent has the kind of a check,
+            // and only the agent says that it ran (#591). A `Check` does not
+            // say that, so it could prove a claim of that agent.
+            Place::Node(NodeLabel::Check)
+                if *kind != NodeKind::CommandEvidence && !is_verification_domain_record(record) =>
+            {
+                Place::None
+            }
+            place => place,
+        },
     })
 }
 
@@ -1249,8 +1261,11 @@ fn check(record: &GraphRecord, to: &mut Properties) {
     };
     author(record, to);
     text(to, "quality", evidence_quality.as_deref());
+    // This kind says that only an agent vouches for the check, so no other name
+    // can take its place.
     let kind = verification_kind
         .as_deref()
+        .filter(|_| *kind != NodeKind::CommandEvidence)
         .unwrap_or_else(|| kind.as_str());
     text(to, "kind", Some(kind));
     text(to, "status", status.as_deref());

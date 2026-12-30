@@ -90,7 +90,10 @@ differences above.
 **`record_observation`, `record_decision`, `record_failure`**: the rules and the
 redaction are those of [write-decision](../cli/write-decision.md) and `eg write`.
 A claim names nodes that the store has. When one is not there, nothing is
-written.
+written. A `Check` of the kind `CommandEvidence` has the exit code that an agent
+gave it, so it is no `verification` for a claim: the answer is `invalid_field`.
+`browse_nodes` and `inspect_store` count by label, so they list it with the other
+checks.
 
 **`inspect_store`**: the counts are by the labels of the new store. A deleted
 node counts as a tombstone.

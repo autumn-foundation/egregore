@@ -10,6 +10,7 @@ use crate::explore::{
     BROWSE_DEFAULT_LIMIT, BROWSE_MAX_LIMIT, BrowseQuery, DISCLAIMER, FIELD_MAX_CHARS,
     NEIGHBORS_DEFAULT_LIMIT, NEIGHBORS_MAX_LIMIT, ROW_SUMMARY_MAX_CHARS,
 };
+use crate::ir::NodeKind;
 use serde_json::{Map, Value, json};
 
 use crate::engine::tools::error::ToolError;
@@ -49,6 +50,20 @@ pub const fn domain(label: NodeLabel) -> &'static str {
         | NodeLabel::ErrorHour
         | NodeLabel::SpanSignature
         | NodeLabel::SpanHour => "log",
+    }
+}
+
+/// The domain of the record of `eg` that stands for a node.
+///
+/// `eg write command-evidence` lets an agent give the exit code itself, so such
+/// a check is agent memory. No claim is verified by it.
+pub fn domain_of(entry: &Entry) -> &'static str {
+    let said = entry.label == NodeLabel::Check
+        && entry.stored.text("kind") == Some(NodeKind::CommandEvidence.as_str());
+    if said {
+        "agent_memory"
+    } else {
+        domain(entry.label)
     }
 }
 

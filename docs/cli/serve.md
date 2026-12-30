@@ -89,8 +89,10 @@ code. The code feed reads the code again from Git.
   feed that brings the code, for 14 days.
 - A report that a feed has already given a newer state stays as it is.
 - Kinds that have no place in the new store yet, such as an `Artifact`, are not
-  copied. The log names them with their counts. Keep the old store until step 6 of
-  the ADR brings them.
+  copied. Nor are the commands in the transcripts of agents (`CommandRun` with an
+  `agent_memory:` ID): in the new store they would be checks, and an agent could
+  prove its own claim with them. The log names them with their counts. Keep the
+  old store until step 6 of the ADR brings them.
 - A copy that failed is tried again at the next start. One that is done never runs
   again, so the flag can stay. A path that is not there copies nothing.
 

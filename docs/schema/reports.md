@@ -38,7 +38,9 @@ whole batch and nothing is written.
 | `Task`, `GitHubIssue`, `PR` | `Task`, with its `handle` (`owner/repo#12`) and `url` |
 | `AcceptanceCriterion` | `Criterion`, contained by its `Task` |
 | `Review`, and each change of one | `Review` |
-| `Verification` and the other proofs | `Check` |
+| `Verification` and the other proofs | `Check`, when the record ID starts with `verification:` |
+| `CommandEvidence` | `Check` of that `kind`. An agent gave its exit code, so no claim can cite it as verification |
+| Another proof whose ID starts with `agent_memory:`, such as a command in a transcript | Nothing. Only the agent says that it ran, and a `Check` would not tell |
 | `AgentRun` and its tool calls | `Run`, with the calls in `tools` |
 | `Observation`, `Decision`, `Failure` | The same names. They are claims of their `author` |
 | A board post | `Post`. It is not an `Observation`, so it is never read as a claim |
