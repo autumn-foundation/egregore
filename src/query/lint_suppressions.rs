@@ -1,7 +1,5 @@
-use std::collections::BTreeMap;
-
 use super::RepositoryIndex;
-use super::inventory_scope::{InventoryView, symbols_by_path};
+use super::inventory_scope::{InventoryView, nodes_by_path, symbols_by_path};
 use crate::ir::{GraphRecord, LintSuppressionScope, NodeKind};
 
 // ── Lint-suppression inventory (issue #227) ─────────────────────────────────
@@ -90,21 +88,7 @@ pub fn lint_suppressions<'a>(
     // annotates that node, not a symbol, so a Module/Import node starting
     // between the attribute and the nearest following symbol vetoes the
     // attribution (the row honestly reports no enclosing symbol).
-    let mut blockers_by_path: BTreeMap<&str, Vec<&GraphRecord>> = BTreeMap::new();
-    for record in records {
-        if let GraphRecord::Node {
-            kind: NodeKind::Module | NodeKind::Import,
-            repo_relative_path: Some(path),
-            span: Some(_),
-            ..
-        } = record
-        {
-            blockers_by_path
-                .entry(path.as_str())
-                .or_default()
-                .push(record);
-        }
-    }
+    let blockers = nodes_by_path(records, &[NodeKind::Module, NodeKind::Import]);
 
     // 5. The latest write of each suppression in scope, in row order.
     let mut suppressions: Vec<LintSuppressionRow<'a>> = Vec::new();
@@ -163,7 +147,7 @@ pub fn lint_suppressions<'a>(
                     } => span.start_byte,
                     _ => usize::MAX,
                 };
-                let blocked = blockers_by_path
+                let blocked = blockers
                     .get(path.as_str())
                     .into_iter()
                     .flatten()
