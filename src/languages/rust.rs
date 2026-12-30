@@ -340,6 +340,8 @@ struct RustExtractor<'graph, 'source> {
     /// ancestor's attribute run is walked once per file. A pure function of
     /// the AST, so caching cannot change any answer.
     ancestor_cfg_gates: RefCell<BTreeMap<usize, Vec<String>>>,
+    /// The [`exact_cfg_gates`] of each ancestor, by node ID.
+    ancestor_exact_gates: RefCell<BTreeMap<usize, Vec<String>>>,
     /// `true` when the whole file lives under a top-level `tests/` or
     /// `benches/` directory (Cargo's integration-test and bench roots).
     file_in_test_root: bool,
@@ -407,8 +409,7 @@ struct RustExtractor<'graph, 'source> {
 
 /// The `cfg` predicates that a function is under.
 struct FunctionGates {
-    /// Those of its own `#[cfg(…)]` attributes, not of a `#[cfg_attr(…)]`,
-    /// which leaves the function in place.
+    /// Those of its own attributes ([`exact_cfg_gates`]).
     own: Vec<String>,
     /// Those of every item around it.
     enclosing: Vec<String>,
@@ -573,6 +574,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             pattern_attributes: VecDeque::new(),
             file_cfg_gates,
             ancestor_cfg_gates: RefCell::new(BTreeMap::new()),
+            ancestor_exact_gates: RefCell::new(BTreeMap::new()),
             file_in_test_root: path_segments(&file.repo_relative_path)
                 .first()
                 .is_some_and(|segment| segment == "tests" || segment == "benches"),
@@ -2803,6 +2805,21 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         gates
     }
 
+    /// The conditions for the items around `node` to be there at all.
+    fn enclosing_exact_gates(&self, node: Node<'_>) -> Vec<String> {
+        let mut cache = self.ancestor_exact_gates.borrow_mut();
+        let mut gates = Vec::new();
+        let mut current = node.parent();
+        while let Some(parent) = current {
+            let own = cache
+                .entry(parent.id())
+                .or_insert_with(|| exact_cfg_gates(&leading_attribute_run(parent), self.source));
+            gates.extend_from_slice(own);
+            current = parent.parent();
+        }
+        gates
+    }
+
     /// Collects the cfg predicates of every lexically enclosing item, outermost
     /// first (issue #190). Walks the Tree-sitter parent chain: each ancestor's own
     /// `#[cfg(...)]` / `#[cfg_attr(...)]` attributes contribute their predicates,
@@ -3361,7 +3378,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 id.clone(),
                 FunctionGates {
                     own: exact_cfg_gates(run, self.source),
-                    enclosing: self.enclosing_cfg_gates(node),
+                    enclosing: self.enclosing_exact_gates(node),
                 },
             );
         }
@@ -5580,18 +5597,40 @@ fn own_cfg_gates(node: Node<'_>, run: &[Node<'_>], source: &str) -> Vec<String> 
     gates
 }
 
-/// The predicates of the `#[cfg(…)]` attributes in `run`, without those of a
-/// `#[cfg_attr(…)]`: the conditions for the item to be there at all.
+/// The conditions for the item with the attributes `run` to be there at all.
 fn exact_cfg_gates(run: &[Node<'_>], source: &str) -> Vec<String> {
     run.iter()
-        .filter(|sibling| {
-            sibling.kind() == "attribute_item"
-                && first_descendant_of_kind(**sibling, "attribute")
-                    .and_then(|attribute| attribute.named_child(0))
-                    .is_some_and(|name| node_source(name, source).trim() == "cfg")
+        .filter(|sibling| sibling.kind() == "attribute_item")
+        .filter_map(|sibling| first_descendant_of_kind(*sibling, "attribute"))
+        .flat_map(|attribute| {
+            presence_gates(&normalize_cfg_predicate(node_source(attribute, source)))
         })
-        .filter_map(|sibling| cfg_predicate_from_attribute(*sibling, source))
         .collect()
+}
+
+/// The conditions that the text of one attribute puts on its item. A
+/// `cfg_attr(p, …)` puts one on it only through a `cfg(q)` that it adds: the
+/// item is there unless `p` holds and `q` does not.
+fn presence_gates(attribute: &str) -> Vec<String> {
+    let Some((name, arguments)) = attribute
+        .trim()
+        .strip_suffix(')')
+        .and_then(|text| text.split_once('('))
+    else {
+        return Vec::new();
+    };
+    let mut arguments = split_top_level(arguments, ',').into_iter().map(str::trim);
+    let Some(predicate) = arguments.next().filter(|text| !text.is_empty()) else {
+        return Vec::new();
+    };
+    match name.trim() {
+        "cfg" => vec![predicate.to_owned()],
+        "cfg_attr" => arguments
+            .flat_map(presence_gates)
+            .map(|added| format!("any(not({predicate}), {added})"))
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// The predicates that all hold where the cfg predicate `gate` does: those in

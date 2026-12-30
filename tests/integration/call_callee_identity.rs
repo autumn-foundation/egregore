@@ -1517,6 +1517,53 @@ mod outside {
     }
 }
 
+/// A `cfg_attr` takes an item away only when it adds a `cfg` (Codex on PR 879).
+/// Its own predicate is no condition for the item.
+#[test]
+fn cfg_attr_is_a_condition_only_when_it_adds_a_cfg() {
+    let scan = scan(&[(
+        "src/lib.rs",
+        r#"
+mod fallback { pub fn added() {} pub fn nested() {} pub fn harmless() {} pub fn gated() {} }
+#[cfg_attr(unix, allow(dead_code))]
+mod user {
+    use crate::fallback::*;
+    #[cfg_attr(unix, cfg(feature = "local"))]
+    fn added() {}
+    #[cfg_attr(unix, inline, cfg_attr(test, cfg(feature = "local")))]
+    fn nested() {}
+    #[cfg_attr(unix, inline)]
+    fn harmless() {}
+    #[cfg(unix)]
+    fn gated() {}
+    fn go() { added(); nested(); harmless(); gated(); }
+    #[cfg_attr(unix, inline)]
+    fn go_attributed() { gated(); }
+    #[cfg_attr(unix, cfg(feature = "local"))]
+    fn go_added() { added(); }
+}
+"#,
+    )]);
+    for (caller, name) in [
+        ("user::go", "added"),
+        ("user::go", "nested"),
+        ("user::go", "gated"),
+        ("user::go_attributed", "gated"),
+    ] {
+        for module in ["user", "fallback"] {
+            let callee = format!("{module}::{name}");
+            assert_eq!(scan.call(caller, &callee), Some("ambiguous"), "{callee}");
+        }
+    }
+    for (caller, name) in [("user::go", "harmless"), ("user::go_added", "added")] {
+        assert_eq!(
+            scan.call(caller, &format!("user::{name}")),
+            Some("resolved")
+        );
+        assert_eq!(scan.call(caller, &format!("fallback::{name}")), None);
+    }
+}
+
 /// The constructor of a tuple struct hides the globs of its module (issue
 /// #867). A struct with named fields has none.
 #[test]
