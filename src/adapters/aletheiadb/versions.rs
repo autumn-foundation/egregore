@@ -198,6 +198,11 @@ impl HistoryVersions {
         self.lines.at(commit, record)
     }
 
+    /// Whether the commit `sha` is stored as versions.
+    pub(super) fn has_commit(&self, sha: &str) -> bool {
+        self.by_sha.contains_key(sha)
+    }
+
     /// Whether the tree record `id` is there at the commit `sha`.
     pub(super) fn holds_at(&self, id: &str, sha: &str) -> bool {
         self.at(id, sha).is_some()
