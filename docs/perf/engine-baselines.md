@@ -104,3 +104,54 @@ d112  fresh               7120362     4633556            0       0
   error ever had, and the feed drops those. At `d112` that is 79% of `log_hour`.
 - `project` is the whole project file again, so its size is the work. `browse` and
   `inspect` count each label, and each count looks at every node too.
+
+## After: the repositories through the key index
+
+`REPOS` has a range on the key (`WHERE r.key > ''`), which every label has an
+ordered index on. Each node has a key, so the answer is the same: all
+repositories, deleted ones too. Same harness, machine and stores.
+
+| Ir, before → after | `d7` | `d28` | `d112` | Δ at `d112` |
+|---|---:|---:|---:|---:|
+| `views` in one answer | 1.73M → 0.10M | 3.23M → 0.10M | 9.27M → 0.10M | **−99%** |
+| `context` | 5.9M → 3.3M | 6.5M → 4.3M | 12.6M → 3.4M | −73% |
+| `symbol_at` | 4.4M → 2.7M | 5.9M → 2.7M | 12.9M → 2.8M | −79% |
+| `neighbors` | 4.9M → 3.3M | 6.5M → 3.3M | 12.6M → 3.4M | −73% |
+| `blast_other` | 5.4M → 4.8M | 7.0M → 3.8M | 13.1M → 4.0M | −70% |
+| `task` | 4.8M → 3.2M | 6.3M → 3.2M | 12.4M → 3.4M | −72% |
+| `fresh` | 3.3M → 2.5M | 4.1M → 2.5M | 7.1M → 2.6M | −64% |
+| `claim` | 2.2M → 1.5M | 3.0M → 1.4M | 7.2M → 2.5M | −66% |
+| `failures` | 6.0M → 4.5M | 11.4M → 8.5M | 34.6M → 25.5M | −26% |
+| `blast_claimed` | 12.6M → 11.9M | 18.6M → 14.4M | 38.6M → 30.2M | −22% |
+| `inspect` | 15.8M → 14.0M | 26.9M → 23.8M | 72.2M → 63.0M | −13% |
+| `browse` | 26.1M → 24.5M | 44.4M → 41.3M | 118.6M → 109.7M | −8% |
+| `blast_file` | 77.2M → 76.5M | 79.5M → 75.7M | 84.2M → 74.8M | −11% |
+| `hot_paths` | 94.9M → 93.6M | 97.1M → 94.0M | 102.0M → 93.1M | −9% |
+
+A small answer no longer grows with the store. The requests that are not in the
+table make no `View`.
+
+## After: a write of reports reads only the links that it compares
+
+`Store::links_of` reads the links of the labels that it gets, from the index of
+the database by label. The writer asks for `ABOUT` and `MENTIONS`, the two that it
+kept before.
+
+| Before → after | `d7` | `d28` | `d112` | Δ at `d112` |
+|---|---:|---:|---:|---:|
+| `log_hour`, Ir | 20.1M → 9.3M | 51.8M → 10.5M | 187.6M → 16.0M | −91% |
+| `log_hour`, `reads` | 4,441 → 409 | 16,537 → 409 | 64,921 → 409 | **−99%** |
+| `log_again`, Ir | 25.3M → 17.0M | 62.4M → 23.4M | 223.5M → 49.5M | −78% |
+| `log_again`, `reads` | 4,489 → 433 | 16,585 → 433 | 64,969 → 433 | **−99%** |
+| `project`, Ir | 8.5M → 8.6M | 34.7M → 35.1M | 137.2M → 138.1M | +1% |
+
+- `project` pays for two lookups by label in place of one of all links, for 1,121
+  tasks with no links: 1.3 million, under 1%.
+- `log_again` also holds the compaction of the links that the database does in the
+  background (17 million of the 49.5 at `d112`). What still grows in both is
+  `Store::edges_out`: the plan of a write lists all links of one label out of a node
+  to find the one to an hour. It reads their targets only, not their content.
+
+Both changes together: 35,784 rows of `--equivalence` have the sha256
+`e549fcb36853ce374002c35032d83fc11f3a55ff18f8b5de59b5aedcb87c165f` on the baseline
+and after each change. The hash depends on when the stores were built.
