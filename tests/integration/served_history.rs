@@ -427,13 +427,7 @@ fn blast_radius_cites_the_working_tree_after_a_refresh() {
     let fx = fixture();
     let repo = fx.root.join("repo");
     let store = fx.root.join("refreshed");
-    eg(&[
-        "init",
-        text(&repo),
-        "--no-embed",
-        "--data-dir",
-        text(&store),
-    ]);
+    super::old_layout::fill(&repo, &store, &[]);
     let lib = repo.join("src/lib.rs");
     let edited = format!("// moved\n{}", fs::read_to_string(&lib).expect("lib.rs"));
     fs::write(&lib, edited).expect("edit lib.rs");

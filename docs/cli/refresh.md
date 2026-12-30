@@ -20,6 +20,12 @@ eg refresh <repo_path> --data-dir <dir> [--cache <path>] [--format json|text] [-
 `--watch` keeps the store current automatically until stopped; see
 [Auto-refresh (`--watch`)](#auto-refresh---watch).
 
+In a [store of the new layout](../schema/store.md), which [`eg init`](init.md) makes, it is simpler
+than the rest of this page says: there is no cache, and the store itself is what each file is
+compared with. [lanes.md](../schema/lanes.md#refresh) says what differs. An empty directory
+becomes such a store. A directory that does not exist is still `no_prior_scan`, so that a typing
+error makes no store.
+
 ---
 
 ## Shortest Workflow
@@ -123,8 +129,8 @@ deleted files.
 
 ### The first refresh (no cache yet)
 
-`eg init` and `eg scan` + `eg ingest` write no `codegraph-cache.json`, and
-`eg init` and a failed refresh delete an existing one. A refresh with no cache rebuilds every file, and has
+`eg scan` + `eg ingest` write no `codegraph-cache.json`, and a failed
+refresh deletes an existing one. A refresh with no cache rebuilds every file, and has
 no previous per-file record sets to diff, so it reads the stored diff from the
 store instead: every live, non-history code record that a working-tree scan
 wrote for THIS repository and that the refreshed tree no longer produces is
@@ -156,7 +162,6 @@ facts a working-tree scan emits) qualify; `Commit`, `Change`, the replay tip
 and the `Repository` node never do. The tombstone is a current-state
 retirement: `query symbol` shows the record as `status: deleted`, and
 `--at`, `--as-of` and `--all-history` still read every history version.
-`eg init` applies the same rule to the tree it scanned.
 
 ---
 
@@ -166,13 +171,11 @@ When `HEAD` has moved past the commit the store's history was replayed to
 (its `HistoryReplayTip`), a refresh appends the new commits to the history
 as well, after the tree. It replays only `tip..HEAD` and ingests only the
 records the store does not already hold, so the cost tracks the new
-commits. A store caught up this way converges with a fresh `eg init` of the
-same tree (`eg init` then answers `already_current`, exit 3).
+commits.
 
 To resume, the store keeps the last replay as a frontier at
-`<data-dir>/history-frontier.jsonl`. `eg init` writes it for a full-history
-replay (a windowed `--max-commits`/`--since`/`--from`/`--to` replay is not a
-frontier). It costs one more copy of the history graph on disk.
+`<data-dir>/history-frontier.jsonl`. It costs one more copy of the history
+graph on disk.
 
 The resume streams the frontier, so its memory is a few fields per stored
 record plus one new commit's tree, not the whole history (issue #651). The
@@ -188,7 +191,7 @@ as `history:`, and its `message`, when there is one, as `history_message:`.
 | `advanced` | New commits replayed from the frontier and ingested. |
 | `bootstrapped` | No usable frontier (an older store, or a deleted file): the full history replayed once and a frontier was kept. |
 | `current` | The newest commit of the store's history already is `HEAD` (a full or a bounded history). |
-| `bounded_history` | The store was built with a history window (`--max-commits`, `--since`, `--from`/`--to`) that does not reach `HEAD`. Nothing is replayed: a refresh does not extend a bounded history. `tip` is the window's newest commit, and `message` names the `eg init` command that adds the new commits. |
+| `bounded_history` | The store was built with a history window (`--max-commits`, `--since`, `--from`/`--to`) that does not reach `HEAD`. Nothing is replayed: a refresh does not extend a bounded history. `tip` is the window's newest commit, and `message` names the `eg init` command that makes a new store with them. |
 | `no_history` | The store holds no history for this repository (built by `scan` + `ingest`, or an unborn `HEAD`). Nothing is replayed. |
 | `diverged` | The tip is not an ancestor of `HEAD`: a branch switch, rebase or force push. Nothing is replayed; the store keeps the history it has, and returning to that line resumes. To replay the new line instead, delete the frontier and refresh. |
 | `skipped_encrypted_store` | An encrypted store keeps no plaintext frontier beside it, so its history is not caught up. |

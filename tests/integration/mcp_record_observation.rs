@@ -824,7 +824,7 @@ fn malformed_calls_against_live_daemon_write_nothing() {
 fn missing_daemon_returns_structured_daemon_error() {
     let temp = tempfile::tempdir().expect("temp dir should be created");
     let data_dir = temp.path().join("store");
-    fs::create_dir_all(&data_dir).expect("should create data dir");
+    super::old_layout::begin(&data_dir);
     let server = EgregoreMcpServer::new(data_dir.clone());
 
     let raw = server.record_observation(

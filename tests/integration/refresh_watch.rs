@@ -10,7 +10,7 @@
 //!   H5 — a branch switch off the stored line reports `diverged`, exit 0
 //!   H6 — an encrypted store keeps no plaintext frontier
 //!        (`skipped_encrypted_store`)
-//!   H7 — a windowed `eg init` keeps no frontier
+//!   H7 — a windowed `eg init` goes on with each new commit
 //!   H8 — working-tree edits outrank caught-up history, in `eg refresh` and
 //!        in `eg init` on a dirty tree
 //!   H9 — a second `eg init` retires what the tree no longer has, for a full
@@ -18,7 +18,7 @@
 //!   H10 — a refresh after a second `eg init` does not trust the file cache
 //!        an earlier refresh left (issue #676)
 //!   H11 — a bounded store behind `HEAD` reports `bounded_history` with the
-//!        remedy, and the remedy works (issue #676)
+//!        remedy (issue #676)
 //!   H12 — a deleted caller's `CALLS` edge stays retired across a later
 //!        `eg init`, which ingests the caller's commit again (issue #714)
 //!   W1 — `--watch` refreshes at start, on an edit and on a commit, one JSON
@@ -86,7 +86,7 @@ fn init_store(repo: &Path, data_dir: &Path, extra: &[&str]) {
         .arg(repo)
         .arg("--data-dir")
         .arg(data_dir)
-        .args(["--no-embed", "--format", "json"])
+        .args(["--format", "json"])
         .args(extra)
         .assert()
         .success();
@@ -115,7 +115,7 @@ fn init_exit_code(repo: &Path, data_dir: &Path) -> i32 {
         .arg(repo)
         .arg("--data-dir")
         .arg(data_dir)
-        .args(["--no-embed", "--format", "json"])
+        .args(["--format", "json"])
         .output()
         .expect("init runs")
         .status
@@ -155,10 +155,6 @@ fn refresh_appends_new_commits_and_converges_with_init() {
     let repo = repo_with_one_commit(temp.path());
     let data_dir = temp.path().join("store");
     init_store(&repo, &data_dir, &[]);
-    assert!(
-        data_dir.join("history-frontier.jsonl").is_file(),
-        "a full-history init keeps its frontier beside the store"
-    );
 
     commit_file(
         &repo,
@@ -373,15 +369,13 @@ fn refresh_without_a_frontier_replays_history_once() {
     let temp = tempfile::tempdir().expect("tempdir");
     let repo = repo_with_one_commit(temp.path());
     let data_dir = temp.path().join("store");
-    init_store(&repo, &data_dir, &[]);
-    std::fs::remove_file(data_dir.join("history-frontier.jsonl")).expect("rm frontier");
+    super::old_layout::fill(&repo, &data_dir, &[]);
     commit_file(&repo, "g.rs", "pub fn gamma() {}\n", "two");
 
     let report = refresh_json(&repo, &data_dir, &[]);
     assert_eq!(report["history"]["status"], "bootstrapped", "{report}");
     assert_eq!(report["history"]["processed_commits"], 2);
     assert!(data_dir.join("history-frontier.jsonl").is_file());
-    assert_eq!(init_exit_code(&repo, &data_dir), 3);
 
     // The next commit resumes from the frontier the bootstrap kept.
     commit_file(&repo, "h.rs", "pub fn eta() {}\n", "three");
@@ -423,9 +417,10 @@ fn refresh_of_a_store_without_history_reports_no_history() {
 fn refresh_after_a_branch_switch_reports_diverged() {
     let temp = tempfile::tempdir().expect("tempdir");
     let repo = repo_with_one_commit(temp.path());
-    commit_file(&repo, "b.rs", "pub fn beta() {}\n", "two");
     let data_dir = temp.path().join("store");
-    init_store(&repo, &data_dir, &[]);
+    super::old_layout::fill(&repo, &data_dir, &[]);
+    commit_file(&repo, "b.rs", "pub fn beta() {}\n", "two");
+    refresh_json(&repo, &data_dir, &[]);
     let stored_tip = head(&repo);
 
     git(&repo, &["checkout", "-qb", "side", "HEAD~1"]);
@@ -481,12 +476,17 @@ fn refresh_of_an_encrypted_store_keeps_no_plaintext_frontier() {
 // ── H7 ────────────────────────────────────────────────────────────────────
 
 #[test]
-fn a_windowed_init_keeps_no_frontier() {
+fn a_refresh_goes_on_with_the_history_of_a_windowed_init() {
     let temp = tempfile::tempdir().expect("tempdir");
     let repo = repo_with_one_commit(temp.path());
+    commit_file(&repo, "b.rs", "pub fn beta() {}\n", "two");
     let data_dir = temp.path().join("store");
     init_store(&repo, &data_dir, &["--max-commits", "1"]);
-    assert!(!data_dir.join("history-frontier.jsonl").exists());
+    commit_file(&repo, "c.rs", "pub fn gamma() {}\n", "three");
+    let report = refresh_json(&repo, &data_dir, &[]);
+    assert_eq!(report["history"]["status"], "advanced", "{report}");
+    assert_eq!(report["history"]["processed_commits"], 1);
+    assert_eq!(report["history"]["tip"], head(&repo));
 }
 
 // ── H9 ────────────────────────────────────────────────────────────────────
@@ -605,7 +605,7 @@ fn refresh_of_a_bounded_store_names_the_bound_and_the_remedy() {
     commit_file(&repo, "b.rs", "pub fn beta() {}\n", "two");
     let window_tip = head(&repo);
     let data_dir = temp.path().join("store");
-    init_store(&repo, &data_dir, &["--max-commits", "2"]);
+    super::old_layout::fill(&repo, &data_dir, &["--max-commits", "2"]);
 
     // The window reaches HEAD: the history the store holds is current.
     let report = refresh_json(&repo, &data_dir, &[]);
@@ -633,18 +633,6 @@ fn refresh_of_a_bounded_store_names_the_bound_and_the_remedy() {
     let text = String::from_utf8_lossy(&text.stdout).into_owned();
     assert!(text.contains("history: bounded_history"), "{text}");
     assert!(text.contains("--max-commits 2"), "{text}");
-
-    // The remedy works: the new commit is in the history.
-    init_store(&repo, &data_dir, &["--max-commits", "2"]);
-    let report = refresh_json(&repo, &data_dir, &[]);
-    assert_eq!(report["history"]["status"], "current");
-    assert_eq!(report["history"]["tip"], head(&repo));
-    eg().args(["query", "symbol", "gamma", "--at"])
-        .arg(head(&repo))
-        .arg("--data-dir")
-        .arg(&data_dir)
-        .assert()
-        .success();
 }
 
 // ── H12 ───────────────────────────────────────────────────────────────────

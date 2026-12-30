@@ -196,7 +196,7 @@ fn symbol_at_args(symbol_name: &str, commit: Option<&str>, as_of: Option<&str>) 
         commit: commit.map(str::to_owned),
         as_of: as_of.map(str::to_owned),
         tx_as_of: None,
-        data_dir: Some("/nonexistent-egregore-data-dir-issue-181".to_owned()),
+        data_dir: Some(super::old_layout::unserved().display().to_string()),
         candidate: None,
         repo_path: None,
     }

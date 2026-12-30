@@ -4,7 +4,6 @@
 #[test]
 #[allow(clippy::too_many_lines)]
 fn test_watcher_polling_and_incremental_ingestion() {
-    use aletheia_egregore::adapters::EmbeddedAletheiaSink;
     use aletheia_egregore::watch::watch;
     use std::fs;
     use std::time::Duration;
@@ -50,7 +49,24 @@ fn test_watcher_polling_and_incremental_ingestion() {
     assert!(ran_first.load(std::sync::atomic::Ordering::SeqCst));
 
     // 3. Verify that Turn 0 records are in the database
-    let reopened = EmbeddedAletheiaSink::open(temp_store.path()).expect("open store");
+    let ids = || -> std::collections::HashSet<String> {
+        let out = temp_watch_root.path().join("export.jsonl");
+        assert_cmd::Command::cargo_bin("eg")
+            .expect("binary builds")
+            .args(["export", "--data-dir"])
+            .arg(temp_store.path())
+            .arg("--out")
+            .arg(&out)
+            .assert()
+            .success();
+        let text = fs::read_to_string(&out).expect("read the export");
+        let records = aletheia_egregore::adapters::records_from_jsonl(&text).expect("records");
+        records
+            .iter()
+            .map(|record| record.id().to_owned())
+            .collect()
+    };
+    let first = ids();
 
     // Antigravity tag is antigravity-jsonl. We derive stable session ID by hashing path
     let abs_path = fs::canonicalize(&transcript_path).unwrap_or_else(|_| transcript_path.clone());
@@ -63,12 +79,7 @@ fn test_watcher_polling_and_incremental_ingestion() {
         &path_hash,
     ]);
 
-    let session_node = reopened
-        .read_back(&expected_session_id)
-        .expect("read session node")
-        .expect("session node exists");
-
-    assert_eq!(session_node.id(), &expected_session_id);
+    assert!(first.contains(&expected_session_id));
 
     // Let's verify Turn 0 node exists
     let expected_turn_0_id = aletheia_egregore::ir::agent_memory_stable_id(&[
@@ -82,14 +93,7 @@ fn test_watcher_polling_and_incremental_ingestion() {
         ]),
         "0",
     ]);
-    let turn_0_node = reopened
-        .read_back(&expected_turn_0_id)
-        .expect("read turn 0 node")
-        .expect("turn 0 node exists");
-
-    assert_eq!(turn_0_node.id(), &expected_turn_0_id);
-
-    drop(reopened);
+    assert!(first.contains(&expected_turn_0_id));
 
     // 4. Append Turn 1 to the transcript file
     let turn_1_jsonl = concat!(
@@ -125,7 +129,7 @@ fn test_watcher_polling_and_incremental_ingestion() {
     assert!(ran_second.load(std::sync::atomic::Ordering::SeqCst));
 
     // 6. Verify that Turn 1 is now also in the database with the same session ID
-    let reopened2 = EmbeddedAletheiaSink::open(temp_store.path()).expect("reopen store");
+    let second = ids();
 
     let expected_turn_1_id = aletheia_egregore::ir::agent_memory_stable_id(&[
         "node",
@@ -139,18 +143,8 @@ fn test_watcher_polling_and_incremental_ingestion() {
         "1",
     ]);
 
-    let turn_1_node = reopened2
-        .read_back(&expected_turn_1_id)
-        .expect("read turn 1 node")
-        .expect("turn 1 node exists");
-
-    assert_eq!(turn_1_node.id(), &expected_turn_1_id);
-
-    // Turn 0 should still be there, unchanged
-    let turn_0_node_check = reopened2
-        .read_back(&expected_turn_0_id)
-        .expect("read turn 0 node check")
-        .expect("turn 0 node still exists");
-
-    assert_eq!(turn_0_node_check.id(), &expected_turn_0_id);
+    assert!(!first.contains(&expected_turn_1_id));
+    assert!(second.contains(&expected_turn_1_id));
+    // What was there stays.
+    assert!(second.is_superset(&first));
 }

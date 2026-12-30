@@ -768,8 +768,7 @@ fn failure_history_error_shapes_conform_to_published_error_schema() {
 /// the from-records helper — against a data directory that cannot exist.
 #[test]
 fn daemon_failure_shape_conforms_and_differs_from_no_match() {
-    let server =
-        EgregoreMcpServer::new(Path::new("/nonexistent-egregore-data-dir-issue-194").to_path_buf());
+    let server = EgregoreMcpServer::new(super::old_layout::unserved());
     let raw = server.symbol_context(Parameters(SymbolContextArgs {
         symbol_name: "alpha_fn".to_owned(),
         candidate: None,

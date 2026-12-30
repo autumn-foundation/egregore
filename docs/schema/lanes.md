@@ -90,7 +90,9 @@ The audits, `repos`, `freshness`, `brief`, `bundle export`, `export` and `export
 read the commits, all the code of now, and the reports. `since` reads the same.
 
 - **`export`** writes the code of now and the reports, and not the code of the past. Git
-  has that, and the code feed reads it again.
+  has that, and the code feed reads it again. What `forget` and `forget-repo` hid stays out, also
+  when a later write brought it back. After `forget-repo`, that needs the repository: reports that
+  come back without it have no owner, so they are in the export. The old store left them out.
 - **`since`** gives reports only. The store does not say when it learned of the code, and
   `changes` answers that question from Git. The answer counts the records without a time.
 
@@ -135,6 +137,15 @@ that `--data-dir` names, of either kind, and `write` checks a claim that a new o
 - **One process** has the store open. While `eg serve` has it, these commands end with
   `store_contended`: send the records to its tools and feeds instead.
 
+### `init`, `watch`, `mcp` and `serve`
+
+Each of these makes a new store in a directory that is empty or not there, and goes on with the
+store that is there otherwise, of either kind. So does `refresh`, in a directory that exists.
+`ingest` and `daemon start` still make a store of the old layout. [`eg init`](../cli/init.md) is
+`refresh` with a report for a first start, and [`eg mcp`](../cli/mcp.md#how-it-uses-the-store) says how
+several agents share a store. `watch` writes the reports of each transcript and needs no
+`--embed`.
+
 ### `refresh`
 
 `eg refresh` needs no cache here: the extractor compares each file with the store
@@ -145,7 +156,7 @@ besides them. The report has the same fields. What differs:
   `eg` reads otherwise is one of them.
 - `ingest_attempted` counts the nodes and links that were written, so it is 0 when nothing
   changed.
-- `--cache` has no effect. `--raw-literals` and `--embed` are refused.
+- `--cache` and `--embed` have no effect. `--raw-literals` is refused.
 - The first refresh of an empty store reads the whole history of first parents.
 
 - A change of a `Cargo.toml` or a `Cargo.lock` is read too. As before, `freshness` does not
@@ -277,7 +288,8 @@ looked for file by file. A mark is not found by its name.
 
 A deleted symbol comes back as `status: deleted`, with the same `deletion` as in the
 [tools](tools.md#what-is-different-from-today): `commit`, `absent_at_head`, or
-`refresh` for a working tree with uncommitted changes, and no `tombstone_record_id`.
+`refresh` for a working tree with uncommitted changes, and no `tombstone_record_id`. The
+row has no `git_commit`: its version is the one before `deleted_in_commit`.
 
 Of the reports ([reports.md](reports.md#the-records-of-a-report)):
 

@@ -39,6 +39,7 @@ fn start(extra: &[&str]) -> Served {
 fn start_with_env(extra: &[&str], envs: &[(&str, &str)]) -> Served {
     let dir = tempfile::tempdir().expect("temp dir");
     let data_dir = dir.path().join(".egregore");
+    super::old_layout::begin(&data_dir);
     let mut child = Command::new(eg_path())
         .args([
             "serve",

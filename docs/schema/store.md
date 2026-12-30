@@ -1,11 +1,11 @@
 # The new store
 
 The store of ADR [the-database-is-the-engine](../adr/the-database-is-the-engine.md),
-in `src/engine/store`. `eg serve --engine` writes it, and [some lanes of `eg query`](lanes.md) read
-it. [The
-extractor](extractor.md) writes code to it, the feeds write
-[reports](reports.md), and [the tools](tools.md) read both. For the other commands `--data-dir` means a store
-of the old layout ([schema-versioning.md](schema-versioning.md)).
+in `src/engine/store`. [`eg init`](../cli/init.md), `eg refresh`, `eg watch` and `eg serve` make it
+in a new directory. [The extractor](extractor.md) writes code to it, the feeds and `eg ingest`
+write [reports](reports.md), and [the tools](tools.md) and [the lanes of `eg query`](lanes.md) read
+both. A directory that an earlier `eg` made keeps the old layout
+([schema-versioning.md](schema-versioning.md)).
 
 ## What it holds
 

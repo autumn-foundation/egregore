@@ -33,26 +33,19 @@ semantic index:
 egregore init . --data-dir .egregore
 ```
 
-`eg init` runs the whole capture pipeline in-process and prints a
-machine-readable JSON bootstrap report:
-
-1. **`scan_tree`** — parses the current working tree with Tree-sitter
-   (`.rs`, `.py`, `.ts`/`.tsx`, `.go`) into a deterministic JSONL graph
-2. **`scan_history`** — replays Git history **read-only**; your working
-   tree, `HEAD`, and Git state are never mutated
-3. **`ingest_history`** — ingests the history graph into the embedded store
-4. **`ingest_tree`** — ingests the current tree last, **with semantic
-   embeddings by default** (384-dimensional vectors for every file and
-   symbol node), so uncommitted edits win over the commit they edit
+`eg init` writes the commits of the main line, the oldest first, and then what the
+working tree has besides them. It parses `.rs`, `.py`, `.ts`/`.tsx` and `.go` with
+Tree-sitter, and only reads Git: your working tree and `HEAD` stay as they are. Then it
+prints a report:
 
 ```powershell
 egregore init . --data-dir .egregore
 # {
 #   "command": "init",
 #   "status": "rebuilt",
-#   "stages": [ {"name": "scan_tree", "status": "completed", ...}, ... ],
-#   "records": { "total": 1801, "per_domain": { "code": 1801 } },
-#   "semantics": { "present": true, "model": { "name": "sentence-transformers/all-MiniLM-L6-v2", ... } },
+#   "stages": [ {"name": "history", "status": "completed", ...}, {"name": "tree", ...} ],
+#   "records": { "total": 1801, "per_domain": { "code": 1201 } },
+#   "semantics": { "present": true, ... },
 #   "snapshot": { "head": "a1b2c3d4…", "dirty": false },
 #   "store_state": "complete"
 # }
@@ -60,37 +53,24 @@ egregore init . --data-dir .egregore
 
 Notes:
 
-- **Embeddings are on by default.** The model (~90 MB) downloads automatically
-  on first use. If generation is unavailable, `init` continues structurally
-  and says so loudly in the report (`semantics.skipped_reason`,
-  `store_state: "structural_only"`) — pass `--no-embed` to skip deliberately.
-- **Idempotent.** A second `init` on an unchanged repository converges to a
-  no-op: exit code 3, `status: "already_current"`, nothing rebuilt.
-- **History is optional.** In a non-Git directory the history stages are
-  skipped with recorded reasons and the tree store stays fully queryable.
-- **Full history by default; bound it when you need to.** History replay
-  re-extracts the whole tree at every commit, so its output (and ingest time)
-  grows with commits × tree size. On a long-lived repository pass
-  `--max-commits N`, `--since <RFC 3339>`, or `--from <rev>` (the
-  `eg scan-history` window flags): e.g. `egregore init . --data-dir .egregore
-  --max-commits 50`. The store records the window, so it is never mistaken for
-  full history. Code deleted before the window is not in the store, so a bounded
-  store cannot answer for it. Replay streams commit by commit to disk, so its
-  memory stays flat however many commits you replay.
+- **It needs no network and no model.** A search by meaning makes its own vectors, and the
+  first one downloads a small model.
+- **Idempotent.** A second `init` writes what changed since the first one. When nothing
+  did, it ends with exit code 3 and `status: "already_current"`.
+- **History is optional.** In a directory without Git, the store has the files and says
+  `partial_history`.
+- **Full history by default.** The store has a version for each change, not a copy of the
+  tree for each commit. To begin later, pass `--max-commits N`, `--since <RFC 3339>` or
+  `--from <rev>`. Code that was deleted before the window is not in the store.
 
-See [docs/cli/init.md](docs/cli/init.md) for the stage sequence, exit codes
-(0/1/2/3), the full report schema, and the partial-store guarantees.
+See [docs/cli/init.md](docs/cli/init.md) for the exit codes (0/1/2/3) and the whole report.
 
 **Keep it current.** Leave this running while you work, and the store follows
-every edit and commit (with full history, new commits are appended to the history too):
+every edit and commit:
 
 ```powershell
 egregore refresh . --data-dir .egregore --watch
 ```
-
-A store built with a history window (`--max-commits` and the like) follows every
-edit too, but its history is not extended: run the same `egregore init` again to
-add the new commits.
 
 See [docs/cli/refresh.md](docs/cli/refresh.md#auto-refresh---watch).
 
@@ -112,7 +92,7 @@ egregore query symbol <module::function> --data-dir .egregore --at <commit-sha>
 egregore query symbol <function> --data-dir .egregore --repo owner/name
 ```
 
-**Semantic queries** (natural language — needs the embedded store):
+**Semantic queries** (natural language — needs a store):
 
 ```powershell
 # Default output is JSON; pass --format text for human-readable lines
@@ -140,15 +120,16 @@ history::git_output score=0.4610 @ src/history.rs:312
 
 The semantic index finds code by **meaning**, not by name. Querying `"write nodes to database storage"` surfaces `EmbeddedAletheiaSink::write_record` even though none of those words appear in the function name.
 
-The embedding step also records **which model produced the index** (provider, name, version, dimension, content hash). `eg query semantic` refuses to answer when the query embedder's identity does not match it — two different models can share a dimension, so a dimension check alone would let a model swap or a version bump return a cosine ranking computed across incompatible vector spaces as a confident answer. Read the recorded identity with `eg inspect --data-dir .egregore`; the refusal contract and the re-ingest workflow are in [`docs/cli/semantic-index-identity.md`](docs/cli/semantic-index-identity.md).
+The command makes the vectors itself, with a small code model that it downloads at the first
+question. [lanes.md](docs/schema/lanes.md#search-by-meaning) has the details.
 
 See [docs/cli/query.md](docs/cli/query.md) for the full JSON output contract, no-result exit codes, and operator actions.
 
 ### 5. Manual alternative (multi-step)
 
-`eg init` is the recommended path. The multi-step sequence below builds the
-identical store when you need finer control — inspecting an intermediate
-graph, skipping history, or passing flags `init` does not expose:
+`eg init` is the recommended path. The sequence below gives you the graph as a file, which
+each `eg query` lane reads with `--graph`. Its `ingest` makes a store of the
+[old layout](docs/schema/lanes.md), which goes away soon:
 
 ```powershell
 egregore scan . --out graph.jsonl
@@ -234,7 +215,7 @@ egregore doctor . --format text
 > [docs/cli/doctor.md](docs/cli/doctor.md) for the full check matrix, exit codes,
 > and the distinction between the two reports.
 
-The semantic search feature uses `sentence-transformers/all-MiniLM-L6-v2` (384 dimensions, ~90 MB). `eg init` and `eg ingest --embed` download it automatically on first use. If the download fails, `eg init` continues structurally and says so in the report (`semantics.present: false`, `store_state: "structural_only"`); `eg ingest --embed` instead fails the ingest — re-run it once the model is cached, or bootstrap with `eg init`. Rust's TLS stack may not share your OS certificate store, so the most reliable way to prime the cache ahead of time is via Python:
+`eg ingest --embed` uses `sentence-transformers/all-MiniLM-L6-v2` (384 dimensions, ~90 MB). This is about a store of the old layout; one of `eg init` uses a smaller code model, which the first search downloads. `eg ingest --embed` downloads the model on first use and fails when it cannot. Rust's TLS stack may not share your OS certificate store, so the most reliable way to prime the cache ahead of time is via Python:
 
 ```powershell
 pip install -U sentence-transformers
@@ -248,13 +229,9 @@ This downloads the model to `~/.cache/huggingface/hub/`, where Rust's `hf-hub` w
 `eg mcp` is the agent integration path: a stdio MCP server exposing
 citation-bearing evidence tools (`symbol_context`, `search_code`,
 `blast_radius`, `store_freshness`, and more; `tools/list` names them all)
-against a running daemon. Start the daemon, register the server in your
-agent host with absolute `--data-dir` and `--repo-path` paths, and run the
-handshake smoke test:
-
-```powershell
-egregore daemon start --data-dir .egregore
-```
+without a daemon. Register the server in your agent host with absolute `--data-dir`
+and `--repo-path` paths, and run the handshake smoke test. Several agents can
+share one store.
 
 Copy-paste registration configs for Claude Code, Codex CLI, and Cursor, the
 five-step operator flow, per-tool output contracts, and the
@@ -349,7 +326,7 @@ Implemented surfaces:
 - `ingest` — dry-run, embedded AletheiaDB, and daemon adapters
 - `import-codex` — Codex session/rollout JSONL → agent-memory graph records (M3)
 - `query symbol / file / semantic` — structural and semantic agent queries
-- `mcp` — stdio MCP server exposing agent tools (`symbol_context`, `search_code`, `blast_radius`, … ; `tools/list` names them all) against a running daemon; see [docs/cli/mcp.md](docs/cli/mcp.md)
+- `mcp` — stdio MCP server exposing agent tools (`symbol_context`, `search_code`, `blast_radius`, … ; `tools/list` names them all); see [docs/cli/mcp.md](docs/cli/mcp.md)
 - Incremental file-cache planning with tombstones
 - AletheiaDB embedding re-export through the optional `embeddings` feature
 - Query helpers for symbol-at-commit workflows, and a semantic drift record schema with ranking lanes (`query drift`, `query drift-reach`). No `eg` command writes drift records yet; an external producer must supply them
