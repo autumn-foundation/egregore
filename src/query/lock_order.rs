@@ -16,7 +16,7 @@
 //! Every answer is the least fixpoint of one rule over the call graph, with the
 //! shortest and then first chain by record ID, so record order plays no part.
 
-mod guards;
+pub(super) mod guards;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
