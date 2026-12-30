@@ -327,13 +327,7 @@ fn a_lane_names_deleted_code() {
 #[test]
 fn a_lane_that_cannot_read_the_store_says_so() {
     let both = Both::of(Pair::fixtures());
-    for lane in [
-        &["producer-drift"][..],
-        &["symbol", "run", "--tx-as-of", "2026-01-02T00:00:00Z"],
-        &["symbol", "run", "--all-history", "--max-commits", "2"],
-        &["context", "run", "--all-history"],
-        &["deps", "#12"],
-    ] {
+    for lane in [&["producer-drift"][..]] {
         let (status, lines) = Both::ask("--data-dir", &both.store, lane);
         assert_ne!(status, Some(0), "{lane:?}");
         let said = lines.join("\n");
@@ -623,6 +617,73 @@ fn a_lane_about_the_code_at_a_commit_answers_from_the_store_as_from_a_scan() {
         found.len(),
         found.join("\n")
     );
+}
+
+/// A window makes the history begin later, in the store as in a scan.
+#[test]
+fn a_window_answers_from_the_store_as_from_a_scan() {
+    let root = tempfile::tempdir().unwrap();
+    without_merges(root.path());
+    let mut both = replayed(root.path());
+    // A window cuts only a history that has each record once.
+    both.graph = root.path().join("history.jsonl");
+    let done = Command::new(env!("CARGO_BIN_EXE_eg"))
+        .arg("scan-history")
+        .arg(root.path())
+        .args(["--repo-id-override", "demo", "--out"])
+        .arg(&both.graph)
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{done:?}");
+    let shas = main_line(root.path());
+    let (third, seventh) = (shas[2].as_str(), shas[6].as_str());
+    let mut wrong = Vec::new();
+    for window in [
+        ["--max-commits", "3"],
+        ["--max-commits", "50"],
+        ["--commits-since", "1970-01-04T12:00:00Z"],
+        ["--commits-since", "1990-01-01T00:00:00Z"],
+        ["--max-commits", "none"],
+    ] {
+        for lane in [
+            &["recency"][..],
+            &["hotspots"],
+            &["churn"],
+            &["hidden-coupling"],
+            &["ownership"],
+            &["lifeline", "helper"],
+            &["lifeline", "more"],
+            &["who", "left"],
+            &["who", "helper", "--at", third],
+            &["deltas", third, seventh],
+            &["symbol", "helper", "--at", third],
+            &["cycles"],
+        ] {
+            wrong.extend(both.differs(&[lane, &window].concat()));
+        }
+        // The order of the versions is that of the file, and so is the commit
+        // that speaks for a record.
+        for lane in [
+            &["symbol", "helper", "--all-history"][..],
+            &["symbols", "*o*", "--all-history"],
+            &["context", "helper", "--all-history"],
+        ] {
+            let lane = [lane, &window].concat();
+            let ask = |from, path| {
+                let (status, mut lines) = Both::ask(from, path, &lane);
+                lines.retain(|line| !line.contains("\"git_commit\""));
+                lines.sort_unstable();
+                (status, lines)
+            };
+            let scan = ask("--graph", &both.graph);
+            assert_eq!(ask("--data-dir", &both.store), scan, "{lane:?}");
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let lane = ["recency", "--max-commits", "3"];
+    let (_, said) = Both::ask("--data-dir", &both.store, &lane);
+    let said = said.concat();
+    assert!(said.contains("windowed_union"), "{said}");
 }
 
 /// What a merge brought in is one change of the main line, and `who` still

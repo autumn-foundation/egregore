@@ -40,6 +40,18 @@ nodes of then, and the store gives the version and the links of that time.
 stops at `--history-budget`, so ask it about a symbol or a file and not about all
 the code.
 
+`--all-history` of a lane that reads reports, such as `context`, reads the code of each
+commit too, and has the same budget.
+
+`--max-commits` and `--commits-since` make the history begin later, with the rules of
+[the history window](../adr/0016-history-windows-and-budgets.md). A version from before the first
+commit of the window begins there.
+
+`symbol --tx-as-of` and `semantic --tx-as-of` ask what the store knew at a time, and not
+what was true. Each version has the time of its write in the database, and that is what
+these read. The time of a row is the later one of the version and its commit. The answer
+of `semantic` says 0 for `temporal_snapshots`, because it reads the versions themselves.
+
 A scan of the history has each symbol again at each commit. The store has a version
 for each change. So `recency`, `hotspots` and `clone-divergence` read one record
 for a version, and `Held` (`src/query/held.rs`) says for which commits it stands. No
@@ -59,10 +71,7 @@ give an empty answer:
 
 - `producer-drift`, because the store does not say for a record which `eg` wrote it.
 - `drift` and `drift-reach`, which need records that no `eg` command writes.
-- The lanes that search by meaning, `eg audit semantic-relevance` and
-  `eg audit schema-constraints`, which are about the layout of the old store.
-- `--tx-as-of`, `--max-commits` and `--commits-since`, a handle of a task in a lane about
-  code, such as `deps '#12'`, and `--all-history` of a lane that reads reports.
+- `eg audit schema-constraints`, which is about the layout of the old store.
 
 The tools of `eg serve` answer most of these questions today ([tools.md](tools.md)).
 
@@ -75,7 +84,25 @@ read the commits, all the code of now, and the reports. `since` reads the same.
   has that, and the code feed reads it again.
 - **`since`** gives reports only. The store does not say when it learned of the code, and
   `changes` answers that question from Git. The answer counts the records without a time.
-- **`audit citations`** does not check the search by meaning.
+
+## Search by meaning
+
+`semantic`, `similar`, `semantic-context`, `semantic-memory`, `audit semantic-relevance`,
+`audit citations`, `eval-semantic` and `eval-memory-recall` need no vectors in the store
+([vectors-beside-the-store](../adr/vectors-beside-the-store.md)). The command makes them
+itself with the small code model of `eg serve`, for the code or for the memory that the
+question is about (`src/cli/meaning.rs`). So each store can answer, with or without
+`--embed`. What differs from the old layout:
+
+- The model is `minishlab/blink-code-16M-int8`, and `embedding_provenance` says so.
+  `--embed-model` with another model is refused.
+- The scores are on the scale of that model: confident from 0.50, weak from 0.37. The rows
+  and the verdict give these numbers.
+- Tests and modules are not ranked, as in the tools of `eg serve`.
+- `eg audit semantic-relevance` works, but its floors are those of the issue that asked for
+  them, and neither model reaches them over this whole repository. The first five answers
+  have the expected one for 41% of the labeled questions.
+- The first question downloads the model. After that it comes from the cache.
 
 ## The commands that write
 

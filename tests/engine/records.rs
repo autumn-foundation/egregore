@@ -5,6 +5,7 @@
 
 mod inventory;
 mod lanes;
+mod meaning;
 mod refresh;
 mod reports;
 mod same;

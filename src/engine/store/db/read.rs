@@ -207,6 +207,21 @@ impl Store {
             .map(ValidTime::from_micros))
     }
 
+    /// The node as the store had it at the time `known`, by what it knew then.
+    /// `None` when it had none, or had a deleted one.
+    ///
+    /// # Errors
+    ///
+    /// When the store is damaged.
+    pub fn known(&self, node: &Entry, known: ValidTime) -> Result<Option<Entry>, StoreError> {
+        let history = self.db.get_node_history(node.id)?;
+        let of_then = history.versions.into_iter().rfind(|stored| {
+            stored.temporal.transaction_time().start().wallclock() <= known.micros()
+        });
+        let of_then = of_then.map(|stored| entry(node.id, node.label, stored.properties));
+        Ok(of_then.transpose()?.filter(|entry| entry.live))
+    }
+
     /// Each version of a node, the oldest first. A deletion is one. A version
     /// that a [correction](crate::engine::store::Batch::correcting) replaced
     /// is not.

@@ -15,7 +15,7 @@ use anyhow::{Context, Result};
 use super::{QuerySubcommand, RetiredCode, head_view_eligible, symbol_handle_selector};
 use crate::adapters::read_copy::{ReadCopyDir, copy_store_tree};
 use crate::current_view::SpanPins;
-use crate::engine::records::{self, Past, Trees};
+use crate::engine::records::{self, Past, Trees, Window};
 use crate::engine::store::{Store, ValidTime};
 use crate::graph_index::Selector;
 use crate::ir::{EdgeLabel, GraphRecord, NodeKind};
@@ -69,6 +69,8 @@ pub(super) enum Beside {
     Builds,
     /// As [`Self::Builds`], and the symbols that differ between two commits.
     Range(String, String),
+    /// What this read names, in the code of each commit.
+    Each(Box<EngineRead>),
 }
 
 static SELECTED: Mutex<Option<EngineRead>> = Mutex::new(None);
@@ -83,10 +85,9 @@ pub(super) fn held() -> Held {
 }
 
 /// Keeps what this command reads from a new store.
-/// The new store has no windows yet, so a command with one gets nothing.
-pub(super) fn select(subcommand: &QuerySubcommand, windowed: bool) {
+pub(super) fn select(subcommand: &QuerySubcommand) {
     if let Ok(mut selected) = SELECTED.lock() {
-        *selected = plan(subcommand).filter(|_| !windowed);
+        *selected = plan(subcommand);
     }
 }
 
@@ -139,6 +140,11 @@ fn plan(subcommand: &QuerySubcommand) -> Option<EngineRead> {
         Q::Lifeline { symbol, .. } => {
             return Some(EngineRead::Past(Past::Symbol(symbol.clone())));
         }
+        Q::Symbol {
+            name,
+            tx_as_of: Some(_),
+            ..
+        } => return Some(EngineRead::Past(Past::Learned(name.clone()))),
         // It gives the last version at that time, also of a deleted symbol, and
         // counts those before it.
         Q::Symbol {
@@ -168,6 +174,18 @@ fn plan(subcommand: &QuerySubcommand) -> Option<EngineRead> {
         return Some(EngineRead::Reports(beside));
     }
     let read = plan_now(subcommand)?;
+    if let EngineRead::Resolved(handle, _) = &read
+        && super::records::is_task_shaped(handle)
+    {
+        // The task says which code it is about.
+        let beside = match moment(subcommand) {
+            _ if reads_current_code(subcommand) => Beside::Code,
+            Moment::At(trees) => Beside::At(trees),
+            Moment::Each => Beside::Each(Box::new(EngineRead::Whole)),
+            Moment::Other => return None,
+        };
+        return Some(EngineRead::Reports(beside));
+    }
     if reads_current_code(subcommand) {
         return Some(read);
     }
@@ -344,6 +362,12 @@ fn plan_reports(subcommand: &QuerySubcommand) -> Option<Beside> {
             let (base, head) = range.split_once("..").unwrap_or((range, range));
             Some(Beside::Range(base.to_owned(), head.to_owned()))
         }
+        Q::Context { name, .. } => Some(Beside::Each(Box::new(EngineRead::Symbol(name.clone())))),
+        Q::Task { .. }
+        | Q::Failures { .. }
+        | Q::Subsystem { .. }
+        | Q::EvidencePath { .. }
+        | Q::BlastRadius { .. } => Some(Beside::Each(Box::new(EngineRead::Whole))),
         Q::EvidenceFreshness { .. } => Some(Beside::Past(Past::Versions)),
         Q::Origin { symbol, .. } => Some(Beside::Past(Past::Symbol(symbol.clone()))),
         Q::Changes { base, head, .. } => Some(Beside::Past(Past::Steps {
@@ -458,7 +482,18 @@ impl EngineRead {
         Ok((records, retired))
     }
 
+    /// Its records of an open store.
+    pub(super) fn records(&self, store: &Store) -> Result<Vec<GraphRecord>> {
+        self.read(store)
+    }
+
     fn read(&self, store: &Store) -> Result<Vec<GraphRecord>> {
+        let window = super::records::windowed_commits(|| Ok(records::commits(store)?))?;
+        self.read_in(store, window.as_ref())
+    }
+
+    /// Reads the commits of a window only.
+    fn read_in(&self, store: &Store, window: Window<'_>) -> Result<Vec<GraphRecord>> {
         match self {
             Self::At(trees, read) => {
                 read.from(&|selectors| Ok(records::at(store, trees, selectors)?))
@@ -466,14 +501,14 @@ impl EngineRead {
             Self::AtEach(read) => {
                 let budget = super::records::history_budget();
                 read.from(&|selectors| {
-                    let found = records::at_each(store, selectors, budget)?;
+                    let found = records::at_each(store, selectors, budget, window)?;
                     found.map_or_else(|| Err(super::records::over_budget()), Ok)
                 })
             }
-            Self::Changes(trees) => Ok(records::changes(store, trees)?),
-            Self::Reports(beside) => reports(store, beside),
+            Self::Changes(trees) => Ok(records::changes(store, trees, window)?),
+            Self::Reports(beside) => reports(store, beside, window),
             Self::Past(past) => {
-                let (records, held) = records::past(store, past)?;
+                let (records, held) = records::past(store, past, window)?;
                 keep_held(held);
                 Ok(records)
             }
@@ -503,11 +538,6 @@ impl EngineRead {
                 get(&selectors)
             }
             Self::Resolved(handle, selectors) => {
-                anyhow::ensure!(
-                    !super::records::is_task_shaped(handle),
-                    "{handle} names a task, and the new store gives this command only code yet: \
-                     see docs/schema/lanes.md"
-                );
                 let found = get(selectors)?;
                 if super::records::resolves(&found, handle) {
                     Ok(found)
@@ -557,7 +587,11 @@ pub(super) fn open_to_read(data_dir: &Path) -> Result<ReadStore> {
 }
 
 /// Every report, and the code that goes with them.
-pub(super) fn reports(store: &Store, beside: &Beside) -> Result<Vec<GraphRecord>> {
+pub(super) fn reports(
+    store: &Store,
+    beside: &Beside,
+    window: Window<'_>,
+) -> Result<Vec<GraphRecord>> {
     let records::Reports {
         mut records,
         unkept,
@@ -571,30 +605,31 @@ pub(super) fn reports(store: &Store, beside: &Beside) -> Result<Vec<GraphRecord>
     let code = match beside {
         Beside::Code => records::read(store, &[Selector::Whole])?,
         Beside::At(trees) => records::at(store, trees, &[Selector::Whole])?,
-        Beside::Changes => records::changes(store, &Trees::Head)?,
+        Beside::Changes => records::changes(store, &Trees::Head, window)?,
         Beside::Whole => {
-            let mut code = records::changes(store, &Trees::Head)?;
+            let mut code = records::changes(store, &Trees::Head, window)?;
             code.extend(records::read(store, &[Selector::Whole])?);
             code
         }
         Beside::Past(past) => {
-            let (code, held) = records::past(store, past)?;
+            let (code, held) = records::past(store, past, window)?;
             keep_held(held);
             // Both have the commits, and only this one has those of a merge.
-            let mut all = records::changes(store, &Trees::Head)?;
+            let mut all = records::changes(store, &Trees::Head, window)?;
             let files: HashSet<_> = code.iter().filter(|r| is_file(r)).map(version).collect();
             all.retain(|record| !is_file(record) || !files.contains(&version(record)));
             let known: HashSet<(String, Option<String>)> = all.iter().map(version).collect();
             all.extend(code.into_iter().filter(|r| !known.contains(&version(r))));
             all
         }
-        Beside::Frames(trees) => frames(store, &records, trees)?,
+        Beside::Frames(trees) => frames(store, &records, trees, window)?,
         Beside::Builds => {
-            let (mut code, now) = builds(store, &records)?;
+            let (mut code, now) = builds(store, &records, window)?;
             code.extend(now);
             code
         }
         Beside::Range(base, head) => changed_between(store, &records, base, head)?,
+        Beside::Each(read) => EngineRead::AtEach(read.clone()).read_in(store, window)?,
         Beside::Named => {
             let named = named_code(&records);
             let named: Vec<Selector> = named.into_iter().map(Selector::ById).collect();
@@ -626,10 +661,10 @@ fn changed_between(
         head: head.to_owned(),
         callers: false,
     };
-    let (between, stands) = records::past(store, &range)?;
+    let (between, stands) = records::past(store, &range, None)?;
     keep_held(stands);
     let known: HashSet<_> = between.iter().map(version).collect();
-    let (older, now) = builds(store, reports)?;
+    let (older, now) = builds(store, reports, None)?;
     let mut all = with_whole_files(store, older)?;
     all.retain(|record| !known.contains(&version(record)));
     // A link of now comes last, a file or symbol of the range stays.
@@ -659,7 +694,7 @@ const fn is_file(record: &GraphRecord) -> bool {
 fn with_whole_files(store: &Store, mut code: Vec<GraphRecord>) -> Result<Vec<GraphRecord>> {
     let files = code.iter().filter(|record| is_file(record));
     let older: BTreeSet<String> = files.map(|file| file.id().to_owned()).collect();
-    let (whole, _) = records::past(store, &Past::Named(older))?;
+    let (whole, _) = records::past(store, &Past::Named(older), None)?;
     let whole = whole.into_iter().filter(is_file);
     let mut whole: HashMap<_, _> = whole.map(|file| (version(&file), file)).collect();
     for record in code.iter_mut().filter(|record| is_file(record)) {
@@ -672,13 +707,13 @@ fn with_whole_files(store: &Store, mut code: Vec<GraphRecord>) -> Result<Vec<Gra
 
 /// The commits, and all of the code at one of them. A repository without a
 /// history has code of now too.
-fn whole(store: &Store, trees: &Trees) -> Result<Vec<GraphRecord>> {
+fn whole(store: &Store, trees: &Trees, window: Window<'_>) -> Result<Vec<GraphRecord>> {
     if !matches!(trees, Trees::Head) {
         return Ok(records::at(store, trees, &[Selector::Whole])?);
     }
     let mut code = records::read(store, &[Selector::Whole])?;
     let known: HashSet<String> = code.iter().map(|record| record.id().to_owned()).collect();
-    let (commits, _) = records::past(store, &Past::Named(BTreeSet::new()))?;
+    let (commits, _) = records::past(store, &Past::Named(BTreeSet::new()), window)?;
     code.extend(commits.into_iter().filter(|r| !known.contains(r.id())));
     Ok(code)
 }
@@ -694,8 +729,13 @@ fn version(record: &GraphRecord) -> (String, Option<String>) {
 
 /// All of the code at a commit, the commits, and at each commit the code that
 /// the frames of errors name, now and at that commit.
-fn frames(store: &Store, reports: &[GraphRecord], trees: &Trees) -> Result<Vec<GraphRecord>> {
-    let mut code = whole(store, trees)?;
+fn frames(
+    store: &Store,
+    reports: &[GraphRecord],
+    trees: &Trees,
+    window: Window<'_>,
+) -> Result<Vec<GraphRecord>> {
+    let mut code = whole(store, trees, window)?;
     let target = |record: &GraphRecord| match record {
         GraphRecord::Edge {
             label: EdgeLabel::FrameResolvesTo,
@@ -720,7 +760,7 @@ fn frames(store: &Store, reports: &[GraphRecord], trees: &Trees) -> Result<Vec<G
             named.extend(found.records.iter().filter_map(target));
         }
     }
-    let (past, _) = records::past(store, &Past::Named(named))?;
+    let (past, _) = records::past(store, &Past::Named(named), window)?;
     code.extend(past);
     Ok(code)
 }
@@ -728,8 +768,12 @@ fn frames(store: &Store, reports: &[GraphRecord], trees: &Trees) -> Result<Vec<G
 /// The code that spans name in the commit of their build, and the commits with
 /// all of the code of now. The second part goes last, because the last version
 /// speaks for an ID.
-fn builds(store: &Store, reports: &[GraphRecord]) -> Result<(Vec<GraphRecord>, Vec<GraphRecord>)> {
-    let code = whole(store, &Trees::Head)?;
+fn builds(
+    store: &Store,
+    reports: &[GraphRecord],
+    window: Window<'_>,
+) -> Result<(Vec<GraphRecord>, Vec<GraphRecord>)> {
+    let code = whole(store, &Trees::Head, window)?;
     let known: Vec<GraphRecord> = reports.iter().chain(&code).cloned().collect();
     let mut older = Vec::new();
     if let Some(pins) = SpanPins::of(&known) {

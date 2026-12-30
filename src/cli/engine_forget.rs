@@ -46,7 +46,7 @@ pub(super) fn forget_repo(req: &EvictionRequest, data_dir: &Path, confirm: bool)
 
 /// What goes. A request that names no one repository ends the command.
 fn plan(store: &Store, req: &EvictionRequest) -> Result<EvictionPlan> {
-    let mut records = reports(store, &Beside::Whole)?;
+    let mut records = reports(store, &Beside::Whole, None)?;
     for record in &mut records {
         // A commit goes with its repository. No snapshot of it stays.
         if let GraphRecord::Node { temporal, .. } | GraphRecord::Edge { temporal, .. } = record {

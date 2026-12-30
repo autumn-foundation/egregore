@@ -319,6 +319,29 @@ pub(super) fn history_budget() -> usize {
     command_history_read().map_or(usize::MAX, |read| read.budget)
 }
 
+/// The commits that the window flag of this command keeps, among those that
+/// `commits` gives, each with its repository. `None` when there is no flag, or
+/// when the query reads only the commits that it names.
+#[cfg(feature = "embedded-aletheiadb")]
+pub(super) fn windowed_commits(
+    commits: impl FnOnce() -> Result<Vec<GraphRecord>>,
+) -> Result<Option<std::collections::HashSet<(String, String)>>> {
+    let Some(read) = command_history_read() else {
+        return Ok(None);
+    };
+    let Some(check) = &read.window else {
+        return Ok(None);
+    };
+    let commits = commits()?;
+    check_window(&commits, &read)?;
+    if check.targeted {
+        return Ok(None);
+    }
+    history_window::note_coverage(crate::history_delta::window_coverage(&commits, &read.view));
+    let kept = crate::history_delta::window_commits(&commits, &check.commits);
+    Ok(Some(kept))
+}
+
 /// The refusal of a read that stopped at the budget. It counted no further, so
 /// it says one more than the budget.
 #[cfg(feature = "embedded-aletheiadb")]

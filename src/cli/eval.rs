@@ -10,59 +10,29 @@ pub(crate) fn eval_semantic_cmd(
     threshold: f64,
     fp_threshold: f64,
 ) -> Result<()> {
-    use crate::embeddings::{
-        DEFAULT_EMBEDDING_MODEL_ARCHITECTURE, DEFAULT_EMBEDDING_MODEL_NAME, aletheia_embeddings,
-    };
     use crate::semantic_eval::{
         SearchHit, SemanticRelevanceCorpus, build_report, evaluate_query, format_diagnostic,
         print_report,
     };
 
-    validate_existing_embedded_store(data_dir)?;
-
+    let vectors = meaning::Vectors::open(data_dir, meaning::Topic::Code)?;
     let corpus = SemanticRelevanceCorpus::from_json_file(corpus_path)?;
-
-    let embedder = aletheia_embeddings::EmbedderBuilder::new()
-        .model_architecture(DEFAULT_EMBEDDING_MODEL_ARCHITECTURE)
-        .model_id(Some(DEFAULT_EMBEDDING_MODEL_NAME))
-        .revision(crate::reembed::cached_hub_revision(DEFAULT_EMBEDDING_MODEL_NAME).as_deref())
-        .from_pretrained_hf()
-        .context("failed to load embedding model")?;
-
-    let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
-        .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
 
     // The shared vector index may also hold agent-memory nodes (issue #91). The
     // code-relevance gate must score only deterministic code hits, exactly like
     // `eg query semantic`, so over-fetch the full pool and filter to File/Symbol
     // before scoring; otherwise embedded memory could occupy top-k slots or
     // count as ambiguous-query false positives and corrupt the gate.
-    let total_records = sink
-        .read_all_records()
-        .map(|r| r.len())
-        .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))?;
-
-    let rt =
-        crate::runtime_bridge::BlockingRuntime::new().context("failed to create tokio runtime")?;
+    let records = vectors.records()?;
 
     let mut results = Vec::new();
     for query in &corpus.queries {
-        let embed_data = rt
-            .block_on(aletheia_embeddings::embed_query(
-                &[query.text.as_str()],
-                &embedder,
-                None,
-            ))
+        let query_vector = vectors
+            .embed(&query.text)
             .with_context(|| format!("failed to embed query {}", query.id))?;
 
-        let query_vector = aletheia_embeddings::embed_data_to_dense_iter(embed_data, Some(1))
-            .next()
-            .with_context(|| format!("no embedding returned for query {}", query.id))?
-            .with_context(|| format!("embedding result not dense for query {}", query.id))?
-            .embedding;
-
-        let matches = sink
-            .semantic_search(&query_vector, total_records.max(top_k.max(3)))
+        let matches = vectors
+            .search(&records, &query_vector, records.len().max(top_k.max(3)))
             .with_context(|| {
                 format!(
                     "semantic search failed for query {} — was the store ingested with --embed?",
@@ -190,71 +160,36 @@ fn build_embedded_relevance_report(
     fp_threshold: f64,
     top_k: usize,
 ) -> crate::semantic_eval::RelevanceReport {
-    use crate::embeddings::{
-        DEFAULT_EMBEDDING_MODEL_ARCHITECTURE, DEFAULT_EMBEDDING_MODEL_NAME, aletheia_embeddings,
-    };
     use crate::semantic_eval::{
         SearchHit, SemanticRelevanceCorpus, build_relevance_report, evaluate_relevance_query,
     };
 
-    if let Err(error) = validate_existing_embedded_store(data_dir) {
-        semantic_relevance_exit("store_unavailable", &error.to_string());
-    }
+    let vectors = meaning::Vectors::open(data_dir, meaning::Topic::Code).unwrap_or_else(|error| {
+        semantic_relevance_exit("store_unavailable", &format!("{error:#}"))
+    });
 
     let corpus = SemanticRelevanceCorpus::from_json_file(corpus_path)
         .unwrap_or_else(|error| semantic_relevance_exit("corpus_load_error", &error.to_string()));
 
-    let embedder = aletheia_embeddings::EmbedderBuilder::new()
-        .model_architecture(DEFAULT_EMBEDDING_MODEL_ARCHITECTURE)
-        .model_id(Some(DEFAULT_EMBEDDING_MODEL_NAME))
-        .revision(crate::reembed::cached_hub_revision(DEFAULT_EMBEDDING_MODEL_NAME).as_deref())
-        .from_pretrained_hf()
-        .unwrap_or_else(|error| {
-            semantic_relevance_exit("embedding_model_unavailable", &error.to_string())
-        });
-
-    let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
-        .unwrap_or_else(|error| semantic_relevance_exit("store_open_error", &error.to_string()));
-
     // The shared vector index may also hold agent-memory nodes (issue #91); score
     // only deterministic code hits, exactly like `eg query semantic`, by
     // over-fetching the full pool and filtering to File/Symbol before scoring.
-    let total_records = match sink.read_all_records() {
-        Ok(records) => records.len(),
-        Err(error) => semantic_relevance_exit("store_read_error", &error.to_string()),
-    };
+    let records = vectors
+        .records()
+        .unwrap_or_else(|error| semantic_relevance_exit("store_read_error", &format!("{error:#}")));
 
     // hit-rate@10 requires keeping at least 10 code hits per query.
     let keep = top_k.max(10);
 
-    let rt = crate::runtime_bridge::BlockingRuntime::new()
-        .unwrap_or_else(|error| semantic_relevance_exit("runtime_error", &error.to_string()));
-
     let mut results = Vec::new();
     for query in &corpus.queries {
-        let embed_data = rt
-            .block_on(aletheia_embeddings::embed_query(
-                &[query.text.as_str()],
-                &embedder,
-                None,
-            ))
+        let query_vector = vectors.embed(&query.text).unwrap_or_else(|error| {
+            semantic_relevance_exit("embed_query_error", &format!("{error:#}"))
+        });
+        let matches = vectors
+            .search(&records, &query_vector, records.len().max(keep))
             .unwrap_or_else(|error| {
-                semantic_relevance_exit("embed_query_error", &error.to_string())
-            });
-
-        let query_vector =
-            match aletheia_embeddings::embed_data_to_dense_iter(embed_data, Some(1)).next() {
-                Some(Ok(dense)) => dense.embedding,
-                _ => semantic_relevance_exit(
-                    "embed_query_error",
-                    &format!("no dense embedding returned for query {}", query.id),
-                ),
-            };
-
-        let matches = sink
-            .semantic_search(&query_vector, total_records.max(keep))
-            .unwrap_or_else(|error| {
-                semantic_relevance_exit("semantic_search_error", &error.to_string())
+                semantic_relevance_exit("semantic_search_error", &format!("{error:#}"))
             });
 
         let hits: Vec<SearchHit> = matches
@@ -298,57 +233,28 @@ pub(crate) fn eval_memory_recall_cmd(
     threshold: f64,
     verified_only: bool,
 ) -> Result<()> {
-    use crate::embeddings::{
-        DEFAULT_EMBEDDING_MODEL_ARCHITECTURE, DEFAULT_EMBEDDING_MODEL_NAME, aletheia_embeddings,
-    };
     use crate::memory_recall_eval::{
         MemoryHit, MemoryRecallCorpus, build_report, evaluate_query, format_diagnostic,
         print_report,
     };
 
-    validate_existing_embedded_store(data_dir)?;
-
+    let vectors = meaning::Vectors::open(data_dir, meaning::Topic::Memory)?;
     let corpus = MemoryRecallCorpus::from_json_file(corpus_path)?;
 
-    let embedder = aletheia_embeddings::EmbedderBuilder::new()
-        .model_architecture(DEFAULT_EMBEDDING_MODEL_ARCHITECTURE)
-        .model_id(Some(DEFAULT_EMBEDDING_MODEL_NAME))
-        .revision(crate::reembed::cached_hub_revision(DEFAULT_EMBEDDING_MODEL_NAME).as_deref())
-        .from_pretrained_hf()
-        .context("failed to load embedding model")?;
-
-    let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
-        .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
-
-    let records = sink
-        .read_all_records()
-        .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))?;
+    let records = vectors.records()?;
     let by_id: BTreeMap<&str, &GraphRecord> = records.iter().map(|r| (r.id(), r)).collect();
     let (edges_from, tombstoned) = query::verification_support_indexes(&records);
 
-    let rt =
-        crate::runtime_bridge::BlockingRuntime::new().context("failed to create tokio runtime")?;
-
     let mut results = Vec::new();
     for question in &corpus.questions {
-        let embed_data = rt
-            .block_on(aletheia_embeddings::embed_query(
-                &[question.text.as_str()],
-                &embedder,
-                None,
-            ))
+        let query_vector = vectors
+            .embed(&question.text)
             .with_context(|| format!("failed to embed question {}", question.id))?;
-
-        let query_vector = aletheia_embeddings::embed_data_to_dense_iter(embed_data, Some(1))
-            .next()
-            .with_context(|| format!("no embedding returned for question {}", question.id))?
-            .with_context(|| format!("embedding result not dense for question {}", question.id))?
-            .embedding;
 
         // Fetch a generous pool, then narrow to recallable memory so `top_k`
         // bounds memory hits rather than the code+memory blend.
-        let matches = sink
-            .semantic_search(&query_vector, records.len().max(top_k))
+        let matches = vectors
+            .search(&records, &query_vector, records.len().max(top_k))
             .with_context(|| {
                 format!(
                     "semantic search failed for question {} — was the store ingested with --embed?",

@@ -18,7 +18,7 @@ pub use past::Past;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use crate::engine::store::Store;
+use crate::engine::store::{Store, ValidTime};
 use crate::engine::tools::view::record_key;
 use crate::engine::tools::{ToolError, questions, time};
 use crate::graph_index::{IndexView, Selector, Table, closure_offsets_in};
@@ -59,8 +59,27 @@ fn named(code: Code<'_>, selectors: &[Selector]) -> Result<Vec<GraphRecord>, Too
 /// # Errors
 ///
 /// As [`read`], and when an older `eg` wrote a commit.
-pub fn changes(store: &Store, trees: &Trees) -> Result<Vec<GraphRecord>, ToolError> {
-    history::changes(&Code::new(store)?, trees)
+pub fn changes(
+    store: &Store,
+    trees: &Trees,
+    window: Window<'_>,
+) -> Result<Vec<GraphRecord>, ToolError> {
+    history::changes(&Code::new(store)?, trees, window)
+}
+
+/// The commits that an answer is about, each with the record ID of its
+/// repository and its SHA. `None` for all: a window makes the history begin
+/// later.
+pub type Window<'w> = Option<&'w HashSet<(String, String)>>;
+
+/// Every commit, also those that a merge brought in, for the choice of a
+/// [`Window`]. Each one has the mark of a commit whose code can be left out.
+///
+/// # Errors
+///
+/// As [`changes`].
+pub fn commits(store: &Store) -> Result<Vec<GraphRecord>, ToolError> {
+    history::every_commit(&Code::new(store)?)
 }
 
 /// The commits of every repository that have code in the store, and the code
@@ -70,8 +89,22 @@ pub fn changes(store: &Store, trees: &Trees) -> Result<Vec<GraphRecord>, ToolErr
 /// # Errors
 ///
 /// As [`changes`], and when a merge brought in a commit that `past` names.
-pub fn past(store: &Store, past: &Past) -> Result<(Vec<GraphRecord>, Held), ToolError> {
-    past::past(&Code::new(store)?, past)
+pub fn past(
+    store: &Store,
+    past: &Past,
+    window: Window<'_>,
+) -> Result<(Vec<GraphRecord>, Held), ToolError> {
+    past::past(&Code::new(store)?, past, window)
+}
+
+/// The symbols of every repository as the store had them at a time: what it
+/// knew then, whatever it learned later.
+///
+/// # Errors
+///
+/// As [`changes`].
+pub fn known(store: &Store, at: ValidTime) -> Result<Vec<GraphRecord>, ToolError> {
+    past::known(&Code::new(store)?, at)
 }
 
 /// The commits of every repository that have code in the store, and what
@@ -99,8 +132,9 @@ pub fn at_each(
     store: &Store,
     selectors: &[Selector],
     budget: usize,
+    window: Window<'_>,
 ) -> Result<Option<Vec<GraphRecord>>, ToolError> {
-    past::at_each(&Code::new(store)?, store, selectors, budget)
+    past::at_each(&Code::new(store)?, store, selectors, budget, window)
 }
 
 /// The records of the reports.

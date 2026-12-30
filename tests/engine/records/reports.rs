@@ -356,6 +356,13 @@ fn questions(made: &Made, open: &str) -> Vec<Vec<String>> {
             }
             lanes.push(vec![lane.to_owned(), id.clone()]);
         }
+        // These say that a task is no code, and not that there is no such thing.
+        if matches!(kind, NodeKind::Task) {
+            for lane in ["deps", "tests", "transitive-callers", "change-impact"] {
+                lanes.push(vec![lane.to_owned(), id.clone()]);
+                lanes.push(vec![lane.to_owned(), open.to_owned()]);
+            }
+        }
     }
     lanes
 }
@@ -384,6 +391,8 @@ fn commands(both: &Both, made: &Made) {
         &["eg", "audit", "criteria-coverage"],
         &["eg", "audit", "evidence-links"],
         &["eg", "audit", "memory-evidence-health"],
+        // A file has no vectors to check. See `records::meaning`.
+        #[cfg(not(feature = "embeddings"))]
         &["eg", "audit", "citations"],
         &review,
         &pack,
@@ -602,11 +611,27 @@ fn a_lane_about_reports_and_old_code_answers_from_the_store_as_from_a_file() {
         &["locate", "lib.rs:3", "--at", base],
         &["context", "helper"],
         &["blast-radius", "helper"],
+        &["context", "helper", "--all-history"],
+        &["blast-radius", "helper", "--all-history"],
+        &["failures", "helper", "--all-history"],
     ] {
         let (status, said) = Both::ask("--data-dir", &both.store, lane);
         assert_eq!(status, Some(0), "{lane:?}: {said:?}");
         wrong.extend(both.differs(lane));
     }
+    // No link leads from the one to the other, in both.
+    let seen = id_of(&made.batches[0], NodeKind::Observation);
+    wrong.extend(both.differs(&["evidence-path", &seen, &error, "--all-history"]));
+    // A link of the store names a block by its whole name.
+    let lane = ["subsystem", "lib.rs", "--all-history"];
+    let [scan, store] =
+        [("--graph", &both.graph), ("--data-dir", &both.store)].map(|(from, path)| {
+            let (status, mut lines) = Both::ask(from, path, &lane);
+            lines.retain(|line| !line.contains("\"summary\""));
+            (status, lines)
+        });
+    assert_eq!(store.0, Some(0));
+    assert_eq!(store, scan);
     fresh(&both, root.path());
     // A scan gives these the code of every commit, also what was new later. The
     // store gives them the code of the commits that they name. Of several links

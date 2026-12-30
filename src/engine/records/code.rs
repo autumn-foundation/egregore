@@ -1043,6 +1043,16 @@ impl<'s> Code<'s> {
         Ok(files)
     }
 
+    /// When the store learned what a version of a node says.
+    pub fn learned(&self, version: &Entry) -> Outcome<Option<ValidTime>> {
+        Ok(self.store.learned(version, None)?)
+    }
+
+    /// A node as the store had it at a time.
+    pub fn known(&self, node: &Entry, at: ValidTime) -> Outcome<Option<Entry>> {
+        Ok(self.store.known(node, at)?)
+    }
+
     /// Each version of a node, the oldest first.
     pub fn versions(&self, id: EntryId) -> Outcome<Vec<Entry>> {
         Ok(self.store.past(id)?)

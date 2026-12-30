@@ -205,6 +205,8 @@ mod diagram;
 mod suppressions;
 // Appended (issue #154); kept at the end to minimize cross-lane merge conflicts.
 mod similar;
+// Search by meaning over either kind of store.
+mod meaning;
 
 pub(crate) use advisories::*;
 pub(crate) use advisory_paths::*;
@@ -9364,6 +9366,14 @@ impl<'a> SemanticResult<'a> {
             completeness,
         }
     }
+
+    /// The same row, judged by the floors of the model that made the vectors.
+    pub(crate) const fn judged(mut self, floors: meaning::Floors) -> Self {
+        let is_strong = self.score >= floors.confident;
+        self.confidence_band = if is_strong { "strong" } else { "weak" };
+        self.selection_threshold = floors.confident;
+        self
+    }
 }
 
 /// The query outcome containing info on who last changed a given symbol.
@@ -10275,8 +10285,6 @@ fn run_query(
     subcommand: QuerySubcommand,
     window: &history_window::HistoryWindowArgs,
 ) -> Result<()> {
-    #[cfg(feature = "embedded-aletheiadb")]
-    let windowed = window.max_commits.is_some() || window.commits_since.is_some();
     let read = match history_window::resolve_history_read(&subcommand, window) {
         Ok(read) => read,
         Err(refusal) => {
@@ -10296,7 +10304,7 @@ fn run_query(
     history_window::note_requested(&read);
     select_history_read(read);
     #[cfg(feature = "embedded-aletheiadb")]
-    engine_read::select(&subcommand, windowed);
+    engine_read::select(&subcommand);
     let result = query_cmd(subcommand);
     if let Err(error) = &result
         && let Some(refused) = error.downcast_ref::<HistoryWindowGap>()

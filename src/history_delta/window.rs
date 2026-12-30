@@ -269,6 +269,15 @@ pub(super) fn coverage(window: &HistoryWindow, chains: &Chains) -> Vec<Repositor
     out
 }
 
+/// The repository and the SHA of each of `nodes` that `filter` selects.
+pub(super) fn kept(filter: &CommitFilter, nodes: &[ChainNode]) -> HashSet<(String, String)> {
+    let selected = nodes.iter().zip(select(filter, nodes));
+    let selected = selected.filter(|(_, is_kept)| *is_kept);
+    selected
+        .map(|(node, _)| (node.repository.clone(), node.sha.clone()))
+        .collect()
+}
+
 /// Resolves `window` against `chains`.
 pub(super) fn resolve<'a, R: ChainRecord>(
     window: &HistoryWindow,

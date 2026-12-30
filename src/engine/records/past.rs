@@ -15,12 +15,13 @@ use std::rc::Rc;
 use crate::engine::store::pack::{MergedCommit, Places, Span};
 use crate::engine::store::read::{Entry, EntryId};
 use crate::engine::store::{EdgeLabel, NodeLabel, Store, ValidTime};
-use crate::engine::tools::ToolError;
+use crate::engine::tools::{ToolError, time};
 use crate::graph_index::Selector;
 use crate::ir::{EdgeLabel as Said, GraphRecord, NodeKind, TemporalMetadata};
 use crate::query::Held;
 use crate::shared_value::Shared;
 
+use super::Window;
 use super::code::{Code, Outcome};
 use super::history::{self, Trees};
 
@@ -41,6 +42,8 @@ pub enum Past {
         /// Whether to say what called the symbols that differ.
         callers: bool,
     },
+    /// As [`Self::Symbol`], and when the store learned each record.
+    Learned(String),
     /// The symbols and files with these IDs, at each commit.
     Named(BTreeSet<String>),
     /// The files that each commit from one to another changed, with their
@@ -66,10 +69,17 @@ struct Step {
     /// The other commits that it brought in, the oldest first. The store has no
     /// code for them.
     merged: Vec<MergedCommit>,
+    /// When the store learned of it, for [`Past::Learned`].
+    learned: Option<ValidTime>,
 }
 
 /// A commit on a line, its time, and what it brought in.
-type Written = (ValidTime, MergedCommit, Vec<MergedCommit>);
+struct Written {
+    time: ValidTime,
+    commit: MergedCommit,
+    merged: Vec<MergedCommit>,
+    learned: Option<ValidTime>,
+}
 
 /// Where a record of a node goes.
 #[derive(Debug, Clone, Copy)]
@@ -100,18 +110,24 @@ struct Line {
 
 impl Line {
     fn of(repository: String, head: Option<&str>, commits: Vec<Written>) -> Self {
-        let mut times: Vec<ValidTime> = commits.iter().map(|(time, ..)| *time).collect();
+        let mut times: Vec<ValidTime> = commits.iter().map(|written| written.time).collect();
         times.sort_unstable();
-        let newest = commits.iter().max_by_key(|(time, ..)| *time);
-        let newest = newest.map(|(_, commit, _)| commit.sha.clone());
+        let newest = commits.iter().max_by_key(|written| written.time);
+        let newest = newest.map(|written| written.commit.sha.clone());
         let mut by_sha: HashMap<String, Written> = commits
             .into_iter()
-            .map(|written| (written.1.sha.clone(), written))
+            .map(|written| (written.commit.sha.clone(), written))
             .collect();
         let head = head.filter(|head| by_sha.contains_key(*head));
         let mut next = head.map(str::to_owned).or(newest);
         let mut steps: Vec<Step> = Vec::new();
-        while let Some((time, commit, merged)) = next.and_then(|sha| by_sha.remove(&sha)) {
+        while let Some(written) = next.and_then(|sha| by_sha.remove(&sha)) {
+            let Written {
+                time,
+                commit,
+                merged,
+                learned,
+            } = written;
             // The code of the last one is that of now. A push that went back to
             // it can have written the code again, after other commits.
             let after = times.partition_point(|other| *other <= time);
@@ -126,10 +142,23 @@ impl Line {
                 },
                 commit,
                 merged,
+                learned,
             });
         }
         steps.reverse();
         Self { repository, steps }
+    }
+
+    /// Leaves out each commit that is not in `window`. A version from before
+    /// the first commit that stays then begins there.
+    fn keep(&mut self, window: &HashSet<(String, String)>) {
+        let repository = &self.repository;
+        let is_in =
+            |commit: &MergedCommit| window.contains(&(repository.clone(), commit.sha.clone()));
+        self.steps.retain_mut(|step| {
+            step.merged.retain(is_in);
+            is_in(&step.commit)
+        });
     }
 
     /// The place of the commit whose SHA starts with this, when it is the only
@@ -171,7 +200,8 @@ impl Line {
     ) -> Outcome<()> {
         let step = &self.steps[place];
         // The links of now have an index.
-        let at = Some(step.until).filter(|_| place + 1 < self.steps.len());
+        let is_now = step.until == ValidTime::from_micros(i64::MAX);
+        let at = Some(step.until).filter(|_| !is_now);
         let code = Code::of_past(store, &self.repository, at)?;
         let temporal = Shared::from(step.temporal.clone());
         for record in super::named(code, selectors)? {
@@ -302,14 +332,18 @@ impl FileLine {
 /// The records of a question about the past.
 struct Writer<'c, 's> {
     code: &'c Code<'s>,
+    window: Window<'c>,
+    /// Whether each record says when the store learned it.
+    learned: bool,
     lines: Vec<Line>,
     records: Vec<GraphRecord>,
 }
 
 /// The commits of every line and the code that `past` names.
-pub fn past(code: &Code<'_>, past: &Past) -> Outcome<(Vec<GraphRecord>, Held)> {
+pub fn past(code: &Code<'_>, past: &Past, window: Window<'_>) -> Outcome<(Vec<GraphRecord>, Held)> {
     let mut held = Held::default();
-    let mut writer = Writer::new(code);
+    let mut writer = Writer::new(code, window);
+    writer.learned = matches!(past, Past::Learned(_));
     writer.lines()?;
     for line in &writer.lines {
         let shas = line.steps.iter().map(|step| step.commit.sha.clone());
@@ -328,7 +362,7 @@ pub fn past(code: &Code<'_>, past: &Past) -> Outcome<(Vec<GraphRecord>, Held)> {
             let symbols = code.every(NodeLabel::Symbol)?;
             writer.versions(symbols, &within, &mut held)?;
         }
-        Past::Symbol(handle) => {
+        Past::Symbol(handle) | Past::Learned(handle) => {
             writer.write(symbols(code, handle)?, |_, runs, _| at_each_commit(runs))?;
         }
         Past::Named(ids) => {
@@ -381,7 +415,7 @@ pub fn at(
     trees: &Trees,
     selectors: &[Selector],
 ) -> Outcome<Vec<GraphRecord>> {
-    let mut writer = Writer::new(code);
+    let mut writer = Writer::new(code, None);
     writer.lines()?;
     if let Trees::Sha(prefix) = trees {
         writer.has_code(prefix)?;
@@ -409,8 +443,9 @@ pub fn at_each(
     store: &Store,
     selectors: &[Selector],
     budget: usize,
+    window: Window<'_>,
 ) -> Outcome<Option<Vec<GraphRecord>>> {
-    let mut writer = Writer::new(code);
+    let mut writer = Writer::new(code, window);
     writer.lines()?;
     writer.commits();
     for line in &writer.lines {
@@ -423,6 +458,39 @@ pub fn at_each(
     }
     writer.last_versions()?;
     Ok(Some(writer.records))
+}
+
+/// The record, and when the store learned it.
+fn learned(record: GraphRecord, at: Option<ValidTime>) -> GraphRecord {
+    match at.and_then(time) {
+        Some(at) => record.with_transaction_time(at),
+        None => record,
+    }
+}
+
+/// The symbols of every repository as the store had them at a time. This is
+/// what it knew then, and not what was true then.
+pub fn known(code: &Code<'_>, at: ValidTime) -> Outcome<Vec<GraphRecord>> {
+    let mut writer = Writer::new(code, None);
+    writer.lines()?;
+    let symbols = code.every(NodeLabel::Symbol)?;
+    for (line, group) in writer.by_file(symbols)? {
+        let file = writer.file_line(&group[0])?.versions.pop();
+        let file = file.map(|file| code.known(&file, at)).transpose()?;
+        let places = match file.flatten() {
+            Some(file) => Places::unpack(file.stored.bytes("lines").unwrap_or_default())?,
+            None => continue,
+        };
+        let repository = writer.lines[line].repository.clone();
+        for node in group {
+            if let Some(version) = code.known(&node, at)? {
+                let record = code.record(&version, places.of(version.key()))?;
+                writer.records.push(record);
+                writer.hold(&repository, &node)?;
+            }
+        }
+    }
+    Ok(writer.records)
 }
 
 /// Every commit of the runs of a node.
@@ -443,9 +511,11 @@ fn symbols(code: &Code<'_>, handle: &str) -> Outcome<Vec<Entry>> {
 }
 
 impl<'c, 's> Writer<'c, 's> {
-    const fn new(code: &'c Code<'s>) -> Self {
+    const fn new(code: &'c Code<'s>, window: Window<'c>) -> Self {
         Self {
             code,
+            window,
+            learned: false,
             lines: Vec::new(),
             records: Vec::new(),
         }
@@ -514,16 +584,34 @@ impl<'c, 's> Writer<'c, 's> {
             let mut commits = history::commits(&entry)?;
             if let Some(commit) = commits.pop() {
                 let own = own.entry(repository).or_default();
-                own.push((ValidTime::from_micros(time), commit, commits));
+                own.push(Written {
+                    time: ValidTime::from_micros(time),
+                    commit,
+                    merged: commits,
+                    learned: self.learned_at(&entry)?,
+                });
             }
         }
         for (repository, head) in self.code.repositories()? {
             let id = repository.id().to_owned();
             let commits = own.remove(&id).unwrap_or_default();
             self.records.push(repository);
-            self.lines.push(Line::of(id, head.as_deref(), commits));
+            let mut line = Line::of(id, head.as_deref(), commits);
+            if let Some(window) = self.window {
+                line.keep(window);
+            }
+            self.lines.push(line);
         }
         Ok(())
+    }
+
+    /// When the store learned a version, where the answer needs it.
+    fn learned_at(&self, version: &Entry) -> Outcome<Option<ValidTime>> {
+        if self.learned {
+            self.code.learned(version)
+        } else {
+            Ok(None)
+        }
     }
 
     /// Refuses a commit that has no code.
@@ -550,7 +638,11 @@ impl<'c, 's> Writer<'c, 's> {
                 };
                 let files = HashMap::new();
                 let known = |parent: &str| known.contains(parent);
+                let first = self.records.len();
                 history::write(&line.repository, &commit, known, &files, &mut self.records);
+                for record in &mut self.records[first..] {
+                    *record = learned(record.clone(), step.learned);
+                }
             }
         }
     }
@@ -638,7 +730,9 @@ impl<'c, 's> Writer<'c, 's> {
         };
         let merged = merged.and_then(|place| step.merged.get(place));
         let temporal = merged.map_or_else(|| step.temporal.clone(), history::temporal);
-        Ok(record.with_temporal(temporal))
+        // The store cannot know the code of a commit before the commit.
+        let at = self.learned_at(version)?.max(step.learned);
+        Ok(learned(record.with_temporal(temporal), at))
     }
 
     /// Says which repository and file hold a symbol, at the commit of the last

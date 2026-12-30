@@ -10,8 +10,11 @@ use crate::engine::store::pack::{MergedCommit, unpack_merged};
 use crate::engine::store::read::Entry;
 use crate::engine::tools::ToolError;
 use crate::engine::tools::time;
-use crate::ir::{EdgeLabel, GraphRecord, NodeKind, TemporalMetadata, stable_id};
+use crate::ir::{
+    EdgeLabel, GraphRecord, HistoryDeltaPayload, NodeKind, TemporalMetadata, stable_id,
+};
 
+use super::Window;
 use super::code::{Code, Outcome};
 
 /// The commits whose files an answer needs.
@@ -54,7 +57,7 @@ impl Trees {
 
 /// Every repository, file and commit, and which commit changed which file. A
 /// deleted file is here as it was last, because its commits count.
-pub fn changes(code: &Code<'_>, trees: &Trees) -> Outcome<Vec<GraphRecord>> {
+pub fn changes(code: &Code<'_>, trees: &Trees, window: Window<'_>) -> Outcome<Vec<GraphRecord>> {
     let mut records = Vec::new();
     let mut all_files = Vec::new();
     // The ID of each file, by its repository and path.
@@ -83,13 +86,20 @@ pub fn changes(code: &Code<'_>, trees: &Trees) -> Outcome<Vec<GraphRecord>> {
         }
     }
     let known: HashSet<(&str, &str)> = all.iter().map(|(r, c)| (&**r, &*c.sha)).collect();
-    for (repository, commit) in &all {
+    let is_in = |repository: &str, sha: &str| {
+        window.is_none_or(|window| window.contains(&(repository.to_owned(), sha.to_owned())))
+    };
+    for (repository, commit) in all.iter().filter(|(r, c)| is_in(r, &c.sha)) {
         // The first commit of a store can have a parent that is not there.
-        let known = |parent: &str| known.contains(&(repository, parent));
+        let known =
+            |parent: &str| known.contains(&(repository, parent)) && is_in(repository, parent);
         write(repository, commit, known, &files, &mut records);
     }
     for place in trees.of(&heads, &all) {
         let (repository, commit) = &all[place];
+        if !is_in(repository, &commit.sha) {
+            continue;
+        }
         let tree = Tree::at(repository, commit, &all);
         let temporal = temporal(commit);
         for ((owner, path), id) in &files {
@@ -101,6 +111,32 @@ pub fn changes(code: &Code<'_>, trees: &Trees) -> Outcome<Vec<GraphRecord>> {
     }
     records.extend(all_files);
     Ok(records)
+}
+
+/// Every commit, each with its repository and the mark of a commit in a chain.
+pub fn every_commit(code: &Code<'_>) -> Outcome<Vec<GraphRecord>> {
+    let mut records = Vec::new();
+    for (repository, _) in code.repositories()? {
+        records.push(repository);
+    }
+    let files = HashMap::new();
+    for (repository, entry) in code.commits()? {
+        for mut commit in commits(&entry)? {
+            commit.changed = String::new();
+            write(&repository, &commit, |_| false, &files, &mut records);
+        }
+    }
+    let mark = |record: GraphRecord| match record {
+        GraphRecord::Node {
+            kind: NodeKind::Commit,
+            ..
+        } => record.with_history_delta(HistoryDeltaPayload {
+            base_commit: None,
+            retired: Vec::new(),
+        }),
+        _ => record,
+    };
+    Ok(records.into_iter().map(mark).collect())
 }
 
 /// Which files a commit has. The commits before it say it: each one lists what

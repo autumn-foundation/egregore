@@ -119,7 +119,7 @@ impl NewStore {
 
     /// Every report, the code that reports name, and what somebody forgot.
     pub(super) fn records(&mut self) -> Result<Vec<GraphRecord>> {
-        let mut records = reports(&self.store, &Beside::Named)?;
+        let mut records = reports(&self.store, &Beside::Named, None)?;
         let live = records.iter();
         self.live = live.map(|r| (r.id().to_owned(), r.clone())).collect();
         let forgotten = records.iter().filter_map(|record| match record {
@@ -180,7 +180,7 @@ impl StoredLookup for NewStore {
     }
 
     fn read_with_commits(&self, ids: &BTreeSet<String>) -> AdapterResult<Vec<GraphRecord>> {
-        let read = records::past(&self.store, &Past::Named(ids.clone()));
+        let read = records::past(&self.store, &Past::Named(ids.clone()), None);
         let (records, _) = read.map_err(|error| AdapterError::Rejected {
             record_id: ids.iter().next().cloned().unwrap_or_default(),
             message: error.to_string(),

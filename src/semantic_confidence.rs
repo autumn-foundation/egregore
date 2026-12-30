@@ -134,6 +134,23 @@ impl SemanticConfidenceVerdict {
         }
     }
 
+    /// [`Self::new`] for vectors of a model that has its own thresholds.
+    #[must_use]
+    pub fn judged(best_score: f32, total_candidates: usize, confident: f32, weak: f32) -> Self {
+        let verdict = if best_score >= confident {
+            SemanticConfidence::Confident
+        } else if best_score >= weak {
+            SemanticConfidence::Weak
+        } else {
+            SemanticConfidence::Abstain
+        };
+        Self {
+            confident_threshold: confident,
+            weak_threshold: weak,
+            ..Self::new(verdict, best_score, total_candidates)
+        }
+    }
+
     /// One-line text rendering: `confidence: <verdict> (...)`.
     ///
     /// Carries the same fields as the JSON rendering (the JSON shape is the

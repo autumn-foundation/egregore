@@ -15,20 +15,20 @@ use super::reports::{CODE, HASH, Made, claims, feed, id_of, lines_of, symbol, wo
 const AT: &str = "2026-12-20T10:00:00Z";
 
 /// A store of each kind with the same records.
-struct Stores {
+pub struct Stores {
     old: tempfile::TempDir,
     new: Both,
     made: Made,
 }
 
-fn eg(words: &[&str], store: &Path) -> Output {
+pub fn eg(words: &[&str], store: &Path) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_eg"));
     command.args(words).arg("--data-dir").arg(store);
     command.output().unwrap()
 }
 
 impl Stores {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("src")).unwrap();
         std::fs::write(root.path().join("src/lib.rs"), CODE).unwrap();
@@ -55,6 +55,11 @@ impl Stores {
             }
         }
         stores
+    }
+
+    #[cfg(feature = "embeddings")]
+    pub fn new_store(&self) -> &Path {
+        &self.new.store
     }
 
     fn file(&self, name: &str, records: &[GraphRecord]) -> String {

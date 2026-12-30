@@ -208,3 +208,55 @@ fn eg_name(work: &Work) -> String {
     let said: Value = serde_json::from_slice(&output.stdout).unwrap();
     said["repositories"][0]["id"].as_str().unwrap().to_owned()
 }
+
+/// `--tx-as-of` is about what the store knew, and not about what was true.
+#[test]
+fn a_question_about_what_the_store_knew_gets_that() {
+    let work = Work::new();
+    let now = || chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+    let before = now();
+    work.refresh(&[]);
+    let first = now();
+    work.put("one.rs", "\n\npub fn one() -> u16 { 1 }\n");
+    std::fs::remove_file(work.root.path().join("two.rs")).unwrap();
+    save(work.root.path(), 200);
+    work.refresh(&[]);
+    let second = now();
+
+    let ask = |name: &str, when: &str| {
+        let output = work.run(&["query", "symbol", name, "--tx-as-of", when]);
+        let said: Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.code(), said)
+    };
+    let line = |said: &Value| said["records"][0]["span"]["start_line"].clone();
+    let (status, said) = ask("one", &first);
+    assert_eq!((status, line(&said)), (Some(0), json!(1)), "{said}");
+    let known = said["records"][0]["transaction_time"].as_str().unwrap();
+    assert!(before.as_str() < known && known < first.as_str(), "{said}");
+    let (status, said) = ask("one", &second);
+    assert_eq!((status, line(&said)), (Some(0), json!(3)), "{said}");
+    let known = said["records"][0]["transaction_time"].as_str().unwrap();
+    assert!(first.as_str() < known, "{said}");
+    // Nothing was there before the first refresh, and `two` went with the
+    // second one.
+    assert_eq!(ask("one", &before).1["records"], json!([]));
+    assert_eq!(ask("two", &first).1["records"][0]["name"], "two");
+    assert_eq!(ask("two", &second).1["records"], json!([]));
+
+    #[cfg(feature = "embeddings")]
+    {
+        let ask = |when: &str| {
+            let question = ["query", "semantic", "the function two", "--tx-as-of", when];
+            let output = work.run(&question);
+            let said = String::from_utf8(output.stdout).unwrap();
+            (output.status.code(), said)
+        };
+        let (status, said) = ask(&first);
+        assert_eq!(status, Some(0), "{said}");
+        assert!(said.contains("\"name\":\"two\""), "{said}");
+        assert!(said.contains("\"tx_as_of\""), "{said}");
+        let (_, said) = ask(&second);
+        assert!(!said.contains("\"name\":\"two\""), "{said}");
+        assert_eq!(ask(&before).0, Some(2));
+    }
+}
