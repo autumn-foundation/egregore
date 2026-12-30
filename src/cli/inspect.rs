@@ -186,6 +186,9 @@ pub(crate) fn inspect(
 /// documented in `docs/cli/inspect.md`.
 #[cfg(feature = "embedded-aletheiadb")]
 pub(crate) fn inspect_embedded_store(data_dir: &Path, format: OutputFormat) -> Result<()> {
+    if engine_write::is_new(data_dir) {
+        return inspect_new_store(data_dir, format);
+    }
     let (store_root, _readonly_guard) = readonly_audit_store(data_dir)?;
     let sink = EmbeddedAletheiaSink::open_private_copy(&store_root)
         .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
@@ -262,6 +265,35 @@ pub(crate) fn inspect_embedded_store(data_dir: &Path, format: OutputFormat) -> R
         OutputFormat::Json => {
             let json_val = counts.to_json_embedded(&data_dir.display().to_string());
             println!("{}", serde_json::to_string(&json_val)?);
+        }
+        OutputFormat::Text => print_counts_text(&counts),
+    }
+    Ok(())
+}
+
+/// [`inspect_embedded_store`] for a store of the new kind. It counts nodes and
+/// links, and not the records of a scan.
+#[cfg(feature = "embedded-aletheiadb")]
+fn inspect_new_store(data_dir: &Path, format: OutputFormat) -> Result<()> {
+    let store = engine_read::open_to_read(data_dir)?;
+    let said = crate::engine::tools::inspect_store(&store)
+        .with_context(|| format!("failed to inspect store {}", data_dir.display()))?;
+    let mut counts = InspectCounts::of_store(&said);
+    let repositories =
+        crate::graph_index::Selector::ByKind(NodeKind::Repository.as_str().to_owned());
+    let repositories = crate::engine::records::read(&store, &[repositories])
+        .with_context(|| format!("failed to inspect store {}", data_dir.display()))?;
+    counts.repositories = InspectCounts::from_records(&repositories, &[]).repositories;
+    counts.repositories.sort_by(|a, b| a.id.cmp(&b.id));
+    anyhow::ensure!(
+        counts.nodes > 0,
+        "error: the store at {} is empty: run `eg refresh <repository> --data-dir <path>` first",
+        data_dir.display()
+    );
+    match format {
+        OutputFormat::Json => {
+            let json = counts.to_json_embedded(&data_dir.display().to_string());
+            println!("{}", serde_json::to_string(&json)?);
         }
         OutputFormat::Text => print_counts_text(&counts),
     }
@@ -507,6 +539,33 @@ pub(crate) struct InspectCounts {
 }
 
 impl InspectCounts {
+    /// The counts of an answer of `inspect_store`.
+    #[cfg(feature = "embedded-aletheiadb")]
+    fn of_store(said: &serde_json::Value) -> Self {
+        let count = |value: &serde_json::Value| {
+            let count = value.as_u64().unwrap_or_default();
+            usize::try_from(count).unwrap_or(usize::MAX)
+        };
+        let versions = said["schema_versions"].as_object().into_iter().flatten();
+        let version = |(name, n): (&String, &serde_json::Value)| {
+            let mut parts = name.split(':');
+            let version = RecordVersion {
+                domain: parts.next()?.to_owned(),
+                kind: parts.next()?.to_owned(),
+                version: parts.next()?.parse().ok()?,
+            };
+            Some((version, count(n)))
+        };
+        Self {
+            records: count(&said["records"]),
+            nodes: count(&said["nodes"]),
+            edges: count(&said["edges"]),
+            tombstones: count(&said["tombstones"]),
+            schema_versions: versions.filter_map(version).collect(),
+            ..Self::default()
+        }
+    }
+
     fn from_records(
         records: &[GraphRecord],
         unknown_schema_versions: &[crate::schema_version::UnknownSchemaVersion],

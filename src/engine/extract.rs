@@ -63,6 +63,16 @@ pub use reports::{Copied, Dangling, Reported, Unlinked, copy_reports, find, writ
 use parsed::Parsed;
 use wants::{Tree, Wants, package, whole};
 
+/// Removes the code, the commits and the logs of the repository with this
+/// record ID. A call for one that is not there does nothing.
+///
+/// # Errors
+///
+/// When the store refuses. The same call again removes the rest.
+pub fn remove_repository(store: &Store, id: &str) -> Result<Receipt, ExtractError> {
+    write::remove(store, &key::node(NodeLabel::Repo, id))
+}
+
 /// The name of this tool on an `Ingest` node.
 const TOOL: &str = "code";
 

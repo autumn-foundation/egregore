@@ -478,6 +478,10 @@ fn a_lane_about_reports_answers_from_the_store_as_from_a_file() {
         pair.scan.extend_from_slice(batch);
     }
     comes_back(&made, &pair.store);
+    // The new store has no summary of what a scan read.
+    let coverage = id_of(&pair.scan, NodeKind::ScanCoverage);
+    let is_coverage = |record: &GraphRecord| matches!(record, GraphRecord::Edge { target, .. } if *target == coverage);
+    pair.scan.retain(|record| !is_coverage(record));
     let both = Both::of(pair);
     let lanes = questions(&made, &symbol(&both.scan, "open"));
     commands(&both, &made);

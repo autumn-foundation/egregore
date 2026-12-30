@@ -63,7 +63,6 @@ give an empty answer:
   `eg audit schema-constraints`, which are about the layout of the old store.
 - `--tx-as-of`, `--max-commits` and `--commits-since`, a handle of a task in a lane about
   code, such as `deps '#12'`, and `--all-history` of a lane that reads reports.
-- `refresh`, `forget-repo`, `inspect`, `link-logs` and `resolve-frames`.
 
 The tools of `eg serve` answer most of these questions today ([tools.md](tools.md)).
 
@@ -94,6 +93,37 @@ that `--data-dir` names, of either kind, and `write` checks a claim that a new o
   old layout. The first three are refused.
 - **One process** has the store open. While `eg serve` has it, these commands end with
   `store_contended`: send the records to its tools and feeds instead.
+
+### `refresh`
+
+`eg refresh` needs no cache here: the extractor compares each file with the store
+(`src/cli/engine_refresh.rs`). It writes the new commits, and then what the working tree has
+besides them. The report has the same fields. What differs:
+
+- `rebuilt_files` has the files whose content changed in the store. A file that only a new
+  `eg` reads otherwise is one of them.
+- `ingest_attempted` counts the nodes and links that were written, so it is 0 when nothing
+  changed.
+- `--cache` has no effect. `--raw-literals` and `--embed` are refused.
+- The first refresh of an empty store reads the whole history of first parents.
+
+### `forget-repo`
+
+The plan is the same, but for the records that only a scan has. The code, the commits and the
+logs of the repository go from the store (`src/cli/engine_forget.rs`), and the event stays.
+`temporal_snapshots_retained` is always empty, and `--at` no longer finds its commits. As in
+the old store, the bytes stay in the versions of the past. A refresh brings the repository
+back.
+
+### `inspect`
+
+It counts the nodes and links of the store by label, and not the records of a scan.
+`coverage`, `producer_kinds` and `egregore_versions` are empty, because the store has none.
+
+### `link-logs` and `resolve-frames`
+
+They read the store and write a file. The file has the same records, and the count of an
+error is that over every log, as in each lane.
 
 ## What a merge brought in
 

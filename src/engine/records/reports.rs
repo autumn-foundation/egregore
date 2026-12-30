@@ -70,11 +70,7 @@ pub fn reports(store: &Store) -> Result<Reports, ToolError> {
         .values()
         .filter_map(|(_, _, record)| SignatureOf::read(record))
         .collect();
-    let mut records: Vec<GraphRecord> = found
-        .records
-        .into_values()
-        .map(|(_, _, record)| record)
-        .collect();
+    let mut hours = Vec::new();
     each(store, NodeLabel::SpanHour, |entry| {
         let Some(packed) = entry.stored.bytes("spans") else {
             return Ok(());
@@ -96,11 +92,21 @@ pub fn reports(store: &Store) -> Result<Reports, ToolError> {
                     exemplars: said.exemplars,
                     agents: said.agents,
                 };
-                records.extend(span_bucket_records(&signature.name, bucket));
+                hours.extend(span_bucket_records(&signature.name, bucket));
             }
         }
         Ok(())
     })?;
+    // A signature keeps the link of the hour that made it.
+    for record in &hours {
+        found.records.remove(record.id());
+    }
+    let mut records: Vec<GraphRecord> = found
+        .records
+        .into_values()
+        .map(|(_, _, record)| record)
+        .collect();
+    records.extend(hours);
     seen(&mut records);
     Ok(Reports {
         records,

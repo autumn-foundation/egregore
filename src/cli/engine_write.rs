@@ -24,6 +24,7 @@ use crate::engine::records::{self, Past};
 use crate::engine::store::{Store, StoreError};
 use crate::forget::retraction_tombstone_id;
 use crate::ir::{GraphRecord, NodeKind};
+use crate::repo_evict::eviction_event_id;
 
 /// The store that a command reads and then writes to, of either kind.
 pub(super) enum WriteStore {
@@ -98,7 +99,7 @@ impl WriteStore {
 
 /// A new store that this command has open, and what it holds.
 pub(super) struct NewStore {
-    store: Store,
+    pub(super) store: Store,
     /// The live record of each ID, set by [`Self::records`].
     live: HashMap<String, GraphRecord>,
 }
@@ -125,8 +126,11 @@ impl NewStore {
             GraphRecord::Node {
                 kind: NodeKind::Retraction,
                 source_handle: Some(target),
+                id,
                 ..
-            } if !self.live.contains_key(target.as_str()) => Some(target.to_string()),
+            } if *id != eviction_event_id(target) && !self.live.contains_key(target.as_str()) => {
+                Some(target.to_string())
+            }
             _ => None,
         });
         let forgotten: BTreeSet<String> = forgotten.collect();

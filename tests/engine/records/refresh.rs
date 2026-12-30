@@ -181,3 +181,30 @@ fn a_refresh_keeps_no_raw_literals() {
     let said = String::from_utf8(output.stderr).unwrap();
     assert!(said.contains("raw literals"), "{said}");
 }
+
+#[test]
+fn a_forgotten_repository_comes_back_with_a_refresh() {
+    let work = Work::new();
+    work.refresh(&[]);
+    let forget = ["forget-repo", "--reason", "by mistake", "--confirm"];
+    let name = eg_name(&work);
+    let output = work.run(&[&forget[..], &[&name]].concat());
+    assert!(output.status.success(), "{output:?}");
+    assert!(!work.has("one"));
+    let back = work.refresh(&[]);
+    assert_eq!(back["rebuilt_files"], json!(["one.rs", "two.rs"]));
+    assert_eq!(back["history"]["status"], "bootstrapped");
+    assert!(work.has("one") && work.has("two"));
+    work.is_as_new();
+    // The next one finds nothing new.
+    assert_eq!(work.refresh(&[])["ingest_attempted"], 0);
+    let churn = work.run(&["query", "churn"]);
+    assert!(String::from_utf8(churn.stdout).unwrap().contains("one.rs"));
+}
+
+/// The record ID of the one repository.
+fn eg_name(work: &Work) -> String {
+    let output = work.run(&["inspect"]);
+    let said: Value = serde_json::from_slice(&output.stdout).unwrap();
+    said["repositories"][0]["id"].as_str().unwrap().to_owned()
+}

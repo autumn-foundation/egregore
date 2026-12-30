@@ -6,6 +6,7 @@ use std::process::{Command, Output};
 
 use aletheia_egregore::engine::store::Store;
 use aletheia_egregore::ir::{GraphRecord, NodeKind};
+use serde_json::Value;
 
 use super::Pair;
 use super::lanes::Both;
@@ -261,4 +262,115 @@ fn the_new_store_says_what_it_does_not_take() {
         "{said}"
     );
     drop(open);
+}
+
+#[test]
+fn a_command_that_joins_logs_and_code_writes_the_same_file() {
+    let stores = Stores::new();
+    let out = stores.made.dir.path().join("out.jsonl");
+    let out = out.to_str().unwrap();
+    for command in ["resolve-frames", "link-logs"] {
+        let ask = |store: &Path| {
+            let output = eg(&[command, "--out", out], store);
+            assert!(output.status.success(), "{command}: {output:?}");
+            let said = String::from_utf8(output.stdout).unwrap();
+            (said, std::fs::read_to_string(out).unwrap())
+        };
+        let (old, new) = (ask(stores.old.path()), ask(&stores.new.store));
+        assert_eq!(old.0, new.0, "{command}");
+        // The new store counts an error over every log, and the old one has the
+        // count of the last log.
+        let is_count = |line: &&str| {
+            line.contains("\"kind\":\"ErrorSignature\"")
+                || line.contains("\"kind\":\"SpanSignature\"")
+        };
+        let lines = |file: &str| -> Vec<String> {
+            let lines = file.lines().filter(|line| !is_count(line));
+            lines.map(str::to_owned).collect()
+        };
+        assert_eq!(lines(&old.1), lines(&new.1), "{command}");
+        assert_eq!(old.1.lines().count(), new.1.lines().count(), "{command}");
+        assert!(lines(&new.1).len() > 3, "{command}");
+    }
+}
+
+#[test]
+fn inspect_counts_what_the_store_has() {
+    let stores = Stores::new();
+    let inspect = |store: &Path, more: &[&str]| {
+        let output = eg(&[&["inspect"], more].concat(), store);
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let json = |store: &Path| serde_json::from_str::<Value>(&inspect(store, &[])).unwrap();
+    let (old, new) = (json(stores.old.path()), json(&stores.new.store));
+    let fields = |value: &Value| -> Vec<String> {
+        let fields = value.as_object().unwrap().keys();
+        let fields = fields.filter(|field| *field != "semantic_index");
+        fields.cloned().collect()
+    };
+    assert_eq!(fields(&old), fields(&new));
+    assert_eq!(old["repositories"], new["repositories"]);
+    assert_eq!(new["schema_versions"]["codegraph:Symbol:1"], 2, "{new}");
+    let text = inspect(&stores.new.store, &["--format", "text"]);
+    assert!(
+        text.contains("Deterministic Source Facts") && text.contains("repository: "),
+        "{text}"
+    );
+    let empty = tempfile::tempdir().unwrap();
+    drop(Store::open(empty.path()).unwrap());
+    let output = eg(&["inspect"], empty.path());
+    let said = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        !output.status.success() && said.contains("eg refresh"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_forgotten_repository_is_gone_with_its_reports() {
+    let stores = Stores::new();
+    let forget = |store: &Path, more: &[&str]| {
+        let words = ["forget-repo", "demo", "--reason", "done with it"];
+        let words = [&words[..], &["--transaction-time", AT], more].concat();
+        let output = eg(&words, store);
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let both = |more: &[&str]| {
+        let (old, new) = (
+            forget(stores.old.path(), more),
+            forget(&stores.new.store, more),
+        );
+        for field in ["action", "repository", "reason", "shared_cross_repo"] {
+            assert_eq!(old[field], new[field], "{field}");
+        }
+        (old, new)
+    };
+    let (old, new) = both(&[]);
+    assert_eq!(new["action"], "dry_run");
+    let planned = |value: &Value| value["planned"]["by_domain"].clone();
+    assert_eq!(planned(&old)["agent_memory"], planned(&new)["agent_memory"]);
+    let (_, new) = both(&["--confirm"]);
+    assert_eq!(new["action"], "evicted");
+    assert_eq!(both(&["--confirm"]).1["action"], "already_evicted");
+    assert_eq!(both(&[]).1["action"], "already_evicted");
+    for lane in [
+        &["symbol", "open"][..],
+        &["symbols", "*"],
+        &["failures", "--symbol", "open"],
+        &["conflicts"],
+        &["task-list"],
+    ] {
+        stores.both(lane);
+    }
+    // No code and no log of it stays.
+    let left = eg(&["inspect"], &stores.new.store);
+    let left: Value = serde_json::from_slice(&left.stdout).unwrap();
+    assert_eq!(left["repositories"], serde_json::json!([]));
+    for gone in ["Runtime Observations", "Deterministic Source Facts"] {
+        assert!(left["domain_counts"][gone].is_null(), "{left}");
+    }
+    let words = ["forget-repo", "nobody", "--reason", "x"];
+    assert_eq!(eg(&words, &stores.new.store).status.code(), Some(2));
 }

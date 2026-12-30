@@ -19,7 +19,8 @@ pub use past::Past;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::engine::store::Store;
-use crate::engine::tools::{ToolError, time};
+use crate::engine::tools::view::record_key;
+use crate::engine::tools::{ToolError, questions, time};
 use crate::graph_index::{IndexView, Selector, Table, closure_offsets_in};
 use crate::ir::{GraphRecord, NodeKind, SCHEMA_VERSION, stable_id};
 use crate::query::Held;
@@ -133,6 +134,17 @@ pub struct Deleted {
     /// The commit that deleted them and its time, by record ID, where the
     /// store has the commit.
     pub commits: BTreeMap<String, (String, String)>,
+}
+
+/// The repository with this record ID, also when somebody removed it.
+///
+/// # Errors
+///
+/// As [`read`].
+pub fn repository(store: &Store, id: &str) -> Result<Option<GraphRecord>, ToolError> {
+    let mut repos = questions::REPOS.ask(store, &[])?;
+    repos.retain(|repo| record_key(id) == Some(repo.key()));
+    Ok(repos.first().map(|repo| make::repository(repo, id)))
 }
 
 /// The deleted code that `selectors` name by ID, name or path, or all of it.

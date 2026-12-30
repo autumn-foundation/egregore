@@ -70,6 +70,8 @@ mod drift_reach;
 mod dropped_errors;
 mod effects;
 #[cfg(feature = "embedded-aletheiadb")]
+mod engine_forget;
+#[cfg(feature = "embedded-aletheiadb")]
 mod engine_read;
 #[cfg(feature = "embedded-aletheiadb")]
 mod engine_refresh;

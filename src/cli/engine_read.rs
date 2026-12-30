@@ -98,6 +98,20 @@ pub(super) fn select_all() {
     }
 }
 
+/// Lets this command read every report, and all of the code at one moment: now,
+/// at a commit or at a time.
+pub(super) fn select_reports(at: Option<&str>, as_of: Option<&str>) {
+    let beside = if at.is_some() || as_of.is_some() {
+        let (at, as_of) = (at.map(str::to_owned), as_of.map(str::to_owned));
+        Beside::Frames(trees(at.as_ref(), as_of.as_ref()))
+    } else {
+        Beside::Code
+    };
+    if let Ok(mut selected) = SELECTED.lock() {
+        *selected = Some(EngineRead::Reports(beside));
+    }
+}
+
 /// What this command reads from `data_dir`, when that is a new store and the
 /// command can read one.
 pub(super) fn selected(data_dir: &Path) -> Option<EngineRead> {
@@ -429,13 +443,7 @@ impl EngineRead {
         data_dir: &Path,
         want_retired: bool,
     ) -> Result<(Vec<GraphRecord>, RetiredCode)> {
-        let copy =
-            ReadCopyDir::claim(data_dir).context("failed to create a temporary store copy")?;
-        let root = copy.path().join("store");
-        copy_store_tree(data_dir, &root)
-            .with_context(|| format!("failed to copy store {}", data_dir.display()))?;
-        let store = Store::open_copy(&root)
-            .with_context(|| format!("failed to open store {}", data_dir.display()))?;
+        let store = open_to_read(data_dir)?;
         let mut records = self.read(&store)?;
         if !want_retired {
             return Ok((records, RetiredCode::default()));
@@ -520,6 +528,32 @@ impl EngineRead {
         };
         Ok(records::deleted(store, &[named])?)
     }
+}
+
+/// A new store that this command only reads. Another process can have it open,
+/// so this is a copy, which goes when it is dropped.
+pub(super) struct ReadStore {
+    store: Store,
+    _copy: ReadCopyDir,
+}
+
+impl std::ops::Deref for ReadStore {
+    type Target = Store;
+
+    fn deref(&self) -> &Store {
+        &self.store
+    }
+}
+
+/// Opens a copy of a new store.
+pub(super) fn open_to_read(data_dir: &Path) -> Result<ReadStore> {
+    let copy = ReadCopyDir::claim(data_dir).context("failed to create a temporary store copy")?;
+    let root = copy.path().join("store");
+    copy_store_tree(data_dir, &root)
+        .with_context(|| format!("failed to copy store {}", data_dir.display()))?;
+    let store = Store::open_copy(&root)
+        .with_context(|| format!("failed to open store {}", data_dir.display()))?;
+    Ok(ReadStore { store, _copy: copy })
 }
 
 /// Every report, and the code that goes with them.
