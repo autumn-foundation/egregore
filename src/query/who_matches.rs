@@ -15,6 +15,7 @@
 //! Order is byte-stable: outcome, unnamed variants, path, item start, name,
 //! record ID, site ordinal.
 
+mod constants;
 mod paths;
 mod patterns;
 
@@ -23,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tree_sitter::Tree;
 
+use self::constants::{BlockItem, Constants};
 use self::paths::{EnumPaths, Item, TypeName, read_declared, read_words, rust_symbols};
 pub use self::patterns::MatchOutcome;
 use self::patterns::{BodySites, Name, Site, SiteReader};
@@ -356,6 +358,7 @@ fn sites_of(
     enum_name: &str,
     names: &dyn Fn(&str) -> Name,
     constructors: &dyn Fn(&str) -> String,
+    is_constant: &dyn Fn(&str, &[BlockItem]) -> bool,
     parse: &dyn Fn(&str) -> Option<Tree>,
 ) -> Option<BodySites> {
     // A masked secret may be part of a name, which then no longer parses.
@@ -365,6 +368,8 @@ fn sites_of(
     let mut reader = SiteReader {
         names,
         constructors,
+        is_constant,
+        nearby: Vec::new(),
         enum_name,
         parse,
         found: BodySites::default(),
@@ -436,6 +441,7 @@ pub fn who_matches(
         &words,
         repo,
     );
+    let constants = Constants::new(&graph, &declared.packages, in_repo);
 
     let mut coverage = WhoMatchesCoverage::default();
     let mut rows: Vec<(MatchOutcome, WhoMatchesRow)> = Vec::new();
@@ -449,7 +455,10 @@ pub fn who_matches(
         };
         let names = |written: &str| paths.name(written, item);
         let constructors = |written: &str| paths.constructor(written, item);
-        let Some(found) = sites_of(body, enum_name, &names, &constructors, &parse) else {
+        let is_constant =
+            |name: &str, nearby: &[BlockItem]| constants.is_in_scope(name, nearby, item);
+        let Some(found) = sites_of(body, enum_name, &names, &constructors, &is_constant, &parse)
+        else {
             coverage.unreadable_item_count += 1;
             continue;
         };

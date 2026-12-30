@@ -369,6 +369,15 @@ struct Live<'t> {
     released: bool,
 }
 
+/// An expression whose guard a value keeps alive.
+#[derive(Debug, Clone, Copy)]
+struct GuardSource<'t> {
+    node: Node<'t>,
+    /// The value only refers to the guard, as `&*lock.lock()` does. The guard
+    /// then ends with its block, whatever happens to the value.
+    is_borrowed: bool,
+}
+
 /// A guard variable that an expression hands on.
 struct GivenBack {
     from: usize,
@@ -513,8 +522,19 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
 
     // ── guards and their names ──────────────────────────────────────────────
 
-    /// The expressions in `value` whose guards the value itself holds.
-    fn guard_sources(&self, value: Node<'t>, found: &mut Vec<Node<'t>>) {
+    /// The expressions in `value` whose guards the value holds or refers to.
+    fn guard_sources(&self, value: Node<'t>) -> Vec<GuardSource<'t>> {
+        let mut found = Vec::new();
+        self.add_guard_sources(value, false, &mut found);
+        found
+    }
+
+    fn add_guard_sources(
+        &self,
+        value: Node<'t>,
+        is_borrowed: bool,
+        found: &mut Vec<GuardSource<'t>>,
+    ) {
         let source = self.body.source;
         let value = peel(value, source);
         match value.kind() {
@@ -524,21 +544,27 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
                 match value.child_by_field_name("arguments") {
                     Some(arguments) if wraps => {
                         for argument in children(arguments) {
-                            self.guard_sources(argument, found);
+                            self.add_guard_sources(argument, is_borrowed, found);
                         }
                     }
-                    _ => found.push(value),
+                    _ => found.push(GuardSource {
+                        node: value,
+                        is_borrowed,
+                    }),
                 }
             }
-            "identifier" => found.push(value),
+            "identifier" => found.push(GuardSource {
+                node: value,
+                is_borrowed,
+            }),
             "block" => {
                 if let Some(tail) = self.tail(value) {
-                    self.guard_sources(tail, found);
+                    self.add_guard_sources(tail, is_borrowed, found);
                 }
             }
             "tuple_expression" | "array_expression" | "unsafe_block" | "expression_statement" => {
                 for part in children(value) {
-                    self.guard_sources(part, found);
+                    self.add_guard_sources(part, is_borrowed, found);
                 }
             }
             "struct_expression" => {
@@ -548,7 +574,7 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
                     .unwrap_or_default()
                 {
                     if let Some(value) = field.child_by_field_name("value") {
-                        self.guard_sources(value, found);
+                        self.add_guard_sources(value, is_borrowed, found);
                     }
                 }
             }
@@ -557,14 +583,17 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
                 if let Some(mut borrowed) = value.child_by_field_name("value") {
                     while matches!(
                         borrowed.kind(),
-                        "unary_expression" | "parenthesized_expression" | "field_expression"
+                        "unary_expression"
+                            | "parenthesized_expression"
+                            | "field_expression"
+                            | "index_expression"
                     ) {
                         let Some(inner) = borrowed.named_child(0) else {
                             return;
                         };
                         borrowed = inner;
                     }
-                    self.guard_sources(borrowed, found);
+                    self.add_guard_sources(borrowed, true, found);
                 }
             }
             "match_expression" => {
@@ -582,7 +611,7 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
                     }
                 });
                 if hands_on {
-                    self.guard_sources(matched, found);
+                    self.add_guard_sources(matched, is_borrowed, found);
                 }
             }
             "if_expression" => {
@@ -596,7 +625,7 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
                     )
                     && self.yields_bound(pattern, then)
                 {
-                    self.guard_sources(matched, found);
+                    self.add_guard_sources(matched, is_borrowed, found);
                 }
             }
             _ => {}
@@ -621,14 +650,15 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
                 .any(|name| self.text(*name) == self.text(value))
     }
 
-    /// Gives the guards from `sources` the names that `pattern` binds.
-    fn name_guards(&mut self, sources: &[Node<'t>], pattern: Node<'t>) {
+    /// Gives the guards from `sources` the names that `pattern` binds. The name
+    /// of a reference into a guard is not the guard's.
+    fn name_guards(&mut self, sources: &[GuardSource<'t>], pattern: Node<'t>) {
         let mut names = Vec::new();
         bound_names(pattern, &mut names);
         for (at, source) in sources.iter().enumerate() {
             let name = names.get(at).or_else(|| names.first());
-            let name = name.map(Node::start_byte);
-            for live in self.live.iter_mut().filter(|live| live.node == *source) {
+            let name = name.filter(|_| !source.is_borrowed).map(Node::start_byte);
+            for live in self.live.iter_mut().filter(|live| live.node == source.node) {
                 live.variable = name;
             }
         }
@@ -726,11 +756,10 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
                 self.live.truncate(base);
             }
             "match_expression" => {
-                let mut sources = Vec::new();
-                if let Some(value) = field("value") {
+                let sources = field("value").map_or_else(Vec::new, |value| {
                     self.visit(value);
-                    self.guard_sources(value, &mut sources);
-                }
+                    self.guard_sources(value)
+                });
                 let arms = field("body").map(children).unwrap_or_default();
                 let arms = arms
                     .into_iter()
@@ -758,6 +787,17 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
                 }
             }
             "assignment_expression" => self.visit_assignment(node),
+            // On numbers as an assignment. For another type `+=` is a method
+            // call, which works out its left side first.
+            "compound_assignment_expr"
+                if field("left")
+                    .zip(field("right"))
+                    .is_some_and(|(left, right)| self.adds_numbers(left, right)) =>
+            {
+                for side in [field("right"), field("left")].into_iter().flatten() {
+                    self.visit(side);
+                }
+            }
             "call_expression" => self.visit_call(node),
             _ => {
                 for child in children(node) {
@@ -767,12 +807,26 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
         }
     }
 
+    /// Whether `left += right` is the operator of the language and no method of
+    /// a trait: both are numbers. A reference, a constructor or a stated other
+    /// type on the right makes it a method; an unknown type does not, because
+    /// few traits add something else to a number.
+    fn adds_numbers(&self, left: Node<'t>, right: Node<'t>) -> bool {
+        let builds = callee(right).is_some_and(|path| {
+            last_name(self.text(path)).starts_with(|first: char| first.is_ascii_uppercase())
+        });
+        self.body.type_of(left).is_some_and(|ty| ty.is_number())
+            && right.kind() != "reference_expression"
+            && !builds
+            && self.body.type_of(right).is_none_or(|ty| ty.is_number())
+    }
+
     /// Of the guards after the first `base`, keeps those from `sources`.
-    fn keep(&mut self, base: usize, sources: &[Node<'t>]) {
+    fn keep(&mut self, base: usize, sources: &[GuardSource<'t>]) {
         let mut at = 0;
         self.live.retain(|live| {
             at += 1;
-            at <= base || sources.contains(&live.node)
+            at <= base || sources.iter().any(|source| source.node == live.node)
         });
     }
 
@@ -790,16 +844,13 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
                 self.scoped(child);
             }
         }
-        let mut sources = Vec::new();
-        if let Some(tail) = tail {
-            self.guard_sources(tail, &mut sources);
-        }
-        for source in &sources {
-            let Some(variable) = self.body.bound_at(*source) else {
+        let sources = tail.map_or_else(Vec::new, |tail| self.guard_sources(tail));
+        for source in sources.iter().filter(|source| !source.is_borrowed) {
+            let Some(variable) = self.body.bound_at(source.node) else {
                 continue;
             };
             for live in self.held_by(variable) {
-                live.node = *source;
+                live.node = source.node;
                 live.variable = None;
             }
         }
@@ -834,12 +885,13 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
             self.scoped(otherwise);
             self.live = after;
         }
-        let mut sources = Vec::new();
         // `let _ = guard` drops it on the spot, and a guard that is given back
         // is no new one.
-        if self.text(pattern) != "_" && given_back.is_none() {
-            self.guard_sources(value, &mut sources);
-        }
+        let sources = if self.text(pattern) != "_" && given_back.is_none() {
+            self.guard_sources(value)
+        } else {
+            Vec::new()
+        };
         self.keep(base, &sources);
         self.name_guards(&sources, pattern);
         if let Some(given) = given_back {
@@ -859,10 +911,12 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
         ) else {
             return;
         };
-        self.visit(left);
         let given_back = self.given_back(right);
         let base = self.live.len();
+        // Rust works out the right side first. Only a variable is given the new
+        // guards below, and reading one takes none of its own.
         self.visit(right);
+        self.visit(left);
         let name = (left.kind() == "identifier")
             .then(|| self.body.bound_at(left))
             .flatten();
@@ -877,14 +931,13 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
             self.hand_over(&given, name, given.in_pair);
             return;
         }
-        let mut sources = Vec::new();
-        self.guard_sources(right, &mut sources);
+        let sources = self.guard_sources(right);
         // What the variable held ends when the new value is there: a new guard
         // takes the place of an old one, and `g = None` leaves none.
         let Some(name) = name else { return };
         let mut new = self.live[base..]
             .iter()
-            .filter(|live| sources.contains(&live.node))
+            .filter(|live| sources.iter().any(|source| source.node == live.node))
             .map(|live| live.guard)
             .collect::<Vec<_>>()
             .into_iter();
@@ -908,8 +961,7 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
                     return;
                 };
                 self.visit(value);
-                let mut sources = Vec::new();
-                self.guard_sources(value, &mut sources);
+                let sources = self.guard_sources(value);
                 self.name_guards(&sources, pattern);
             }
             "let_chain" => {
@@ -949,8 +1001,7 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
         }
         // Before edition 2024 it lives on to the end of the statement.
         if self.if_let_ends_before_else {
-            let mut yielded = Vec::new();
-            self.guard_sources(node, &mut yielded);
+            let yielded = self.guard_sources(node);
             self.keep(base, &yielded);
         }
     }
@@ -1087,17 +1138,16 @@ impl<'t, 'a, 'g, 'n> Walker<'t, 'a, 'g, 'n> {
                 "tuple_expression" => moved.extend(children(value)),
                 "identifier" => self.release(value),
                 _ => {
-                    let mut sources = Vec::new();
-                    if value.kind() != "reference_expression" {
-                        self.guard_sources(value, &mut sources);
-                    }
+                    let mut sources = self.guard_sources(value);
+                    // The callee cannot end what it only gets a reference to.
+                    sources.retain(|source| !source.is_borrowed);
                     for live in &mut self.live {
-                        live.released |= sources.contains(&live.node);
+                        live.released |= sources.iter().any(|source| source.node == live.node);
                     }
                     // `Some(guard)`
                     for source in sources {
-                        if source.kind() == "identifier" {
-                            self.release(source);
+                        if source.node.kind() == "identifier" {
+                            self.release(source.node);
                         }
                     }
                 }
@@ -1260,7 +1310,7 @@ enum Branch<'t> {
     Skip,
     Code(Node<'t>),
     /// A `match` arm, with the expressions whose guards it can name.
-    Arm(Node<'t>, Vec<Node<'t>>),
+    Arm(Node<'t>, Vec<GuardSource<'t>>),
 }
 
 /// Whether the future that `node` makes runs in the same expression: awaited

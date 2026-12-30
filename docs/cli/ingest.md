@@ -430,14 +430,20 @@ same observation therefore stores the same graph whether it went through
   not resolve, as the daemon leaves out an unresolved link.
 - A link the daemon would refuse quarantines its citer before anything is
   written, so the node and its edges land together or not at all:
-  `unresolved_evidence_commit` when `as_of_commit` names no observation of
-  the target in the batch or store, and `conflicting_evidence_links` when two
+  `unresolved_evidence_commit` when the target is not live at `as_of_commit` in
+  the batch or store, and `conflicting_evidence_links` when two
   links map to one edge but disagree on confidence or routing commit. A link
   with no commit counts as routed to the target's current commit (below), so
   it agrees with a link pinned to that commit and the two store one edge,
   while a pin to an older commit still conflicts (issue #580). Both
   diagnostics are JSON carrying only IDs, the relation and the commit, and
   `--dangling-citation-policy reject-batch` fails the whole batch on either.
+- A symbol is live at every commit from the one that added or changed it to the
+  one that removed it, so a pin to a commit that left it unchanged (the usual
+  `HEAD` pin) is stored, and the edge links to the version live there (issue
+  #808). A pin to the commit that removed the symbol, or to a later one, is
+  refused. A record that no history replay writes, such as a captured
+  benchmark run, is only live at its own commit.
 - A link with no `as_of_commit` to a target held at several commits (a
   scan-history store) is routed to the target's current observation, the
   newest by `(valid_time, observed_at, git_commit)`, as the daemon routes it.

@@ -336,7 +336,10 @@ mirrored by an `EvidenceLink` on the signature. The ladder mirrors
 silently picks one; `unresolved` targets a `Diagnostic` carrying the redacted
 frame text, never an invented symbol; `path_only` targets the `File` node.
 Frames into stdlib/deps are classified `external` in a per-signature tally and
-mint no edge. Accepts `--data-dir` and `--at`/`--as-of` (mutually exclusive).
+mint no edge. A frame without `file:line` (a release build, #839) binds only to
+the symbol with its whole path in the crate it names, so `app::store::load` never
+binds to another `load`; a crate that no package here has is `unresolved`. `eg serve
+--engine` uses the same rules. Accepts `--data-dir` and `--at`/`--as-of` (mutually exclusive).
 The output ingests into the `scan-history` store it was resolved in (#766): the
 edge has no commit, and the store links it to the newest version of the target.
 Frames are non-identity. A binding proves the frame NAMES the symbol, never that
@@ -913,6 +916,47 @@ still links only the last same-named method of its own file. No record shape
 changed, so `SCHEMA_VERSION` is unchanged; `CACHE_SCHEMA_VERSION` went
 51 → 52.
 Tests: `tests/integration/call_callee_identity.rs`.
+
+### A glob import brings a function of the same file into scope (#847)
+
+`use super::*;` in `mod tests` puts the parent's functions in scope. A bare `load()`
+there has no function of its own module to mean, so the per-file text pass linked it
+to the file's last definition named `load`, a method included. Now:
+
+- The extractor follows the module-level globs of the caller's module within the file:
+  `super::*`, `self::a::*`, `crate::a::*`, a child module's `a::*`, and the globs of
+  the modules that they open. The function that they bring in is recorded on the call
+  (`own_functions`, as for #716), and the edge is `resolved`. A glob of another crate
+  next to it changes nothing, because two globs with one name do not compile.
+- When the file does not decide the callee, every function of that name is a
+  candidate, as the `resolution` contract says. Before, only the file's last one was.
+- A bare call never has an edge to a method or a trait method. `drop(x)` is no call of
+  a `Drop::drop` in the file.
+
+A private function passes only the globs inside the module that can see it (#728). The
+older `ambiguous` answer stays when there are several globs and one on the way, a
+module that it opens, or the function itself is under a `cfg`. It also stays when a module on the way imports the
+name or has a `const`, `static` or `extern` item of it, and when the glob is in a
+block.
+
+Measured with `eg scan` before and after (2026-12-30), `CALLS` edges:
+
+| Repository | before | wrong candidates gone | `drop(x)` to a method gone | newly `resolved` |
+| --- | ---: | ---: | ---: | ---: |
+| this repository | 569,560 | 1,475 | 85 | 253 |
+| aletheiadb 0.6.0 | 589,563 | 1,378 | 35 | 177 |
+| tokio 1.53.4 | 101,501 | 38 | 223 | 6 |
+| hyper 1.13.1 | 4,651 | 6 | 11 | 3 |
+
+aho-corasick, bstr, jsonschema, rayon-core, serde_json, syn and url did not change. In
+tokio, one test lost its seven candidates and has no `CALLS` edge now: it calls
+`channel::<i32>(16)`, and the text pass reads a call with type arguments as a
+`REFERENCES` edge, as it does for a function of the caller's own module.
+
+Honest limits: `use super::*` in an out-of-line `tests.rs` opens another file, so its
+calls stay `ambiguous`. A function that a macro generates is not in the graph. No
+record shape changed, so `SCHEMA_VERSION` is unchanged; `CACHE_SCHEMA_VERSION` went
+52 → 53. Tests: `tests/integration/call_callee_identity.rs`.
 
 ### Attribute-macro route registration (#445)
 
@@ -2015,8 +2059,10 @@ code no longer has comes back as its own row after any live rows, marked
 whether the removal is committed, since tombstones carry no clock; a
 removal that a refresh's history catch-up replayed answers `commit`, as a
 fresh `eg init` would), or
-`basis: absent_at_head` (no removing commit on record). The row shows the
-symbol's last recorded version; live rows are unchanged. This also fixes `eg
+`basis: absent_at_head` (no removing commit that leads to HEAD on record; a
+removal on another branch, or before a gap in the history, does not count,
+#838). The row shows the symbol's last recorded version, one on the line of
+HEAD first; live rows are unchanged. This also fixes `eg
 init` stores, where a refresh-deleted symbol used to answer as LIVE from the
 HEAD commit snapshot (tombstones never suppress history versions): the HEAD
 anchor now treats a code tombstone written after a symbol's last version as
@@ -2616,7 +2662,8 @@ dependencies are out of scope. See `docs/cli/effects.md`.
 hand-written `poll`) that block the thread they run on. It parses each stored body and gives every
 call a thread: an async worker, the caller's, one that may block (a closure handed to
 `spawn_blocking`, `block_in_place`, `thread::spawn`, or to a function of the repository that does
-so), or unknown. From each call on a worker it follows resolved `CALLS` through synchronous functions
+so, judged per parameter), or unknown. The closure of a lazy iterator runs where the variable that
+holds the iterator is used. From each call on a worker it follows resolved `CALLS` through synchronous functions
 to the nearest API of a closed catalog (`kind`, worst first: `block_on`, `sleep`, `process`,
 `network`, `fs_write`, `fs_read`; `--also KIND=PATH` adds a dependency's). One row is one callee in one
 context, with `hop`, `witness`, `path_resolution`, `reached_kinds` and `site_count`. The walk stops at

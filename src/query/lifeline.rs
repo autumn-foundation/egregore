@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{CommitOrder, RepositoryIndex};
+use super::{CommitOrder, RepositoryIndex, window_anchor::HistoryLine};
 use crate::ir::{GraphRecord, NodeKind, SourceSpan};
 
 /// How a symbol's body at one commit compares with its parent snapshots.
@@ -147,17 +147,18 @@ pub fn symbol_lifeline(
     repo_id: Option<&str>,
 ) -> Result<Vec<LifelineEvent>, LifelineError> {
     let index = RepositoryIndex::build(records);
-    code_lifeline(records, &index, NodeKind::Symbol, query, repo_id)
+    code_lifeline(records, &index, NodeKind::Symbol, query, repo_id, None)
 }
 
 /// [`symbol_lifeline`] for code nodes of `lifeline_kind`, over the index of
-/// `records`.
+/// `records`. With a `line`, only its commits count.
 pub(super) fn code_lifeline(
     records: &[GraphRecord],
     index: &RepositoryIndex,
     lifeline_kind: NodeKind,
     query: &str,
     repo_id: Option<&str>,
+    line: Option<&HistoryLine<'_>>,
 ) -> Result<Vec<LifelineEvent>, LifelineError> {
     let is_owned =
         |id: &str| -> bool { repo_id.is_none_or(|r_id| index.owner_of(id) == Some(r_id)) };
@@ -250,7 +251,7 @@ pub(super) fn code_lifeline(
                     || index.owner_of(r.id()).is_none(),
                     |r_id| index.owner_of(r.id()) == Some(r_id),
                 );
-                if in_repo {
+                if in_repo && line.is_none_or(|line| line.contains(sha)) {
                     repo_commits.push((sha.as_str(), r));
                     commit_valid_times.insert(sha.as_str(), t.valid_time.as_str());
                     parent_map.insert(sha.as_str(), &t.git_parent_commits);

@@ -901,13 +901,22 @@ row, after any live rows, marked `"status": "deleted"` and carrying a
 |---|---|---|
 | `commit` | A recorded commit at or before the stamped HEAD removed it (the same change detection as `eg query lifeline`'s `removed` event). | `deleted_in_commit`, `deleted_at` (the commit's valid time) |
 | `refresh` | `eg refresh` retired it: the working tree it scanned no longer has it (file deleted, symbol removed or renamed), and no recorded commit removes it. Whether that removal is committed is not recorded, and tombstones carry no clock, so neither is claimed. Once a refresh catches history up past the removing commit (ADR 0012), the row answers `commit` instead, exactly as a fresh `eg init` of the same history would. | `tombstone_record_id`, `scanned_head_commit` (the HEAD that tree sat on, when recorded) |
-| `absent_at_head` | Not present at the stamped HEAD and no removing commit is on record (for example, it only ever lived on another branch). | none |
+| `absent_at_head` | Not present at the stamped HEAD, and no commit that the store can place before it removed the symbol (for example, it only ever lived on another branch). | none |
 
 When a `scan-history` window leaves the stamped HEAD out, "HEAD" here is the
 newest indexed commit ([corpus modes](corpus-modes.md#a-window-that-leaves-head-out)).
 
-The rest of the row is the symbol's LAST recorded version (path, span,
-signature, `git_commit` of that version), so the old code can be located.
+Only the commits that lead to HEAD count (#838). A store can hold other lines
+of history: a feature branch, or commits that a force push dropped. A removal
+there is not the removal on this line, so the row names the commit of this line
+or answers `absent_at_head`. The same answer comes back when the store cannot
+connect a removal to HEAD: it lies before a gap between two replayed windows,
+or HEAD itself is not in the recorded history (`eg refresh` reported `diverged`,
+or ran with `--no-history`). `eg query lifeline` lists the removals on every recorded line.
+
+The rest of the row is the symbol's LAST recorded version on the line of HEAD
+(path, span, signature, `git_commit` of that version), so the old code can be
+located. Code that only another line had shows its last version there.
 A live row carries neither `status` nor `deletion`, so its shape is unchanged.
 `--format text` prints `status: DELETED (<basis>)` and the deletion fields
 under the row. Deleted rows go through the same `--repo`/`--package`/`--role`

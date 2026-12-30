@@ -18,9 +18,11 @@ use crate::github::state::State;
 use crate::ir::GraphRecord;
 use crate::local_project;
 use crate::log_graph::scan_log_records;
+use chrono::{DateTime, SecondsFormat};
 use thiserror::Error;
 
 use crate::engine::extract::error::ExtractError;
+use crate::engine::extract::log_time::{known, to_the_second};
 use crate::engine::extract::reports::{Dangling, Reported, write_reports};
 use crate::engine::extract::{Repository, key};
 
@@ -92,24 +94,47 @@ pub fn spans(store: &Store, repo: Option<&str>, lines: &str) -> Result<Reported,
 /// Writes the errors in the log text of an agent. A text is one source, so
 /// the same text again adds nothing.
 ///
+/// An error whose line has no time, such as a panic, gets the time when the
+/// text came first.
+///
 /// # Errors
 ///
 /// When `agent` is no name, the text is not a log, or the store refuses.
 pub fn logs(store: &Store, agent: &str, text: &str) -> Result<Reported, FeedError> {
+    logs_at(store, agent, text, ValidTime::now())
+}
+
+/// Writes a log text as [`logs`] does, when it came at `now`.
+///
+/// # Errors
+///
+/// As [`logs`].
+pub fn logs_at(
+    store: &Store,
+    agent: &str,
+    text: &str,
+    now: ValidTime,
+) -> Result<Reported, FeedError> {
     if !agent_name_ok(agent) || matches!(agent, "." | "..") {
         return Err(FeedError::Agent);
     }
     let root = tempfile::tempdir()?;
     let repository = Repository::of(root.path(), Some(&format!("littleguy/{agent}")));
-    let name = key::of_text(text);
-    let file = root.path().join(agent).join(format!("{name}.log"));
+    let source = format!("{agent}/{}.log", key::of_text(text));
+    let file = root.path().join(&source);
     keep(&file, text)?;
-    let now = ValidTime::now();
-    // Every hour of a log has its own time. This one is on records that the
-    // store does not keep.
-    let time = "1970-01-01T00:00:00Z";
-    let scan = scan_log_records(&file, root.path(), &repository.id, time, false)
-        .map_err(|_| FeedError::Log)?;
+    let scan = |came: ValidTime| {
+        let time = DateTime::from_timestamp_micros(came.micros()).unwrap_or_default();
+        let time = time.to_rfc3339_opts(SecondsFormat::Secs, true);
+        scan_log_records(&file, root.path(), &repository.id, &time, false)
+            .map_err(|_| FeedError::Log)
+    };
+    let came = to_the_second(now);
+    let mut read = scan(came)?;
+    let known = known(store, &source, &read.records, came)?;
+    if let Some(first) = known.came.filter(|first| *first != came) {
+        read = scan(first)?;
+    }
     let node = repository.node();
     // An agent can have the name of a repository of code. Its node says more.
     if store.get(&node).map_err(ExtractError::from)?.is_none() {
@@ -119,7 +144,18 @@ pub fn logs(store: &Store, agent: &str, text: &str) -> Result<Reported, FeedErro
             .and_then(|batch| store.apply(batch))
             .map_err(ExtractError::from)?;
     }
-    write(store, &scan.records, None)
+    let mut done = write(store, &read.records, None)?;
+    // They go last: a call that stops before this finds them again.
+    if !known.wrong.is_empty() {
+        let mut batch = Batch::new(now);
+        for hour in known.wrong {
+            batch.remove(hour).map_err(ExtractError::from)?;
+        }
+        let gone = store.apply(&batch).map_err(ExtractError::from)?;
+        done.receipt.nodes.add(gone.nodes);
+        done.receipt.edges.add(gone.edges);
+    }
+    Ok(done)
 }
 
 /// Writes the tasks of a local project file.

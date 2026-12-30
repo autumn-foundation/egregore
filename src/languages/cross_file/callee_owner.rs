@@ -52,6 +52,14 @@ impl Visibility {
         matches!(self, Self::Public)
     }
 
+    /// Whether an item with this visibility can be named in `module`.
+    pub(crate) fn reaches(&self, module: &str) -> bool {
+        match self {
+            Self::Public => true,
+            Self::Within(scope) => is_within(module, scope),
+        }
+    }
+
     /// The wider of two visibilities of one module's items. Both name that
     /// module or an ancestor of it, so the shorter path is the wider one.
     pub(crate) fn widest(self, other: Self) -> Self {

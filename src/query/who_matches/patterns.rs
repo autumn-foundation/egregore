@@ -13,6 +13,7 @@ use tree_sitter::{Node, Tree};
 use super::super::async_blocking::regions::last_name;
 use super::super::dropped_errors::text;
 use super::super::hash_order::flow::bare;
+use super::constants::BlockItem;
 
 /// What a path in the source names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +220,11 @@ pub(super) struct SiteReader<'r> {
     /// The declared name of a constructor, without its path: `Some` for a
     /// `Present` that an import renamed.
     pub(super) constructors: &'r dyn Fn(&str) -> String,
+    /// Whether a lowercase name is a constant, given the items of the blocks
+    /// around it.
+    pub(super) is_constant: &'r dyn Fn(&str, &[BlockItem]) -> bool,
+    /// The items of the blocks around the place that is read, the nearest last.
+    pub(super) nearby: Vec<BlockItem>,
     /// The last segment of the enum's own name.
     pub(super) enum_name: &'r str,
     pub(super) parse: &'r dyn Fn(&str) -> Option<Tree>,
@@ -259,9 +265,26 @@ impl SiteReader<'_> {
             }
             _ => {}
         }
+        let outside = self.nearby.len();
+        if node.kind() == "block" {
+            for item in children(node) {
+                match (item.kind(), item.child_by_field_name("name")) {
+                    ("const_item", Some(name)) => {
+                        let name = text(name, source).to_owned();
+                        self.nearby.push(BlockItem::Constant(name));
+                    }
+                    ("use_declaration", _) => {
+                        let written = text(item, source).trim_end_matches(';').to_owned();
+                        self.nearby.push(BlockItem::Use(written));
+                    }
+                    _ => {}
+                }
+            }
+        }
         for child in children(node) {
             self.walk(child, source);
         }
+        self.nearby.truncate(outside);
     }
 
     fn read_match(&mut self, node: Node<'_>, source: &str, form: &'static str) {
@@ -425,7 +448,7 @@ impl SiteReader<'_> {
             "identifier" => {
                 let name = text(node, source);
                 match self.constructor(name) {
-                    (_, None) if !name.starts_with(char::is_uppercase) => Pattern::Any,
+                    (_, None) if !name.starts_with(char::is_uppercase) => self.lowercase(name),
                     (_, None) if (self.names)(name) == Name::Unknown => Pattern::Unread,
                     (_, None) => Pattern::Other,
                     (constructor, variant) => Pattern::Parts {
@@ -482,9 +505,10 @@ impl SiteReader<'_> {
                     .filter(|part| part.kind() == "field_pattern")
                     .filter_map(|part| {
                         let name = part.child_by_field_name("name")?;
-                        let pattern = part
-                            .child_by_field_name("pattern")
-                            .map_or(Pattern::Any, |inner| self.pattern(inner, source));
+                        let pattern = match part.child_by_field_name("pattern") {
+                            Some(inner) => self.pattern(inner, source),
+                            None => self.lowercase(text(name, source)),
+                        };
                         Some((text(name, source).to_owned(), pattern))
                     })
                     .collect();
@@ -496,6 +520,15 @@ impl SiteReader<'_> {
             }
             "slice_pattern" | "macro_invocation" | "generic_pattern" => self.unread(node, source),
             _ => Pattern::Other,
+        }
+    }
+
+    /// A lowercase name alone: a binding, unless a constant has that name.
+    fn lowercase(&self, name: &str) -> Pattern {
+        if (self.is_constant)(name, &self.nearby) {
+            Pattern::Other
+        } else {
+            Pattern::Any
         }
     }
 
