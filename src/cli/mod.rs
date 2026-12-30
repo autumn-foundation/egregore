@@ -69,6 +69,8 @@ mod drift;
 mod drift_reach;
 mod dropped_errors;
 mod effects;
+#[cfg(feature = "embedded-aletheiadb")]
+mod engine_read;
 mod error_context;
 mod error_owners;
 mod eval;
@@ -10263,6 +10265,8 @@ fn run_query(
     };
     history_window::note_requested(&read);
     select_history_read(read);
+    #[cfg(feature = "embedded-aletheiadb")]
+    engine_read::select(&subcommand);
     let result = query_cmd(subcommand);
     if let Err(error) = &result
         && let Some(refused) = error.downcast_ref::<HistoryWindowGap>()

@@ -106,6 +106,7 @@ impl Repository {
     fn properties(&self) -> Properties {
         let mut properties = Properties::from([
             ("name", Value::from(self.name.as_str())),
+            ("record", Value::from(self.id.as_str())),
             (
                 "identity",
                 Value::from(self.identity.identity_source.as_str()),

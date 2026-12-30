@@ -93,6 +93,21 @@ pub struct SymbolDeletion {
     pub note: &'static str,
 }
 
+impl SymbolDeletion {
+    /// The deletion by a commit that the store names itself.
+    #[must_use]
+    pub fn by_commit(commit: &str, at: &str) -> Self {
+        Self {
+            basis: DeletionBasis::Commit,
+            deleted_in_commit: Some(commit.to_owned()),
+            deleted_at: Some(at.to_owned()),
+            scanned_head_commit: None,
+            tombstone_record_id: None,
+            note: DeletionBasis::Commit.note(),
+        }
+    }
+}
+
 /// A deleted symbol, or another deleted code node: its last recorded version
 /// plus the deletion marker.
 #[derive(Debug, Clone)]

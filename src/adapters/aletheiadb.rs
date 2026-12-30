@@ -457,6 +457,22 @@ enum IndexesOnClose {
     Leave,
 }
 
+/// Refuses a store of [`crate::engine`]. This adapter would write its own
+/// layout into it, and every read would find nothing.
+fn refuse_engine_store(data_dir: &Path) -> AdapterResult<()> {
+    if crate::engine::store::Store::is_in(data_dir) {
+        return Err(AdapterError::Rejected {
+            record_id: "embedded-store".to_owned(),
+            message: format!("{} {ENGINE_STORE_ADVICE}", data_dir.display()),
+        });
+    }
+    Ok(())
+}
+
+/// Why a command that knows only the old store refuses a new one.
+pub const ENGINE_STORE_ADVICE: &str = "holds the new store of `eg serve --engine`, and \
+     this command does not read or write it yet: see docs/schema/lanes.md";
+
 /// Copies the store at `data_dir` into a private temporary directory, holding
 /// the write lease for the duration when it is free. Returns the temporary
 /// directory guard and the copied store root.
@@ -548,6 +564,8 @@ impl EmbeddedAletheiaSink {
     /// --confirm`) or `AletheiaDB` cannot open the requested data dir.
     pub fn open(data_dir: impl AsRef<Path>) -> AdapterResult<Self> {
         let data_dir = data_dir.as_ref();
+        // Before the lease, which writes to the directory.
+        refuse_engine_store(data_dir)?;
         // AC 8: block embedded opens when stale non-stopped daemon metadata exists.
         // The operator must run `eg repair run --confirm` first to prove exclusive
         // ownership and clean up the stale runtime state.
@@ -790,6 +808,7 @@ impl EmbeddedAletheiaSink {
         read_as_of: Option<::aletheiadb::Timestamp>,
         indexes_on_close: IndexesOnClose,
     ) -> AdapterResult<Self> {
+        refuse_engine_store(data_dir)?;
         // Test-only: cap concurrent embedded stores (and serialise under disk
         // pressure) before spinning up the store's background flush thread.
         #[cfg(test)]

@@ -40,7 +40,7 @@ pub struct Question {
 
 impl Question {
     /// The nodes that answer it.
-    pub(in crate::engine::tools) fn ask(
+    pub(in crate::engine) fn ask(
         &self,
         store: &Store,
         with: Parameters<'_>,
@@ -76,6 +76,27 @@ pub const ENDS_WITH: Question = Question {
     text: "MATCH (s:Symbol) WHERE s.short_name = $name RETURN s",
     parameters: &[("name", Sample::Text)],
     reads: Reads::Index("short_name"),
+};
+
+/// The text of an import.
+pub const IMPORT_NAMED: Question = Question {
+    text: "MATCH (i:Import) WHERE i.name = $name RETURN i",
+    parameters: &[("name", Sample::Text)],
+    reads: Reads::Index("name"),
+};
+
+/// The names that a repository uses and does not define.
+pub const OUTSIDE_NAMED: Question = Question {
+    text: "MATCH (o:Outside) WHERE o.name = $name RETURN o",
+    parameters: &[("name", Sample::Text)],
+    reads: Reads::Index("name"),
+};
+
+/// The dependencies with a name.
+pub const DEPENDENCY_NAMED: Question = Question {
+    text: "MATCH (d:Dependency) WHERE d.name = $name RETURN d",
+    parameters: &[("name", Sample::Text)],
+    reads: Reads::Index("name"),
 };
 
 /// The runs of a writer at a time.
@@ -360,6 +381,9 @@ pub fn all() -> Vec<Question> {
         FILE_AT,
         NAMED,
         ENDS_WITH,
+        IMPORT_NAMED,
+        OUTSIDE_NAMED,
+        DEPENDENCY_NAMED,
         WRITTEN_AT,
         COMMITTED_AT,
         SYMBOLS_IN,

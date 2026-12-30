@@ -23,8 +23,9 @@ static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 type Outcome<T> = Result<T, Box<dyn std::error::Error>>;
 
 /// Memory of a process that only has the store open. It was 369 MB on
-/// 2026-12-27. The old layout takes 1,593 MB for a scan of this size.
-const MEMORY_MB: u64 = 450;
+/// 2026-12-27 with 180,290 edges, and 449 MB on 2026-12-30 with 204,980. The old
+/// layout takes 1,593 MB for a scan of the first size.
+const MEMORY_MB: u64 = 520;
 /// The most memory of the process that scans, with the store open. It was
 /// 982 MB on 2026-12-27. `eg scan` takes 3.4 GB, with no store.
 const SCAN_MEMORY_MB: u64 = 1_300;

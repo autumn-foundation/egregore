@@ -12,6 +12,7 @@ only what the resolver needs. So no graph of the repository is ever in memory.
 
 | `eg scan` | The new store |
 |---|---|
+| The record ID of the repository | `Repo.record`, whole: it is not made from what the store has |
 | `Module` | `Symbol` with `kind: "module"` |
 | The span of a symbol | `File.lines`, packed |
 | `PanicRiskSite`, `UnsafeSite`, `LintSuppression`, `DebtMarker` | `File.marks`, packed |
@@ -25,6 +26,9 @@ only what the resolver needs. So no graph of the repository is ever in memory.
 | `IMPORTS` of a file or a module | `IMPORTS` from the file, with `scope` |
 | `DependencyDeclaration` | `Dependency`, contained by the `File` of its manifest |
 | Producer, scan coverage, files that no parser could read | The `Ingest` node of the scan |
+
+[The query lanes](lanes.md) get the records of `eg scan` back from these facts.
+The last column of a file is in `File.end_column` for them.
 
 `path` starts with the name of the repository. The text of a symbol is in
 `Symbol.source`; the text of a whole file is not stored. A marker replaces each
