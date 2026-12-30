@@ -2015,8 +2015,10 @@ code no longer has comes back as its own row after any live rows, marked
 whether the removal is committed, since tombstones carry no clock; a
 removal that a refresh's history catch-up replayed answers `commit`, as a
 fresh `eg init` would), or
-`basis: absent_at_head` (no removing commit on record). The row shows the
-symbol's last recorded version; live rows are unchanged. This also fixes `eg
+`basis: absent_at_head` (no removing commit that leads to HEAD on record; a
+removal on another branch, or before a gap in the history, does not count,
+#838). The row shows the symbol's last recorded version, one on the line of
+HEAD first; live rows are unchanged. This also fixes `eg
 init` stores, where a refresh-deleted symbol used to answer as LIVE from the
 HEAD commit snapshot (tombstones never suppress history versions): the HEAD
 anchor now treats a code tombstone written after a symbol's last version as
