@@ -1019,6 +1019,13 @@ fn a_binding_named_like_a_constant_elsewhere_is_a_catch_all() {
                 .to_owned(),
         ),
         (
+            "a nearer import of a function",
+            format!(
+                "mod k; mod c; mod d; use k::K; {FALLBACK} pub fn g(k: K) {{ \
+                 use crate::d::fallback; match k {{ K::A => {{}}, fallback => {{}} }} }}"
+            ),
+        ),
+        (
             "an imported function",
             format!("mod k; mod c; mod d; use k::K; use d::fallback; {G}"),
         ),
@@ -1047,6 +1054,21 @@ fn a_lowercase_constant_of_another_target_is_not_in_scope() {
     };
     assert_eq!(found(""), ["absorbed"]);
     assert_eq!(found("use match_fix::fallback;"), ["stops_compiling"]);
+    // A module in a file of its own belongs to the root that declares it.
+    let globbed = format!("use crate::*; {G}");
+    let of_the_binary = |import: &str| {
+        let binary = format!("mod m; use match_fix::k::K; {import} fn main() {{}}");
+        lowercase_arm(&[
+            ("src/lib.rs", &library),
+            ("src/main.rs", &binary),
+            ("src/m.rs", &globbed),
+        ])
+    };
+    assert_eq!(of_the_binary(""), ["absorbed"]);
+    assert_eq!(
+        of_the_binary("use match_fix::fallback;"),
+        ["stops_compiling"]
+    );
     let crate_root = format!("use crate::fallback; {G}");
     let binary = format!("mod m; use match_fix::k::K; {FALLBACK} fn main() {{}}");
     let module = format!("use super::*; {crate_root}");

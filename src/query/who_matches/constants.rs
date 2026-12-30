@@ -36,6 +36,15 @@ impl Module<'_> {
     }
 }
 
+/// An item of a block that can say what a name in a pattern means.
+#[derive(Debug)]
+pub(super) enum BlockItem {
+    /// The name of a `const`.
+    Constant(String),
+    /// The text of a `use` declaration.
+    Use(String),
+}
+
 /// One `use` declaration that may bring a constant into scope.
 struct Import<'a> {
     module: Module<'a>,
@@ -67,6 +76,9 @@ struct Files<'a> {
     packages: BTreeMap<&'a str, String>,
     /// Inline modules that hold something, with their qualified names.
     modules: BTreeMap<&'a str, Vec<(SourceSpan, &'a str)>>,
+    /// The modules that `mod c;` puts in another file: where that stands, and
+    /// the qualified name.
+    outlined: BTreeSet<(&'a str, &'a str)>,
     /// Functions, `impl`s, traits and every other symbol.
     symbols: BTreeMap<&'a str, Vec<SourceSpan>>,
 }
@@ -96,6 +108,24 @@ impl<'a> Files<'a> {
         self.symbols.get(file).into_iter().flatten().any(|outer| {
             outer.start_byte <= span.start_byte && span.end_byte <= outer.end_byte && *outer != span
         })
+    }
+
+    /// The one crate root of `package` that declares the module `below`, or the
+    /// library when a path names the package.
+    fn root(&self, package: &str, below: Option<&String>) -> Option<&'a str> {
+        let mut roots = self.packages.iter().filter(|(file, owner)| {
+            *owner == package
+                && file_module_path(file).is_empty()
+                && below.map_or_else(
+                    || file.ends_with("src/lib.rs"),
+                    |path| {
+                        let top = path.split("::").next().unwrap_or(path);
+                        self.outlined.contains(&(**file, top))
+                    },
+                )
+        });
+        let only = roots.next().map(|(file, _)| *file);
+        only.filter(|_| roots.next().is_none())
     }
 
     fn holds(&self, file: &str, module: &str) -> bool {
@@ -181,6 +211,7 @@ impl<'a, 'g> Constants<'a, 'g> {
                 .iter()
                 .any(|(path, inner, _)| *path == file && is_inline(inner));
             if !has_import && !symbols.into_iter().any(is_inline) {
+                constants.files.outlined.insert((file, name));
                 continue;
             }
             let inline = constants.files.modules.entry(file).or_default();
@@ -209,22 +240,31 @@ impl<'a, 'g> Constants<'a, 'g> {
         constants
     }
 
-    /// Whether `name`, alone in a pattern of `item`, is a constant that is
-    /// declared outside the item's body. `uses` are the `use` declarations of
-    /// the blocks around the pattern.
-    pub(super) fn is_in_scope(&self, name: &str, uses: &[String], item: &Item<'a>) -> bool {
-        let Some(span) = item.function.span.filter(|_| self.names.contains(name)) else {
+    /// Whether `name`, alone in a pattern of `item`, is a constant. `nearby`
+    /// are the items of the blocks around the pattern, the nearest last. The
+    /// nearest one that binds the name decides.
+    pub(super) fn is_in_scope(&self, name: &str, nearby: &[BlockItem], item: &Item<'a>) -> bool {
+        let (Some(span), Some(reader)) = (
+            item.function.span.filter(|_| self.names.contains(name)),
+            &self.reader,
+        ) else {
             return false;
         };
         let module = self.files.module_at(item.function.path, span.start_byte);
-        let seen = &mut BTreeSet::new();
-        self.has(&module, name, seen)
-            || self.reader.as_ref().is_some_and(|reader| {
-                uses.iter().any(|text| {
+        for local in nearby.iter().rev() {
+            match local {
+                BlockItem::Constant(constant) if constant == name => return true,
+                BlockItem::Constant(_) => {}
+                BlockItem::Use(text) => {
                     let import = Import::read(text, module.clone(), &mut reader.borrow_mut());
-                    self.brings(&import, name, seen)
-                })
-            })
+                    let is_constant = self.brings(&import, name, &mut BTreeSet::new());
+                    if is_constant || import.bindings.iter().any(|(bound, _)| bound == name) {
+                        return is_constant;
+                    }
+                }
+            }
+        }
+        self.has(&module, name, &mut BTreeSet::new())
     }
 
     /// Whether `name` is a constant in `module`. `seen` ends a circle of
@@ -284,7 +324,11 @@ impl<'a, 'g> Constants<'a, 'g> {
         let path = full.join("::");
         let file = from
             .file
-            .filter(|file| is_same_target && self.files.holds(file, &path));
+            .filter(|file| is_same_target && self.files.holds(file, &path))
+            .or_else(|| {
+                let root = path.is_empty().then_some(package.as_deref())??;
+                self.files.root(root, is_same_target.then_some(&from.path))
+            });
         Module {
             package,
             path,
