@@ -479,6 +479,35 @@ fn a_method_that_the_scan_does_not_have_is_not_another_one() {
 }
 
 #[test]
+fn a_type_inside_another_is_told_from_one_with_its_name() {
+    let files = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "pub trait Job { fn go(&self); }\npub mod a { pub struct P;\nimpl super::Job for [P; 2] { fn go(&self) {} } }\npub mod b { pub struct P;\nimpl super::Job for [P; 2] { fn go(&self) {} } }\nimpl Job for (u8, a::P) { fn go(&self) {} }\nimpl Job for (u8, b::P) { fn go(&self) {} }\nimpl Job for Vec<a::P> { fn go(&self) {} }\nimpl Job for Vec<b::P> { fn go(&self) {} }\n",
+        ),
+    ];
+    check(
+        &files,
+        &[
+            ("<(u8, app::a::P) as app::Job>::go", "resolved src/lib.rs:6"),
+            ("<(u8, app::b::P) as app::Job>::go", "resolved src/lib.rs:7"),
+            (
+                "<alloc::vec::Vec<app::b::P> as app::Job>::go",
+                "resolved src/lib.rs:9",
+            ),
+            // The source writes `P` in both.
+            ("<[app::a::P; 2] as app::Job>::go", "resolved src/lib.rs:3"),
+            ("<[app::b::P; 2] as app::Job>::go", "resolved src/lib.rs:5"),
+            ("<(u8, app::c::P) as app::Job>::go", "unresolved"),
+        ],
+    );
+}
+
+#[test]
 fn a_python_function_is_never_a_rust_frame() {
     let files = [
         (

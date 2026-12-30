@@ -10,6 +10,8 @@
 //! the type, and by its last name when only one type can be meant. Anything
 //! else is no match: a frame is never bound to a function that it may not mean.
 
+use std::collections::BTreeSet;
+
 use super::frame_name::{
     FrameName, Segment, generics, is_ident, is_ident_char, split_once_outside, split_outside,
     without_generics,
@@ -226,23 +228,34 @@ pub fn choose(frame: &FrameName, definitions: &[Definition], types: &[Type]) -> 
 }
 
 /// The last names of the types whose paths decide what a frame means.
-pub fn type_names(frame: &FrameName) -> Vec<String> {
-    match frame {
+pub fn type_names(frame: &FrameName) -> BTreeSet<String> {
+    let texts: Vec<&str> = match frame {
         FrameName::Bare(_) => Vec::new(),
-        // The type of `app::store::Pool::open` is any part before the last.
         FrameName::Path { segments, .. } => {
-            let types = segments.iter().rev().skip(1);
-            types.map(|segment| segment.name.clone()).collect()
+            let args = segments
+                .iter()
+                .filter_map(|segment| segment.args.as_deref());
+            args.collect()
         }
         FrameName::Impl {
             self_type,
             of_trait,
             ..
         } => {
-            let texts = [Some(self_type), of_trait.as_ref()].into_iter().flatten();
-            texts.filter_map(|text| type_path(text)?.pop()).collect()
+            let texts = [Some(self_type), of_trait.as_ref()];
+            texts.into_iter().flatten().map(String::as_str).collect()
         }
+    };
+    let mut names = BTreeSet::new();
+    for text in texts {
+        let text = tight(text);
+        let mut words = text.split(|c| !is_ident_char(c) && c != ':');
+        names.extend(words.by_ref().filter_map(|path| {
+            let last = last_name(path);
+            is_ident(last).then(|| last.to_owned())
+        }));
     }
+    names
 }
 
 /// `app::Job::run` for `<app::Pool as app::Job>::run`.
@@ -298,11 +311,12 @@ fn fit(frame: &FrameName, definition: &Definition, types: &[Type]) -> Fit {
                 return Fit::No;
             }
             let args = segments[at].args.as_deref().map(tight);
-            args_fit(
-                args.as_deref(),
-                split_args(&tight(&block.self_type)).1,
+            let scope = Scope {
                 block,
-            )
+                place: &definition.place,
+                types,
+            };
+            scope.args_fit(args.as_deref(), split_args(&tight(&block.self_type)).1)
         }
         (
             FrameName::Impl {
@@ -320,62 +334,21 @@ fn fit(frame: &FrameName, definition: &Definition, types: &[Type]) -> Fit {
             if elsewhere || *rest != definition.path {
                 return Fit::No;
             }
+            let scope = Scope {
+                block,
+                place: &definition.place,
+                types,
+            };
             let of_trait = match (of_trait, &block.of_trait) {
                 (None, None) => Fit::Exact,
                 (Some(shown), Some(written)) => {
-                    type_fit(shown, written, true, definition, block, types)
+                    scope.type_fit(&tight(shown), &tight(written), true)
                 }
                 _ => Fit::No,
             };
-            of_trait.min(type_fit(
-                self_type,
-                &block.self_type,
-                false,
-                definition,
-                block,
-                types,
-            ))
+            of_trait.min(scope.type_fit(&tight(self_type), &tight(&block.self_type), false))
         }
         _ => Fit::No,
-    }
-}
-
-/// Compares the type that a frame shows with the one that a block writes.
-fn type_fit(
-    shown: &str,
-    written: &str,
-    is_trait: bool,
-    definition: &Definition,
-    block: &Block,
-    types: &[Type],
-) -> Fit {
-    let (shown, written) = (tight(shown), tight(written));
-    let text = text_fit(&shown, &written, is_trait, block);
-    let (shown, written) = referents(&shown, &written);
-    let (Some(shown), Some(written)) = (type_path(shown), type_path(written)) else {
-        return text;
-    };
-    if text == Fit::No || block.parameters.contains(&written[written.len() - 1]) {
-        return text;
-    }
-    let place = &definition.place;
-    let near = |other: &&Type| {
-        let krate = place.krate.is_none() || other.place.krate == place.krate;
-        other.place.repo == place.repo && krate && other.path.last() == written.last()
-    };
-    // The path of the shown type, when it is of the crate of the block.
-    let krate = place.krate.as_ref();
-    let local = krate.is_none_or(|krate| shown.first() == Some(krate));
-    let is_shown = |path: &[String]| local && shown.get(1..) == Some(path);
-    let whole = block.whole_path(&written);
-    if types.iter().filter(near).any(|other| other.path == whole) {
-        return if is_shown(&whole) { text } else { Fit::No };
-    }
-    // The source imports the name. It is this type when there is no other.
-    if types.iter().filter(near).all(|other| is_shown(&other.path)) {
-        text
-    } else {
-        Fit::Unknown
     }
 }
 
@@ -447,66 +420,126 @@ fn tight(text: &str) -> String {
     out.replace("<>", "").replace(",>", ">")
 }
 
-/// The types behind the references, as long as both are one.
-fn referents<'t>(mut shown: &'t str, mut written: &'t str) -> (&'t str, &'t str) {
-    let behind = |text: &'t str| {
-        let text = text.strip_prefix('&')?;
-        Some(text.strip_prefix("mut ").unwrap_or(text))
-    };
-    while let (Some(one), Some(other)) = (behind(shown), behind(written)) {
-        (shown, written) = (one, other);
-    }
-    (shown, written)
+/// What decides the meaning of a type that an `impl` block writes.
+struct Scope<'a> {
+    block: &'a Block,
+    place: &'a Place,
+    types: &'a [Type],
 }
 
-/// Compares two types, or two traits, that [`tight`] made.
-fn text_fit(shown: &str, written: &str, is_trait: bool, block: &Block) -> Fit {
-    let is_parameter = |text: &str| block.parameters.iter().any(|name| name == text);
-    if shown == written {
-        return Fit::Exact;
+impl Scope<'_> {
+    fn is_parameter(&self, text: &str) -> bool {
+        self.block.parameters.iter().any(|name| name == text)
     }
-    if written == "_" || written == "Self" || is_parameter(written) {
-        return Fit::General;
+
+    /// Compares two types, or two traits, that [`tight`] made.
+    fn type_fit(&self, shown: &str, written: &str, is_trait: bool) -> Fit {
+        if shown == written && !shown.contains("::") {
+            return Fit::Exact;
+        }
+        if written == "_" || written == "Self" || self.is_parameter(written) {
+            return Fit::General;
+        }
+        for (open, close) in [
+            ("&mut ", ""),
+            ("&", ""),
+            ("*const ", ""),
+            ("*mut ", ""),
+            ("[", "]"),
+            ("(", ")"),
+        ] {
+            let inside = |text: &str| {
+                let text = text.strip_prefix(open)?.strip_suffix(close)?;
+                Some(text.to_owned())
+            };
+            if let (Some(shown), Some(written)) = (inside(shown), inside(written)) {
+                return self.members_fit(&shown, &written);
+            }
+        }
+        if let (Some(path), Some(names)) = (type_path(shown), type_path(written)) {
+            let args = self.args_fit(split_args(shown).1, split_args(written).1);
+            return args.min(self.path_fit(&path, &names, is_trait));
+        }
+        // Types of functions and trait objects.
+        if without_paths(shown) == without_paths(written) {
+            return Fit::Exact;
+        }
+        let mut words = written.split(|c| !is_ident_char(c));
+        if words.any(|word| self.is_parameter(word))
+            && shown.chars().next() == written.chars().next()
+        {
+            return Fit::General;
+        }
+        Fit::No
     }
-    for (open, close) in [
-        ("&mut ", ""),
-        ("&", ""),
-        ("*const ", ""),
-        ("*mut ", ""),
-        ("[", "]"),
-    ] {
-        let inside = |text: &str| {
-            let text = text.strip_prefix(open)?.strip_suffix(close)?;
-            Some(text.to_owned())
+
+    /// Compares the members of a tuple, or the type and the length of an array.
+    fn members_fit(&self, shown: &str, written: &str) -> Fit {
+        let split = |text| -> Option<Vec<&str>> {
+            let mut members = Vec::new();
+            for part in split_outside(text, ",")? {
+                members.extend(split_outside(part, ";")?);
+            }
+            Some(members)
         };
-        if let (Some(shown), Some(written)) = (inside(shown), inside(written)) {
-            return text_fit(&shown, &written, false, block);
+        match (split(shown), split(written)) {
+            (Some(shown), Some(written)) if shown.len() == written.len() => {
+                let members = shown.iter().zip(&written);
+                let fits = members.map(|(shown, written)| self.type_fit(shown, written, false));
+                fits.min().unwrap_or(Fit::Exact)
+            }
+            _ => Fit::No,
         }
     }
-    if let (Some(mut path), Some(mut names)) = (type_path(shown), type_path(written)) {
-        if path.pop() != names.pop() {
+
+    /// Compares two paths without their arguments.
+    fn path_fit(&self, shown: &[String], written: &[String], is_trait: bool) -> Fit {
+        let (Some((last, before)), Some((name, names))) =
+            (shown.split_last(), written.split_last())
+        else {
+            return Fit::No;
+        };
+        if last != name {
             return Fit::No;
         }
-        let args = args_fit(split_args(shown).1, split_args(written).1, block);
-        if is_trait {
-            return args.min(trait_path_fit(&path, &names));
-        }
-        // `fmt::Error` is not `std::io::error::Error`.
-        return if other_path(&path, &names) {
-            args.min(Fit::Unknown)
+        let text = if is_trait {
+            trait_path_fit(before, names)
+        } else if other_path(before, names) {
+            // `fmt::Error` is not `std::io::error::Error`.
+            Fit::Unknown
         } else {
-            args
+            Fit::Exact
         };
+        let place = self.place;
+        let near = |other: &&Type| {
+            let krate = place.krate.is_none() || other.place.krate == place.krate;
+            other.place.repo == place.repo && krate && other.path.last() == Some(name)
+        };
+        // The path of the shown type, when it is of the crate of the block.
+        let krate = place.krate.as_ref();
+        let local = krate.is_none_or(|krate| shown.first() == Some(krate));
+        let is_shown = |path: &[String]| local && shown.get(1..) == Some(path);
+        let whole = self.block.whole_path(written);
+        if self
+            .types
+            .iter()
+            .filter(near)
+            .any(|other| other.path == whole)
+        {
+            return if is_shown(&whole) { text } else { Fit::No };
+        }
+        // The source imports the name. It is this type when there is no other.
+        if self
+            .types
+            .iter()
+            .filter(near)
+            .all(|other| is_shown(&other.path))
+        {
+            text
+        } else {
+            Fit::Unknown
+        }
     }
-    // Tuples, and types of functions and trait objects.
-    if without_paths(shown) == without_paths(written) {
-        return Fit::Exact;
-    }
-    let mut words = written.split(|c| !is_ident_char(c));
-    if words.any(is_parameter) && shown.chars().next() == written.chars().next() {
-        return Fit::General;
-    }
-    Fit::No
 }
 
 /// Whether the source writes a path that the shown one does not have. Both are
@@ -555,34 +588,36 @@ fn without_paths(text: &str) -> String {
     out
 }
 
-fn args_fit(shown: Option<&str>, written: Option<&str>, block: &Block) -> Fit {
-    let list = |text: &str| -> Option<Vec<String>> {
-        let inner = text.strip_prefix('<')?.strip_suffix('>')?;
-        let parts = split_outside(inner, ",")?;
-        Some(parts.into_iter().map(str::to_owned).collect())
-    };
-    let (Some(shown), Some(written)) = (
-        shown.map_or_else(|| Some(Vec::new()), list),
-        written.map_or_else(|| Some(Vec::new()), list),
-    ) else {
-        return Fit::Unknown;
-    };
-    let both = shown.iter().zip(&written);
-    let both = both.map(|(shown, written)| text_fit(shown, written, false, block));
-    // The compiler leaves a default argument out. The one of `PartialEq` is the
-    // type itself. Any other that only the source writes may not be a default,
-    // and one that only the frame shows is not.
-    let self_type = without_paths(&tight(&block.self_type));
-    let more = written.iter().skip(shown.len()).map(|written| {
-        let is_parameter = block.parameters.contains(written);
-        if is_parameter || written == "Self" || without_paths(written) == self_type {
-            Fit::General
-        } else {
-            Fit::Unknown
-        }
-    });
-    let longer = (shown.len() > written.len()).then_some(Fit::Unknown);
-    both.chain(more).chain(longer).min().unwrap_or(Fit::Exact)
+impl Scope<'_> {
+    fn args_fit(&self, shown: Option<&str>, written: Option<&str>) -> Fit {
+        let list = |text: &str| -> Option<Vec<String>> {
+            let inner = text.strip_prefix('<')?.strip_suffix('>')?;
+            let parts = split_outside(inner, ",")?;
+            Some(parts.into_iter().map(str::to_owned).collect())
+        };
+        let (Some(shown), Some(written)) = (
+            shown.map_or_else(|| Some(Vec::new()), list),
+            written.map_or_else(|| Some(Vec::new()), list),
+        ) else {
+            return Fit::Unknown;
+        };
+        let both = shown.iter().zip(&written);
+        let both = both.map(|(shown, written)| self.type_fit(shown, written, false));
+        // The compiler leaves a default argument out. The one of `PartialEq` is the
+        // type itself. Any other that only the source writes may not be a default,
+        // and one that only the frame shows is not.
+        let self_type = without_paths(&tight(&self.block.self_type));
+        let more = written.iter().skip(shown.len()).map(|written| {
+            let is_parameter = self.is_parameter(written);
+            if is_parameter || written == "Self" || without_paths(written) == self_type {
+                Fit::General
+            } else {
+                Fit::Unknown
+            }
+        });
+        let longer = (shown.len() > written.len()).then_some(Fit::Unknown);
+        both.chain(more).chain(longer).min().unwrap_or(Fit::Exact)
+    }
 }
 
 #[cfg(test)]

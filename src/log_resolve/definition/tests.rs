@@ -80,7 +80,13 @@ fn a_target_with_its_own_file_is_its_own_crate() {
 #[test]
 fn types_fit_as_the_compiler_prints_them() {
     let block = Block::parse("impl<T> X for Y<T>").unwrap();
-    let fit = |shown: &str, written: &str| text_fit(&tight(shown), &tight(written), false, &block);
+    let place = place();
+    let scope = Scope {
+        block: &block,
+        place: &place,
+        types: &[],
+    };
+    let fit = |shown: &str, written: &str| scope.type_fit(&tight(shown), &tight(written), false);
     for (shown, written, expected) in [
         ("app::Pool", "Pool", Fit::Exact),
         ("app::Pool<u32>", "Pool<u32>", Fit::Exact),
@@ -95,6 +101,10 @@ fn types_fit_as_the_compiler_prints_them() {
         ("&app::Pool", "Pool", Fit::No),
         ("[u8; 4_usize]", "[u8; 4]", Fit::Exact),
         ("(u8, app::Pool)", "(T, Pool)", Fit::General),
+        ("(u8, app::a::P)", "(u8, a::P)", Fit::Exact),
+        ("(u8, app::a::P)", "(u8, b::P)", Fit::Unknown),
+        ("(u8, app::a::P)", "(P, u8)", Fit::No),
+        ("[app::a::P; 4]", "[b::P; 4]", Fit::Unknown),
         ("std::io::error::Error", "io::Error", Fit::Exact),
         ("std::io::error::Error", "std::fmt::Error", Fit::Unknown),
         ("app::Ref", "Ref<'_>", Fit::Exact),
@@ -106,7 +116,13 @@ fn types_fit_as_the_compiler_prints_them() {
 #[test]
 fn a_trait_is_told_from_another_with_its_name() {
     let block = Block::parse("impl X for Y").unwrap();
-    let fit = |shown: &str, written: &str| text_fit(&tight(shown), &tight(written), true, &block);
+    let place = place();
+    let scope = Scope {
+        block: &block,
+        place: &place,
+        types: &[],
+    };
+    let fit = |shown: &str, written: &str| scope.type_fit(&tight(shown), &tight(written), true);
     for (shown, written, expected) in [
         ("core::fmt::Write", "std::fmt::Write", Fit::Exact),
         ("core::fmt::Write", "Write", Fit::Bare),
