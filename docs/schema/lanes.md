@@ -122,6 +122,10 @@ that `--data-dir` names, of either kind, and `write` checks a claim that a new o
 - A **link to nothing** is left out, and the report is written. The command says so on
   stderr. The old store leaves out the report. `--dangling-citation-policy reject-batch`
   writes nothing, in both.
+- A **link to a commit** at which the store does not have the target refuses its report, and
+  so do two links to one target that disagree. The codes are those of the old store. The new
+  one has code for the first-parent commits only, so it also refuses a commit that a merge
+  brought in.
 - `--embed`, `--encrypted`, `--history-versions` and `--bulk-batch-size` are about the
   old layout. The first three are refused.
 - **One process** has the store open. While `eg serve` has it, these commands end with

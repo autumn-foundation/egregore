@@ -78,8 +78,9 @@ pub enum Dangling {
 ///
 /// # Errors
 ///
-/// When a record misses what its label needs, or the store refuses. Earlier
-/// transactions of a large feed stay. A feed that is sent again writes only
+/// When a link leads to nothing and `dangling` refuses that: then nothing is
+/// written. When a record misses what its label needs, or the store refuses.
+/// Then earlier transactions of a large feed stay. A feed that is sent again writes only
 /// what is not there.
 pub fn write_reports(
     store: &Store,
@@ -136,6 +137,9 @@ fn write_records(
         hours: BTreeMap::new(),
         done: Reported::default(),
     };
+    if dangling == Dangling::Refuse {
+        writer.check(records, &kept)?;
+    }
     let last = last_records(records);
     // The nodes that have nothing newer than the copy. Only those can a copied
     // deletion take away: it has no time to compare.
@@ -545,6 +549,32 @@ struct Writer<'a> {
 impl Writer<'_> {
     fn no_place(&mut self, kind: NodeKind) {
         *self.done.no_place.entry(kind.as_str()).or_default() += 1;
+    }
+
+    /// Refuses all the records when one link leads to nothing. A large feed
+    /// takes several transactions, so this comes before the first one.
+    fn check(&self, records: &[GraphRecord], kept: &Kept<'_>) -> Result<(), ExtractError> {
+        for record in records {
+            let GraphRecord::Node { id, .. } = record else {
+                continue;
+            };
+            let Some(Place::Node(label)) = place_with(record, kept) else {
+                continue;
+            };
+            for link in self.around.links(&key::node(label, id), record) {
+                if let To::Record(to) = &link.to
+                    && !self.around.nodes.contains_key(key::of_record(to))
+                    && find(self.store, to)?.is_none()
+                {
+                    return Err(ExtractError::Dangling(Unlinked {
+                        relation: link.relation.clone(),
+                        to: to.clone(),
+                        from: link.from,
+                    }));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The records that a report keeps.

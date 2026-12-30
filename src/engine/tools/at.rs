@@ -6,6 +6,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::engine::extract::find;
 use crate::engine::store::pack::Span;
 use crate::engine::store::read::Entry;
 use crate::engine::store::{Store, ValidTime, Value as Stored};
@@ -311,4 +312,76 @@ pub fn commits(store: &Store, prefix: &str) -> Result<Vec<Entry>, ToolError> {
     let end = Stored::from(format!("{prefix}g"));
     let with = [("from", Stored::from(prefix)), ("to", end)];
     Ok(questions::COMMITS_FROM.ask(store, &with)?)
+}
+
+/// The whole SHA of each commit that starts with `prefix` and at which the
+/// code was there.
+pub fn commits_with(view: &View<'_>, code: &Entry, prefix: &str) -> Result<Vec<String>, ToolError> {
+    let owner = view.owner(code)?;
+    let mut found = Vec::new();
+    // A store without the history of the repository knows its last scan.
+    let head = owner.and_then(|repo| repo.stored.text("head"));
+    if let Some(head) = head.filter(|head| code.live && head.starts_with(prefix)) {
+        found.push(head.to_owned());
+    }
+    for commit in commits(view.store, prefix)? {
+        let time = ValidTime::from_micros(commit.stored.integer("time").unwrap_or_default());
+        let then = view.store.entry_at(&code.node(), time, None)?;
+        if commit.stored.text("repo") == owner.map(Entry::key) && then.is_some_and(|then| then.live)
+        {
+            found.extend(commit.stored.text("sha").map(str::to_owned));
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    Ok(found)
+}
+
+/// The commits at which the store has the code that a report names.
+pub struct Sightings<'s>(View<'s>);
+
+impl<'s> Sightings<'s> {
+    /// Reads them from a store.
+    ///
+    /// # Errors
+    ///
+    /// When the store cannot be read.
+    pub fn new(store: &'s Store) -> Result<Self, ToolError> {
+        View::new(store).map(Self)
+    }
+
+    /// Whether the store has the node with this record ID at the commit with
+    /// this SHA. `None` when it has no such node at all.
+    ///
+    /// # Errors
+    ///
+    /// When the store cannot be read.
+    pub fn at(&self, id: &str, sha: &str) -> Result<Option<bool>, ToolError> {
+        let Some(entry) = self.entry(id)? else {
+            return Ok(None);
+        };
+        let found = commits_with(&self.0, &entry, sha)?;
+        Ok(Some(found.iter().any(|found| found == sha)))
+    }
+
+    /// The commit at which the store has the node now.
+    ///
+    /// # Errors
+    ///
+    /// When the store cannot be read.
+    pub fn now(&self, id: &str) -> Result<Option<String>, ToolError> {
+        let Some(entry) = self.entry(id)?.filter(|entry| entry.live) else {
+            return Ok(None);
+        };
+        let owner = self.0.owner(&entry)?;
+        let head = owner.and_then(|repo| repo.stored.text("head"));
+        Ok(head.map(str::to_owned))
+    }
+
+    fn entry(&self, id: &str) -> Result<Option<Entry>, ToolError> {
+        let Some(node) = find(self.0.store, id)? else {
+            return Ok(None);
+        };
+        Ok(self.0.store.entry(&node)?)
+    }
 }

@@ -5,7 +5,8 @@
 //! stays so. What changes is where it reads and writes. `docs/schema/lanes.md`
 //! has the list.
 
-use std::collections::{BTreeSet, HashMap};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -14,14 +15,16 @@ use aletheiadb::StorageError;
 
 use super::engine_read::{Beside, reports};
 use super::validate_existing_embedded_store;
+use crate::adapters::evidence_edges::inline_link_defects;
 use crate::adapters::{
-    AdapterError, AdapterResult, DanglingCitationPolicy, EmbeddedAletheiaSink, IngestReport,
-    STORE_CONTENDED_CODE, ingest_records,
+    AdapterError, AdapterResult, DanglingCitationPolicy, EmbeddedAletheiaSink, IngestFailure,
+    IngestReport, STORE_CONTENDED_CODE, ingest_records,
 };
 use crate::daemon::StoredLookup;
 use crate::engine::extract::{Dangling, Reported, write_reports};
 use crate::engine::records::{self, Past};
 use crate::engine::store::{Store, StoreError};
+use crate::engine::tools::Sightings;
 use crate::forget::retraction_tombstone_id;
 use crate::ir::{GraphRecord, NodeKind};
 use crate::repo_evict::eviction_event_id;
@@ -226,7 +229,40 @@ pub(super) fn ingest(
         DanglingCitationPolicy::Quarantine => Dangling::LeaveOut,
         DanglingCitationPolicy::RejectBatch => Dangling::Refuse,
     };
-    let done = NewStore::open(data_dir)?.write(records, dangling)?;
+    let store = NewStore::open(data_dir)?;
+    let mut report = IngestReport {
+        attempted: records.len(),
+        ..IngestReport::default()
+    };
+    let wrong = wrong_links(&store.store, records)?;
+    let refused = |record: &GraphRecord| match record {
+        GraphRecord::Edge { source, target, .. } => {
+            wrong.contains_key(source.as_str()) || wrong.contains_key(target.as_str())
+        }
+        _ => wrong.contains_key(record.id()),
+    };
+    let nothing = policy == DanglingCitationPolicy::RejectBatch && !wrong.is_empty();
+    for record in records.iter().filter(|record| nothing || refused(record)) {
+        let why = wrong.get(record.id()).cloned();
+        let why = why.unwrap_or_else(|| "it goes with a refused report".to_owned());
+        report.failures.push(IngestFailure {
+            record_id: record.id().to_owned(),
+            message: why,
+        });
+    }
+    report.failed = report.failures.len();
+    if nothing {
+        return Ok(report);
+    }
+    let good: Vec<GraphRecord>;
+    let records = if wrong.is_empty() {
+        records
+    } else {
+        let taken = records.iter().filter(|record| !refused(record));
+        good = taken.cloned().collect();
+        &good
+    };
+    let done = store.write(records, dangling)?;
     for (kind, count) in &done.no_place {
         eprintln!("left out: {count} {kind} records, which this store does not keep");
     }
@@ -236,13 +272,53 @@ pub(super) fn ingest(
     let kept = records.len() - left_out;
     let inserted = inserted.min(kept);
     Ok(IngestReport {
-        attempted: records.len(),
         succeeded: kept,
-        failed: 0,
-        failures: Vec::new(),
         inserted,
         unchanged: kept - inserted,
+        ..report
     })
+}
+
+/// The reports with a link that says something wrong, and what: it names a
+/// commit at which the store does not have the target, or two links to one
+/// target disagree. A link to nothing is not one of these.
+fn wrong_links(store: &Store, records: &[GraphRecord]) -> Result<BTreeMap<String, String>> {
+    let seen = Sightings::new(store)?;
+    let mut here: BTreeSet<(&str, &str)> = BTreeSet::new();
+    for record in records {
+        if let GraphRecord::Node {
+            id,
+            temporal: Some(then),
+            ..
+        } = record
+        {
+            here.insert((id, &then.git_commit));
+        }
+    }
+    let failed = RefCell::new(None);
+    let has_commit = |id: &str, sha: &str| {
+        here.contains(&(id, sha))
+            || seen.at(id, sha).map_or_else(
+                |error| {
+                    failed.replace(Some(error));
+                    false
+                },
+                |seen| seen.unwrap_or(true),
+            )
+    };
+    let current = |id: &str| {
+        seen.now(id).unwrap_or_else(|error| {
+            failed.replace(Some(error));
+            None
+        })
+    };
+    let wrong = inline_link_defects(records, &has_commit, &current);
+    let wrong = wrong.into_iter().map(|(id, why)| (id.to_owned(), why));
+    let wrong = wrong.collect();
+    if let Some(error) = failed.into_inner() {
+        return Err(anyhow::Error::new(error).context("failed to check the links"));
+    }
+    Ok(wrong)
 }
 
 /// Another process, such as `eg serve`, can have the store open.

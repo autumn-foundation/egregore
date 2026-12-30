@@ -4,12 +4,13 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
+use aletheia_egregore::engine::extract::find;
 use aletheia_egregore::engine::store::Store;
 use aletheia_egregore::ir::{GraphRecord, NodeKind};
 use serde_json::Value;
 
 use super::Pair;
-use super::lanes::Both;
+use super::lanes::{Both, history, main_line, without_merges};
 use super::reports::{CODE, HASH, Made, claims, feed, id_of, lines_of, symbol, work};
 
 const AT: &str = "2026-12-20T10:00:00Z";
@@ -378,4 +379,87 @@ fn a_forgotten_repository_is_gone_with_its_reports() {
     }
     let words = ["forget-repo", "nobody", "--reason", "x"];
     assert_eq!(eg(&words, &stores.new.store).status.code(), Some(2));
+}
+
+/// A decision with another ID and links to one target.
+fn about(stores: &Stores, name: &str, target: &str, commit: Option<&str>) -> GraphRecord {
+    let decision = stores.records(NodeKind::Decision);
+    let made = stores.made.batches.concat();
+    let mut record = made.into_iter().find(|r| r.id() == decision).unwrap();
+    if let GraphRecord::Node {
+        id, evidence_links, ..
+    } = &mut record
+    {
+        *id = format!("agent_memory:v1:{name}");
+        for link in evidence_links.iter_mut().flatten() {
+            link.target_record_id = Some(target.to_owned());
+            link.as_of_commit = commit.map(str::to_owned);
+        }
+    }
+    record
+}
+
+/// More reports than one transaction takes, and the last one has a link to
+/// nothing.
+#[test]
+fn a_refused_batch_writes_none_of_its_reports() {
+    let stores = Stores::new();
+    let open = symbol(&stores.new.scan, "open");
+    let good = about(&stores, "good", &open, None);
+    let mut many: Vec<GraphRecord> = (0..4_100)
+        .map(|n| {
+            let mut one = good.clone();
+            if let GraphRecord::Node { id, .. } = &mut one {
+                *id = format!("agent_memory:v1:good{n}");
+            }
+            one
+        })
+        .collect();
+    many.push(about(&stores, "lone", "codegraph:v7:gone", None));
+    let file = stores.file("many.jsonl", &many);
+    let words = ["ingest", &file, "--adapter", "embedded"];
+    let words = [&words[..], &["--dangling-citation-policy", "reject-batch"]].concat();
+    let done = eg(&words, &stores.new.store);
+    assert!(!done.status.success(), "{done:?}");
+    let store = Store::open(&stores.new.store).unwrap();
+    assert!(find(&store, many[0].id()).unwrap().is_none());
+}
+
+/// A claim about code at a commit that did not have the code is no evidence.
+#[test]
+fn a_report_about_a_commit_without_the_code_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    without_merges(root.path());
+    let pair = history(root.path());
+    let line = main_line(root.path());
+    let more = symbol(&pair.scan, "more");
+    let old = tempfile::tempdir().unwrap();
+    let stores = Stores {
+        old,
+        new: Both::of(pair),
+        made: Stores::new().made,
+    };
+    let scan = stores.file("scan.jsonl", &stores.new.scan);
+    assert!(Stores::ingest(&scan, stores.old.path()).status.success());
+    // `more` came with the third commit.
+    let early = about(&stores, "early", &more, Some(&line[1]));
+    let right = about(&stores, "right", &more, Some(&line[2]));
+    let file = stores.file("pins.jsonl", &[early, right]);
+    let words = ["ingest", &file, "--adapter", "embedded"];
+    let refuse = [&words[..], &["--dangling-citation-policy", "reject-batch"]].concat();
+    let has = |name: &str| {
+        let store = Store::open(&stores.new.store).unwrap();
+        let id = format!("agent_memory:v1:{name}");
+        find(&store, &id).unwrap().is_some()
+    };
+    for (words, kept) in [(&refuse[..], false), (&words, true)] {
+        for store in [stores.old.path(), &stores.new.store] {
+            let done = eg(words, store);
+            let said = String::from_utf8_lossy(&done.stderr).into_owned();
+            assert!(!done.status.success(), "{said}");
+            assert!(said.contains("unresolved_evidence_commit"), "{said}");
+        }
+        assert!(!has("early"));
+        assert_eq!(has("right"), kept);
+    }
 }
