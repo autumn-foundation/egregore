@@ -13,7 +13,7 @@ use tree_sitter::{Node, Tree};
 use super::super::async_blocking::regions::last_name;
 use super::super::dropped_errors::text;
 use super::super::hash_order::flow::bare;
-use super::constants::BlockItem;
+use super::constants::{BlockItem, Value, ValueOf};
 
 /// What a path in the source names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,9 +220,9 @@ pub(super) struct SiteReader<'r> {
     /// The declared name of a constructor, without its path: `Some` for a
     /// `Present` that an import renamed.
     pub(super) constructors: &'r dyn Fn(&str) -> String,
-    /// Whether a lowercase name is a constant, given the items of the blocks
-    /// around it.
-    pub(super) is_constant: &'r dyn Fn(&str, &[Vec<BlockItem>]) -> bool,
+    /// The value that has a lowercase name, given the items of the blocks around
+    /// it.
+    pub(super) value_of: &'r ValueOf<'r>,
     /// The items of each block around the place that is read, the nearest last.
     pub(super) nearby: Vec<Vec<BlockItem>>,
     /// The last segment of the enum's own name.
@@ -530,10 +530,10 @@ impl SiteReader<'_> {
 
     /// A lowercase name alone: a binding, unless a constant has that name.
     fn lowercase(&self, name: &str) -> Pattern {
-        if (self.is_constant)(name, &self.nearby) {
-            Pattern::Other
-        } else {
-            Pattern::Any
+        match (self.value_of)(name, &self.nearby) {
+            Some(Value::Constant) => Pattern::Other,
+            Some(Value::Unclear) => Pattern::Unread,
+            Some(Value::Shadowed | Value::Unfollowed) | None => Pattern::Any,
         }
     }
 

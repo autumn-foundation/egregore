@@ -9,7 +9,8 @@
 //! A pattern may shadow a function, so a function is a binding's name too. It
 //! still hides a constant that is further away: one behind a glob of the same
 //! scope, or one of a scope around it. A module or a type hides nothing,
-//! because its name is not that of a value.
+//! because its name is not that of a value. When an import leads out of what
+//! the graph shows, it may be either, and the answer is unclear.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -83,6 +84,29 @@ impl Meaning {
         }
     }
 }
+
+/// What a name is as a value. Ordered: of several under different `cfg`s, or
+/// when the source does not say which target is meant, the greatest counts.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Value {
+    /// An import that is not followed: a function, a type, a module.
+    Unfollowed,
+    /// A function: a pattern may shadow it.
+    Shadowed,
+    /// A constant, unless an import that is not followed hides it.
+    Unclear,
+    Constant,
+}
+
+impl Value {
+    /// This, further away than an import that is not followed.
+    fn behind_unfollowed(self) -> Self {
+        self.min(Self::Unclear)
+    }
+}
+
+/// The value that has a lowercase name, given the items of each block around it.
+pub(super) type ValueOf<'r> = dyn Fn(&str, &[Vec<BlockItem>]) -> Option<Value> + 'r;
 
 /// An item that a module declares.
 struct Declaration<'a> {
@@ -330,30 +354,28 @@ impl<'a, 'g> Constants<'a, 'g> {
         constants
     }
 
-    /// Whether `name`, alone in a pattern of `item`, is a constant. `nearby`
-    /// are the items of each block around the pattern, the nearest last. The
-    /// nearest scope that has a value of that name decides.
-    pub(super) fn is_in_scope(
+    /// What `name`, alone in a pattern of `item`, is; `None` without a value of
+    /// that name. `nearby` are the items of each block around the pattern, the
+    /// nearest last. The nearest scope that has such a value decides.
+    pub(super) fn in_scope(
         &self,
         name: &str,
         nearby: &[Vec<BlockItem>],
         item: &Item<'a>,
-    ) -> bool {
-        let (Some(span), Some(reader)) = (
-            item.function.span.filter(|_| self.names.contains(name)),
-            &self.reader,
-        ) else {
-            return false;
-        };
+    ) -> Option<Value> {
+        let span = item.function.span.filter(|_| self.names.contains(name))?;
+        let reader = self.reader.as_ref()?;
         let module = self.files.module_at(item.function.path, span.start_byte);
         let mut seen = Seen::new();
+        let mut scopes = Vec::new();
         for block in nearby.iter().rev() {
             let mut imports = Vec::new();
             let mut named = Vec::new();
             for local in block {
                 match local {
-                    BlockItem::Constant(it) => named.extend((it == name).then_some(true)),
-                    BlockItem::Function(it) => named.extend((it == name).then_some(false)),
+                    BlockItem::Constant(it) if it == name => named.push(Value::Constant),
+                    BlockItem::Function(it) if it == name => named.push(Value::Shadowed),
+                    BlockItem::Constant(_) | BlockItem::Function(_) => {}
                     BlockItem::Use(text) => {
                         let mut reader = reader.borrow_mut();
                         imports.push(Import::read(text, module.clone(), &mut reader));
@@ -363,26 +385,23 @@ impl<'a, 'g> Constants<'a, 'g> {
             for import in &imports {
                 named.extend(self.named(import, name, &mut seen));
             }
-            let is_constant = any_constant(named).or_else(|| {
-                let globs = imports.iter();
-                any_constant(globs.filter_map(|import| self.globbed(import, name, &mut seen)))
-            });
-            if let Some(is_constant) = is_constant {
-                return is_constant;
-            }
+            let globs = imports.iter();
+            let globbed = globs.filter_map(|import| self.globbed(import, name, &mut seen));
+            // Names win over globs of the same block.
+            scopes.extend([named.into_iter().max(), globbed.max()]);
         }
-        self.value(&module, name, &module, &mut seen) == Some(true)
+        scopes.push(self.value(&module, name, &module, &mut seen));
+        nearest(scopes)
     }
 
-    /// The value `name` of `module`, as far as the module `from` may name it:
-    /// whether it is a constant, or `None` without a value of that name.
+    /// The value `name` of `module`, as far as the module `from` may name it.
     fn value(
         &self,
         module: &Module<'a>,
         name: &str,
         from: &Module<'a>,
         seen: &mut Seen<'a>,
-    ) -> Option<bool> {
+    ) -> Option<Value> {
         let key = (module.clone(), from.clone(), name.to_owned());
         if let Some(known) = seen.get(&key) {
             return *known;
@@ -391,64 +410,74 @@ impl<'a, 'g> Constants<'a, 'g> {
         seen.insert(key.clone(), None);
         // What a module names itself, it does not take from a glob. That holds
         // too when `from` may not see it.
-        let mut hiding = Vec::new();
-        let mut found = Vec::new();
+        let mut named = Vec::new();
         for item in self.declared.iter().filter(|item| {
             item.name == name && item.meaning != Meaning::Type && module.is(&item.module)
         }) {
-            hiding.push(&item.module);
-            if from.may_name(&item.module, item.is_public) {
-                found.push(item.meaning == Meaning::Constant);
-            }
+            let value = if item.meaning == Meaning::Constant {
+                Value::Constant
+            } else {
+                Value::Shadowed
+            };
+            let is_visible = from.may_name(&item.module, item.is_public);
+            named.push((&item.module, value, is_visible));
         }
         let imports = || {
             let all = self.imports.iter();
             all.filter(|import| module.is(&import.module))
         };
         for import in imports() {
-            if let Some(is_constant) = self.named(import, name, seen) {
-                hiding.push(&import.module);
-                if from.may_name(&import.module, import.is_public) {
-                    found.push(is_constant);
-                }
+            if let Some(value) = self.named(import, name, seen) {
+                let is_visible = from.may_name(&import.module, import.is_public);
+                named.push((&import.module, value, is_visible));
             }
         }
-        for import in imports() {
-            if from.may_name(&import.module, import.is_public) && !hiding.contains(&&import.module)
-            {
-                found.extend(self.globbed(import, name, seen));
-            }
+        let mut value = named
+            .iter()
+            .filter(|(.., is_visible)| *is_visible)
+            .map(|(_, value, _)| *value)
+            .max();
+        for import in imports().filter(|it| from.may_name(&it.module, it.is_public)) {
+            let beside = named
+                .iter()
+                .filter(|(holder, ..)| **holder == import.module);
+            let globbed = match beside.map(|(_, value, _)| *value).max() {
+                None => self.globbed(import, name, seen),
+                Some(Value::Unfollowed) => self
+                    .globbed(import, name, seen)
+                    .map(Value::behind_unfollowed),
+                Some(_) => None,
+            };
+            value = value.max(globbed);
         }
-        let value = any_constant(found);
         seen.insert(key, value);
         value
     }
 
-    /// Whether the value that `import` binds to `name` is a constant. A path
-    /// that leads out of the repository counts as another value.
-    fn named(&self, import: &Import<'a>, name: &str, seen: &mut Seen<'a>) -> Option<bool> {
+    /// The value that `import` binds to `name`.
+    fn named(&self, import: &Import<'a>, name: &str, seen: &mut Seen<'a>) -> Option<Value> {
         let from = &import.module;
         let paths = import.bindings.iter().filter(|(bound, _)| bound == name);
-        any_constant(
-            paths
-                // One segment is a crate or a module.
-                .filter_map(|(_, path)| path.rsplit_once("::"))
-                .filter_map(|(owner, last)| {
-                    let owner = self.opened(owner, from);
-                    self.value(&owner, last, from, seen).or_else(|| {
-                        (!self.is_type(&owner, last, &mut BTreeSet::new())).then_some(false)
-                    })
-                }),
-        )
+        paths
+            // One segment is a crate or a module.
+            .filter_map(|(_, path)| path.rsplit_once("::"))
+            .filter_map(|(owner, last)| {
+                let owner = self.opened(owner, from);
+                self.value(&owner, last, from, seen).or_else(|| {
+                    let is_type = self.is_type(&owner, last, &mut BTreeSet::new());
+                    (!is_type).then_some(Value::Unfollowed)
+                })
+            })
+            .max()
     }
 
-    /// Whether the value `name` behind a glob of `import` is a constant.
-    fn globbed(&self, import: &Import<'a>, name: &str, seen: &mut Seen<'a>) -> Option<bool> {
+    /// The value `name` behind a glob of `import`.
+    fn globbed(&self, import: &Import<'a>, name: &str, seen: &mut Seen<'a>) -> Option<Value> {
         let from = &import.module;
         let globs = import.globs.iter();
-        any_constant(
-            globs.filter_map(|path| self.value(&self.opened(path, from), name, from, seen)),
-        )
+        globs
+            .filter_map(|path| self.value(&self.opened(path, from), name, from, seen))
+            .max()
     }
 
     /// Whether `module` declares or re-exports a type or a module `name`.
@@ -529,13 +558,21 @@ impl<'a, 'g> Constants<'a, 'g> {
 }
 
 /// The names already looked up: in which module, for which one, and the answer.
-type Seen<'a> = BTreeMap<(Module<'a>, Module<'a>, String), Option<bool>>;
+type Seen<'a> = BTreeMap<(Module<'a>, Module<'a>, String), Option<Value>>;
 
-/// Whether one of the values found for a name is a constant; `None` without a
-/// value. Several are there under different `cfg`s, or when the source does not
-/// say which target is meant.
-fn any_constant(values: impl IntoIterator<Item = bool>) -> Option<bool> {
-    values.into_iter().reduce(|one, other| one || other)
+/// The value that counts among those of `scopes`, the nearest first.
+fn nearest(scopes: Vec<Option<Value>>) -> Option<Value> {
+    let mut is_doubtful = false;
+    for value in scopes.into_iter().flatten() {
+        if value == Value::Unfollowed {
+            is_doubtful = true;
+        } else if is_doubtful {
+            return Some(value.behind_unfollowed());
+        } else {
+            return Some(value);
+        }
+    }
+    is_doubtful.then_some(Value::Unfollowed)
 }
 
 type Positioned<'a> = Vec<(&'a str, SourceSpan, &'a str)>;

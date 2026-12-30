@@ -1092,7 +1092,6 @@ fn a_function_hides_a_lowercase_constant_behind_a_glob() {
         format!("use c::*; use d::fallback; {G}"),
         format!("use {{c::*, d::fallback}}; {G}"),
         format!("use c::*; use d::other as fallback; {G}"),
-        format!("use c::*; use std::mem::swap as fallback; {G}"),
         format!("use e::public::*; {G}"),
         format!("use e::public::fallback; {G}"),
         format!("use e::private::*; {G}"),
@@ -1132,6 +1131,26 @@ fn what_is_no_nearer_value_does_not_hide_a_lowercase_constant() {
     ] {
         assert_eq!(beside_a_glob(&source), ["stops_compiling"], "{source}");
     }
+}
+
+#[test]
+fn an_import_that_is_not_followed_leaves_a_lowercase_constant_unclear() {
+    for source in [
+        format!("use c::*; use std::mem::swap as fallback; {G}"),
+        format!("use c::*; use std::mem as m; use m::swap as fallback; {G}"),
+        format!("use c::*; use t as alias; use alias::Thing as fallback; {G}"),
+        in_the_body("use std::fmt as fallback; use crate::c::*;"),
+        format!(
+            "{FALLBACK} {}",
+            in_the_body("use std::mem::swap as fallback;")
+        ),
+        format!("mod m {{ pub use crate::c::*; use std::fmt as fallback; }} use m::*; {G}"),
+    ] {
+        assert_eq!(beside_a_glob(&source), ["unclear"], "{source}");
+    }
+    // Without a constant behind it, the name is a binding either way.
+    let source = format!("use std::mem::swap as fallback; {G}");
+    assert_eq!(beside_a_glob(&source), ["absorbed"]);
 }
 
 /// `g` with `items` at the top of its body.
