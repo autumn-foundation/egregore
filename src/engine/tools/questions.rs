@@ -371,6 +371,7 @@ of_each_label!(
     ErrorHour,
     SpanSignature,
     SpanHour,
+    Note,
 );
 
 /// Every fixed query.

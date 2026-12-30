@@ -22,6 +22,9 @@ IDs**. `src/cli/engine_read.rs` says what each lane needs:
 | Each version of every symbol | `recency`, `hotspots`, `clone-divergence` |
 | All the code | `symbols`, `diagram`, `path`, `who-constructs`, `implementors`, `uses`, `cycles`, `load-bearing`, `stability`, `orient`; and `symbol --package`, `who-imports --repo` |
 | All the code, to list something of it | `public-api`, `undocumented`, `unreferenced`, `dead-code`, `deprecated-symbols`, `complexity`, `diagnostics`, `blind-spots`, `risk-markers`, `suppressions`, `unsafe-sites`, `unsafe-reach`, `panic-reach`, `effects`, `async-blocking`, `dropped-errors`, `lock-order`, `test-hazards`, `hash-order`, `call-habits`, `unwrap-expect`, `debt-markers`, `manifest-deps`, `advisories`, `advisory-paths`, `clones`, `near-clones`, `rename-slips`, `stale-mentions` |
+| Every report, and the code that reports name | `task-ready`, `task-overlap`, `task-evidence-gate`, `task-list`, `candidates`, `policy`, `audit`, `retirement`, `memory`, `belief-timeline`, `conflicts`, `sessions`, `session`, `track-record`, `cost` |
+| Every report, and all the code | `context`, `subsystem`, `locate`, `resolve`, `blast-radius`, `evidence-path`, `failures`, `failure-hotspots`, `task`, `error-context`, `verification-coverage`, `verification-freshness`, `trust-audit`, `redaction-audit` |
+| Every report, and the commits | `log-deltas`, `bench` |
 
 A handle that names nothing makes a lane of the first group read all the code,
 because its answer then suggests names.
@@ -50,14 +53,14 @@ answer.
 Every other lane, and `ingest`, `refresh`, `export` and the audits, say that they
 do not read the new store yet, and end with an error. They never give an empty
 answer. The same is true for `--tx-as-of`, for `--max-commits` and
-`--commits-since`, and for a handle of a task, such as `#12`. `context`, `locate`,
-`subsystem`, `blast-radius`, `evidence-path`, `cost` and `resolve` are about code,
-but they join tasks, claims or runtime data, so they come with that group. The
-tools of `eg serve` answer most of these questions today ([tools.md](tools.md)).
+`--commits-since`, for a handle of a task in a lane about code, such as
+`deps '#12'`, for `blast-radius --range`, and for `--all-history` of a lane that reads
+reports. The tools of `eg serve` answer most of these questions today
+([tools.md](tools.md)).
 
-`origin` joins pull requests, `changes` joins evidence and `since` reads every
-domain, so they come with those groups. `drift` and `drift-reach` need records that no
-`eg` command writes.
+`hot-paths`, `error-owners`, `evidence-freshness`, `changes` and `origin` join reports
+with versions of the code, so they come next. `since` reads every domain, and comes with
+the audits. `drift` and `drift-reach` need records that no `eg` command writes.
 
 ## What a merge brought in
 
@@ -129,7 +132,7 @@ all the code still holds all its records in memory.
 
 Tests compare the records with those of a scan
 (`tests/engine/records.rs`), and the answer of each lane with `--graph`
-(`tests/engine/records/lanes.rs`). `cargo xtask store` compares all records of this
+(`tests/engine/records/lanes.rs`, `inventory.rs` and `reports.rs`). `cargo xtask store` compares all records of this
 repository. `tests/engine/records/same.rs` allows these differences and no others:
 
 - **Time.** `valid_time` says from when the code is as it is. A scan gives the time
@@ -159,6 +162,18 @@ looked for file by file. A mark is not found by its name.
 
 A deleted symbol comes back as `status: deleted`. When the store has the commit
 that deleted it, the basis is `commit`; when not, it is `refresh`.
+
+Of the reports ([reports.md](reports.md#the-records-of-a-report)):
+
+- **A kind of error** counts over the hours of all of its logs. In a file, its record has
+  the numbers of one log.
+- **An agent or a session** that several reports have is that of the latest report. In a
+  file, it is that of the last line.
+- **`trust-audit`** skips the code as `legacy_records_skipped`, because it has no
+  `producer`. It checks each report.
+- **Problems of an import** (`Diagnostic`) are not there. The feed answers with them.
+- **A report of an older `eg`** kept no records. The command says on stderr how many there
+  are. A feed that sends such a report again adds them.
 
 Of the history:
 

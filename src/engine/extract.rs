@@ -28,7 +28,7 @@ mod error;
 pub mod feeds;
 mod git;
 mod history;
-mod key;
+pub(in crate::engine) mod key;
 mod parsed;
 mod reports;
 mod wants;

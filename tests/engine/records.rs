@@ -5,6 +5,7 @@
 
 mod inventory;
 mod lanes;
+mod reports;
 mod same;
 
 use std::path::Path;

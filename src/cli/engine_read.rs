@@ -6,6 +6,7 @@
 //! through the indexes and the links. A lane that is not in [`plan`] refuses
 //! the new store. `docs/schema/lanes.md` has the list.
 
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -30,6 +31,8 @@ pub(super) enum EngineRead {
     Changes(Trees),
     /// The commits, and code of the past.
     Past(Past),
+    /// Every report, and this code.
+    Reports(Beside),
     /// What another read names, in the code of this commit.
     At(Trees, Box<Self>),
     /// What another read names, in the code of each commit.
@@ -40,6 +43,19 @@ pub(super) enum EngineRead {
     /// These records when the handle names a node in them. Every record when
     /// not, as for [`EngineRead::Symbol`].
     Resolved(String, Vec<Selector>),
+}
+
+/// The code that an answer about reports needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Beside {
+    /// What the reports name.
+    Named,
+    /// All of it: the answer finds code by its place or by its name.
+    Code,
+    /// All of it as it was at a commit, and the commits.
+    At(Trees),
+    /// The commits and the files that each one changed.
+    Changes,
 }
 
 static SELECTED: Mutex<Option<EngineRead>> = Mutex::new(None);
@@ -112,6 +128,9 @@ fn plan(subcommand: &QuerySubcommand) -> Option<EngineRead> {
             return Some(EngineRead::Past(Past::Who(name.clone(), trees)));
         }
         _ => {}
+    }
+    if let Some(beside) = plan_reports(subcommand) {
+        return Some(EngineRead::Reports(beside));
     }
     let read = plan_now(subcommand)?;
     if reads_current_code(subcommand) {
@@ -213,6 +232,75 @@ fn plan_now(subcommand: &QuerySubcommand) -> Option<EngineRead> {
         _ => return None,
     };
     Some(read)
+}
+
+/// What a lane that joins reports needs of the code. `None` for another lane,
+/// and for a use that is about old code: that is not here yet.
+fn plan_reports(subcommand: &QuerySubcommand) -> Option<Beside> {
+    use QuerySubcommand as Q;
+    match subcommand {
+        Q::TaskReady { .. }
+        | Q::TaskOverlap { .. }
+        | Q::TaskEvidenceGate { .. }
+        | Q::TaskList { .. }
+        | Q::Candidates { .. }
+        | Q::Policy { .. }
+        | Q::Audit { .. }
+        | Q::Retirement { .. }
+        | Q::Memory { .. }
+        | Q::BeliefTimeline { .. }
+        | Q::Conflicts { .. }
+        | Q::Sessions { .. }
+        | Q::Session { .. }
+        | Q::TrackRecord { .. }
+        | Q::Cost { .. } => Some(Beside::Named),
+        Q::Task {
+            all_history: false, ..
+        }
+        | Q::Failures {
+            all_history: false, ..
+        }
+        | Q::FailureHotspots { .. }
+        | Q::Subsystem {
+            all_history: false, ..
+        }
+        | Q::BlastRadius {
+            range: None,
+            all_history: false,
+            ..
+        }
+        | Q::ErrorContext { at: None, .. }
+        | Q::EvidencePath {
+            all_history: false, ..
+        }
+        | Q::Context {
+            all_history: false, ..
+        }
+        | Q::Locate {
+            at: None,
+            as_of: None,
+            ..
+        }
+        | Q::Resolve {
+            at: None,
+            as_of: None,
+            ..
+        }
+        | Q::TrustAudit { .. }
+        | Q::RedactionAudit { .. }
+        | Q::VerificationCoverage { at: None, .. }
+        | Q::VerificationFreshness { .. } => Some(Beside::Code),
+        Q::ErrorContext {
+            at, as_of: None, ..
+        }
+        | Q::VerificationCoverage { at, .. } => Some(Beside::At(trees(at.as_ref(), None))),
+        Q::Locate { at, as_of, .. } | Q::Resolve { at, as_of, .. } => {
+            Some(Beside::At(trees(at.as_ref(), as_of.as_ref())))
+        }
+        // `--as-of` is about the time of the runs.
+        Q::Bench { .. } | Q::LogDeltas { .. } => Some(Beside::Changes),
+        _ => None,
+    }
 }
 
 /// The commit that `--at` or `--as-of` names, or that of now.
@@ -338,6 +426,7 @@ impl EngineRead {
                 })
             }
             Self::Changes(trees) => Ok(records::changes(store, trees)?),
+            Self::Reports(beside) => reports(store, beside),
             Self::Past(past) => {
                 let (records, held) = records::past(store, past)?;
                 if let Ok(mut slot) = HELD.lock() {
@@ -356,8 +445,8 @@ impl EngineRead {
     ) -> Result<Vec<GraphRecord>> {
         let whole = || get(&[Selector::Whole]);
         match self {
-            // The other three have no code of one moment.
-            Self::Whole | Self::Changes(_) | Self::Past(_) => whole(),
+            // The others have no code of one moment.
+            Self::Whole | Self::Changes(_) | Self::Past(_) | Self::Reports(_) => whole(),
             Self::At(_, read) | Self::AtEach(read) => read.from(get),
             Self::Only(selectors) => get(selectors),
             Self::Symbol(handle) => {
@@ -396,4 +485,59 @@ impl EngineRead {
         };
         Ok(records::deleted(store, &[named])?)
     }
+}
+
+/// Every report, and the code that goes with them.
+fn reports(store: &Store, beside: &Beside) -> Result<Vec<GraphRecord>> {
+    let records::Reports {
+        mut records,
+        unkept,
+    } = records::reports(store)?;
+    if unkept > 0 {
+        eprintln!(
+            "{unkept} reports came from an older eg, and this command cannot read them: \
+             send them again"
+        );
+    }
+    let code = match beside {
+        Beside::Code => records::read(store, &[Selector::Whole])?,
+        Beside::At(trees) => records::at(store, trees, &[Selector::Whole])?,
+        Beside::Changes => records::changes(store, &Trees::Head)?,
+        Beside::Named => {
+            let named = named_code(&records);
+            let named: Vec<Selector> = named.into_iter().map(Selector::ById).collect();
+            records::read(store, &named)?
+        }
+    };
+    // A feed can name the repository of its records itself.
+    let known: HashSet<String> = code.iter().map(|record| record.id().to_owned()).collect();
+    records.retain(|record| !known.contains(record.id()));
+    records.extend(code);
+    Ok(records)
+}
+
+/// The record IDs of the code that reports name.
+fn named_code(reports: &[GraphRecord]) -> BTreeSet<String> {
+    let mut named = BTreeSet::new();
+    let mut name = |id: &str| {
+        if id.starts_with("codegraph:") {
+            named.insert(id.to_owned());
+        }
+    };
+    for record in reports {
+        match record {
+            GraphRecord::Edge { source, target, .. } => {
+                name(source);
+                name(target);
+            }
+            GraphRecord::Node { evidence_links, .. } => {
+                let targets = evidence_links.iter().flatten();
+                targets
+                    .filter_map(|link| link.target_record_id.as_deref())
+                    .for_each(&mut name);
+            }
+            GraphRecord::Tombstone { .. } => {}
+        }
+    }
+    named
 }

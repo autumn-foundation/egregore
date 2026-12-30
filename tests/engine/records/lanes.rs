@@ -20,7 +20,7 @@ use super::Pair;
 pub struct Both {
     pub graph: PathBuf,
     pub store: PathBuf,
-    scan: Vec<GraphRecord>,
+    pub scan: Vec<GraphRecord>,
     _dirs: [tempfile::TempDir; 2],
 }
 
@@ -41,7 +41,9 @@ impl Both {
         for record in &scan {
             let value = serde_json::to_value(record).unwrap();
             let commit = value["temporal"]["git_commit"].to_string();
-            if seen.insert((record.id(), commit)) {
+            // Each log says how often it has an error.
+            let log = value["log"].to_string();
+            if seen.insert((record.id(), commit, log)) {
                 writeln!(file, "{value}").unwrap();
             }
         }
@@ -114,10 +116,18 @@ impl Both {
 /// What `docs/schema/lanes.md` lists as different: the time from which
 /// code is as it is, where a scan gives its own time, and the count of guessed
 /// calls, where a scan overlooks some inside a file.
-const DIFFERENT: [&str; 3] = [
+const DIFFERENT: [&str; 8] = [
     "valid_time",
     "valid_time_source",
     "calls_ambiguous_excluded",
+    // About `--data-dir` as such.
+    "embedded_log_retention_caveat",
+    // A file has each version of a record, and the code in the store does not
+    // say what produced it.
+    "legacy_records_skipped",
+    "nodes_scanned",
+    "records_scanned",
+    "fields_scanned",
 ];
 
 /// An answer without what is different.
@@ -306,10 +316,10 @@ fn a_lane_names_deleted_code() {
 fn a_lane_that_cannot_read_the_store_says_so() {
     let both = Both::of(Pair::fixtures());
     for lane in [
-        &["task-list"][..],
+        &["hot-paths"][..],
         &["symbol", "run", "--tx-as-of", "2026-01-02T00:00:00Z"],
         &["symbol", "run", "--all-history", "--max-commits", "2"],
-        &["context", "run"],
+        &["context", "run", "--all-history"],
         &["deps", "#12"],
     ] {
         let (status, lines) = Both::ask("--data-dir", &both.store, lane);

@@ -11,6 +11,7 @@ mod code;
 mod history;
 mod make;
 mod past;
+mod reports;
 
 pub use history::Trees;
 pub use past::Past;
@@ -99,6 +100,25 @@ pub fn at_each(
     budget: usize,
 ) -> Result<Option<Vec<GraphRecord>>, ToolError> {
     past::at_each(&Code::new(store)?, store, selectors, budget)
+}
+
+/// The records of the reports.
+#[derive(Debug, Default)]
+pub struct Reports {
+    /// The records, as their feeds gave them.
+    pub records: Vec<GraphRecord>,
+    /// How many reports an older `eg` wrote, which kept no records.
+    pub unkept: usize,
+}
+
+/// Every report: tasks, reviews, checks, runs, claims, posts, errors and spans,
+/// with the records around them.
+///
+/// # Errors
+///
+/// When the store cannot be read.
+pub fn reports(store: &Store) -> Result<Reports, ToolError> {
+    reports::reports(store)
 }
 
 /// Deleted code, as its last records.

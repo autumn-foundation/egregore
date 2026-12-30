@@ -1280,6 +1280,9 @@ pub(crate) fn load_records_from_data_dir_readonly(data_dir: &Path) -> Result<Vec
 pub(crate) fn load_records_from_db_log_retained(data_dir: &Path) -> Result<Vec<GraphRecord>> {
     #[cfg(feature = "embedded-aletheiadb")]
     {
+        if let Some(read) = engine_read::selected(data_dir) {
+            return Ok(read.load(data_dir, false)?.0);
+        }
         validate_existing_embedded_store(data_dir)?;
         let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
             .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
@@ -1307,8 +1310,7 @@ pub(crate) fn load_records_from_data_dir_log_retained_readonly(
 ) -> Result<Vec<GraphRecord>> {
     #[cfg(feature = "embedded-aletheiadb")]
     {
-        validate_existing_embedded_store(data_dir)?;
-        // The base loader already reads a private copy (`open_read_snapshot`).
+        // The base loader checks the store and reads a private copy.
         load_records_from_db_log_retained(data_dir)
     }
     #[cfg(not(feature = "embedded-aletheiadb"))]
@@ -1403,6 +1405,9 @@ pub(crate) fn load_records_from_db_history_log_retained(
 ) -> Result<Vec<GraphRecord>> {
     #[cfg(feature = "embedded-aletheiadb")]
     {
+        if let Some(read) = engine_read::selected(data_dir) {
+            return Ok(read.load(data_dir, false)?.0);
+        }
         validate_existing_embedded_store(data_dir)?;
         let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
             .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;

@@ -12,6 +12,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::ir::GraphRecord;
+
+/// The zstd level of [`pack_records`].
+const RECORD_LEVEL: i32 = 3;
+
 /// Packed data that cannot be read, or facts that cannot be packed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
@@ -359,6 +364,36 @@ pub fn unpack_spans(
         found.insert(key.to_owned(), hour);
     }
     Ok(found)
+}
+
+/// Packs the records of one report, the report first.
+///
+/// # Errors
+///
+/// When a record cannot be written as JSON.
+pub fn pack_records<'r>(
+    records: impl IntoIterator<Item = &'r GraphRecord>,
+) -> Result<Vec<u8>, PackError> {
+    let mut lines = Vec::new();
+    for record in records {
+        serde_json::to_writer(&mut lines, record).map_err(|_| PackError::Damaged)?;
+        lines.push(b'\n');
+    }
+    zstd::encode_all(lines.as_slice(), RECORD_LEVEL).map_err(|_| PackError::Damaged)
+}
+
+/// Reads what [`pack_records`] wrote.
+///
+/// # Errors
+///
+/// When the data is damaged.
+pub fn unpack_records(packed: &[u8]) -> Result<Vec<GraphRecord>, PackError> {
+    let lines = zstd::decode_all(packed).map_err(|_| PackError::Damaged)?;
+    let lines = std::str::from_utf8(&lines).map_err(|_| PackError::Damaged)?;
+    lines
+        .lines()
+        .map(|line| GraphRecord::from_json_str(line).map_err(|_| PackError::Damaged))
+        .collect()
 }
 
 /// Stands for a key inside one file (FNV-1a). It is a quarter of the size.
