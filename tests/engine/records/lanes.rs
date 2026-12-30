@@ -17,18 +17,18 @@ use serde_json::Value;
 use super::Pair;
 
 /// A scan in a file, and a closed store of the same code.
-struct Both {
-    graph: PathBuf,
-    store: PathBuf,
+pub struct Both {
+    pub graph: PathBuf,
+    pub store: PathBuf,
     scan: Vec<GraphRecord>,
     _dirs: [tempfile::TempDir; 2],
 }
 
 /// The status and the lines of an answer.
-type Answer = (Option<i32>, Vec<String>);
+pub type Answer = (Option<i32>, Vec<String>);
 
 impl Both {
-    fn of(pair: Pair) -> Self {
+    pub fn of(pair: Pair) -> Self {
         let Pair { store, scan, data } = pair;
         store.save().unwrap();
         drop(store);
@@ -53,7 +53,7 @@ impl Both {
         }
     }
 
-    fn ask(from: &str, path: &Path, lane: &[&str]) -> Answer {
+    pub fn ask(from: &str, path: &Path, lane: &[&str]) -> Answer {
         let output = Command::new(env!("CARGO_BIN_EXE_eg"))
             .arg("query")
             .args(lane)
@@ -85,7 +85,7 @@ impl Both {
     }
 
     /// Both answers of a lane, where they differ.
-    fn differs(&self, lane: &[&str]) -> Option<String> {
+    pub fn differs(&self, lane: &[&str]) -> Option<String> {
         let scan = Self::ask("--graph", &self.graph, lane);
         let store = Self::ask("--data-dir", &self.store, lane);
         if scan == store {
@@ -96,14 +96,17 @@ impl Both {
             let lines: Vec<String> = lines.map(|line| format!("\n  {sign} {line}")).collect();
             lines.concat()
         };
+        let at = scan.1.iter().zip(&store.1).position(|(a, b)| a != b);
+        let at = at.unwrap_or_default();
         Some(format!(
-            "{lane:?}: status {:?} and {:?}, {} and {} lines{}{}",
+            "{lane:?}: status {:?} and {:?}, {} and {} lines{}{}\n  at {at}: {:?}",
             scan.0,
             store.0,
             scan.1.len(),
             store.1.len(),
             only(&scan.1, &store.1, "-"),
             only(&store.1, &scan.1, "+"),
+            [&scan.1, &store.1].map(|lines| &lines[at.min(lines.len())..lines.len().min(at + 4)]),
         ))
     }
 }
@@ -304,8 +307,8 @@ fn a_lane_that_cannot_read_the_store_says_so() {
     let both = Both::of(Pair::fixtures());
     for lane in [
         &["task-list"][..],
-        &["symbol", "run", "--at", "abc1234"],
-        &["symbol", "run", "--all-history"],
+        &["symbol", "run", "--tx-as-of", "2026-01-02T00:00:00Z"],
+        &["symbol", "run", "--all-history", "--max-commits", "2"],
         &["context", "run"],
         &["deps", "#12"],
     ] {
@@ -317,7 +320,7 @@ fn a_lane_that_cannot_read_the_store_says_so() {
 }
 
 /// Runs Git in a directory as an author, at a time.
-fn commit_as(root: &Path, author: &str, seconds: i64, args: &[&str]) {
+pub fn commit_as(root: &Path, author: &str, seconds: i64, args: &[&str]) {
     let date = format!("@{seconds} +0000");
     let output = git()
         .arg("-C")
@@ -369,7 +372,7 @@ fn with_merges(root: &Path) {
 }
 
 /// Both a scan of the history and a store of it.
-fn replayed(root: &Path) -> Both {
+pub fn replayed(root: &Path) -> Both {
     let data = tempfile::tempdir().unwrap();
     let store = Store::open(data.path()).unwrap();
     let repository = Repository::of(root, Some("demo"));
@@ -382,7 +385,7 @@ fn replayed(root: &Path) -> Both {
 }
 
 /// The SHAs of the first parents of `HEAD`, the oldest first.
-fn main_line(root: &Path) -> Vec<String> {
+pub fn main_line(root: &Path) -> Vec<String> {
     let output = git()
         .arg("-C")
         .arg(root)
@@ -512,6 +515,89 @@ fn a_lane_about_the_past_answers_from_the_store_as_from_a_scan() {
     assert!(found.is_empty(), "{}", found.join("\n"));
 }
 
+#[test]
+fn a_lane_about_the_code_at_a_commit_answers_from_the_store_as_from_a_scan() {
+    let root = tempfile::tempdir().unwrap();
+    without_merges(root.path());
+    let both = replayed(root.path());
+    let shas = main_line(root.path());
+    let mut lanes: Vec<Vec<&str>> = vec![
+        vec!["symbol", "helper", "--at", "0123abc"],
+        vec!["symbol", "helper", "--at", "no commit"],
+        vec!["symbol", "helper", "--as-of", "1969-01-05T12:00:00Z"],
+        vec!["symbol", "more", "--as-of", "1970-01-06T12:00:00Z"],
+        vec!["file", "more.rs", "--as-of", "1970-01-06T12:00:00Z"],
+        vec!["symbol", "more", "--at", &shas[4]],
+        vec!["file", "more.rs", "--at", &shas[4]],
+        vec!["file", "no/such/file.rs", "--at", &shas[2]],
+        vec!["symbols", "*o*", "--all-history"],
+        vec!["cycles", "--all-history"],
+        vec!["load-bearing", "--all-history"],
+        vec!["stability", "--all-history"],
+        vec!["change-impact", "helper", "--all-history"],
+        vec!["who-imports", "std", "--all-history"],
+        vec!["symbol", "helper", "--at", &shas[2], "--at-head"],
+    ];
+    let (first, third, last) = (shas[0].as_str(), &shas[2][..10], shas[7].as_str());
+    let time = "1970-01-05T12:00:00Z";
+    for when in [
+        &["--at", first][..],
+        &["--at", third],
+        &["--at", last],
+        &["--as-of", time],
+        &["--all-history"],
+        // The code of now names its commit too.
+        &[],
+    ] {
+        for lane in [
+            &["symbol", "helper"][..],
+            &["symbol", "more"],
+            &["symbol", "no_such"],
+            &["file", "lib.rs"],
+            &["file", "more.rs"],
+            &["deps", "inner::Kept::go"],
+            &["transitive-callers", "helper"],
+            &["transitive-callees", "new_one"],
+            &["uses", "std::fmt"],
+            &["path", "new_one", "helper"],
+            &["who-constructs", "inner::Kept"],
+            &["tests", "helper"],
+            &["diagram", "helper"],
+            &["implementors", "helper"],
+            &["at", "lib.rs:3"],
+        ] {
+            let has = match (lane[0], when.first().copied().unwrap_or_default()) {
+                // From a scan of the history `diagram` also draws what is gone.
+                ("tests" | "diagram" | "implementors" | "at", "--all-history")
+                | ("at", "--as-of")
+                | ("diagram", "") => false,
+                _ => true,
+            };
+            if has {
+                lanes.push([lane, when].concat());
+            }
+        }
+    }
+    let ask = |lanes: &[Vec<&str>]| {
+        let found = lanes.iter().filter_map(|lane| both.differs(lane));
+        found.collect::<Vec<String>>()
+    };
+    let found: Vec<String> = std::thread::scope(|scope| {
+        let mut asked = Vec::new();
+        for part in lanes.chunks(lanes.len().div_ceil(4)) {
+            asked.push(scope.spawn(|| ask(part)));
+        }
+        let answers = asked.into_iter().map(|part| part.join().unwrap());
+        answers.flatten().collect()
+    });
+    assert!(
+        found.is_empty(),
+        "{} answers differ:\n{}",
+        found.len(),
+        found.join("\n")
+    );
+}
+
 /// What a merge brought in is one change of the main line, and `who` still
 /// names the one who wrote it.
 #[test]
@@ -594,6 +680,7 @@ fn a_merge_is_one_change_of_a_symbol() {
     let inner = both.scan.iter().find_map(is_commit).unwrap();
     for lane in [
         &["who", "one", "--at", &inner][..],
+        &["symbol", "one", "--at", &inner],
         &["deltas", &shas[0], &inner],
     ] {
         let (status, lines) = Both::ask("--data-dir", &both.store, lane);

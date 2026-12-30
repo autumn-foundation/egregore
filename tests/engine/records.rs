@@ -3,6 +3,7 @@
 //! The records that come out of the store are those of a scan of the same
 //! files, but for the differences that `docs/schema/lanes.md` lists.
 
+mod inventory;
 mod lanes;
 mod same;
 

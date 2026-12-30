@@ -15,7 +15,7 @@ only what the resolver needs. So no graph of the repository is ever in memory.
 | The record ID of the repository | `Repo.record`, whole: it is not made from what the store has |
 | `Module` | `Symbol` with `kind: "module"` |
 | The span of a symbol | `File.lines`, packed |
-| `PanicRiskSite`, `UnsafeSite`, `LintSuppression`, `DebtMarker` | `File.marks`, packed |
+| `PanicRiskSite`, `UnsafeSite`, `LintSuppression`, `DebtMarker`, and the `Diagnostic` of a syntax error | `File.marks`, packed |
 | Crate attribution | `File.package` and `manifest`, or `no_package` with the reason |
 | `CALLS`, resolved | `CALLS` with `sites` |
 | `CALLS`, matched by text only | `CALLS` with no `sites`. Python, TypeScript and Go have only these |

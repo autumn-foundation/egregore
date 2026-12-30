@@ -308,6 +308,26 @@ fn command_history_read() -> Option<HistoryRead> {
         .and_then(|selected| selected.clone())
 }
 
+/// The most records that this command may rebuild.
+#[cfg(feature = "embedded-aletheiadb")]
+pub(super) fn history_budget() -> usize {
+    command_history_read().map_or(usize::MAX, |read| read.budget)
+}
+
+/// The refusal of a read that stopped at the budget. It counted no further, so
+/// it says one more than the budget.
+#[cfg(feature = "embedded-aletheiadb")]
+pub(super) fn over_budget() -> anyhow::Error {
+    let budget = history_budget();
+    HistoryReadOverBudget {
+        emitted: budget.saturating_add(1),
+        budget,
+        advice: "ask about one symbol or file, pin a commit with --at <sha>, or raise \
+                 --history-budget",
+    }
+    .into()
+}
+
 /// Whether this command's query names a commit or an instant
 /// ([`HistoryRead::names_commits`]).
 fn names_commits() -> bool {
@@ -1330,6 +1350,9 @@ pub(crate) fn load_query_records_history(
 pub(crate) fn load_records_from_db_history(data_dir: &Path) -> Result<Vec<GraphRecord>> {
     #[cfg(feature = "embedded-aletheiadb")]
     {
+        if let Some(read) = engine_read::selected(data_dir) {
+            return Ok(read.load(data_dir, false)?.0);
+        }
         validate_existing_embedded_store(data_dir)?;
         let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
             .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
@@ -1355,8 +1378,7 @@ pub(crate) fn load_records_from_db_history(data_dir: &Path) -> Result<Vec<GraphR
 pub(crate) fn load_records_from_db_history_readonly(data_dir: &Path) -> Result<Vec<GraphRecord>> {
     #[cfg(feature = "embedded-aletheiadb")]
     {
-        validate_existing_embedded_store(data_dir)?;
-        // The base loader already reads a private copy (`open_read_snapshot`).
+        // The base loader checks the store and reads a private copy.
         load_records_from_db_history(data_dir)
     }
     #[cfg(not(feature = "embedded-aletheiadb"))]

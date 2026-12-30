@@ -155,6 +155,26 @@ pub fn temporal(commit: &MergedCommit) -> TemporalMetadata {
     }
 }
 
+/// What the records of the code at a commit say about it.
+pub fn stamp(entry: &Entry) -> TemporalMetadata {
+    let micros = |name| entry.stored.integer(name);
+    let when = |at: i64| time(ValidTime::from_micros(at)).unwrap_or_default();
+    let committed = when(
+        micros("committed")
+            .or_else(|| micros("time"))
+            .unwrap_or_default(),
+    );
+    let parents = entry.stored.text("parents").unwrap_or_default();
+    TemporalMetadata {
+        git_commit: entry.stored.text("sha").unwrap_or_default().to_owned(),
+        git_parent_commits: parents.split_whitespace().map(str::to_owned).collect(),
+        valid_time: committed.clone(),
+        author_time: micros("authored").map(when),
+        observed_at: committed,
+        valid_time_source: Some("git_commit_committer_date".to_owned()),
+    }
+}
+
 fn seconds(at: i64) -> String {
     time(ValidTime::from_seconds(at)).unwrap_or_default()
 }

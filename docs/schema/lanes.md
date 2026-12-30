@@ -21,9 +21,17 @@ IDs**. `src/cli/engine_read.rs` says what each lane needs:
 | The code at two commits, and what differs between them | `deltas`, `public-api-deltas` |
 | Each version of every symbol | `recency`, `hotspots`, `clone-divergence` |
 | All the code | `symbols`, `diagram`, `path`, `who-constructs`, `implementors`, `uses`, `cycles`, `load-bearing`, `stability`, `orient`; and `symbol --package`, `who-imports --repo` |
+| All the code, to list something of it | `public-api`, `undocumented`, `unreferenced`, `dead-code`, `deprecated-symbols`, `complexity`, `diagnostics`, `blind-spots`, `risk-markers`, `suppressions`, `unsafe-sites`, `unsafe-reach`, `panic-reach`, `effects`, `async-blocking`, `dropped-errors`, `lock-order`, `test-hazards`, `hash-order`, `call-habits`, `unwrap-expect`, `debt-markers`, `manifest-deps`, `advisories`, `advisory-paths`, `clones`, `near-clones`, `rename-slips`, `stale-mentions` |
 
 A handle that names nothing makes a lane of the first group read all the code,
 because its answer then suggests names.
+
+`--at`, `--as-of` and `--all-history` of these lanes read the same records of the code
+as it was. A name and a path never change for a node, so the indexes of now find the
+nodes of then, and the store gives the version and the links of that time.
+`--all-history` reads the records of the answer at each commit of the main line. It
+stops at `--history-budget`, so ask it about a symbol or a file and not about all
+the code.
 
 A scan of the history has each symbol again at each commit. The store has a version
 for each change. So `recency`, `hotspots` and `clone-divergence` read one record
@@ -41,9 +49,8 @@ answer.
 
 Every other lane, and `ingest`, `refresh`, `export` and the audits, say that they
 do not read the new store yet, and end with an error. They never give an empty
-answer. The same is true for `--at`, `--as-of`, `--tx-as-of` and `--all-history`
-of the lanes about the code of now, for `--max-commits` and `--commits-since`, and
-for a handle of a task, such as `#12`. `context`, `locate`,
+answer. The same is true for `--tx-as-of`, for `--max-commits` and
+`--commits-since`, and for a handle of a task, such as `#12`. `context`, `locate`,
 `subsystem`, `blast-radius`, `evidence-path`, `cost` and `resolve` are about code,
 but they join tasks, claims or runtime data, so they come with that group. The
 tools of `eg serve` answer most of these questions today ([tools.md](tools.md)).
@@ -76,7 +83,9 @@ and the changed files ([extractor.md](extractor.md#how-history-is-read)).
   `last_change_basis: last_in_merge`. For 50 functions of zerg, it was the commit that
   `git log -L` gives for 39, and its author for 49. A scan compares the symbol
   itself, and cannot read the history of zerg for that: it asks for 128 million records.
-- A question that names a merged commit, such as `who --at` or an end of `deltas`,
+- `--as-of` takes the last commit of the main line at that time, and `--all-history`
+  has the commits of the main line only.
+- A question that names a merged commit, such as `symbol --at` or an end of `deltas`,
   ends with an error that says why.
 
 A repository without merges, or one that squashes them, gives the answers of a scan.
@@ -101,6 +110,14 @@ and the scan in JSONL has 6.2 GB:
 | `deltas` over 195 commits, `recency`, `hotspots`, `clone-divergence` | | 1.9 to 3.1 s, 0.5 to 0.6 GB |
 | `hidden-coupling`, which also reads all the code | | 5.1 s, 1.3 GB |
 
+The lanes that list something of all the code, on zerg (237,000 records), take 2.9 to
+5 s and 1.2 to 1.8 GB. Three of them do more work of their own and take up to 9 s.
+Their answers are those of `eg scan`, but for `unreferenced` and `dead-code`: 4 of the
+2,698 symbols that a scan calls dead have a guessed call that it overlooks.
+
+`symbol` and `deps` with `--at`, 100 commits back in zerg, take 1.3 s and 0.4 GB. With
+`--all-history` they take 5 to 13 s and 0.8 to 1.6 GB.
+
 `tests` and `transitive-callees` follow guessed calls too, which reach a large part
 of this repository: 7 to 8 s and about 2 GB.
 
@@ -124,16 +141,18 @@ repository. `tests/engine/records/same.rs` allows these differences and no other
   name for a secret and hide it in a summary, but never in the `name`. The store
   hides secrets in sources, signatures and docs, and shows the name.
 - **More calls inside one file.** The store has guessed calls that the scan
-  overlooks, so a count such as `calls_ambiguous_excluded` can be higher.
+  overlooks, so a count such as `calls_ambiguous_excluded` can be higher, and
+  `blind-spots`, which sorts by such a count, can have another order.
 - **Edges that a scan writes twice** are there once. A count of edges can be lower.
 - **Role of a module.** A module in a file that only tests use has the role `test`.
   A scan can say `production`.
 - **An import that an owner has more than once.** Its places are kept. Its role and
   doc are one for all of them.
 - **The place of an unknown name** is the first one in the file.
-- **Findings of the run.** `ScanCoverage`, `redaction_evidence` and syntax errors are
-  in the `Ingest` node, and are no records yet. So `extraction_completeness` does not
-  name a file with a syntax error.
+- **Findings of the run.** `ScanCoverage`, `redaction_evidence` and the files that
+  could not be read are in the `Ingest` node, and are no records yet.
+- **What is gone.** `diagram` draws the code of now. From a scan of the history it also
+  draws edges that a later commit removed.
 
 An import, a mark or an unknown name has no node of its own, so its record ID is
 looked for file by file. A mark is not found by its name.

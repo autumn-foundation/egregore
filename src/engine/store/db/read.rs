@@ -269,16 +269,36 @@ impl Store {
         label: EdgeLabel,
         at: ValidTime,
     ) -> Result<Vec<Arrow>, StoreError> {
+        let arrows = self.all_arrows_at(id, way, at)?;
+        let own = arrows.into_iter().filter(|(own, _)| *own == label);
+        Ok(own.map(|(_, arrow)| arrow).collect())
+    }
+
+    /// Every link of a node as it was `at` a time, with its label. A caller
+    /// that wants several labels reads each link once.
+    ///
+    /// # Errors
+    ///
+    /// When the store is damaged.
+    pub fn all_arrows_at(
+        &self,
+        id: EntryId,
+        way: Way,
+        at: ValidTime,
+    ) -> Result<Vec<(EdgeLabel, Arrow)>, StoreError> {
         let (at, known) = (at.stamp(), all_known());
         let edges = match way {
             Way::In => self.db.get_incoming_edges_at_time(id.0, at, known),
             Way::Out => self.db.get_outgoing_edges_at_time(id.0, at, known),
         };
-        let mut arrows = Vec::new();
+        let mut arrows = Vec::with_capacity(edges.len());
         for edge in edges {
             let edge = self.db.get_edge_at_time(edge, at, known)?;
-            if edge.has_label_str(label.name()) {
-                arrows.push(arrow(edge, way));
+            let label = EdgeLabel::ALL
+                .into_iter()
+                .find(|label| edge.has_label_str(label.name()));
+            if let Some(label) = label {
+                arrows.push((label, arrow(edge, way)));
             }
         }
         Ok(arrows)

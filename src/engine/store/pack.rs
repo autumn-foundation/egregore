@@ -75,6 +75,12 @@ pub enum Mark {
         /// The text after it.
         note: String,
     },
+    /// Text that the parser could not read. A file has one of these, at the
+    /// first such place.
+    Broken {
+        /// How many places the parser could not read.
+        places: u64,
+    },
 }
 
 /// Packs the place of each symbol of a file.
@@ -209,6 +215,10 @@ pub fn pack_marks(marks: impl IntoIterator<Item = (Span, Mark)>) -> Vec<u8> {
                 out.text(&category);
                 out.text(&note);
             }
+            Mark::Broken { places } => {
+                out.0.push(8);
+                out.number(places);
+            }
         }
     }
     out.0
@@ -245,6 +255,9 @@ pub fn unpack_marks(marks: &[u8]) -> Result<Vec<(Span, Mark)>, PackError> {
                     inner: kind & 2 != 0,
                 }
             }
+            8 => Mark::Broken {
+                places: input.number()?,
+            },
             _ => return Err(PackError::Damaged),
         };
         found.push((span, mark));

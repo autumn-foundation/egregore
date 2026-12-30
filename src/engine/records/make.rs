@@ -11,6 +11,7 @@ use crate::ir::{
     LintSuppressionFacts, LintSuppressionScope, NodeKind, RepositoryIdentityPayload,
     RouteAnnotation, SnapshotHead, SourceSnapshotPayload, SourceSpan, SymbolRole, stable_id,
 };
+use crate::languages::common::{SYNTAX_ERROR, syntax_error_summary};
 use crate::redaction::REDACTION_POLICY_VERSION;
 
 /// The languages, as a record names them and as its summary does.
@@ -388,6 +389,7 @@ pub fn mark_name(mark: &Mark) -> (&'static str, &str) {
         Mark::Unsafe { what } => ("unsafe_site", what),
         Mark::Debt { category, .. } => ("debt_marker", category),
         Mark::Lint { scope, .. } => ("lint_suppression", scope),
+        Mark::Broken { .. } => ("diagnostic", SYNTAX_ERROR),
     }
 }
 
@@ -410,6 +412,11 @@ pub fn mark(home: &Home, mark: &Mark, span: Span, ordinal: u64) -> GraphRecord {
             home.node(id, NodeKind::DebtMarker, span, category, summary)
                 .with_note(note)
                 .with_redaction_policy_version(REDACTION_POLICY_VERSION)
+        }
+        Mark::Broken { places } => {
+            let places = usize::try_from(*places).unwrap_or(usize::MAX);
+            let summary = syntax_error_summary(places);
+            home.node(id, NodeKind::Diagnostic, span, name, summary)
         }
         Mark::Lint {
             scope,

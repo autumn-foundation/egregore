@@ -33,7 +33,11 @@ use code::Code;
 /// When the store cannot be read, or its code came from an `eg` that did not
 /// keep what a record ID needs.
 pub fn read(store: &Store, selectors: &[Selector]) -> Result<Vec<GraphRecord>, ToolError> {
-    let code = Code::new(store)?;
+    named(Code::of_head(store)?, selectors)
+}
+
+/// The records of `code` that `selectors` name, and its repositories.
+fn named(code: Code<'_>, selectors: &[Selector]) -> Result<Vec<GraphRecord>, ToolError> {
     let mut offsets: BTreeSet<u64> = code
         .postings(Table::Kind, NodeKind::Repository.as_str())
         .into_iter()
@@ -66,6 +70,35 @@ pub fn changes(store: &Store, trees: &Trees) -> Result<Vec<GraphRecord>, ToolErr
 /// As [`changes`], and when a merge brought in a commit that `past` names.
 pub fn past(store: &Store, past: &Past) -> Result<(Vec<GraphRecord>, Held), ToolError> {
     past::past(&Code::new(store)?, past)
+}
+
+/// The commits of every repository that have code in the store, and what
+/// `selectors` name in the code as it was at the commit of `trees`.
+///
+/// # Errors
+///
+/// As [`past`].
+pub fn at(
+    store: &Store,
+    trees: &Trees,
+    selectors: &[Selector],
+) -> Result<Vec<GraphRecord>, ToolError> {
+    past::at(&Code::new(store)?, store, trees, selectors)
+}
+
+/// The commits of every repository that have code in the store, and what
+/// `selectors` name at each of them. `None` when that is more than `budget`
+/// records.
+///
+/// # Errors
+///
+/// As [`past`].
+pub fn at_each(
+    store: &Store,
+    selectors: &[Selector],
+    budget: usize,
+) -> Result<Option<Vec<GraphRecord>>, ToolError> {
+    past::at_each(&Code::new(store)?, store, selectors, budget)
 }
 
 /// Deleted code, as its last records.

@@ -30,6 +30,10 @@ pub(super) enum EngineRead {
     Changes(Trees),
     /// The commits, and code of the past.
     Past(Past),
+    /// What another read names, in the code of this commit.
+    At(Trees, Box<Self>),
+    /// What another read names, in the code of each commit.
+    AtEach(Box<Self>),
     /// These records when they have a symbol with this ID or name, and what is
     /// in its file. Every record when not: the answer then suggests names.
     Symbol(String),
@@ -67,8 +71,8 @@ pub(super) fn selected(data_dir: &Path) -> Option<EngineRead> {
 }
 
 /// What a lane reads. `None` for a lane, or a use of it, that cannot read the
-/// new store yet: it needs records that [`records`] does not give, such as the
-/// code at an earlier time or what agents wrote.
+/// new store yet: it needs records that [`records`] does not give, such as what
+/// agents wrote.
 fn plan(subcommand: &QuerySubcommand) -> Option<EngineRead> {
     use QuerySubcommand as Q;
     match subcommand {
@@ -84,6 +88,16 @@ fn plan(subcommand: &QuerySubcommand) -> Option<EngineRead> {
         Q::Lifeline { symbol, .. } => {
             return Some(EngineRead::Past(Past::Symbol(symbol.clone())));
         }
+        // It gives the last version at that time, also of a deleted symbol, and
+        // counts those before it.
+        Q::Symbol {
+            name,
+            package: None,
+            at: None,
+            as_of: Some(_),
+            tx_as_of: None,
+            ..
+        } => return Some(EngineRead::Past(Past::Symbol(name.clone()))),
         Q::Deltas { base, head, .. } => return Some(range(base, head, false)),
         Q::PublicApiDeltas {
             base,
@@ -99,9 +113,21 @@ fn plan(subcommand: &QuerySubcommand) -> Option<EngineRead> {
         }
         _ => {}
     }
-    if !reads_current_code(subcommand) {
-        return None;
+    let read = plan_now(subcommand)?;
+    if reads_current_code(subcommand) {
+        return Some(read);
     }
+    let read = Box::new(read);
+    match moment(subcommand) {
+        Moment::At(trees) => Some(EngineRead::At(trees, read)),
+        Moment::Each => Some(EngineRead::AtEach(read)),
+        Moment::Other => None,
+    }
+}
+
+/// What a lane about the code reads of the code at one moment.
+fn plan_now(subcommand: &QuerySubcommand) -> Option<EngineRead> {
+    use QuerySubcommand as Q;
     let reach = |handle: &str, reach: Selector| {
         let selectors = vec![
             symbol_handle_selector(handle),
@@ -154,7 +180,36 @@ fn plan(subcommand: &QuerySubcommand) -> Option<EngineRead> {
         | Q::Cycles { .. }
         | Q::LoadBearing { .. }
         | Q::Stability { .. }
-        | Q::Orient { .. } => EngineRead::Whole,
+        | Q::Orient { .. }
+        | Q::PublicApi { .. }
+        | Q::Undocumented { .. }
+        | Q::Unreferenced { .. }
+        | Q::DeadCode { .. }
+        | Q::DeprecatedSymbols { .. }
+        | Q::Complexity { .. }
+        | Q::Diagnostics { .. }
+        | Q::BlindSpots { .. }
+        | Q::RiskMarkers { .. }
+        | Q::Suppressions { .. }
+        | Q::UnsafeSites { .. }
+        | Q::UnsafeReach { .. }
+        | Q::PanicReach { .. }
+        | Q::Effects { .. }
+        | Q::AsyncBlocking(_)
+        | Q::DroppedErrors(_)
+        | Q::LockOrder(_)
+        | Q::TestHazards { .. }
+        | Q::HashOrder { .. }
+        | Q::CallHabits { .. }
+        | Q::UnwrapExpect { .. }
+        | Q::DebtMarkers { .. }
+        | Q::ManifestDeps { .. }
+        | Q::Advisories { .. }
+        | Q::AdvisoryPaths { .. }
+        | Q::Clones { .. }
+        | Q::NearClones { .. }
+        | Q::RenameSlips { .. }
+        | Q::StaleMentions { .. } => EngineRead::Whole,
         _ => return None,
     };
     Some(read)
@@ -181,12 +236,63 @@ fn range(base: &str, head: &str, callers: bool) -> EngineRead {
     })
 }
 
+/// Which code a lane is about, when it is not that of now.
+enum Moment {
+    At(Trees),
+    Each,
+    /// What the store knew at a time: `--tx-as-of`.
+    Other,
+}
+
+fn moment(subcommand: &QuerySubcommand) -> Moment {
+    use QuerySubcommand as Q;
+    let (at, as_of) = match subcommand {
+        Q::Symbol {
+            tx_as_of: Some(_), ..
+        }
+        | Q::File {
+            tx_as_of: Some(_), ..
+        } => return Moment::Other,
+        Q::Symbol { at, as_of, .. }
+        | Q::File { at, as_of, .. }
+        | Q::Deps { at, as_of, .. }
+        | Q::TransitiveCallers { at, as_of, .. }
+        | Q::TransitiveCallees { at, as_of, .. }
+        | Q::Tests { at, as_of, .. }
+        | Q::Diagram { at, as_of, .. }
+        | Q::Path { at, as_of, .. }
+        | Q::WhoConstructs { at, as_of, .. }
+        | Q::Implementors { at, as_of, .. }
+        | Q::Uses { at, as_of, .. } => (at.as_ref(), as_of.as_ref()),
+        Q::At { at, .. }
+        | Q::RiskMarkers { at, .. }
+        | Q::Suppressions { at, .. }
+        | Q::UnsafeSites { at, .. }
+        | Q::UnwrapExpect { at, .. }
+        | Q::DebtMarkers { at, .. } => (at.as_ref(), None),
+        // The others have `--all-history` only.
+        _ => (None, None),
+    };
+    if at.is_none() && as_of.is_none() {
+        Moment::Each
+    } else {
+        Moment::At(trees(at, as_of))
+    }
+}
+
 /// Whether this use of a lane is about the code as it is now.
 fn reads_current_code(subcommand: &QuerySubcommand) -> bool {
     match subcommand {
-        // These two are not in the list of the history view.
+        // These are not in the list of the history view.
         QuerySubcommand::Diagram { at, as_of, .. } => at.is_none() && as_of.is_none(),
-        QuerySubcommand::ChangeImpact { all_history, .. } => !all_history,
+        QuerySubcommand::ChangeImpact { all_history, .. }
+        | QuerySubcommand::NearClones { all_history, .. }
+        | QuerySubcommand::RenameSlips { all_history, .. } => !all_history,
+        QuerySubcommand::Complexity { .. }
+        | QuerySubcommand::UnsafeReach { .. }
+        | QuerySubcommand::PanicReach { .. }
+        | QuerySubcommand::Advisories { .. }
+        | QuerySubcommand::AdvisoryPaths { .. } => true,
         _ => head_view_eligible(subcommand),
     }
 }
@@ -220,9 +326,17 @@ impl EngineRead {
     }
 
     fn read(&self, store: &Store) -> Result<Vec<GraphRecord>> {
-        let whole = || Ok(records::read(store, &[Selector::Whole])?);
         match self {
-            Self::Whole => whole(),
+            Self::At(trees, read) => {
+                read.from(&|selectors| Ok(records::at(store, trees, selectors)?))
+            }
+            Self::AtEach(read) => {
+                let budget = super::records::history_budget();
+                read.from(&|selectors| {
+                    let found = records::at_each(store, selectors, budget)?;
+                    found.map_or_else(|| Err(super::records::over_budget()), Ok)
+                })
+            }
             Self::Changes(trees) => Ok(records::changes(store, trees)?),
             Self::Past(past) => {
                 let (records, held) = records::past(store, past)?;
@@ -231,16 +345,30 @@ impl EngineRead {
                 }
                 Ok(records)
             }
-            Self::Only(selectors) => Ok(records::read(store, selectors)?),
+            _ => self.from(&|selectors| Ok(records::read(store, selectors)?)),
+        }
+    }
+
+    /// Reads code with `get`, which gives the records that selectors name.
+    fn from(
+        &self,
+        get: &dyn Fn(&[Selector]) -> Result<Vec<GraphRecord>>,
+    ) -> Result<Vec<GraphRecord>> {
+        let whole = || get(&[Selector::Whole]);
+        match self {
+            // The other three have no code of one moment.
+            Self::Whole | Self::Changes(_) | Self::Past(_) => whole(),
+            Self::At(_, read) | Self::AtEach(read) => read.from(get),
+            Self::Only(selectors) => get(selectors),
             Self::Symbol(handle) => {
-                let found = records::read(store, &[symbol_handle_selector(handle)])?;
+                let found = get(&[symbol_handle_selector(handle)])?;
                 let paths = super::records::paths_of_symbol(&found, handle);
                 if paths.is_empty() {
                     return whole();
                 }
                 let mut selectors = vec![symbol_handle_selector(handle)];
                 selectors.extend(paths.into_iter().map(Selector::ByPath));
-                Ok(records::read(store, &selectors)?)
+                get(&selectors)
             }
             Self::Resolved(handle, selectors) => {
                 anyhow::ensure!(
@@ -248,7 +376,7 @@ impl EngineRead {
                     "{handle} names a task, and the new store gives this command only code yet: \
                      see docs/schema/lanes.md"
                 );
-                let found = records::read(store, selectors)?;
+                let found = get(selectors)?;
                 if super::records::resolves(&found, handle) {
                     Ok(found)
                 } else {
@@ -261,6 +389,8 @@ impl EngineRead {
     /// The deleted code that the answer can name.
     fn deleted(&self, store: &Store) -> Result<records::Deleted> {
         let named = match self {
+            // The code of a commit has what was deleted later.
+            Self::At(..) | Self::AtEach(_) => return Ok(records::Deleted::default()),
             Self::Symbol(handle) => symbol_handle_selector(handle),
             _ => Selector::Whole,
         };

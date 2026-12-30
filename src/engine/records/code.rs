@@ -18,9 +18,12 @@ use crate::engine::tools::view::{View, inside, record_key, repo_name};
 use crate::graph_index::{IndexView, Table};
 use crate::ir::{
     CallResolution, EdgeLabel as Said, GraphRecord, ImportScope, NodeKind, SymbolRole,
-    VALID_TIME_SOURCE_INFERRED_FROM_TRANSACTION_TIME,
+    TemporalMetadata, VALID_TIME_SOURCE_INFERRED_FROM_TRANSACTION_TIME,
 };
 
+use crate::shared_value::Shared;
+
+use super::history;
 use super::make::{self, Home, Unknown};
 
 pub type Outcome<T> = Result<T, ToolError>;
@@ -83,6 +86,8 @@ pub struct Code<'s> {
     /// The commit at a time, by the time and the key of the repository.
     commits: RefCell<HashMap<(ValidTime, String), Option<String>>>,
     has_all: Cell<bool>,
+    /// The commit that the records of a repository name, by its key.
+    stamps: HashMap<String, Shared<TemporalMetadata>>,
     /// The first error. The walk cannot return one, so [`Code::take`] does.
     failed: RefCell<Option<ToolError>>,
 }
@@ -109,9 +114,45 @@ impl IndexView for Code<'_> {
 
 impl<'s> Code<'s> {
     pub fn new(store: &'s Store) -> Outcome<Self> {
-        Ok(Self {
+        Ok(Self::of(store, View::new(store)?))
+    }
+
+    /// The code of now. Each record names the commit of the code, where the
+    /// store has it, as a scan of the history does.
+    pub fn of_head(store: &'s Store) -> Outcome<Self> {
+        let mut code = Self::new(store)?;
+        let mut stamps = HashMap::new();
+        for repo in code.view.repos() {
+            let Some(head) = repo.stored.text("head") else {
+                continue;
+            };
+            // No hexadecimal digit sorts after `f`.
+            let with = [
+                ("from", Value::from(head)),
+                ("to", Value::from(format!("{head}g"))),
+            ];
+            for commit in questions::COMMITS_FROM.ask(store, &with)? {
+                if commit.live && commit.stored.text("repo") == Some(repo.key()) {
+                    let own = history::stamp(&commit);
+                    stamps.insert(repo.key().to_owned(), Shared::from(own));
+                }
+            }
+        }
+        code.stamps = stamps;
+        Ok(code)
+    }
+
+    /// The code of the repository with this record ID, as it was `at` a
+    /// time, or as it is now.
+    pub fn of_past(store: &'s Store, repository: &str, at: Option<ValidTime>) -> Outcome<Self> {
+        let key = record_key(repository).ok_or_else(|| unnamed(repository))?;
+        Ok(Self::of(store, View::of_past(store, key, at)?))
+    }
+
+    fn of(store: &'s Store, view: View<'s>) -> Self {
+        Self {
             store,
-            view: View::new(store)?,
+            view,
             records: RefCell::default(),
             offsets: RefCell::default(),
             nodes: RefCell::default(),
@@ -123,8 +164,9 @@ impl<'s> Code<'s> {
             sets: RefCell::default(),
             commits: RefCell::default(),
             has_all: Cell::default(),
+            stamps: HashMap::new(),
             failed: RefCell::default(),
-        })
+        }
     }
 
     /// The records with these numbers.
@@ -193,7 +235,7 @@ impl<'s> Code<'s> {
 
     /// The live nodes of a question that belong to a live repository.
     fn live(&self, question: Question, with: &[(&str, Value)]) -> Outcome<Vec<Entry>> {
-        let mut found = question.ask(self.store, with)?;
+        let mut found = self.view.ask(&question, with)?;
         found.retain(|entry| entry.live);
         self.owned(found)
     }
@@ -324,7 +366,15 @@ impl<'s> Code<'s> {
         } else {
             VALID_TIME_SOURCE_INFERRED_FROM_TRANSACTION_TIME
         };
-        Ok(make::since(record, entry.since, source))
+        let record = make::since(record, entry.since, source);
+        if self.stamps.is_empty() || entry.label == NodeLabel::Repo {
+            return Ok(record);
+        }
+        let owner = self.view.owner(entry)?.map(Entry::key).unwrap_or_default();
+        Ok(match self.stamps.get(owner) {
+            Some(stamp) => record.with_temporal(stamp.clone()),
+            None => record,
+        })
     }
 
     /// The commit that made the last change of a node, a deletion included,
@@ -360,13 +410,26 @@ impl<'s> Code<'s> {
         };
         let summary = format!("{} {verb} {}", name(source), name(target));
         let confidence = sure.then(|| "1.0".to_owned());
-        GraphRecord::edge(
+        let edge = GraphRecord::edge(
             label,
             source.to_owned(),
             target.to_owned(),
             confidence,
             summary,
-        )
+        );
+        if self.stamps.is_empty() {
+            return edge;
+        }
+        // The target has the commit of its repository. A repository has none.
+        let offset = self.offsets.borrow().get(target).copied();
+        let record = offset.and_then(|offset| self.record_at(offset));
+        match record.as_deref() {
+            Some(GraphRecord::Node {
+                temporal: Some(temporal),
+                ..
+            }) => edge.with_temporal(temporal.clone()),
+            _ => edge,
+        }
     }
 
     /// The edge for a link of the store.
@@ -446,7 +509,7 @@ impl<'s> Code<'s> {
         let found: Rc<[EntryId]> = if is_macros(&*self.view.entry(set)?) {
             Rc::default()
         } else {
-            let arrows = self.store.arrows(set, Way::Out, EdgeLabel::Candidate)?;
+            let arrows = self.view.arrows(set, Way::Out, EdgeLabel::Candidate)?;
             arrows.into_iter().map(|arrow| arrow.other).collect()
         };
         self.sets.borrow_mut().insert(set, Rc::clone(&found));
@@ -454,7 +517,7 @@ impl<'s> Code<'s> {
     }
 
     fn others(&self, id: EntryId, way: Way, label: EdgeLabel) -> Outcome<Vec<EntryId>> {
-        let arrows = self.store.arrows(id, way, label)?;
+        let arrows = self.view.arrows(id, way, label)?;
         Ok(arrows.into_iter().map(|arrow| arrow.other).collect())
     }
 
@@ -464,9 +527,9 @@ impl<'s> Code<'s> {
         let mut found = Vec::new();
         let mut proven = HashSet::new();
         for label in LINKS {
-            for Arrow { other, stored } in self.store.arrows(id, way, label)? {
+            for Arrow { other, stored } in self.view.arrows(id, way, label)? {
                 let far = self.view.entry(other)?;
-                if !NODES.contains(&far.label) {
+                if !NODES.contains(&far.label) || self.view.owner(&far)?.is_none() {
                     continue;
                 }
                 if label == EdgeLabel::Calls {
@@ -575,7 +638,7 @@ impl<'s> Code<'s> {
 
     /// The places where `user` uses the targets of a label.
     fn uses(&self, user: &Entry, label: EdgeLabel) -> Outcome<Vec<(Arrow, Vec<Span>)>> {
-        let arrows = self.store.arrows(user.id(), Way::Out, label)?;
+        let arrows = self.view.arrows(user.id(), Way::Out, label)?;
         let mut found = Vec::with_capacity(arrows.len());
         for arrow in arrows {
             let sites = match arrow.stored.bytes("sites") {
@@ -715,6 +778,7 @@ impl<'s> Code<'s> {
         };
         for label in NODES {
             if let Some(entry) = self.store.entry(&NodeRef::new(label, key))?
+                && let Some(entry) = self.view.then(entry)?
                 && self.view.owner(&entry)?.is_some()
                 && *self.id(&entry)? == *id
             {
@@ -751,8 +815,8 @@ impl<'s> Code<'s> {
     /// The symbols, files and dependencies with a name, deleted or not.
     pub fn named(&self, name: &str) -> Outcome<Vec<Entry>> {
         let with = [("name", Value::from(name))];
-        let mut found = questions::NAMED.ask(self.store, &with)?;
-        found.extend(questions::DEPENDENCY_NAMED.ask(self.store, &with)?);
+        let mut found = self.view.ask(&questions::NAMED, &with)?;
+        found.extend(self.view.ask(&questions::DEPENDENCY_NAMED, &with)?);
         let mut found = self.owned(found)?;
         found.extend(self.files_at(name)?);
         Ok(found)
@@ -842,7 +906,7 @@ impl<'s> Code<'s> {
         let mut found = Vec::new();
         for path in paths {
             let with = [("path", Value::from(path))];
-            found.extend(self.owned(questions::SYMBOLS_IN.ask(self.store, &with)?)?);
+            found.extend(self.owned(self.view.ask(&questions::SYMBOLS_IN, &with)?)?);
         }
         found.extend(files);
         Ok(found)
@@ -892,16 +956,19 @@ impl<'s> Code<'s> {
     }
 
     fn parts_of_kind(&self, kind: &str) -> Outcome<Vec<u64>> {
-        let part = if kind == NodeKind::Import.as_str() {
-            Part::Imports
+        let parts: &[Part] = if kind == NodeKind::Import.as_str() {
+            &[Part::Imports]
         } else if kind == NodeKind::Diagnostic.as_str() {
-            Part::Unknown
+            // A syntax error is a mark.
+            &[Part::Unknown, Part::Marks]
         } else {
-            Part::Marks
+            &[Part::Marks]
         };
         let mut found = Vec::new();
         for file in self.live(questions::every(NodeLabel::File), &[])? {
-            found.extend(self.nodes_in(&file, part, |_| true)?);
+            for part in parts {
+                found.extend(self.nodes_in(&file, *part, |_| true)?);
+            }
         }
         found.retain(|offset| {
             matches!(

@@ -355,7 +355,7 @@ impl<'s> Extractor<'s> {
         problems.extend(
             self.parsed
                 .iter()
-                .filter(|(_, parsed)| parsed.syntax_error)
+                .filter(|(_, parsed)| parsed.is_broken())
                 .map(|(path, _)| format!("{SYNTAX_ERROR} {path}")),
         );
         let manifests = self.manifests(snapshot, &attribution, &mut problems)?;

@@ -14,10 +14,12 @@ use std::rc::Rc;
 
 use crate::engine::store::pack::{MergedCommit, Places, Span};
 use crate::engine::store::read::{Entry, EntryId};
-use crate::engine::store::{EdgeLabel, NodeLabel, ValidTime};
+use crate::engine::store::{EdgeLabel, NodeLabel, Store, ValidTime};
 use crate::engine::tools::ToolError;
-use crate::ir::{EdgeLabel as Said, GraphRecord, TemporalMetadata};
+use crate::graph_index::Selector;
+use crate::ir::{EdgeLabel as Said, GraphRecord, NodeKind, TemporalMetadata};
 use crate::query::Held;
+use crate::shared_value::Shared;
 
 use super::code::{Code, Outcome};
 use super::history::{self, Trees};
@@ -147,6 +149,28 @@ impl Line {
                 .iter()
                 .rposition(|step| ValidTime::from_seconds(step.commit.committed) <= *time),
         }
+    }
+
+    /// What `selectors` name in the code of a commit.
+    fn code_at(
+        &self,
+        place: usize,
+        store: &Store,
+        selectors: &[Selector],
+        into: &mut Vec<GraphRecord>,
+    ) -> Outcome<()> {
+        let step = &self.steps[place];
+        // The links of now have an index.
+        let at = Some(step.until).filter(|_| place + 1 < self.steps.len());
+        let code = Code::of_past(store, &self.repository, at)?;
+        let temporal = Shared::from(step.temporal.clone());
+        for record in super::named(code, selectors)? {
+            // The repository is there already, as it is now.
+            if record.id() != self.repository {
+                into.push(record.with_temporal(temporal.clone()));
+            }
+        }
+        Ok(())
     }
 
     /// Where a symbol of the file `path` was up to a commit, for the question
@@ -284,11 +308,7 @@ struct Writer<'c, 's> {
 /// The commits of every line and the code that `past` names.
 pub fn past(code: &Code<'_>, past: &Past) -> Outcome<(Vec<GraphRecord>, Held)> {
     let mut held = Held::default();
-    let mut writer = Writer {
-        code,
-        lines: Vec::new(),
-        records: Vec::new(),
-    };
+    let mut writer = Writer::new(code);
     writer.lines()?;
     for line in &writer.lines {
         let shas = line.steps.iter().map(|step| step.commit.sha.clone());
@@ -345,6 +365,57 @@ pub fn past(code: &Code<'_>, past: &Past) -> Outcome<(Vec<GraphRecord>, Held)> {
     Ok((writer.records, held))
 }
 
+/// The commits of every line, and what `selectors` name at one commit of each.
+pub fn at(
+    code: &Code<'_>,
+    store: &Store,
+    trees: &Trees,
+    selectors: &[Selector],
+) -> Outcome<Vec<GraphRecord>> {
+    let mut writer = Writer::new(code);
+    writer.lines()?;
+    if let Trees::Sha(prefix) = trees {
+        writer.has_code(prefix)?;
+    }
+    writer.commits();
+    for selector in selectors {
+        if let Selector::ByPath(path) = selector {
+            writer.first_files(path)?;
+        }
+    }
+    let Writer {
+        lines, mut records, ..
+    } = writer;
+    for line in &lines {
+        if let Some(end) = line.end(trees) {
+            line.code_at(end, store, selectors, &mut records)?;
+        }
+    }
+    Ok(records)
+}
+
+/// The commits of every line, and what `selectors` name at each of them.
+pub fn at_each(
+    code: &Code<'_>,
+    store: &Store,
+    selectors: &[Selector],
+    budget: usize,
+) -> Outcome<Option<Vec<GraphRecord>>> {
+    let mut writer = Writer::new(code);
+    writer.lines()?;
+    writer.commits();
+    for line in &writer.lines {
+        for step in 0..line.steps.len() {
+            line.code_at(step, store, selectors, &mut writer.records)?;
+            if writer.records.len() > budget {
+                return Ok(None);
+            }
+        }
+    }
+    writer.last_versions()?;
+    Ok(Some(writer.records))
+}
+
 /// The symbols with an ID or a name, deleted or not.
 fn symbols(code: &Code<'_>, handle: &str) -> Outcome<Vec<Entry>> {
     let mut found = code.named(handle)?;
@@ -353,7 +424,69 @@ fn symbols(code: &Code<'_>, handle: &str) -> Outcome<Vec<Entry>> {
     Ok(found)
 }
 
-impl Writer<'_, '_> {
+impl<'c, 's> Writer<'c, 's> {
+    const fn new(code: &'c Code<'s>) -> Self {
+        Self {
+            code,
+            lines: Vec::new(),
+            records: Vec::new(),
+        }
+    }
+
+    /// Writes the last version of each symbol that is here. An answer shows that
+    /// one, also when the symbol had nothing to do with the question by then.
+    fn last_versions(&mut self) -> Outcome<()> {
+        let mut last: HashMap<&str, &str> = HashMap::new();
+        for record in &self.records {
+            if let GraphRecord::Node {
+                id,
+                kind: NodeKind::Symbol,
+                temporal: Some(temporal),
+                ..
+            } = record
+            {
+                last.insert(id, &temporal.git_commit);
+            }
+        }
+        let mut nodes = Vec::with_capacity(last.len());
+        for id in last.keys() {
+            nodes.extend(self.code.with_id(id)?);
+        }
+        let last: HashSet<(String, String)> = last
+            .into_iter()
+            .map(|(id, commit)| (id.to_owned(), commit.to_owned()))
+            .collect();
+        for (line, group) in self.by_file(nodes)? {
+            let mut file = self.file_line(&group[0])?;
+            for node in group {
+                let versions = self.code.versions(node.id())?;
+                let line = &self.lines[line];
+                let Some(run) = line.runs(&versions).pop() else {
+                    continue;
+                };
+                let step = &line.steps[run.last];
+                let own = (self.code.id(&node)?.to_string(), step.commit.sha.clone());
+                if !last.contains(&own) {
+                    let record = self.record(&versions[run.version], step, None, &mut file)?;
+                    self.records.push(record);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the files at a path as they first were, so that an answer can
+    /// tell a file of another time from a path that no commit had.
+    fn first_files(&mut self, path: &str) -> Outcome<()> {
+        let mut files = self.code.at_path(path)?;
+        files.retain(|node| node.label == NodeLabel::File);
+        self.write(files, |_, runs, _| {
+            let first = runs.first();
+            let place = first.map(|run| Place::on_line(run.first, run.version));
+            place.into_iter().collect()
+        })
+    }
+
     /// Finds the lines, and writes the repositories.
     fn lines(&mut self) -> Outcome<()> {
         let mut own: HashMap<String, Vec<Written>> = HashMap::new();
