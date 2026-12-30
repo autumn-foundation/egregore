@@ -1083,6 +1083,30 @@ mod an_own_question {
         );
     }
 
+    /// `eg mcp` opens a new copy after a change of the store.
+    #[test]
+    fn a_cursor_of_an_old_copy_reads_nothing_from_a_new_one() {
+        let demo = Demo::new();
+        let start = |cursors: &Cursors, text| {
+            let asked = Asked {
+                text: Some(text),
+                limit: Some(1),
+                ..Asked::default()
+            };
+            let answer = cursors.query(&demo.store, &asked).unwrap();
+            answer["cursor"].as_str().unwrap().to_owned()
+        };
+        let (old, new) = (Cursors::default(), Cursors::default());
+        let first = start(&old, "MATCH (s:Symbol) RETURN s.key");
+        start(&new, "MATCH (f:File) RETURN f.key");
+        let asked = Asked {
+            cursor: Some(&first),
+            ..Asked::default()
+        };
+        let answer = new.query(&demo.store, &asked).unwrap();
+        assert_eq!(code(&answer), "cursor_gone", "{answer}");
+    }
+
     #[test]
     fn few_queries_stay_open() {
         let demo = Demo::new();
