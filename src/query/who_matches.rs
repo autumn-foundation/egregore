@@ -414,7 +414,7 @@ pub fn who_matches(
         .map(|name| wanted_variant(name, target.name, &variants))
         .transpose()?;
 
-    let words = read_words(&graph, enum_name, in_repo);
+    let words = read_words(&graph, enum_name, &variants, in_repo);
     let declared = read_declared(&graph, enum_name, &words, in_repo);
     let under = |item: &Item<'_>| {
         options

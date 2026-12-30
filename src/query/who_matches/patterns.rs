@@ -21,6 +21,8 @@ pub(super) enum Name {
     Variant(usize),
     /// Written like one, and the source does not say of which enum.
     Unproven,
+    /// Nothing known has this name: a binding, or an item the graph lacks.
+    Unknown,
     /// Anything else.
     Other,
 }
@@ -314,7 +316,7 @@ impl SiteReader<'_> {
                     return;
                 }
                 Name::Unproven => self.found.unproven += 1,
-                Name::Other => {}
+                Name::Unknown | Name::Other => {}
             }
         }
     }
@@ -424,6 +426,7 @@ impl SiteReader<'_> {
                 let name = text(node, source);
                 match self.constructor(name) {
                     (_, None) if !name.starts_with(char::is_uppercase) => Pattern::Any,
+                    (_, None) if (self.names)(name) == Name::Unknown => Pattern::Unread,
                     (_, None) => Pattern::Other,
                     (constructor, variant) => Pattern::Parts {
                         constructor,
@@ -547,7 +550,7 @@ impl SiteReader<'_> {
                 self.found.unproven += 1;
                 None
             }
-            Name::Other => None,
+            Name::Unknown | Name::Other => None,
         };
         ((self.constructors)(written), variant)
     }

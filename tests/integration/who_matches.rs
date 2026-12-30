@@ -849,6 +849,104 @@ fn commas_inside_matches_input_do_not_split_it() {
     }
 }
 
+#[test]
+fn a_capitalised_name_is_a_constant_only_when_one_is_known() {
+    for (body, expected) in [
+        // A binding, or a constant that the graph does not show.
+        ("match k { K::A => {}, Rest => {} }", "unclear match A"),
+        (
+            "match o { Some(K::A) => {}, Rest => {} }",
+            "unclear match@Some.0 A",
+        ),
+        (
+            "match k { K::A => {}, LIMIT => {} }",
+            "stops_compiling match A",
+        ),
+        (
+            "match o { Some(K::A) => {}, None => {} }",
+            "stops_compiling match@Some.0 A",
+        ),
+    ] {
+        assert_eq!(body_rows(body), [expected], "{body}");
+    }
+    let imported = "use elsewhere::Fixed;\npub enum K { A, B }\n\
+        pub fn f(k: K) { match k { K::A => {}, Fixed => {} } }\n";
+    assert_eq!(
+        rows(&[("src/lib.rs", imported)], "K"),
+        ["f: stops_compiling match A"]
+    );
+}
+
+#[test]
+fn a_reexported_variant_is_followed() {
+    let found = |reexport: &str, names: &str, user: &str| {
+        let lib = format!("pub mod kinds; pub mod m; pub mod user; pub mod names;\n{reexport}\n");
+        sites_of_kinds(
+            &[
+                ("src/lib.rs", lib.as_str()),
+                ("src/m/mod.rs", "pub mod kinds;\n"),
+                ("src/names.rs", names),
+                ("src/user.rs", user),
+            ],
+            &about("kinds::Kind"),
+        )
+    };
+    let row = || (vec!["user::f: absorbed match A".to_owned()], 0);
+    let none = || (Vec::<String>::new(), 0);
+    let user = "use crate::A;\npub fn f(k: u8) { match k { A => {}, _ => {} } }\n";
+    let first = "use crate::First;\npub fn f(k: u8) { match k { First => {}, _ => {} } }\n";
+    for (reexport, names, user) in [
+        ("pub use kinds::Kind::A;", "", user),
+        ("pub use kinds::Kind::{A, B};", "", user),
+        ("pub use kinds::Kind::*;", "", user),
+        ("pub use kinds::Kind::A as First;", "", first),
+        (
+            "pub use names::A;",
+            "pub use crate::kinds::Kind::A;\n",
+            user,
+        ),
+        (
+            "pub use names::A as First;",
+            "pub use crate::kinds::Kind::*;\n",
+            first,
+        ),
+        (
+            "pub use kinds::Kind::A;",
+            "",
+            "pub fn f(k: u8) { match k { crate::A => {}, _ => {} } }\n",
+        ),
+        (
+            "",
+            "pub use crate::kinds::Kind::A;\n",
+            "use crate::names;\npub fn f(k: u8) { match k { names::A => {}, _ => {} } }\n",
+        ),
+    ] {
+        assert_eq!(
+            found(reexport, names, user),
+            row(),
+            "{reexport} {names} {user}"
+        );
+    }
+    // The variant of the other `Kind`.
+    assert_eq!(found("pub use m::kinds::Kind::A;", "", user), none());
+    // A constant or a foreign item that really has the name.
+    let reexport = "pub use kinds::Kind::A;";
+    let own = "pub const A: u8 = 1;\npub fn f(k: u8) { match k { A => {}, _ => {} } }\n";
+    assert_eq!(found(reexport, "", own), none());
+    let named = "use crate::names::A;\npub fn f(k: u8) { match k { A => {}, _ => {} } }\n";
+    assert_eq!(found(reexport, "pub const A: u8 = 1;\n", named), none());
+    let foreign = "use elsewhere::A;\npub fn f(k: u8) { match k { A => {}, _ => {} } }\n";
+    assert_eq!(found(reexport, "", foreign), none());
+    // A glob, or an inline module: which one it is cannot be read.
+    let glob = "use crate::*;\npub fn f(k: u8) { match k { A => {}, _ => {} } }\n";
+    assert_eq!(found(reexport, "", glob), (Vec::new(), 1));
+    let inline = "use crate::api::A;\npub fn f(k: u8) { match k { A => {}, _ => {} } }\n";
+    assert_eq!(
+        found("pub mod api { pub use crate::kinds::Kind::A; }", "", inline),
+        (Vec::new(), 1)
+    );
+}
+
 /// Adds a module `m` with a second `Kind` next to the module `kinds`.
 fn sites_of_kinds(extra: &[(&str, &str)], options: &WhoMatchesOptions<'_>) -> (Vec<String>, usize) {
     let mut files = vec![

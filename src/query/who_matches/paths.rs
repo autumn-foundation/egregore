@@ -52,6 +52,12 @@ pub(super) struct EnumPaths<'a, 'g> {
     aliases: &'g BTreeSet<String>,
     /// Types declared under one of the `aliases`.
     alias_types: &'g [TypeName<'a>],
+    /// Names that a re-export gives to a variant.
+    variant_names: &'g BTreeSet<String>,
+    /// Constants, statics and structs: what a capitalised name can be.
+    values: &'g [TypeName<'a>],
+    /// The files that declare each of the `values`, by its last name.
+    value_files: BTreeMap<&'a str, BTreeSet<&'a str>>,
 }
 
 /// Re-exports followed from one path to the declaration it means.
@@ -64,6 +70,34 @@ struct Place<'p> {
     package: Option<&'p str>,
     /// Whether `super` counts from `file` itself.
     is_exact: bool,
+}
+
+impl<'p> Place<'p> {
+    const fn of(item: &Item<'p>) -> Self {
+        Self {
+            file: item.function.path,
+            package: item.package,
+            is_exact: true,
+        }
+    }
+
+    /// The place of the import that gave a path: it may stand in the file of a
+    /// module above.
+    fn seen_by(self, basis: &str) -> Self {
+        Self {
+            is_exact: self.is_exact && basis == "file_import",
+            ..self
+        }
+    }
+}
+
+/// A path as the declarations it can mean spell it.
+struct Spelled {
+    package: Option<String>,
+    /// Qualified names in that package.
+    names: BTreeSet<String>,
+    /// Whether it starts at a module below, or at another crate.
+    is_foreign: bool,
 }
 
 /// Whether a path means the enum.
@@ -98,16 +132,28 @@ impl<'a, 'g> EnumPaths<'a, 'g> {
             globs: BTreeSet::new(),
             aliases: &words.aliases,
             alias_types: &declared.alias_types,
+            variant_names: &words.variants,
+            values: &declared.values,
+            value_files: BTreeMap::new(),
         };
+        for value in &declared.values {
+            let files = paths.value_files.entry(last_name(value.name)).or_default();
+            files.insert(value.path);
+        }
         paths.globs = words
             .globs
             .iter()
             .filter(|(file, path)| {
-                declared
-                    .items
-                    .values()
-                    .find(|item| item.function.path == *file)
-                    .is_some_and(|item| paths.means(path, item) == Means::Yes)
+                let place = Place {
+                    file,
+                    package: declared
+                        .items
+                        .values()
+                        .find(|item| item.function.path == *file)
+                        .and_then(|item| item.package),
+                    is_exact: true,
+                };
+                paths.means(path, place) == Means::Yes
             })
             .map(|(file, _)| *file)
             .collect();
@@ -123,7 +169,11 @@ impl<'a, 'g> EnumPaths<'a, 'g> {
     ) -> bool {
         let enum_name = last_name(self.target.name);
         body.contains(enum_name)
-            || self.aliases.iter().any(|alias| body.contains(alias))
+            || self
+                .aliases
+                .iter()
+                .chain(self.variant_names)
+                .any(|name| body.contains(name))
             || (body.contains("Self::") && owner_name(function.name) == enum_name)
             || self.globs.contains(function.path)
             || words
@@ -138,20 +188,120 @@ impl<'a, 'g> EnumPaths<'a, 'g> {
         let Some((owner, last)) = written.rsplit_once("::") else {
             return self.bare_name(&written, item);
         };
-        let Some(variant) = self.variants.get(last) else {
-            return Name::Other;
-        };
-        let owner = strip_generics(owner);
-        let means = if owner == "Self" {
-            self.means(&owner_name(item.function.name), item)
-        } else {
-            self.means(&owner, item)
-        };
-        match means {
-            Means::Yes => Name::Variant(*variant),
-            Means::Unproven => Name::Unproven,
-            Means::No => Name::Other,
+        let place = Place::of(item);
+        if let Some(variant) = self.variants.get(last) {
+            let owner = strip_generics(owner);
+            let means = if owner == "Self" {
+                self.means(&owner_name(item.function.name), place)
+            } else {
+                self.means(&owner, place)
+            };
+            match means {
+                Means::Yes => return Name::Variant(*variant),
+                Means::Unproven => return Name::Unproven,
+                Means::No => {}
+            }
         }
+        if !self.variant_names.contains(last) {
+            return Name::Other;
+        }
+        match resolve_callee(&written, &self.imports, (self.repo, place.file)) {
+            Callee::Imported(full, basis) => {
+                self.reexported_variant(&full, place.seen_by(basis), 0)
+            }
+            _ => self.reexported_variant(&written, place, 0),
+        }
+        .unwrap_or(Name::Other)
+    }
+
+    /// A name without a path is a variant only when a `use` brings it in.
+    fn bare_name(&self, name: &str, item: &Item<'_>) -> Name {
+        let place = Place::of(item);
+        match resolve_callee(name, &self.imports, (self.repo, place.file)) {
+            Callee::Imported(path, basis) => self
+                .variant_path(&path, place.seen_by(basis), 0)
+                .unwrap_or(Name::Other),
+            Callee::Unbound => {
+                let declaring = self.value_files.get(name);
+                let is_declared_here = declaring.is_some_and(|files| files.contains(place.file));
+                if is_declared_here {
+                    Name::Other
+                } else if self.globs.contains(place.file) {
+                    self.variants
+                        .get(name)
+                        .map_or(Name::Unknown, |variant| Name::Variant(*variant))
+                } else if self.variant_names.contains(name) {
+                    // Re-exported, and a glob may bring it in.
+                    Name::Unproven
+                } else if declaring.is_some() || matches!(name, "None" | "Self") {
+                    Name::Other
+                } else {
+                    Name::Unknown
+                }
+            }
+            Callee::Conflicting(_) | Callee::Unreadable => Name::Other,
+        }
+    }
+
+    /// What a path that starts at a crate or a module names, when that is a
+    /// variant of the enum or may be one.
+    fn variant_path(&self, path: &str, place: Place<'_>, depth: usize) -> Option<Name> {
+        let (owner, last) = path.rsplit_once("::")?;
+        if let Some(variant) = self.variants.get(last) {
+            match self.path_means(owner, place, depth) {
+                Some(Means::Yes) => return Some(Name::Variant(*variant)),
+                Some(Means::Unproven) => return Some(Name::Unproven),
+                Some(Means::No) | None => {}
+            }
+        }
+        self.reexported_variant(path, place, depth)
+    }
+
+    /// The same for a path that names a variant without its enum: a module
+    /// that re-exports the variant stands where the enum would.
+    fn reexported_variant(&self, path: &str, place: Place<'_>, depth: usize) -> Option<Name> {
+        let (owner, last) = path.rsplit_once("::")?;
+        if last_name(owner).starts_with(char::is_uppercase) {
+            // Something of another type.
+            return Some(Name::Other);
+        }
+        if !self.variant_names.contains(last) {
+            return None;
+        }
+        let Spelled {
+            package,
+            names,
+            is_foreign,
+        } = self.spell(path, place);
+        let is_value = self
+            .value_files
+            .get(last)
+            .is_some_and(|_| self.values.iter().any(|value| names.contains(value.name)));
+        if is_value {
+            return None;
+        }
+        let candidates = self.candidates(package.as_deref());
+        let files = self.reexporters(&names, &candidates, place, depth);
+        let found = files.iter().filter_map(|file| {
+            let place = Place {
+                file,
+                is_exact: true,
+                ..place
+            };
+            match resolve_callee(last, &self.imports, (self.repo, file)) {
+                Callee::Imported(full, basis) => {
+                    self.variant_path(&full, place.seen_by(basis), depth + 1)
+                }
+                Callee::Unbound if self.globs.contains(file.as_str()) => self
+                    .variants
+                    .get(last)
+                    .map(|variant| Name::Variant(*variant)),
+                Callee::Unbound => None,
+                Callee::Conflicting(_) | Callee::Unreadable => Some(Name::Unproven),
+            }
+        });
+        agreed(found, Name::Unproven)
+            .or_else(|| (depth == 0 && !is_foreign).then_some(Name::Unproven))
     }
 
     /// The declared name of the constructor written `written` in `item`.
@@ -166,41 +316,8 @@ impl<'a, 'g> EnumPaths<'a, 'g> {
         }
     }
 
-    /// A name without a path is a variant only when a `use` brings it in.
-    fn bare_name(&self, name: &str, item: &Item<'_>) -> Name {
-        let file = (self.repo, item.function.path);
-        let imported = match resolve_callee(name, &self.imports, file) {
-            Callee::Imported(path, _) => path,
-            Callee::Unbound if self.globs.contains(file.1) => {
-                return self
-                    .variants
-                    .get(name)
-                    .map_or(Name::Other, |variant| Name::Variant(*variant));
-            }
-            _ => return Name::Other,
-        };
-        let Some((owner, last)) = imported.rsplit_once("::") else {
-            return Name::Other;
-        };
-        let place = Place {
-            file: item.function.path,
-            package: item.package,
-            is_exact: true,
-        };
-        match (self.variants.get(last), self.path_means(owner, place, 0)) {
-            (Some(variant), Some(Means::Yes)) => Name::Variant(*variant),
-            (Some(_), Some(Means::Unproven)) => Name::Unproven,
-            _ => Name::Other,
-        }
-    }
-
-    /// Whether the type written `path` in `item` is the enum.
-    fn means(&self, path: &str, item: &Item<'_>) -> Means {
-        let place = Place {
-            file: item.function.path,
-            package: item.package,
-            is_exact: true,
-        };
+    /// Whether the type written `path` at `place` is the enum.
+    fn means(&self, path: &str, place: Place<'_>) -> Means {
         let imported = self.imported(path, place, 0);
         if path.contains("::") {
             return imported
@@ -233,18 +350,12 @@ impl<'a, 'g> EnumPaths<'a, 'g> {
     /// the path's first name.
     fn imported(&self, path: &str, place: Place<'_>, depth: usize) -> Option<Means> {
         match resolve_callee(path, &self.imports, (self.repo, place.file)) {
-            Callee::Imported(full, basis) => {
-                let place = Place {
-                    // The import may stand in the file of a module above.
-                    is_exact: basis == "file_import",
-                    ..place
-                };
-                self.path_means(&full, place, depth)
-            }
+            Callee::Imported(full, basis) => self.path_means(&full, place.seen_by(basis), depth),
             Callee::Conflicting(paths) => agreed(
                 paths
                     .iter()
                     .filter_map(|path| self.path_means(path, place, depth)),
+                Means::Unproven,
             ),
             Callee::Unreadable => Some(Means::Unproven),
             Callee::Unbound => None,
@@ -259,18 +370,11 @@ impl<'a, 'g> EnumPaths<'a, 'g> {
         if is_alias && !self.aliases.contains(last_name(path)) {
             return Some(Means::No);
         }
-        let (root, rest) = path.split_once("::").unwrap_or(("", path));
-        let own = place.package.map(crate_name);
-        let (package, spelled) = match root {
-            "crate" => (own, BTreeSet::from([rest.to_owned()])),
-            _ if self.packages.contains(root) => {
-                (Some(root.to_owned()), BTreeSet::from([rest.to_owned()]))
-            }
-            _ => (own, spelled_from(path, place.file)),
-        };
-        // A path from a module below, or from another crate.
-        let is_foreign =
-            !matches!(root, "crate" | "self" | "super") && !self.packages.contains(root);
+        let Spelled {
+            package,
+            names: spelled,
+            is_foreign,
+        } = self.spell(path, place);
         if is_foreign && !place.is_exact {
             let ending = format!("::{path}");
             return Some(
@@ -281,13 +385,7 @@ impl<'a, 'g> EnumPaths<'a, 'g> {
                 ),
             );
         }
-        let candidates: Vec<&TypeName<'_>> = self
-            .types
-            .iter()
-            .filter(|ty| {
-                package.is_none() || ty.package.is_none() || ty.package.map(crate_name) == package
-            })
-            .collect();
+        let candidates = self.candidates(package.as_deref());
         if is_alias {
             return self.alias_means(path, &spelled, &candidates, place, depth, is_foreign);
         }
@@ -304,6 +402,36 @@ impl<'a, 'g> EnumPaths<'a, 'g> {
         self.reexported(path, &files, place, depth).or_else(|| {
             (depth == 0 || candidates.len() < 2).then(|| self.one_of(candidates.into_iter()))
         })
+    }
+
+    fn spell(&self, path: &str, place: Place<'_>) -> Spelled {
+        let (root, rest) = path.split_once("::").unwrap_or(("", path));
+        let own = place.package.map(crate_name);
+        let (package, names) = match root {
+            "crate" => (own, BTreeSet::from([rest.to_owned()])),
+            _ if self.packages.contains(root) => {
+                (Some(root.to_owned()), BTreeSet::from([rest.to_owned()]))
+            }
+            _ => (own, spelled_from(path, place.file)),
+        };
+        Spelled {
+            package,
+            names,
+            is_foreign: !matches!(root, "crate" | "self" | "super")
+                && !self.packages.contains(root),
+        }
+    }
+
+    /// The types with the enum's name that `package` can hold.
+    fn candidates(&self, package: Option<&str>) -> Vec<&'g TypeName<'a>> {
+        self.types
+            .iter()
+            .filter(|ty| {
+                package.is_none()
+                    || ty.package.is_none()
+                    || ty.package.map(crate_name).as_deref() == package
+            })
+            .collect()
     }
 
     /// The same for a path that ends in one of the `aliases`: only a re-export
@@ -355,10 +483,11 @@ impl<'a, 'g> EnumPaths<'a, 'g> {
         place: Place<'_>,
         depth: usize,
     ) -> Option<Means> {
-        agreed(files.iter().filter_map(|file| {
+        let found = files.iter().filter_map(|file| {
             let place = Place { file, ..place };
             self.imported(last_name(path), place, depth + 1)
-        }))
+        });
+        agreed(found, Means::Unproven)
     }
 
     /// The files that can hold the module that `name` is declared or
@@ -386,7 +515,10 @@ impl<'a, 'g> EnumPaths<'a, 'g> {
             .iter()
             .flat_map(|root| tails.iter().map(move |tail| (root, tail)))
             .map(|(root, tail)| format!("{root}{module}{tail}"))
-            .filter(|file| self.imports.contains_key(&(self.repo, file.as_str())))
+            .filter(|file| {
+                self.imports.contains_key(&(self.repo, file.as_str()))
+                    || self.globs.contains(file.as_str())
+            })
             .collect()
     }
 
@@ -422,14 +554,14 @@ fn spelled_from(path: &str, file: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// The one verdict all of `means` give, `Unproven` when they differ, `None`
+/// The one verdict all of `found` give, `unproven` when they differ, `None`
 /// when there are none.
-fn agreed(mut means: impl Iterator<Item = Means>) -> Option<Means> {
-    let first = means.next()?;
-    Some(if means.all(|other| other == first) {
+fn agreed<T: PartialEq>(mut found: impl Iterator<Item = T>, unproven: T) -> Option<T> {
+    let first = found.next()?;
+    Some(if found.all(|other| other == first) {
         first
     } else {
-        Means::Unproven
+        unproven
     })
 }
 
@@ -497,11 +629,14 @@ pub(super) struct Words<'a> {
     /// Names that an import of any file gives to the enum's last name, or to
     /// another of these names.
     aliases: BTreeSet<String>,
+    /// Names that a re-export of any file gives to a variant.
+    variants: BTreeSet<String>,
 }
 
 pub(super) fn read_words<'a>(
     graph: &ReachGraph<'a, '_>,
     enum_name: &str,
+    variants: &[String],
     in_repo: impl Fn(&str) -> bool,
 ) -> Words<'a> {
     let mut words = Words::default();
@@ -525,8 +660,37 @@ pub(super) fn read_words<'a>(
         }
     }
     words.aliases = read_aliases(&imports, enum_name, &mut reader);
+    let names_enum = |import: &str| {
+        import.contains(enum_name) || words.aliases.iter().any(|name| import.contains(name))
+    };
+    let is_enum = |name: &str| name == enum_name || words.aliases.contains(name);
+    let bindings: Vec<(String, String)> = imports
+        .iter()
+        .filter(|(_, import)| import.starts_with("pub"))
+        .filter(|(_, import)| names_enum(import) || import.contains(" as "))
+        .flat_map(|(_, import)| reader.bindings(import))
+        .collect();
+    // `pub use Enum::*` gives every variant to the module.
+    let opens_enum = imports
+        .iter()
+        .any(|(_, import)| import.starts_with("pub") && import.contains('*') && names_enum(import));
+    words.variants = closure_of(bindings, |path| {
+        path.rsplit_once("::").is_some_and(|(owner, last)| {
+            (opens_enum || is_enum(last_name(owner)))
+                && variants.iter().any(|variant| variant == last)
+        })
+    });
+    if opens_enum {
+        words.variants.extend(variants.iter().cloned());
+    }
     for (path, import) in imports {
-        if !import.contains(enum_name) && !words.aliases.iter().any(|name| import.contains(name)) {
+        let is_named = import.contains(enum_name)
+            || words
+                .aliases
+                .iter()
+                .chain(&words.variants)
+                .any(|name| import.contains(name));
+        if !is_named {
             continue;
         }
         let bindings = reader.bindings(import);
@@ -555,25 +719,33 @@ fn read_aliases(
     enum_name: &str,
     reader: &mut ImportBindingReader,
 ) -> BTreeSet<String> {
-    let mut renames: Vec<(String, String)> = imports
+    let renames = imports
         .iter()
         .filter(|(_, import)| import.contains(" as "))
         .flat_map(|(_, import)| reader.bindings(import))
         .filter(|(bound, path)| bound != last_name(path) && bound != enum_name)
         .collect();
-    let mut aliases = BTreeSet::new();
+    closure_of(renames, |path| last_name(path) == enum_name)
+}
+
+/// The names that `bindings` give to a path that `is_start` takes, or to one
+/// that ends in such a name.
+fn closure_of(
+    mut bindings: Vec<(String, String)>,
+    is_start: impl Fn(&str) -> bool,
+) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
     loop {
-        let known = aliases.len();
-        renames.retain(|(bound, path)| {
-            let original = last_name(path);
-            let is_alias = original == enum_name || aliases.contains(original);
-            if is_alias {
-                aliases.insert(bound.clone());
+        let known = names.len();
+        bindings.retain(|(bound, path)| {
+            let is_one = is_start(path) || names.contains(last_name(path));
+            if is_one {
+                names.insert(bound.clone());
             }
-            !is_alias
+            !is_one
         });
-        if aliases.len() == known {
-            return aliases;
+        if names.len() == known {
+            return names;
         }
     }
 }
@@ -585,6 +757,8 @@ pub(super) struct Declared<'a> {
     pub(super) types: Vec<TypeName<'a>>,
     /// Types declared under a name that an import also gives to the enum.
     pub(super) alias_types: Vec<TypeName<'a>>,
+    /// Constants, statics and structs.
+    pub(super) values: Vec<TypeName<'a>>,
     pub(super) packages: BTreeSet<String>,
 }
 
@@ -598,11 +772,15 @@ pub(super) fn read_declared<'a>(
         items: BTreeMap::new(),
         types: Vec::new(),
         alias_types: Vec::new(),
+        values: Vec::new(),
         packages: BTreeSet::new(),
     };
     for (record, kind, symbol) in rust_symbols(graph).filter(|(.., symbol)| in_repo(symbol.id)) {
         let package = symbol.package;
         declared.packages.extend(package.map(crate_name));
+        if matches!(kind, "const" | "static" | "struct") {
+            declared.values.push(symbol);
+        }
         if let Some(function) = Function::read_kinds(record, &ITEM_KINDS) {
             declared.items.insert(symbol.id, Item { function, package });
         } else if TYPE_KINDS.contains(&kind) {

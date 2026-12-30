@@ -69,8 +69,12 @@ a catch-all, but it makes the place `unclear` when it could take the new variant
 ends differently. `Some(_)` takes a new variant in `Some(..)`; `None` does not. A
 `match` inside the input of another macro, such as `json!`, is read as well.
 
+A capitalised name alone, as `Rest => ..`, takes nothing new when it is a constant or
+an import that the graph shows. Otherwise it may be a catch-all, and the place is
+`unclear`.
+
 A path is followed through `use` declarations, renames, `use Enum::*`, `Self` and
-re-exports to the enum it means. When the repository has several types of that
+re-exports, of the enum or of one variant, to the enum it means. When the repository has several types of that
 name and the source does not say which one is meant, the place is counted in
 `unproven_site_count` and gives no row.
 
