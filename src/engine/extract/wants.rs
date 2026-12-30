@@ -48,21 +48,55 @@ impl Wants {
 
     /// A hash of everything in here. Equal hashes mean that nothing changed.
     pub fn digest(&self) -> [u8; 32] {
-        /// Feeds what `Hash` gives into a hash with no known collisions.
-        struct Feed(blake3::Hasher);
-        impl Hasher for Feed {
-            fn write(&mut self, bytes: &[u8]) {
-                self.0.update(bytes);
-            }
-            // Nothing asks for it.
-            fn finish(&self) -> u64 {
-                0
-            }
-        }
-        let mut feed = Feed(blake3::Hasher::new());
+        let mut feed = Feed::new();
         self.nodes.hash(&mut feed);
         self.links.hash(&mut feed);
-        *feed.0.finalize().as_bytes()
+        feed.digest()
+    }
+}
+
+/// Feeds what `Hash` gives into a hash with no known collisions.
+///
+/// `Hash` gives a few bytes at a time, and BLAKE3 is several times faster on
+/// long input. So this collects them first.
+struct Feed {
+    hash: blake3::Hasher,
+    waiting: Vec<u8>,
+}
+
+impl Feed {
+    /// Enough for BLAKE3 to hash as many chunks at once as it can.
+    const MOST_WAITING: usize = 16 * 1024;
+
+    fn new() -> Self {
+        Self {
+            hash: blake3::Hasher::new(),
+            waiting: Vec::with_capacity(Self::MOST_WAITING),
+        }
+    }
+
+    fn digest(mut self) -> [u8; 32] {
+        self.hash.update(&self.waiting);
+        *self.hash.finalize().as_bytes()
+    }
+}
+
+impl Hasher for Feed {
+    fn write(&mut self, bytes: &[u8]) {
+        if self.waiting.len() + bytes.len() > Self::MOST_WAITING {
+            self.hash.update(&self.waiting);
+            self.waiting.clear();
+        }
+        if bytes.len() > Self::MOST_WAITING {
+            self.hash.update(bytes);
+        } else {
+            self.waiting.extend_from_slice(bytes);
+        }
+    }
+
+    // Nothing asks for it.
+    fn finish(&self) -> u64 {
+        0
     }
 }
 
@@ -501,5 +535,31 @@ const fn outside_kind(kind: OutsideKind) -> &'static str {
         OutsideKind::Function => "function",
         OutsideKind::TraitMethod => "trait_method",
         OutsideKind::Macro => "macro",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Feed;
+    use std::hash::Hasher as _;
+
+    /// Two trees with one digest would look the same, so no byte may get lost
+    /// or change its place.
+    #[test]
+    fn a_feed_hashes_all_bytes_in_order() {
+        let most = Feed::MOST_WAITING;
+        let long = [1, most - 1, most, most + 1, 3 * most, 7, 0, most / 2, most];
+        let many = vec![9; 5_000];
+        for sizes in [&[][..], &[5], &[most], &[most, 1], &long, &many] {
+            let mut feed = Feed::new();
+            let mut plain = blake3::Hasher::new();
+            for (at, size) in sizes.iter().enumerate() {
+                let start = u8::try_from(at % 251).unwrap();
+                let bytes: Vec<u8> = (start..251).chain(0..start).cycle().take(*size).collect();
+                feed.write(&bytes);
+                plain.update(&bytes);
+            }
+            assert_eq!(feed.digest(), *plain.finalize().as_bytes());
+        }
     }
 }

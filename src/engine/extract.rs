@@ -225,14 +225,18 @@ impl<'s> Extractor<'s> {
                 self.unread.insert(path.to_owned(), reason);
             }
         }
+        self.written.manifests = None;
         Ok(())
     }
 
     /// The tree no longer has this file.
     pub fn forget(&mut self, path: &str) {
-        self.parsed.remove(path);
+        let parsed = self.parsed.remove(path);
+        let unread = self.unread.remove(path);
         self.facts.remove(path);
-        self.unread.remove(path);
+        if parsed.is_some() || unread.is_some() {
+            self.written.manifests = None;
+        }
     }
 
     /// Reads the tree in `root` and makes the store say what it says, from
@@ -328,19 +332,19 @@ impl<'s> Extractor<'s> {
         point: Option<history::Point>,
     ) -> Result<(write::Plan, usize), ExtractError> {
         let attribution = CrateAttributionIndex::from_facts(snapshot.manifests.clone());
-        let tree = Tree::new(
-            &self.repository,
-            &self.parsed,
-            &self.facts,
-            &self.unread,
-            &attribution,
-        );
         // An error leaves `written` empty, so the next write asks the store.
-        let written = std::mem::take(&mut self.written);
+        let mut written = std::mem::take(&mut self.written);
+        let same_code = written.manifests.as_ref() == Some(&snapshot.manifests);
+        if !same_code {
+            written.manifests = Some(snapshot.manifests.clone());
+        }
         let mut write = write::Write::new(self.store, &self.repository, written)?;
-        for (path, parsed) in &self.parsed {
-            let wants = tree.file(&self.repository, path, parsed, &attribution)?;
-            write.file(self.repository.file(path), wants)?;
+        if same_code {
+            for path in self.parsed.keys() {
+                write.same_file(&self.repository.file(path));
+            }
+        } else {
+            self.code(&mut write, &attribution)?;
         }
         let mut problems: Vec<String> = self
             .unread
@@ -359,10 +363,29 @@ impl<'s> Extractor<'s> {
             indexed.insert(path);
             write.file(self.repository.file(path), wants)?;
         }
-        write.shared(tree.shared(&self.repository, &self.parsed))?;
 
         let (repo, ingest) = self.about(snapshot, &indexed, &problems);
         Ok((write.plan(repo, ingest, at, point)?, indexed.len()))
+    }
+
+    /// Works out what the store must hold for the read files.
+    fn code(
+        &self,
+        write: &mut write::Write<'_>,
+        attribution: &CrateAttributionIndex,
+    ) -> Result<(), ExtractError> {
+        let tree = Tree::new(
+            &self.repository,
+            &self.parsed,
+            &self.facts,
+            &self.unread,
+            attribution,
+        );
+        for (path, parsed) in &self.parsed {
+            let wants = tree.file(&self.repository, path, parsed, attribution)?;
+            write.file(self.repository.file(path), wants)?;
+        }
+        write.shared(tree.shared(&self.repository, &self.parsed))
     }
 
     /// The manifests that declare dependencies. Such a file has a node, though
