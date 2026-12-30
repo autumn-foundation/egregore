@@ -26,7 +26,7 @@ use crate::engine::records::{self, Past};
 use crate::engine::store::{Store, StoreError};
 use crate::engine::tools::Sightings;
 use crate::forget::retraction_tombstone_id;
-use crate::ir::{GraphRecord, NodeKind};
+use crate::ir::{GraphRecord, LogPayload, NodeKind};
 use crate::repo_evict::eviction_event_id;
 
 /// The store that a command reads and then writes to, of either kind.
@@ -148,6 +148,25 @@ impl NewStore {
             }
         }));
         Ok(records)
+    }
+
+    /// Refuses to forget one hour of a kind of span. The store has the numbers
+    /// of an hour, and makes its record from them.
+    pub(super) fn can_forget(&self, handle: &str) -> Result<()> {
+        let is_hour = |id: &str| {
+            matches!(self.live.get(id), Some(GraphRecord::Node { log: Some(log), .. })
+                if matches!(**log, LogPayload::SpanBucket(_)))
+        };
+        let of_hour = match self.live.get(handle) {
+            Some(GraphRecord::Edge { source, target, .. }) => is_hour(source) || is_hour(target),
+            _ => is_hour(handle),
+        };
+        anyhow::ensure!(
+            !of_hour,
+            "{handle} is an hour of a kind of span, and this store cannot forget one alone: \
+             forget the span signature that it belongs to"
+        );
+        Ok(())
     }
 
     /// Writes reports and saves the indexes.

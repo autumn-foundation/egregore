@@ -50,7 +50,9 @@ use crate::extract::{
     settle_coverage,
 };
 use crate::fs::{ScanCoverageTally, discover_source_files_with_coverage};
-use crate::identity::{RepositoryIdentity, compute_repository_identity, working_tree_snapshot};
+use crate::identity::{
+    RepositoryIdentity, compute_repository_identity, working_tree_has_edits, working_tree_snapshot,
+};
 use crate::ir::{GraphRecord, NodeKind, RepositoryIdentityPayload, SnapshotHead};
 use crate::languages::cross_file::FileFacts;
 use crate::manifest_deps::{scan_dependency_records, scan_manifest_package_facts};
@@ -148,6 +150,10 @@ pub struct Snapshot {
     pub commit: Option<String>,
     /// Whether the files differ from the commit.
     pub dirty: bool,
+    /// Whether anything that a scan reads differs from the commit, also a
+    /// manifest. The next write of the commit then has
+    /// work to do.
+    pub edited: bool,
     /// The Cargo manifests of the tree.
     pub manifests: Vec<ManifestPackageFact>,
     /// The records of [`scan_dependency_records`].
@@ -327,6 +333,8 @@ impl<'s> Extractor<'s> {
                 _ => None,
             },
             dirty,
+            edited: dirty
+                || matches!(head, SnapshotHead::Commit { .. }) && working_tree_has_edits(root),
             manifests: scan_manifest_package_facts(root)?,
             dependencies: scan_dependency_records(root, &self.repository.id)?,
             walk: Some(walk),
@@ -522,6 +530,9 @@ impl<'s> Extractor<'s> {
     ) -> (Properties, Properties) {
         let mut repo = self.repository.properties();
         repo.insert("dirty", Value::from(snapshot.dirty));
+        if snapshot.edited {
+            repo.insert("edited", Value::from(true));
+        }
         let commit = snapshot.commit.as_deref();
         repo.extend(commit.map(|sha| ("head", Value::from(sha))));
 

@@ -132,6 +132,24 @@ fn a_forgotten_report_is_gone_as_in_the_old_store() {
     assert_eq!(status, Some(1));
 }
 
+/// A session has no node of its own: each of its reports keeps it.
+#[test]
+fn a_forgotten_part_of_a_report_is_gone_as_in_the_old_store() {
+    let stores = Stores::new();
+    let session = stores.records(NodeKind::AgentSession);
+    let (_, before) = stores.both(&["sessions", "demo"]);
+    assert!(before.contains(&session), "{before}");
+    let forget = ["eg", "forget", &session, "--reason", "a secret"];
+    let forget = [&forget[..], &["--transaction-time", AT]].concat();
+    assert!(stores.both(&forget).1.contains("\"retracted\""));
+    let (_, said) = stores.both(&["sessions", "demo"]);
+    assert!(!said.contains(&session), "{said}");
+    assert!(stores.both(&forget).1.contains("already_retracted"));
+    // The reports of the session stay.
+    let first = stores.records(NodeKind::Observation);
+    assert_eq!(stores.both(&["memory", &first]).0, Some(0));
+}
+
 /// A candidate that an owner can decide on.
 fn candidate(stores: &Stores, own: &str) -> GraphRecord {
     let known = format!("user_context:v1:{HASH}");

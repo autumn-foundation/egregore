@@ -204,6 +204,35 @@ fn eg_name(work: &Work) -> String {
     said["repositories"][0]["id"].as_str().unwrap().to_owned()
 }
 
+/// The freshness of a store is about its source files. A scan reads more.
+#[test]
+fn a_refresh_reads_a_changed_manifest() {
+    let work = Work::new();
+    let manifest = |version: &str| {
+        let package = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n";
+        let text = format!("{package}\n[dependencies]\nserde = \"{version}\"\n");
+        work.put("Cargo.toml", &text);
+    };
+    manifest("1");
+    save(work.root.path(), 300);
+    work.refresh(&[]);
+    let versions = |wanted: &str| {
+        let output = work.run(&["query", "manifest-deps", "--name", "serde"]);
+        assert!(output.status.success(), "{output:?}");
+        let said = String::from_utf8(output.stdout).unwrap();
+        assert!(said.contains(&format!("\"{wanted}\"")), "{wanted}: {said}");
+    };
+    versions("1");
+    manifest("2");
+    work.refresh(&[]);
+    versions("2");
+    // The edit goes, and the tree is that of the commit again.
+    manifest("1");
+    work.refresh(&[]);
+    versions("1");
+    assert_eq!(work.refresh(&[])["ingest_attempted"], 0);
+}
+
 /// A commit reads only what it changed, so a file can keep what an older `eg`
 /// read. The store says so.
 #[test]

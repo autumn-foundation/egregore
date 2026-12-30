@@ -17,7 +17,7 @@ use super::scan::{RefreshOptions, RefreshReport};
 use crate::engine::extract::{Extractor, Repository};
 use crate::engine::store::{Receipt, ValidTime};
 use crate::freshness;
-use crate::identity::working_tree_snapshot_excluding;
+use crate::identity::{working_tree_has_edits, working_tree_snapshot_excluding};
 use crate::ir::{SnapshotHead, SourceSnapshotPayload};
 
 /// Makes the store say what the repository says.
@@ -47,18 +47,19 @@ pub(super) fn refresh(options: &RefreshOptions) -> Result<RefreshReport> {
 
     let exclusions = store_exclusions_including_egregore(root, &[Some(data_dir)]);
     let (head, dirty) = working_tree_snapshot_excluding(root, &exclusions);
+    let is_commit = matches!(head, SnapshotHead::Commit { .. });
+    let edited = dirty || is_commit && working_tree_has_edits(root);
     let mut receipt = Receipt::default();
     let history = history(
         &mut extractor,
         options,
         &head,
-        dirty,
+        edited,
         before.is_empty(),
         &mut receipt,
     )?;
-    // The commits are the whole of a clean tree.
-    let is_commit = matches!(head, SnapshotHead::Commit { .. });
-    if dirty || !is_commit || !options.history {
+    // The commits are the whole of a tree without edits.
+    if edited || !is_commit || !options.history {
         let report = extractor
             .scan_as(root, &head, dirty, ValidTime::now())
             .with_context(|| format!("failed to scan repository {}", root.display()))?;
@@ -109,7 +110,7 @@ fn history(
     extractor: &mut Extractor<'_>,
     options: &RefreshOptions,
     head: &SnapshotHead,
-    dirty: bool,
+    edited: bool,
     is_first: bool,
     receipt: &mut Receipt,
 ) -> Result<HistoryCatchUpReport> {
@@ -122,7 +123,7 @@ fn history(
     let known = extractor.has_commit(sha)?;
     // The store has the commit with the edits of the working tree, and the
     // scan that follows compares with those.
-    if known && dirty {
+    if known && edited {
         return Ok(HistoryCatchUpReport::of(HISTORY_CURRENT, Some(sha), 0));
     }
     let done = extractor

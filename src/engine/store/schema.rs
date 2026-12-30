@@ -194,8 +194,12 @@ const REPO: &[Property] = &[
     plain("remote", Kind::Text),
     plain("root_commit", Kind::Text),
     plain("head", Kind::Text),
-    // Whether the files differ from `head`.
+    // Whether the source files differ from `head`, as the freshness of a store
+    // has it.
     plain("dirty", Kind::Flag),
+    // There when the store has anything of the working tree that `head` does
+    // not have, also a manifest.
+    plain("edited", Kind::Flag),
     // The time of the last scan that changed something.
     plain("ingested", Kind::Integer),
 ];

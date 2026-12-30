@@ -144,6 +144,16 @@ besides them. The report has the same fields. What differs:
 - `--cache` has no effect. `--raw-literals` and `--embed` are refused.
 - The first refresh of an empty store reads the whole history of first parents.
 
+- A change of a `Cargo.toml` or a `Cargo.lock` is read too. As before, `freshness` does not
+  count it. The store marks the repository `edited`, so the refresh after the change is gone
+  reads the commit again.
+
+### `forget`
+
+A report keeps some records in its own node, such as the session of a run. `forget` of one
+takes it out of each report that keeps it, with its links. It refuses one hour of a kind of
+span: forget the span signature.
+
 ### `forget-repo`
 
 The plan is the same, but for the records that only a scan has. The code, the commits and the

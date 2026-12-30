@@ -9,7 +9,7 @@ mod kept;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::engine::store::pack::{Hour, pack_moments, pack_spans, unpack_spans};
+use crate::engine::store::pack::{Hour, pack_moments, pack_records, pack_spans, unpack_spans};
 use crate::engine::store::{
     Batch, EdgeLabel, EdgeRef, Found, NodeLabel, NodeRef, Properties, Receipt, Store, ValidTime,
     Value,
@@ -24,6 +24,7 @@ use chrono::DateTime;
 use crate::engine::extract::error::ExtractError;
 use crate::engine::extract::key;
 use crate::engine::extract::wants::whole;
+use crate::engine::tools::questions;
 use kept::Kept;
 
 /// The most nodes of one transaction, and the most links. Together they stay
@@ -221,7 +222,88 @@ fn write_records(
         }
     }
     writer.loose_links(records, &kept, copied)?;
-    writer.finish()
+    let mut done = writer.finish()?;
+    if copied.is_none() {
+        let receipt = remove_parts(store, &gone_parts(records, &last))?;
+        done.receipt.nodes.add(receipt.nodes);
+        done.receipt.edges.add(receipt.edges);
+    }
+    Ok(done)
+}
+
+/// The records that the batch deletes last, and that a report can keep in its
+/// own node.
+fn gone_parts<'r>(records: &'r [GraphRecord], last: &BTreeMap<&str, usize>) -> BTreeSet<&'r str> {
+    let gone = records.iter().enumerate();
+    let gone = gone.filter_map(|(position, record)| match record {
+        GraphRecord::Tombstone { deleted_id, .. } if !deleted_id.starts_with("codegraph:") => {
+            let newer = last.get(key::of_record(deleted_id));
+            newer
+                .is_none_or(|newer| *newer <= position)
+                .then_some(deleted_id.as_str())
+        }
+        _ => None,
+    });
+    gone.collect()
+}
+
+/// Takes records out of the reports that keep them, such as a session out of
+/// its runs. No index has them, so this reads each report.
+fn remove_parts(store: &Store, gone: &BTreeSet<&str>) -> Result<Receipt, ExtractError> {
+    let mut receipt = Receipt::default();
+    if gone.is_empty() {
+        return Ok(receipt);
+    }
+    let mut changed = Vec::new();
+    for label in NodeLabel::ALL {
+        if !label.properties().iter().any(|own| own.name == RECORD) || label == NodeLabel::Repo {
+            continue;
+        }
+        let mut failed = None;
+        store.visit(questions::every(label).text, &[], |entry| {
+            let Some(packed) = entry.stored.bytes(RECORD).filter(|_| entry.live) else {
+                return;
+            };
+            let left = kept::without(packed, gone).and_then(|left| {
+                left.map(|left| match &left[..] {
+                    [] => Ok(None),
+                    left => pack_records(left).map(Some),
+                })
+                .transpose()
+            });
+            match left {
+                Ok(left) => changed.extend(left.map(|left| (entry.node(), left))),
+                Err(source) => failed = Some((entry.node(), source)),
+            }
+        })?;
+        if let Some((node, source)) = failed {
+            return Err(ExtractError::Pack {
+                path: node.to_string(),
+                source,
+            });
+        }
+    }
+    for part in changed.chunks(MOST_NODES) {
+        // The report says the same, so its time stays.
+        let mut batch = Batch::new(ValidTime::now()).correcting();
+        for (node, left) in part {
+            let Some(version) = store.get(node)?.and_then(Found::live) else {
+                continue;
+            };
+            let Some(left) = left else {
+                // A link of its own.
+                batch.remove(node.clone())?;
+                continue;
+            };
+            let mut properties = version.properties;
+            properties.insert(RECORD, Value::Bytes(left.clone()));
+            batch.put(node.clone(), properties)?;
+        }
+        let done = store.apply(&batch)?;
+        receipt.nodes.add(done.nodes);
+        receipt.edges.add(done.edges);
+    }
+    Ok(receipt)
 }
 
 /// Whether two versions say the same. What goes with a report can differ from

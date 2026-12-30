@@ -338,6 +338,7 @@ impl CommittedTree {
         Ok(Snapshot {
             commit: Some(sha.to_owned()),
             dirty: false,
+            edited: false,
             manifests: self.snapshot.manifests.clone(),
             dependencies: self.snapshot.dependencies.clone(),
             walk: None,

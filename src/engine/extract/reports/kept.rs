@@ -284,6 +284,24 @@ pub(super) fn say_same(one: &[u8], other: &[u8]) -> bool {
     one == other || said(one).is_some_and(|one| said(other) == Some(one))
 }
 
+/// The records of a pack without some of them, and without the links to and
+/// from those. `None` when it has none of them.
+pub(super) fn without(
+    packed: &[u8],
+    gone: &BTreeSet<&str>,
+) -> Result<Option<Vec<GraphRecord>>, PackError> {
+    let mut records = unpack_records(packed)?;
+    let all = records.len();
+    records.retain(|record| {
+        let ends = match record {
+            GraphRecord::Edge { source, target, .. } => [source.as_str(), target.as_str()],
+            _ => [record.id(); 2],
+        };
+        !gone.contains(record.id()) && !ends.iter().any(|end| gone.contains(end))
+    });
+    Ok((records.len() < all).then_some(records))
+}
+
 /// The kind of a record that has no label of its own.
 pub(super) const fn kind_of(record: &GraphRecord) -> &'static str {
     match record {

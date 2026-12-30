@@ -347,7 +347,7 @@ fn same_commit(before: &Properties, after: &Properties) -> bool {
 }
 
 fn is_clean(repo: &Properties) -> bool {
-    repo.get("dirty") == Some(&Value::from(false))
+    repo.get("dirty") == Some(&Value::from(false)) && !repo.contains_key("edited")
 }
 
 /// The node of the scan of a repository at a time.
