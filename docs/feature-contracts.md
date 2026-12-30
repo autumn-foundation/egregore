@@ -944,7 +944,8 @@ Two items hide a glob in a special way (#867):
   a glob opens another file or crate, every function of the name is a candidate. The
   function stays the only callee when the caller is under the same `cfg`, or when a
   second one of its name has the opposite `cfg` (`unix` and `not(unix)`). The same holds
-  for a function of the caller's own module.
+  for a function of the caller's own module. Two modules of one name are `cfg`
+  alternatives, so an item of one does not hide the globs of the other.
 - A `const`, a `static` and the constructor of a tuple or unit struct are the callee
   themselves. The call has an edge to that item and none to a function of the name.
 

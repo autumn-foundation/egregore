@@ -1517,6 +1517,81 @@ mod outside {
     }
 }
 
+/// Two modules of one name are `cfg` alternatives (Codex on PR 879): an item of
+/// one does not hide the globs of the other.
+#[test]
+fn item_of_a_module_alternative_does_not_hide_the_globs_of_the_other() {
+    let scan = scan(&[
+        (
+            "src/lib.rs",
+            r"
+mod choice {
+    #[cfg(unix)]
+    mod sys {
+        pub struct Make();
+        pub fn load() {}
+        pub fn both() {}
+        fn own() { Make(); load(); }
+    }
+    #[cfg(not(unix))]
+    mod sys { pub use crate::fallback::*; pub fn both() {} }
+    use sys::*;
+    fn go() { Make(); load(); both(); }
+    #[cfg(unix)]
+    fn go_unix() { Make(); load(); }
+}
+mod inner {
+    mod sys { #![cfg(unix)] pub struct Make(); }
+    mod sys { #![cfg(not(unix))] pub use crate::fallback::*; }
+    use sys::*;
+    fn go() { Make(); }
+}
+mod filed {
+    #[cfg(unix)]
+    mod sys { pub fn load() {} }
+    #[cfg(not(unix))]
+    mod sys;
+    use sys::*;
+    fn go() { load(); }
+}
+mod alone {
+    #[cfg(unix)]
+    mod sys { pub use crate::fallback::*; pub struct Make(); pub fn load() {} }
+    use sys::*;
+    fn go() { Make(); load(); }
+}
+mod fallback { pub fn Make() {} pub fn load() {} pub fn both() {} }
+",
+        ),
+        ("src/filed/sys.rs", "pub fn load() {}\n"),
+    ]);
+    let function = "fallback::Make";
+    assert!(scan.call("choice::go", function).is_some());
+    assert!(scan.call("inner::go", function).is_some());
+    for (caller, make) in [
+        ("choice::go_unix", "choice::sys::Make"),
+        ("choice::sys::own", "choice::sys::Make"),
+        ("alone::go", "alone::sys::Make"),
+    ] {
+        assert!(scan.call(caller, make).is_some(), "{caller}");
+        assert_eq!(scan.call(caller, function), None, "{caller}");
+    }
+    for callee in ["choice::sys::load", "fallback::load"] {
+        assert_eq!(scan.call("choice::go", callee), Some("ambiguous"));
+    }
+    assert_eq!(scan.call("choice::go", "fallback::both"), None);
+    for (caller, load) in [
+        ("choice::go_unix", "choice::sys::load"),
+        ("choice::sys::own", "choice::sys::load"),
+        ("alone::go", "alone::sys::load"),
+    ] {
+        assert_eq!(scan.call(caller, load), Some("resolved"), "{caller}");
+        assert_eq!(scan.call(caller, "fallback::load"), None, "{caller}");
+    }
+    // The other alternative is in another file: every `load` is a candidate.
+    assert_eq!(scan.call("filed::go", "fallback::load"), Some("ambiguous"));
+}
+
 /// A `cfg_attr` takes an item away only when it adds a `cfg` (Codex on PR 879).
 /// Its own predicate is no condition for the item.
 #[test]

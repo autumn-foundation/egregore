@@ -386,16 +386,22 @@ struct RustExtractor<'graph, 'source> {
     /// bind any name.
     glob_imports: BTreeMap<Vec<String>, Vec<GlobImport>>,
     /// The `cfg` predicates of each function that has some, by record ID.
-    function_gates: BTreeMap<String, FunctionGates>,
+    function_gates: BTreeMap<String, ItemGates>,
+    /// How often this file declares each module. Several times means `cfg`
+    /// alternatives, which share their path but not their items.
+    module_declarations: BTreeMap<Vec<String>, usize>,
     /// Paths of the modules with a `cfg` of their own.
     conditional_modules: BTreeSet<Vec<String>>,
     /// The module-level items other than functions that a bare call can name,
     /// by qualified name: `const`, `static` and `extern` items, and the
     /// constructors of tuple and unit structs. One hides the globs of its module.
     other_value_items: BTreeMap<String, ValueItem>,
-    /// Paths of the modules and enums whose items this file shows. A glob of
-    /// one brings in no function that the file does not have.
+    /// Paths of the modules and enums whose items this file shows, except where
+    /// a `cfg` alternative of the module is in another file. A glob of one
+    /// brings in no function that the file does not have.
     readable_scopes: BTreeSet<Vec<String>>,
+    /// Paths of the modules that this file declares as `mod name;`.
+    out_of_line_scopes: BTreeSet<Vec<String>>,
     /// Qualified names of types with an inherent `impl` in this file. The
     /// crate must declare such a type, even when a macro hides the item.
     inherent_impl_types: BTreeSet<String>,
@@ -407,8 +413,9 @@ struct RustExtractor<'graph, 'source> {
     factless_calls: BTreeSet<(String, String)>,
 }
 
-/// The `cfg` predicates that a function is under.
-struct FunctionGates {
+/// The `cfg` predicates that an item is under.
+#[derive(Default)]
+struct ItemGates {
     /// Those of its own attributes ([`exact_cfg_gates`]).
     own: Vec<String>,
     /// Those of every item around it.
@@ -417,9 +424,14 @@ struct FunctionGates {
 
 /// An item other than a function that a bare call can name.
 enum ValueItem {
-    /// A `const`, a `static` or a struct that is always there.
-    Certain { id: String, visibility: Visibility },
-    /// An `extern` item, which has no record, or an item under a `cfg`.
+    /// A `const`, a `static` or a struct.
+    Known {
+        id: String,
+        visibility: Visibility,
+        gates: ItemGates,
+    },
+    /// An `extern` item, which has no record, or one of several `cfg`
+    /// alternatives.
     Undecided,
 }
 
@@ -587,9 +599,11 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             import_visibilities: BTreeMap::new(),
             glob_imports: BTreeMap::new(),
             function_gates: BTreeMap::new(),
+            module_declarations: BTreeMap::new(),
             conditional_modules: BTreeSet::new(),
             other_value_items: BTreeMap::new(),
             readable_scopes: BTreeSet::new(),
+            out_of_line_scopes: BTreeSet::new(),
             inherent_impl_types: BTreeSet::new(),
             unbound_paths: Vec::new(),
             factless_calls: BTreeSet::new(),
@@ -699,6 +713,9 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             // its own file, extracted with no view of this gating attribute.
             // Export the declaration so the repo-wide pass (issue #223) can
             // mark the module file's panic-risk sites as test context.
+            let mut path = self.module_names.clone();
+            path.push(local_name.clone());
+            self.out_of_line_scopes.insert(path);
             self.facts.out_of_line_mods.push(OutOfLineModFact {
                 name: local_name.clone(),
                 inline_module_path: self.inline_module_stack.clone(),
@@ -721,6 +738,10 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             self.conditional_modules.insert(self.module_names.clone());
         }
         self.owner_ids.push(id);
+        *self
+            .module_declarations
+            .entry(self.module_names.clone())
+            .or_default() += 1;
         if is_inline {
             self.readable_scopes.insert(self.module_names.clone());
             self.inline_module_stack.push(local_name);
@@ -946,16 +967,15 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             }
             _ => return,
         }
-        let item = if exact_cfg_gates(&leading_attribute_run(node), self.source).is_empty() {
-            ValueItem::Certain {
-                id: id.to_owned(),
-                visibility: item_visibility(node, self.source, &self.module_names),
-            }
-        } else {
-            ValueItem::Undecided
+        let item = ValueItem::Known {
+            id: id.to_owned(),
+            visibility: item_visibility(node, self.source, &self.module_names),
+            gates: self.item_gates(node, &leading_attribute_run(node)),
         };
         self.other_value_items
-            .insert(qualified_name.to_owned(), item);
+            .entry(qualified_name.to_owned())
+            .and_modify(|known| *known = ValueItem::Undecided)
+            .or_insert(item);
     }
 
     fn extract_named_symbol(&mut self, node: Node<'_>, symbol_kind: &str) {
@@ -1487,6 +1507,9 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         let functions = self.free_functions();
         // The base module of the file: its top level is readable too.
         self.readable_scopes.insert(self.module_names.clone());
+        for path in std::mem::take(&mut self.out_of_line_scopes) {
+            self.readable_scopes.remove(&path);
+        }
         let mut value_calls: BTreeMap<(String, String), usize> = BTreeMap::new();
         for unbound in std::mem::take(&mut self.unbound_paths) {
             let binding = self.path_binding(&unbound, &functions);
@@ -1613,22 +1636,57 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         }
         let item = qualify_in(module, name);
         if let Some(ids) = functions.by_path.get(&item) {
-            if self.is_always_defined(ids, caller_id) || !self.glob_imports.contains_key(module) {
+            if self.is_always_defined(ids, module, caller_id)
+                || !self.glob_imports.contains_key(module)
+            {
                 return BareCallee::Functions(ids.clone());
             }
             return self.callee_through_globs(module, name, caller_id, ids, functions);
         }
         match self.other_value_items.get(&item) {
-            Some(ValueItem::Certain { id, .. }) => BareCallee::Value(id.clone()),
-            Some(ValueItem::Undecided) => BareCallee::Unknown,
+            Some(ValueItem::Known { id, gates, .. })
+                if self.open_gates(gates, module, caller_id).is_empty() =>
+            {
+                BareCallee::Value(id.clone())
+            }
+            Some(_) => BareCallee::Unknown,
             None => self.callee_through_globs(module, name, caller_id, &[], functions),
         }
     }
 
-    /// Whether one of the functions `ids`, which share a path, is there
-    /// whenever the function `caller_id` is: one has no `cfg`, one has only
-    /// those that the caller is under too, or two have opposite ones.
-    fn is_always_defined(&self, ids: &[String], caller_id: &str) -> bool {
+    /// Whether `path` is a module that this file declares several times, or is
+    /// in one.
+    fn has_module_alternatives(&self, path: &[String]) -> bool {
+        (1..=path.len()).any(|depth| {
+            self.module_declarations
+                .get(&path[..depth])
+                .is_some_and(|count| *count > 1)
+        })
+    }
+
+    /// The predicates in `gates` that can be off while the function `caller_id`
+    /// is there. Those around an item of `module` count only when the module
+    /// has a `cfg` alternative: otherwise its globs go away with the item.
+    fn open_gates<'gates>(
+        &self,
+        gates: &'gates ItemGates,
+        module: &[String],
+        caller_id: &str,
+    ) -> Vec<&'gates str> {
+        let enclosing = if self.has_module_alternatives(module) {
+            gates.enclosing.as_slice()
+        } else {
+            &[]
+        };
+        let mut open: Vec<&str> = gates
+            .own
+            .iter()
+            .chain(enclosing)
+            .flat_map(|gate| conjuncts(gate))
+            .collect();
+        if open.is_empty() {
+            return open;
+        }
         let caller_gates: BTreeSet<&str> = self
             .function_gates
             .get(caller_id)
@@ -1636,21 +1694,26 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             .flat_map(|gates| gates.own.iter().chain(&gates.enclosing))
             .flat_map(|gate| conjuncts(gate))
             .collect();
+        open.retain(|gate| !caller_gates.contains(gate));
+        open
+    }
+
+    /// Whether one of the functions `ids`, which share a path in `module`, is
+    /// there whenever the function `caller_id` is: one has no `cfg`, one has
+    /// only those that the caller is under too, or two have opposite ones.
+    fn is_always_defined(&self, ids: &[String], module: &[String], caller_id: &str) -> bool {
         let mut single_gates: BTreeSet<&str> = BTreeSet::new();
         for id in ids {
-            let own = self
+            let open = self
                 .function_gates
                 .get(id)
-                .map_or(&[][..], |gates| gates.own.as_slice());
-            if own
-                .iter()
-                .flat_map(|gate| conjuncts(gate))
-                .all(|gate| caller_gates.contains(gate))
-            {
-                return true;
-            }
-            if let [gate] = own {
-                single_gates.insert(gate);
+                .map_or_else(Vec::new, |gates| self.open_gates(gates, module, caller_id));
+            match open.as_slice() {
+                [] => return true,
+                [gate] => {
+                    single_gates.insert(gate);
+                }
+                _ => {}
             }
         }
         single_gates
@@ -1668,7 +1731,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     /// module on the way or a found function under a `cfg` can give way to that
     /// other glob. A `cfg` on a module around the caller holds for both. In
     /// the same way, a function under a `cfg` gives way to the globs of its own
-    /// module (issue #867): what they bring in is a candidate too, and when one
+    /// module, or of a `cfg` alternative of it (issue #867): what they bring in is a candidate too, and when one
     /// leads out of the file, nothing is certain.
     /// Then the result is `Unknown`, as when a module on the way has an import
     /// called `name`.
@@ -1695,7 +1758,8 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 .get(&reader)
                 .map_or(&[][..], Vec::as_slice);
             has_other_globs |= globs.len() > 1;
-            is_conditional |= globs.iter().any(|glob| glob.is_conditional);
+            is_conditional |= globs.iter().any(|glob| glob.is_conditional)
+                || self.has_module_alternatives(&reader);
             let viewer_path = viewer.join("::");
             for glob in globs {
                 if !glob.visibility.reaches(&viewer_path) {
@@ -1736,8 +1800,11 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                             .get(*id)
                             .is_some_and(|visibility| visibility.reaches(&viewer_path))
                     }));
-                    if self.is_always_defined(ids, caller_id) {
+                    if self.is_always_defined(ids, &target, caller_id) {
                         continue;
+                    }
+                    if !is_readable {
+                        return BareCallee::Unknown;
                     }
                     is_conditional = true;
                     if !self.glob_imports.contains_key(&target) {
@@ -1747,10 +1814,14 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 } else if let Some(value) = self.other_value_items.get(&item) {
                     return match value {
                         // With one glob in each module, nothing else is left to read.
-                        ValueItem::Certain { id, visibility }
-                            if !has_other_globs
-                                && found.is_empty()
-                                && visibility.reaches(&viewer_path) =>
+                        ValueItem::Known {
+                            id,
+                            visibility,
+                            gates,
+                        } if !has_other_globs
+                            && found.is_empty()
+                            && visibility.reaches(&viewer_path)
+                            && self.open_gates(gates, &target, caller_id).is_empty() =>
                         {
                             BareCallee::Value(id.clone())
                         }
@@ -2805,15 +2876,34 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         gates
     }
 
+    /// The conditions for the item `node`, with the attributes `run`.
+    fn item_gates(&self, node: Node<'_>, run: &[Node<'_>]) -> ItemGates {
+        ItemGates {
+            own: exact_cfg_gates(run, self.source),
+            enclosing: self.enclosing_exact_gates(node),
+        }
+    }
+
     /// The conditions for the items around `node` to be there at all.
     fn enclosing_exact_gates(&self, node: Node<'_>) -> Vec<String> {
         let mut cache = self.ancestor_exact_gates.borrow_mut();
         let mut gates = Vec::new();
         let mut current = node.parent();
         while let Some(parent) = current {
-            let own = cache
-                .entry(parent.id())
-                .or_insert_with(|| exact_cfg_gates(&leading_attribute_run(parent), self.source));
+            let own = cache.entry(parent.id()).or_insert_with(|| {
+                let mut own = exact_cfg_gates(&leading_attribute_run(parent), self.source);
+                if parent.kind() == "mod_item"
+                    && let Some(body) = parent.child_by_field_name("body")
+                {
+                    let mut cursor = body.walk();
+                    let inner: Vec<_> = body
+                        .children(&mut cursor)
+                        .filter(|child| child.kind() == "inner_attribute_item")
+                        .collect();
+                    own.extend(exact_cfg_gates(&inner, self.source));
+                }
+                own
+            });
             gates.extend_from_slice(own);
             current = parent.parent();
         }
@@ -3374,13 +3464,8 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         // input.
         let cfg_gates = self.cfg_gate_chain(node, run);
         if node.kind() == "function_item" && !cfg_gates.is_empty() {
-            self.function_gates.insert(
-                id.clone(),
-                FunctionGates {
-                    own: exact_cfg_gates(run, self.source),
-                    enclosing: self.enclosing_exact_gates(node),
-                },
-            );
+            self.function_gates
+                .insert(id.clone(), self.item_gates(node, run));
         }
         if !cfg_gates.is_empty() {
             record = record.with_cfg(cfg_gates);
@@ -5600,7 +5685,7 @@ fn own_cfg_gates(node: Node<'_>, run: &[Node<'_>], source: &str) -> Vec<String> 
 /// The conditions for the item with the attributes `run` to be there at all.
 fn exact_cfg_gates(run: &[Node<'_>], source: &str) -> Vec<String> {
     run.iter()
-        .filter(|sibling| sibling.kind() == "attribute_item")
+        .filter(|item| matches!(item.kind(), "attribute_item" | "inner_attribute_item"))
         .filter_map(|sibling| first_descendant_of_kind(*sibling, "attribute"))
         .flat_map(|attribute| {
             presence_gates(&normalize_cfg_predicate(node_source(attribute, source)))
