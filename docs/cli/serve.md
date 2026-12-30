@@ -62,7 +62,8 @@ the differences:
   or `504`. A line that breaks its format still stops the batch before any
   write. When the store refuses a write, the reports before it stay, and the same
   batch sent again adds the rest. A log text that is no log answers
-  `400 invalid_log`.
+  `400 invalid_log`. An error whose line has no time, such as a panic, gets the
+  time when its log came first ([reports.md](../schema/reports.md#errors-without-a-time)).
 - **`records_sent`** counts the new versions of nodes and links.
 - **The indexes** are saved after a code feed, after 20,000 new versions and at
   the stop. A process that is killed loses no write: the next start reads the

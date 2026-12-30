@@ -1,6 +1,6 @@
 //! Ingestion adapters for graph records.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::{
     evidence_link_audit::{edge_label_from_wire, is_integrity_checked_evidence_edge},
@@ -206,9 +206,10 @@ pub trait GraphSink {
     /// Returns an error if the sink cannot perform read-back verification.
     fn read_back(&self, record_id: &str) -> AdapterResult<Option<GraphRecord>>;
 
-    /// True when the sink holds an observation of node `record_id` at
-    /// `git_commit` (issue #550: an evidence link's `as_of_commit` must name
-    /// a real observation before its edge is written). The default checks
+    /// True when node `record_id` is live at `git_commit` in the sink (issue
+    /// #550: an evidence link's `as_of_commit` must name a real observation
+    /// before its edge is written). A commit of a delta-encoded history that
+    /// left the node unchanged counts (issue #808). The default checks
     /// the current read-back; sinks that keep every temporal observation
     /// override it.
     fn has_observation_at_commit(&self, record_id: &str, git_commit: &str) -> bool {
@@ -594,13 +595,7 @@ pub fn ingest_records_with_policy<S: GraphSink>(
     // node and its edges are written together or not at all, and citers of
     // it cascade below. The daemon applier refuses the same links.
     let batch_observations = BatchObservations::new(records);
-    let has_commit = |id: &str, commit: &str| -> bool {
-        batch_observations
-            .of(id)
-            .iter()
-            .any(|t| t.git_commit == commit)
-            || sink.has_observation_at_commit(id, commit)
-    };
+    let has_commit = |id: &str, commit: &str| batch_observations.holds_at(id, commit, sink);
     // Issue #580: a link that names no commit routes to the target's current
     // observation, so it agrees with a link pinned to that commit.
     let current_commit = |id: &str| current_observation_commit(id, &batch_observations, sink);
@@ -692,11 +687,28 @@ pub fn ingest_records_with_policy<S: GraphSink>(
 /// batch (issue #550 review).
 struct BatchObservations<'a> {
     by_id: BTreeMap<&'a str, Vec<&'a crate::ir::TemporalMetadata>>,
+    /// The IDs that a history replay writes. Only these carry over to the
+    /// commits that leave them out: a captured benchmark run describes its
+    /// own commit alone.
+    replayed: HashSet<&'a str>,
+    /// The batch's delta-encoded commits, by SHA.
+    deltas: BTreeMap<&'a str, BatchDelta<'a>>,
+}
+
+/// What the batch's `Commit` nodes of one SHA say about their base. Two
+/// repositories can share a SHA; record IDs are per repository, so their
+/// retirements can share a set.
+#[derive(Default)]
+struct BatchDelta<'a> {
+    bases: BTreeSet<&'a str>,
+    retired: HashSet<&'a str>,
 }
 
 impl<'a> BatchObservations<'a> {
     fn new(records: &'a [GraphRecord]) -> Self {
         let mut by_id: BTreeMap<&'a str, Vec<&'a crate::ir::TemporalMetadata>> = BTreeMap::new();
+        let mut replayed = HashSet::new();
+        let mut deltas: BTreeMap<&'a str, BatchDelta<'a>> = BTreeMap::new();
         for record in records {
             if let GraphRecord::Node {
                 id,
@@ -705,9 +717,57 @@ impl<'a> BatchObservations<'a> {
             } = record
             {
                 by_id.entry(id.as_str()).or_default().push(t);
+                if crate::history_delta::is_replay_owned(record) {
+                    replayed.insert(id.as_str());
+                }
+                if let Some(payload) = record.history_delta() {
+                    let delta = deltas.entry(t.git_commit.as_str()).or_default();
+                    delta.bases.extend(payload.base_commit.as_deref());
+                    delta
+                        .retired
+                        .extend(payload.retired.iter().map(String::as_str));
+                }
             }
         }
-        Self { by_id }
+        Self {
+            by_id,
+            replayed,
+            deltas,
+        }
+    }
+
+    /// Whether node `id` is live at `commit` once the batch is in `sink`.
+    ///
+    /// A delta-encoded history has a node only at the commits that changed it
+    /// (issue #808), so this follows the batch's commits back to one that has
+    /// the node or retired it, and asks the sink about the commits that the
+    /// batch does not have.
+    fn holds_at<S: GraphSink>(&self, id: &str, commit: &str, sink: &S) -> bool {
+        let observed: HashSet<&str> = self.of(id).iter().map(|t| t.git_commit.as_str()).collect();
+        let carries_over = std::cell::LazyCell::new(|| {
+            if self.by_id.contains_key(id) {
+                return self.replayed.contains(id);
+            }
+            let stored = sink.read_back(id).ok().flatten();
+            stored.is_some_and(|record| crate::history_delta::is_replay_owned(&record))
+        });
+        let mut seen = HashSet::new();
+        let mut open = vec![commit];
+        while let Some(commit) = open.pop() {
+            if !seen.insert(commit) {
+                continue;
+            }
+            if observed.contains(commit) || sink.has_observation_at_commit(id, commit) {
+                return true;
+            }
+            if let Some(delta) = self.deltas.get(commit)
+                && !delta.retired.contains(id)
+                && *carries_over
+            {
+                open.extend(&delta.bases);
+            }
+        }
+        false
     }
 
     fn of(&self, id: &str) -> &[&'a crate::ir::TemporalMetadata] {
@@ -1210,6 +1270,109 @@ mod tests {
         assert!(report.is_success(), "{report:?}");
         assert_eq!(report.attempted, 3);
         assert_eq!(evidence_edge_ids(&sink).len(), 1);
+    }
+
+    /// The `Commit` node of `commit` in a delta-encoded history.
+    fn delta_commit(commit: &str, base: Option<&str>, retired: &[&str]) -> GraphRecord {
+        let mut node = symbol_at(&format!("codegraph:v1:commit-{commit}"), commit);
+        if let GraphRecord::Node { kind, .. } = &mut node {
+            *kind = NodeKind::Commit;
+        }
+        node.with_history_delta(crate::ir::HistoryDeltaPayload {
+            base_commit: base.map(str::to_owned),
+            retired: retired.iter().map(|id| (*id).to_owned()).collect(),
+        })
+    }
+
+    // Issue #808: a batch that holds a delta-encoded history and a claim
+    // resolves the pin through the commits that left the symbol unchanged,
+    // on into the store when the batch only continues its history.
+    #[test]
+    fn a_pin_resolves_through_the_commits_of_the_batch() {
+        let sym = "codegraph:v1:sym";
+        let older = [symbol_at(sym, "c1"), delta_commit("c1", None, &[])];
+        let newer = [
+            delta_commit("c2", Some("c1"), &[]),
+            delta_commit("c3", Some("c2"), &[sym]),
+            delta_commit("c4", Some("c3"), &[]),
+        ];
+        for (commit, live) in [
+            ("c1", true),
+            ("c2", true),
+            ("c3", false),
+            ("c4", false),
+            ("c9", false),
+        ] {
+            for history_in_store in [false, true] {
+                let mut sink = DryRunSink::default();
+                let mut batch = newer.to_vec();
+                if history_in_store {
+                    assert!(ingest_records(&older, &mut sink).is_success());
+                } else {
+                    batch.extend(older.clone());
+                }
+                batch.push(with_links(
+                    plain_node("agent_memory:v1:obs", NodeKind::Observation),
+                    vec![observes_link(sym, "0.9", Some(commit))],
+                ));
+                let report = ingest_records(&batch, &mut sink);
+                assert_eq!(
+                    report.is_success(),
+                    live,
+                    "{commit}, store {history_in_store}: {report:?}"
+                );
+                assert_eq!(evidence_edge_ids(&sink).len(), usize::from(live));
+            }
+        }
+    }
+
+    // A benchmark run captured at c1 says nothing about c2.
+    #[test]
+    fn a_pin_does_not_carry_a_captured_record_to_a_later_commit() {
+        let bench = "verification:v1:bench";
+        let mut run = symbol_at(bench, "c1");
+        if let GraphRecord::Node {
+            kind,
+            schema_version,
+            domain,
+            ..
+        } = &mut run
+        {
+            *kind = NodeKind::BenchmarkRun;
+            *schema_version = crate::ir::VERIFICATION_SCHEMA_VERSION;
+            *domain = Some("verification".into());
+        }
+        for run_in_store in [false, true] {
+            let mut sink = DryRunSink::default();
+            let mut batch = vec![delta_commit("c2", Some("c1"), &[])];
+            if run_in_store {
+                assert!(ingest_records(std::slice::from_ref(&run), &mut sink).is_success());
+            } else {
+                batch.push(run.clone());
+            }
+            batch.push(with_links(
+                plain_node("agent_memory:v1:obs", NodeKind::Observation),
+                vec![observes_link(bench, "0.9", Some("c2"))],
+            ));
+            let report = ingest_records(&batch, &mut sink);
+            assert_eq!(report.failed, 1, "store {run_in_store}: {report:?}");
+        }
+    }
+
+    // A base link that loops must not hang the ingest.
+    #[test]
+    fn a_pin_on_a_looping_commit_chain_is_refused() {
+        let batch = [
+            symbol_at("codegraph:v1:sym", "c0"),
+            delta_commit("c1", Some("c2"), &[]),
+            delta_commit("c2", Some("c1"), &[]),
+            with_links(
+                plain_node("agent_memory:v1:obs", NodeKind::Observation),
+                vec![observes_link("codegraph:v1:sym", "0.9", Some("c1"))],
+            ),
+        ];
+        let report = ingest_records(&batch, &mut DryRunSink::default());
+        assert_eq!(report.failed, 1, "{report:?}");
     }
 
     // Issue #550 review: an as_of_commit naming no observation of the target

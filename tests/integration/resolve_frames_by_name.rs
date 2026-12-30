@@ -1,0 +1,545 @@
+//! `eg resolve-frames` on frames that have a name and no `file:line`, as a
+//! release build prints them (issue #839).
+//!
+//! The backtraces are recorded from programs with the sources below, built with
+//! `cargo build --release` by rustc 1.95.0 and 1.100.1. The two print other
+//! names for the same function.
+
+#![allow(missing_docs)]
+
+use std::fmt::Write as _;
+use std::fs;
+use std::path::Path;
+
+use aletheia_egregore::ir::{EdgeLabel, GraphRecord, NodeKind};
+use aletheia_egregore::{log_graph, log_resolve, scan_repository};
+
+const MANIFEST: &str = "[package]\nname = \"my-app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+
+const STORE: &str = r#"use std::fmt;
+pub struct Pool(pub u32);
+pub struct Gen<T>(pub T);
+pub trait Job {
+    fn run(&self);
+    fn deflt(&self) { self.run(); }
+}
+impl Job for Pool {
+    fn run(&self) { self.inherent(3); }
+}
+impl Pool {
+    pub fn inherent(&self, n: u32) { Gen(n).gen_m(); }
+}
+impl<T: Copy + Into<u64>> Gen<T> {
+    pub fn gen_m(&self) { println!("{self}"); }
+}
+impl<T: Copy + Into<u64>> fmt::Display for Gen<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        generic(self.0.into(), |x| nested(x));
+        write!(f, "g")
+    }
+}
+pub fn generic<F: Fn(u64)>(n: u64, f: F) { f(n); }
+pub fn nested(n: u64) {
+    fn helper(n: u64) { mac::made(n); }
+    helper(n);
+}
+pub mod mac {
+    macro_rules! mk { ($n:ident) => { pub fn $n(n: u64) { crate::deep::inner::go(n as u32) } } }
+    mk!(made);
+}
+"#;
+
+const APP: &[(&str, &str)] = &[
+    ("Cargo.toml", MANIFEST),
+    (
+        "src/lib.rs",
+        "pub mod store;\npub mod deep;\npub fn load() {}\n",
+    ),
+    ("src/deep/mod.rs", "pub mod inner;\n"),
+    (
+        "src/deep/inner.rs",
+        "pub fn go(n: u32) { if n < 100 { panic!(\"deep\") } }\n",
+    ),
+    ("src/store.rs", STORE),
+    (
+        "src/main.rs",
+        "fn load() {}\nfn step(p: &dyn my_app::store::Job) { p.deflt(); }\nfn main() { load(); step(&my_app::store::Pool(3)); }\n",
+    ),
+    (
+        "src/bin/other-tool.rs",
+        "fn load() { panic!(\"bin\") }\nfn main() { load(); }\n",
+    ),
+];
+
+/// What each frame of `backtrace` resolves to: `resolution path:line` for each
+/// target, sorted. A frame without an edge is `external`.
+fn places(files: &[(&str, &str)], backtrace: &[&str]) -> Vec<String> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for (path, text) in files {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
+        fs::write(path, text).expect("write");
+    }
+    let mut records = scan_repository(dir.path())
+        .expect("scan")
+        .records()
+        .to_vec();
+    records.extend(log_records(dir.path(), backtrace));
+    let result = log_resolve::resolve_frames(&records, None);
+    records.extend(result.records);
+
+    let place = |id: &str| {
+        records.iter().find_map(|record| match record {
+            GraphRecord::Node {
+                id: other,
+                kind: NodeKind::Symbol,
+                repo_relative_path,
+                span,
+                ..
+            } if other == id => {
+                let line = span.as_ref().expect("span").start_line;
+                Some(format!(
+                    "{}:{line}",
+                    repo_relative_path.as_deref().expect("path")
+                ))
+            }
+            _ => None,
+        })
+    };
+    (0..backtrace.len())
+        .map(|index| {
+            let mut targets: Vec<String> = records
+                .iter()
+                .filter_map(|record| match record {
+                    GraphRecord::Edge {
+                        label: EdgeLabel::FrameResolvesTo,
+                        target,
+                        frame_index: Some(at),
+                        frame_resolution: Some(resolution),
+                        ..
+                    } if *at as usize == index => {
+                        let place = place(target).unwrap_or_default();
+                        Some(
+                            format!("{} {place}", resolution.as_str())
+                                .trim_end()
+                                .to_owned(),
+                        )
+                    }
+                    _ => None,
+                })
+                .collect();
+            targets.sort_unstable();
+            if targets.is_empty() {
+                "external".to_owned()
+            } else {
+                targets.join(", ")
+            }
+        })
+        .collect()
+}
+
+fn log_records(root: &Path, backtrace: &[&str]) -> Vec<GraphRecord> {
+    let mut log =
+        "thread 'main' (1) panicked at src/x.rs:2:17:\nboom\nstack backtrace:\n".to_owned();
+    for (index, name) in backtrace.iter().enumerate() {
+        writeln!(log, "{index:4}: {name}").expect("write");
+    }
+    let path = root.join("app.log");
+    fs::write(&path, log).expect("write log");
+    log_graph::scan_log_records(&path, root, "demo", "2026-07-01T00:00:00Z", false)
+        .expect("scan log")
+        .records
+}
+
+/// Fails for each frame that does not resolve to its place.
+fn check(files: &[(&str, &str)], expected: &[(&str, &str)]) {
+    let frames: Vec<&str> = expected.iter().map(|(frame, _)| *frame).collect();
+    let found = places(files, &frames);
+    let wrong: Vec<String> = expected
+        .iter()
+        .zip(&found)
+        .filter(|((_, place), found)| place != found)
+        .map(|((frame, place), found)| format!("{frame}\n  expected {place}\n  found    {found}"))
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_frame_goes_to_the_function_with_its_whole_path() {
+    let files = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "src/main.rs",
+            "mod store;\nfn load() {}\nfn main() {\n    load();\n    store::load();\n}\n",
+        ),
+        ("src/store.rs", "pub fn load() { panic!(\"boom\"); }\n"),
+    ];
+    check(
+        &files,
+        &[
+            ("__rustc::rust_begin_unwind", "external"),
+            ("core::panicking::panic_fmt", "external"),
+            ("app::store::load", "resolved src/store.rs:1"),
+            ("app::main", "resolved src/main.rs:3"),
+            ("app::load", "resolved src/main.rs:2"),
+            // Another function with the name of one in the code.
+            ("hyper::load", "unresolved"),
+            ("hyper::proto::h1::load", "unresolved"),
+            ("app::cache::load", "unresolved"),
+            ("<app::store::Pool as app::Job>::load", "unresolved"),
+            // The C function that starts the program.
+            ("0x55e556492145 - main", "external"),
+            ("0x55e556491f95 - _start", "unresolved"),
+            ("0x0 - <unknown>", "unresolved"),
+        ],
+    );
+}
+
+#[test]
+fn a_backtrace_of_rustc_1_100_resolves() {
+    check(
+        APP,
+        &[
+            ("my_app::deep::inner::go", "resolved src/deep/inner.rs:1"),
+            // A macro makes it, so the scan does not have it.
+            ("my_app::store::mac::made", "unresolved"),
+            ("my_app::store::nested::helper", "resolved src/store.rs:25"),
+            ("my_app::store::nested", "resolved src/store.rs:24"),
+            (
+                "my_app::store::generic::<<my_app::store::Gen<u32> as core::fmt::Display>::fmt::{closure#0}>",
+                "resolved src/store.rs:23",
+            ),
+            (
+                "<my_app::store::Gen<u32> as core::fmt::Display>::fmt",
+                "resolved src/store.rs:18",
+            ),
+            ("core::fmt::write", "external"),
+            (
+                "<my_app::store::Gen<u32>>::gen_m",
+                "resolved src/store.rs:15",
+            ),
+            (
+                "<my_app::store::Pool>::inherent",
+                "resolved src/store.rs:12",
+            ),
+            (
+                "<my_app::store::Pool as my_app::store::Job>::run",
+                "resolved src/store.rs:9",
+            ),
+            // `Pool` does not have it, so it is the one of the trait.
+            (
+                "<my_app::store::Pool as my_app::store::Job>::deflt",
+                "resolved src/store.rs:6",
+            ),
+            ("my_app::step", "resolved src/main.rs:2"),
+            ("other_tool::load", "resolved src/bin/other-tool.rs:1"),
+            // The library and the main program are two crates with one name.
+            (
+                "my_app::load",
+                "ambiguous src/lib.rs:3, ambiguous src/main.rs:1",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_backtrace_of_rustc_1_95_resolves() {
+    check(
+        APP,
+        &[
+            ("my_app::store::nested::helper", "resolved src/store.rs:25"),
+            ("my_app::store::generic", "resolved src/store.rs:23"),
+            (
+                "<my_app::store::Gen<T> as core::fmt::Display>::fmt",
+                "resolved src/store.rs:18",
+            ),
+            ("my_app::store::Gen<T>::gen_m", "resolved src/store.rs:15"),
+            ("my_app::store::Pool::inherent", "resolved src/store.rs:12"),
+            (
+                "<my_app::store::Pool as my_app::store::Job>::run",
+                "resolved src/store.rs:9",
+            ),
+            ("my_app::store::Job::deflt", "resolved src/store.rs:6"),
+            ("my_app::step::{{closure}}", "resolved src/main.rs:2"),
+        ],
+    );
+}
+
+#[test]
+fn a_full_backtrace_resolves_without_its_addresses_and_hashes() {
+    check(
+        APP,
+        &[
+            (
+                "    0x55e5564b92e1 - <<std[487760b4f280168c]::sys::backtrace::BacktraceLock>::print::DisplayBacktrace as core[dae7ea8d17805511]::fmt::Display>::fmt",
+                "external",
+            ),
+            (
+                "    0x55e5564a3b3d - __rustc[488137f9e312a25f]::rust_begin_unwind",
+                "external",
+            ),
+            (
+                "    0x55e5564922f0 - my_app[75c470ab173128bd]::deep::inner::go",
+                "resolved src/deep/inner.rs:1",
+            ),
+            (
+                "    0x55e556492290 - <my_app[75c470ab173128bd]::store::Pool>::inherent",
+                "resolved src/store.rs:12",
+            ),
+            (
+                "    0x56155fd2250c - <my_app::store::Pool as my_app::store::Job>::run::h172704c319572b09",
+                "resolved src/store.rs:9",
+            ),
+            (
+                "    0x56155fd22406 - my_app::step::h72d18d814ed3d0b3",
+                "resolved src/main.rs:2",
+            ),
+            (
+                "    0x56155fd22399 - std::rt::lang_start::{{closure}}::hc34dc8802ddb0f03",
+                "external",
+            ),
+        ],
+    );
+}
+
+const BLOCKS: &str = r#"pub mod a {
+    pub struct P(pub u8);
+    impl PartialEq for P {
+        fn eq(&self, _: &P) -> bool { true }
+    }
+    impl PartialEq<u8> for P {
+        fn eq(&self, _: &u8) -> bool { true }
+    }
+    impl From<P> for std::io::Error {
+        fn from(_: P) -> Self { std::io::Error::other("x") }
+    }
+    impl<'a, T: Copy> super::Tr<'a> for &'a T where T: Send {
+        fn d(&self) {}
+    }
+    impl super::Tr<'_> for [u8; 4] {
+        fn d(&self) { fn inn() {} inn(); }
+    }
+    impl super::Tr<'_> for dyn Fn(u8) -> u8 + Send {
+        fn d(&self) {}
+    }
+    impl super::Tr<'_> for (u8, P) {
+        fn d(&self) {}
+    }
+    impl super::b::B<u8, 3> {
+        pub fn late(&self) {}
+    }
+}
+pub mod b { pub struct B<T, const N: usize>(pub T); }
+pub trait Tr<'a> { fn d(&self); }
+#[no_mangle] pub extern "C-unwind" fn exported() {}
+pub static F: fn() = || {};
+"#;
+
+#[test]
+fn every_kind_of_impl_block_resolves() {
+    let files = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"f\"\nversion = \"0.1.0\"\n",
+        ),
+        ("src/lib.rs", BLOCKS),
+    ];
+    check(
+        &files,
+        &[
+            // rustc 1.95.0
+            ("<(u8,f::a::P) as f::Tr>::d", "resolved src/lib.rs:22"),
+            (
+                "<f::a::P as core::cmp::PartialEq<u8>>::eq",
+                "resolved src/lib.rs:7",
+            ),
+            (
+                "<f::a::P as core::cmp::PartialEq>::eq",
+                "resolved src/lib.rs:4",
+            ),
+            (
+                "f::a::<impl core::convert::From<f::a::P> for std::io::error::Error>::from",
+                "resolved src/lib.rs:10",
+            ),
+            ("f::a::<impl f::Tr for &T>::d", "resolved src/lib.rs:13"),
+            (
+                "f::a::<impl f::Tr for [u8; 4]>::d",
+                "resolved src/lib.rs:16",
+            ),
+            (
+                "f::a::<impl f::Tr for [u8; 4]>::d::inn",
+                "resolved src/lib.rs:16",
+            ),
+            (
+                "f::a::<impl f::b::B<u8,3_usize>>::late",
+                "resolved src/lib.rs:25",
+            ),
+            ("core::ops::function::FnOnce::call_once", "external"),
+            // rustc 1.100.1
+            ("<&u8 as f::Tr>::d", "resolved src/lib.rs:13"),
+            ("<(u8, f::a::P) as f::Tr>::d", "resolved src/lib.rs:22"),
+            ("<[u8; 4] as f::Tr>::d", "resolved src/lib.rs:16"),
+            (
+                "<core::io::error::Error as core::convert::From<f::a::P>>::from",
+                "resolved src/lib.rs:10",
+            ),
+            ("<f::b::B<u8, 3>>::late", "resolved src/lib.rs:25"),
+            (
+                "<f::F::{closure#0} as core::ops::function::FnOnce<()>>::call_once",
+                "resolved src/lib.rs:31",
+            ),
+            ("exported", "resolved src/lib.rs:30"),
+            // The compiler prints this type in another way than the source.
+            (
+                "<dyn core::ops::function::Fn<(u8,), Output = u8> + core::marker::Send as f::Tr>::d",
+                "unresolved",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_type_is_told_from_another_with_its_name() {
+    let files = [
+        ("Cargo.toml", "[workspace]\nmembers = [\"one\", \"two\"]\n"),
+        (
+            "one/Cargo.toml",
+            "[package]\nname = \"one\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "two/Cargo.toml",
+            "[package]\nname = \"two\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "one/src/lib.rs",
+            "pub mod a { pub struct S;\nimpl S { pub fn go(&self) {} }\nimpl From<std::fmt::Error> for S {\nfn from(_: std::fmt::Error) -> S { S } } }\npub mod b { pub struct S;\nimpl S { pub fn go(&self) {} pub fn only(&self) {} } }\npub mod c { use super::a::S;\nimpl S { pub fn far(&self) {} } }\npub fn run() {}\n",
+        ),
+        (
+            "two/src/lib.rs",
+            "pub struct S;\nimpl S { pub fn go(&self) {} }\npub fn run() {}\n",
+        ),
+    ];
+    check(
+        &files,
+        &[
+            ("<one::a::S>::go", "resolved one/src/lib.rs:2"),
+            ("one::b::S::go", "resolved one/src/lib.rs:6"),
+            ("two::S::go", "resolved two/src/lib.rs:2"),
+            ("one::run", "resolved one/src/lib.rs:9"),
+            ("two::run", "resolved two/src/lib.rs:3"),
+            // The other `S` has it, so a macro made this one.
+            ("<one::a::S>::only", "unresolved"),
+            // `c` imports one of two types with this name. Which one is not
+            // read, so it is no proof.
+            ("<one::a::S>::far", "unresolved"),
+            // A derive can make another `From` of the same type.
+            (
+                "<one::a::S as core::convert::From<core::fmt::Error>>::from",
+                "resolved one/src/lib.rs:4",
+            ),
+            (
+                "<one::a::S as core::convert::From<std::io::error::Error>>::from",
+                "unresolved",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_method_that_the_scan_does_not_have_is_not_another_one() {
+    let files = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "#[derive(PartialEq)]\npub struct P(u8);\nimpl PartialEq<u8> for P {\n    fn eq(&self, _: &u8) -> bool { true }\n}\nimpl std::fmt::Write for P {\n    fn write_fmt(&mut self, _: std::fmt::Arguments<'_>) -> std::fmt::Result { Ok(()) }\n}\n",
+        ),
+    ];
+    check(
+        &files,
+        &[
+            (
+                "<app::P as core::cmp::PartialEq<u8>>::eq",
+                "resolved src/lib.rs:4",
+            ),
+            // The derive makes this one.
+            ("<app::P as core::cmp::PartialEq>::eq", "unresolved"),
+            (
+                "<app::P as core::fmt::Write>::write_fmt",
+                "resolved src/lib.rs:7",
+            ),
+            ("<app::P as std::io::Write>::write_fmt", "unresolved"),
+        ],
+    );
+}
+
+#[test]
+fn a_type_inside_another_is_told_from_one_with_its_name() {
+    let files = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "pub trait Job { fn go(&self); }\npub mod a { pub struct P;\nimpl super::Job for [P; 2] { fn go(&self) {} } }\npub mod b { pub struct P;\nimpl super::Job for [P; 2] { fn go(&self) {} } }\nimpl Job for (u8, a::P) { fn go(&self) {} }\nimpl Job for (u8, b::P) { fn go(&self) {} }\nimpl Job for Vec<a::P> { fn go(&self) {} }\nimpl Job for Vec<b::P> { fn go(&self) {} }\n",
+        ),
+    ];
+    check(
+        &files,
+        &[
+            ("<(u8, app::a::P) as app::Job>::go", "resolved src/lib.rs:6"),
+            ("<(u8, app::b::P) as app::Job>::go", "resolved src/lib.rs:7"),
+            (
+                "<alloc::vec::Vec<app::b::P> as app::Job>::go",
+                "resolved src/lib.rs:9",
+            ),
+            // The source writes `P` in both.
+            ("<[app::a::P; 2] as app::Job>::go", "resolved src/lib.rs:3"),
+            ("<[app::b::P; 2] as app::Job>::go", "resolved src/lib.rs:5"),
+            ("<(u8, app::c::P) as app::Job>::go", "unresolved"),
+        ],
+    );
+}
+
+#[test]
+fn a_test_and_a_raw_name_resolve() {
+    let files = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "pub fn r#type() {}\nmod tests {\n    #[test]\n    fn checks() { fn inner() {} inner(); }\n}\n",
+        ),
+    ];
+    check(
+        &files,
+        &[
+            ("app::type", "resolved src/lib.rs:1"),
+            ("app::r#type", "resolved src/lib.rs:1"),
+            ("app::tests::checks", "resolved src/lib.rs:4"),
+            ("app::tests::checks::{{closure}}", "resolved src/lib.rs:4"),
+            ("app::tests::checks::inner", "resolved src/lib.rs:4"),
+        ],
+    );
+}
+
+#[test]
+fn a_python_function_is_never_a_rust_frame() {
+    let files = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        ),
+        ("src/lib.rs", "pub fn other() {}\n"),
+        ("load.py", "def load():\n    pass\n"),
+    ];
+    check(&files, &[("app::load", "unresolved")]);
+}

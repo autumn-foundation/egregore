@@ -29,6 +29,7 @@ pub mod feeds;
 mod git;
 mod history;
 pub(in crate::engine) mod key;
+mod log_time;
 mod parsed;
 mod reports;
 mod wants;

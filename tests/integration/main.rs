@@ -255,6 +255,7 @@ mod repeated_imports;
 mod repo_catalog;
 mod repo_scope;
 mod resolve_frames;
+mod resolve_frames_by_name;
 mod retire;
 mod review_coverage;
 mod route_registration;
@@ -343,3 +344,4 @@ mod long_name_scan;
 mod scan_memory_peak;
 // Issue #777: a file with a syntax error never answers `complete`.
 mod syntax_errors;
+mod who_matches;

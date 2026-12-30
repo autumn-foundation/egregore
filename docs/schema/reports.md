@@ -56,7 +56,24 @@ whole batch and nothing is written.
   records that it and the other report keep.
 - A report says all of its links each time. A link that it no longer says ends.
 - A key is the start of the hash in the record ID of `eg`.
-- The time of a report is when it happened, not when it came.
+- The time of a report is when it happened, not when it came. An error whose line
+  has no time is the exception. See the next section.
+
+## Errors without a time
+
+A panic of Rust never has a time, also when the line before it has one. Such an
+error gets the time when its log came, to the second, as with `eg scan-logs`.
+
+- The same log again keeps the time when it came first, so it writes nothing.
+  `feeds::logs` finds that time in the store: it is the moment in the hours of
+  the error that the log does not say.
+- The name of a log is the hash of its text. So a second panic with exactly the
+  same text, sent as a log of its own, does not count. Send it with a line that
+  has a time.
+- An earlier version stored these errors under 1970. When such a log comes again,
+  its hour of 1970 is deleted, and the error gets the hour in which the store
+  learned of it. The `since` of its `ErrorSignature` stays in 1970, because the
+  versions of a node only go forward.
 
 ## The records of a report
 
@@ -83,7 +100,9 @@ and a question finds the code there, at the commit that ran when the store has
 it. No pass has to run after a feed.
 
 - `ErrorSignature -MENTIONS-> Frame`. A `Frame` has a `file` with a `line`, or
-  the last part of a name in `function`. Errors with the same place share it.
+  the whole name in `module` and the function that it ends with in `function`.
+  Errors with the same place share it. A name finds its code by the rules in
+  `docs/cli/resolve-frames.md`, "Names without a line".
 - A `SpanSignature` has the same properties for its one place.
 
 ## Hours of spans

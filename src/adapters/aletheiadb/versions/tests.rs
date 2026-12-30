@@ -2,7 +2,7 @@
 //! commit, on histories with branches, merges, deletions and odd dates.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     process::Stdio,
@@ -299,8 +299,28 @@ fn assert_same(copies: &EmbeddedAletheiaSink, versions: &EmbeddedAletheiaSink) {
             .len(),
         copies.inspect_all_records().expect("inspect").records.len(),
     );
+    let live = live_nodes(
+        &copies
+            .read_all_records_with_view(&HistoryView::EveryCommit)
+            .expect("copies"),
+    );
+    let commits: BTreeSet<&str> = live.iter().map(|(_, commit)| commit.as_str()).collect();
     let ids: BTreeMap<&str, &GraphRecord> = a.iter().map(|record| (record.id(), record)).collect();
     for (&id, record) in &ids {
+        // A claim may be pinned where the node is live, changed there or not
+        // (issue #808).
+        if matches!(record, GraphRecord::Node { .. }) {
+            for &commit in &commits {
+                let expected = live.contains(&(id.to_owned(), commit.to_owned()));
+                for (layout, sink) in [("copies", copies), ("versions", versions)] {
+                    assert_eq!(
+                        sink.has_observation_at_commit(id, commit),
+                        expected,
+                        "{layout}: {id} at {commit}, {record:?}"
+                    );
+                }
+            }
+        }
         if matches!(
             record,
             GraphRecord::Edge {
@@ -327,6 +347,21 @@ fn assert_same(copies: &EmbeddedAletheiaSink, versions: &EmbeddedAletheiaSink) {
             );
         }
     }
+}
+
+/// The ID and commit of every node that carries a commit.
+fn live_nodes(records: &[GraphRecord]) -> BTreeSet<(String, String)> {
+    records
+        .iter()
+        .filter_map(|record| match record {
+            GraphRecord::Node {
+                id,
+                temporal: Some(temporal),
+                ..
+            } => Some((id.clone(), temporal.git_commit.clone())),
+            _ => None,
+        })
+        .collect()
 }
 
 fn visited(sink: &EmbeddedAletheiaSink) -> Vec<GraphRecord> {
@@ -1039,5 +1074,175 @@ fn the_code_texts_are_those_of_the_newest_commit() {
         assert!(has("fn root") && has("fn more") && has("fn b"), "{texts:?}");
         assert!(has("u32{3}") && !has("u32{2}"), "{store}: {texts:?}");
         assert!(!has("fn side"), "{store}, a deleted symbol: {texts:?}");
+    }
+}
+
+/// An observation that cites `target` as of `commit`.
+fn pinned_claim(name: &str, target: &str, commit: &str) -> GraphRecord {
+    let mut claim = GraphRecord::node(
+        format!("agent_memory:v1:{name}"),
+        NodeKind::Observation,
+        None,
+        None,
+        None,
+        "claim".to_owned(),
+    );
+    if let GraphRecord::Node {
+        evidence_links,
+        schema_version,
+        ..
+    } = &mut claim
+    {
+        *schema_version = crate::ir::AGENT_MEMORY_SCHEMA_VERSION;
+        *evidence_links = Some(vec![crate::ir::EvidenceLink {
+            target_record_id: Some(target.to_owned()),
+            target_domain: "codegraph".to_owned(),
+            relation: "OBSERVES".to_owned(),
+            confidence: "0.9".to_owned(),
+            as_of_commit: Some(commit.to_owned()),
+            target_repo_relative_path: None,
+            target_span: None,
+            target_git_commit: None,
+        }]);
+    }
+    claim
+}
+
+fn without_commit(mut record: GraphRecord) -> GraphRecord {
+    if let GraphRecord::Node { temporal, .. } = &mut record {
+        *temporal = None;
+    }
+    record
+}
+
+/// A benchmark run captured at one commit is not there at the next one.
+#[test]
+fn a_captured_record_does_not_carry_over_to_the_next_commit() {
+    let repo = branched();
+    let graph = repo.scan_all("history.jsonl");
+    let mut sink = open(&repo.file("store"));
+    ingest(&mut sink, &graph);
+    let records = sink.read_all_records_physical().expect("read");
+    let (base, next) = records
+        .iter()
+        .find_map(|record| {
+            let base = record.history_delta()?.base_commit.clone()?;
+            Some((base, record.temporal()?.git_commit.clone()))
+        })
+        .expect("a commit with a base");
+    let temporal = records
+        .iter()
+        .find_map(|record| record.temporal().filter(|t| t.git_commit == base))
+        .expect("the base has records")
+        .clone();
+    let id = "verification:v1:bench";
+    let mut run = GraphRecord::node(
+        id.to_owned(),
+        NodeKind::BenchmarkRun,
+        None,
+        None,
+        None,
+        "run".to_owned(),
+    )
+    .with_temporal(temporal);
+    if let GraphRecord::Node {
+        domain,
+        schema_version,
+        ..
+    } = &mut run
+    {
+        *domain = Some("verification".into());
+        *schema_version = crate::ir::VERIFICATION_SCHEMA_VERSION;
+    }
+    let report = ingest_records(&[run], &mut sink);
+    assert!(report.is_success(), "{report:?}");
+    assert!(sink.has_observation_at_commit(id, &base));
+    assert!(!sink.has_observation_at_commit(id, &next));
+}
+
+/// Issue #808: a pinned claim is stored where its symbol is live, whether or
+/// not the commit changed the symbol, and is linked to the version live there.
+/// The history may be in the store or in one batch with the claims, as in an
+/// `eg export`.
+#[test]
+fn a_pinned_claim_is_stored_exactly_where_its_symbol_is_live() {
+    let repo = branched();
+    let graph = repo.scan_all("history.jsonl");
+    let mut history_first = open(&repo.file("history-first"));
+    ingest(&mut history_first, &graph);
+    let live: BTreeMap<(String, String), GraphRecord> = history_first
+        .read_all_records_with_view(&HistoryView::EveryCommit)
+        .expect("read")
+        .into_iter()
+        .filter(|record| {
+            matches!(
+                record,
+                GraphRecord::Node {
+                    kind: NodeKind::Symbol,
+                    ..
+                }
+            )
+        })
+        .filter_map(|record| {
+            let commit = record.temporal()?.git_commit.clone();
+            Some(((record.id().to_owned(), commit), without_commit(record)))
+        })
+        .collect();
+    let symbols: BTreeSet<&str> = live.keys().map(|(id, _)| id.as_str()).collect();
+    let commits: BTreeSet<&str> = live.keys().map(|(_, commit)| commit.as_str()).collect();
+
+    let (mut claims, mut wanted, mut inherited) = (Vec::new(), BTreeMap::new(), 0);
+    for &symbol in &symbols {
+        for &commit in &commits {
+            let claim = pinned_claim(&claims.len().to_string(), symbol, commit);
+            if let Some(version) = live.get(&(symbol.to_owned(), commit.to_owned())) {
+                wanted.insert(claim.id().to_owned(), version.clone());
+                let lookup = &history_first.node_lookup;
+                inherited += usize::from(lookup.node_for_commit(symbol, commit).is_none());
+            }
+            claims.push(claim);
+        }
+    }
+    assert!(inherited > 0, "some pins name a commit without a change");
+    assert!(wanted.len() < claims.len(), "some symbols are not live");
+
+    let mut one_batch = open(&repo.file("one-batch"));
+    let history = records_from_jsonl(&fs::read_to_string(&graph).expect("graph")).expect("records");
+    let batch: Vec<GraphRecord> = history.into_iter().chain(claims.clone()).collect();
+    let reports = [
+        ingest_records(&claims, &mut history_first),
+        ingest_records(&batch, &mut one_batch),
+    ];
+    for (report, sink) in reports.iter().zip([&history_first, &one_batch]) {
+        assert_eq!(report.failed, claims.len() - wanted.len(), "{report:?}");
+        assert!(
+            report
+                .failures
+                .iter()
+                .all(|failure| failure.message.contains("unresolved_evidence_commit")),
+            "{:?}",
+            report.failures
+        );
+        let linked: BTreeMap<String, GraphRecord> = sink
+            .read_all_records_physical()
+            .expect("read")
+            .into_iter()
+            .filter_map(|record| match record {
+                GraphRecord::Edge {
+                    id,
+                    label: EdgeLabel::Observes,
+                    source,
+                    target,
+                    ..
+                } => {
+                    let edge = *sink.edge_ids_by_record.get(&id)?.first()?;
+                    let node = sink.db.get_edge_target(edge).expect("target");
+                    let version = sink.read_node_record(&target, node).expect("version");
+                    Some((source, without_commit(version)))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(linked, wanted);
     }
 }

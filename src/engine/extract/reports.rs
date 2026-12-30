@@ -18,7 +18,7 @@ use crate::ir::{
     EdgeLabel as RecordLabel, EvidenceLink, GraphRecord, LogPayload, NodeKind, OutputHandle,
     SpanCode, SpanSignaturePayload, StackFrame,
 };
-use crate::log_resolve::{is_external, simple_name};
+use crate::log_resolve::{function_of, is_external};
 use chrono::DateTime;
 
 use crate::engine::extract::error::ExtractError;
@@ -707,7 +707,8 @@ impl Writer<'_> {
             let mut place = Properties::new();
             text(&mut place, "file", frame.file_path.as_deref());
             text(&mut place, "module", frame.module_path.as_deref());
-            text(&mut place, "function", simple_name(frame));
+            let function = frame.module_path.as_deref().and_then(function_of);
+            text(&mut place, "function", function.as_deref());
             place.extend(frame.line.map(|line| ("line", whole(u64::from(line)))));
             let node = NodeRef::new(
                 NodeLabel::Frame,
@@ -1426,7 +1427,7 @@ impl<'r> Around<'r> {
                     }
                     Some(SpanCode::Function { function }) => {
                         text(to, "module", Some(function));
-                        text(to, "function", function.rsplit("::").next());
+                        text(to, "function", function_of(function).as_deref());
                     }
                     None => {}
                 }
@@ -1659,7 +1660,7 @@ fn time_of(record: &GraphRecord) -> Option<ValidTime> {
 }
 
 /// A moment in RFC 3339.
-fn moment(text: &str) -> Option<ValidTime> {
+pub(super) fn moment(text: &str) -> Option<ValidTime> {
     let time = DateTime::parse_from_rfc3339(text).ok()?;
     Some(ValidTime::from_micros(time.timestamp_micros()))
 }

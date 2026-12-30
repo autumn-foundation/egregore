@@ -7,10 +7,12 @@
 //! known to call it at once: an unknown receiver is [`Class::Unjudged`].
 
 use std::collections::BTreeSet;
+use std::ops::Range;
 
 use tree_sitter::Node;
 
-use crate::query::dropped_errors::{callee, method_call, text, token_calls};
+use super::lazy;
+use crate::query::dropped_errors::{TokenCall, callee, method_call, text, token_calls};
 use crate::query::effects::compact_path;
 
 /// Where the code of an async region is written.
@@ -53,6 +55,25 @@ pub(super) enum Class {
     Offloaded,
     /// Not known: a closure that something unknown calls.
     Unjudged,
+    /// None: a closure that nothing calls.
+    Never,
+}
+
+impl Class {
+    /// The class of code that runs in each of `classes`. The thread that the
+    /// lane asks about wins: the code does run there.
+    fn of_all(classes: &BTreeSet<Self>) -> Self {
+        let mut all = classes
+            .iter()
+            .copied()
+            .filter(|class| *class != Self::Never);
+        match (all.next(), all.next()) {
+            (None, _) => Self::Never,
+            (Some(only), None) => only,
+            (Some(first @ (Self::Async(_) | Self::Caller)), _) => first,
+            _ => Self::Unjudged,
+        }
+    }
 }
 
 /// Callees that run a closure on a thread that may block.
@@ -135,6 +156,22 @@ const IMMEDIATE: [&str; 54] = [
     "map_ok",
 ];
 
+/// Those of [`IMMEDIATE`] that an iterator calls only when its items are
+/// pulled.
+const LAZY: [&str; 11] = [
+    "filter",
+    "filter_map",
+    "filter_ok",
+    "flat_map",
+    "inspect",
+    "map",
+    "map_ok",
+    "map_while",
+    "scan",
+    "skip_while",
+    "take_while",
+];
+
 /// Functions that call their closure before they return.
 const IMMEDIATE_FUNCTIONS: [&str; 2] = ["catch_unwind", "scope"];
 
@@ -156,6 +193,8 @@ struct Region {
     parent: usize,
     kind: RegionKind,
     handed: Handed,
+    /// The bytes of the source it covers.
+    bytes: Range<usize>,
 }
 
 /// The last segment of `path`.
@@ -172,6 +211,18 @@ pub(super) struct Receiver {
     pub(super) name: String,
     /// Whether it is called as a method.
     pub(super) by_method: bool,
+    /// Which argument of the callee it is, `self` counted as the first.
+    pub(super) position: usize,
+}
+
+/// A parameter that takes a closure.
+#[derive(Debug)]
+struct ClosureParameter {
+    name: String,
+    /// As in [`Receiver::position`].
+    position: usize,
+    /// Whether the body names it at all.
+    is_mentioned: bool,
 }
 
 /// One call.
@@ -195,10 +246,10 @@ pub(super) struct Shape<T> {
     regions: Vec<Region>,
     /// In source order, but for those of a macro, which are together.
     pub(super) sites: Vec<Site<T>>,
-    /// Names of the parameters that take a closure.
-    closures: BTreeSet<String>,
-    /// Where such a parameter is handed on, and to which calls.
-    handed_on: Vec<(usize, Handed)>,
+    closures: Vec<ClosureParameter>,
+    /// The region where such a parameter is handed on, its name, and the calls
+    /// it is handed to.
+    handed_on: Vec<(usize, String, Handed)>,
     /// The region of each macro whose calls were not read.
     unread_macros: Vec<usize>,
 }
@@ -223,13 +274,32 @@ pub(super) fn function_item(root: Node<'_>) -> Option<Node<'_>> {
 
 /// The parameters of `function` as (name, type) nodes.
 pub(in crate::query) fn parameters(function: Node<'_>) -> Vec<(Node<'_>, Node<'_>)> {
-    let Some(list) = function.child_by_field_name("parameters") else {
-        return Vec::new();
-    };
+    placed_parameters(function)
+        .into_iter()
+        .map(|(_, name, ty)| (name, ty))
+        .collect()
+}
+
+/// The nodes in a list of parameters or arguments that are one.
+fn items_of(list: Node<'_>) -> Vec<Node<'_>> {
     let mut cursor = list.walk();
     list.named_children(&mut cursor)
-        .filter_map(|parameter| {
+        .filter(|child| !child.is_extra() && child.kind() != "attribute_item")
+        .collect()
+}
+
+/// As [`parameters`], each with its position. A plain `self` has no type and is
+/// left out, but it is counted.
+fn placed_parameters(function: Node<'_>) -> Vec<(usize, Node<'_>, Node<'_>)> {
+    function
+        .child_by_field_name("parameters")
+        .map(items_of)
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(position, parameter)| {
             Some((
+                position,
                 parameter.child_by_field_name("pattern")?,
                 parameter.child_by_field_name("type")?,
             ))
@@ -278,15 +348,19 @@ fn takes_closure(function: Node<'_>, ty: Node<'_>, source: &str) -> bool {
 
 /// The call `argument` is handed to, when it is directly an argument.
 fn receiver_of(argument: Node<'_>, source: &str) -> Option<Receiver> {
-    let call = argument
+    let arguments = argument
         .parent()
-        .filter(|parent| parent.kind() == "arguments")?
-        .parent()?;
+        .filter(|parent| parent.kind() == "arguments")?;
+    let position = items_of(arguments)
+        .into_iter()
+        .position(|item| item == argument)?;
+    let call = arguments.parent()?;
     if let Some((_, name, _)) = method_call(call, source) {
         return Some(Receiver {
             written: String::new(),
             name: name.to_owned(),
             by_method: true,
+            position: position + 1,
         });
     }
     let path = compact_path(text(callee(call)?, source));
@@ -294,6 +368,7 @@ fn receiver_of(argument: Node<'_>, source: &str) -> Option<Receiver> {
         name: path.rsplit("::").next()?.to_owned(),
         written: path,
         by_method: false,
+        position,
     })
 }
 
@@ -319,6 +394,9 @@ struct Handed {
     /// Whether the outermost of them, or the closure itself when there is
     /// none, is called on the spot: `(|| ..)()`.
     called_here: bool,
+    /// Where the closure runs instead, when a lazy iterator takes it: the
+    /// places that use the iterator.
+    pulled: Option<lazy::Uses>,
 }
 
 impl Handed {
@@ -327,10 +405,15 @@ impl Handed {
         let mut inner = out_of_parentheses(closure);
         while let Some(receiver) = receiver_of(inner, source) {
             let by_method = receiver.by_method;
+            let is_lazy = by_method && LAZY.contains(&receiver.name.as_str());
             handed.receivers.push(receiver);
             let call = inner.parent().and_then(|arguments| arguments.parent());
             match call {
                 Some(call) if !by_method => inner = out_of_parentheses(call),
+                Some(call) if is_lazy => {
+                    handed.pulled = lazy::uses(call, source, |node| macro_calls(node, source).1);
+                    return handed;
+                }
                 _ => return handed,
             }
         }
@@ -356,6 +439,15 @@ impl Handed {
             || self.called_here.then_some(ClosureUse::CallsHere),
             |to| helper(to).or_else(|| ClosureUse::by_name(to)),
         )
+    }
+}
+
+impl Handed {
+    /// The places where a lazy iterator calls the closure, unless `helper`
+    /// knows better: a function of the repository may be called `map` too.
+    fn pulled_at(&self, helper: impl Fn(&Receiver) -> Option<ClosureUse>) -> Option<&lazy::Uses> {
+        let uses = self.pulled.as_ref()?;
+        helper(self.taker()?).is_none().then_some(uses)
     }
 }
 
@@ -393,13 +485,12 @@ pub(super) fn read<'t, T>(
             parent: 0,
             kind: RegionKind::Body(body),
             handed: Handed::default(),
+            bytes: function.byte_range(),
         }],
         sites: Vec::new(),
-        closures: parameters(function)
-            .iter()
-            .filter(|(_, ty)| takes_closure(function, *ty, source))
-            .map(|(name, _)| text(*name, source).to_owned())
-            .collect(),
+        closures: code
+            .map(|code| closure_parameters(function, code, source))
+            .unwrap_or_default(),
         handed_on: Vec::new(),
         unread_macros: Vec::new(),
     };
@@ -424,6 +515,7 @@ pub(super) fn read<'t, T>(
                 parent: outer,
                 kind,
                 handed: Handed::of(node, source),
+                bytes: node.byte_range(),
             });
             shape.regions.len() - 1
         });
@@ -437,10 +529,11 @@ pub(super) fn read<'t, T>(
                     shape.sites.push(site);
                 }
             }
-            "identifier" if shape.closures.contains(text(node, source)) => {
+            "identifier" if shape.takes(text(node, source)) => {
                 let handed = Handed::of(node, source);
                 if !handed.receivers.is_empty() {
-                    shape.handed_on.push((region, handed));
+                    let name = text(node, source).to_owned();
+                    shape.handed_on.push((region, name, handed));
                 }
             }
             _ => {}
@@ -455,6 +548,60 @@ pub(super) fn read<'t, T>(
         pending[first..].reverse();
     }
     shape
+}
+
+/// The calls among the tokens of a macro, and whether a closure, an `async`
+/// block or an offloading call among them hides where they run.
+fn macro_calls<'s>(node: Node<'_>, source: &'s str) -> (Vec<TokenCall<'s>>, bool) {
+    let is_quoting = |name: &str| QUOTING.contains(&last_name(&compact_path(name)));
+    if node
+        .child_by_field_name("macro")
+        .is_some_and(|name| is_quoting(text(name, source)))
+    {
+        return (Vec::new(), false);
+    }
+    let mut calls = Vec::new();
+    let mut opaque = false;
+    let mut pending = vec![node];
+    while let Some(tree) = pending.pop() {
+        let mut cursor = tree.walk();
+        let (mut name, mut before) = ("", "");
+        for token in tree.children(&mut cursor) {
+            let word = text(token, source);
+            let quoted = before == "!" && is_quoting(name);
+            (name, before) = (before, word);
+            if token.kind() == "token_tree" {
+                if !quoted {
+                    pending.push(token);
+                }
+            } else {
+                opaque |= matches!(word, "|" | "||" | "async" | "fn") || OFFLOADERS.contains(&word);
+            }
+        }
+        if tree.kind() == "token_tree" {
+            calls.extend(token_calls(tree, source));
+        }
+    }
+    (calls, opaque)
+}
+
+/// The parameters of `function` that take a closure. One that `code` takes
+/// apart, as in `(first, second): (F, G)`, has no name to follow.
+fn closure_parameters(function: Node<'_>, code: Node<'_>, source: &str) -> Vec<ClosureParameter> {
+    placed_parameters(function)
+        .into_iter()
+        .filter(|(_, name, ty)| {
+            matches!(name.kind(), "identifier" | "_") && takes_closure(function, *ty, source)
+        })
+        .map(|(position, name, _)| {
+            let name = text(name, source);
+            ClosureParameter {
+                name: name.to_owned(),
+                position,
+                is_mentioned: name != "_" && lazy::mentions(text(code, source), name),
+            }
+        })
+        .collect()
 }
 
 fn site<'t, T>(
@@ -483,6 +630,11 @@ fn site<'t, T>(
 }
 
 impl<T> Shape<T> {
+    /// Whether a parameter called `name` takes a closure.
+    fn takes(&self, name: &str) -> bool {
+        self.closures.iter().any(|parameter| parameter.name == name)
+    }
+
     /// Gives each function called by a path the last name of its full path, so
     /// that `use store::load as read` hides nothing. `full_path` is asked for
     /// every path as written.
@@ -495,7 +647,7 @@ impl<T> Shape<T> {
             .regions
             .iter_mut()
             .map(|region| &mut region.handed)
-            .chain(self.handed_on.iter_mut().map(|(_, handed)| handed))
+            .chain(self.handed_on.iter_mut().map(|(_, _, handed)| handed))
             .flat_map(|handed| &mut handed.receivers)
             .map(|to| (&to.written, &mut to.name, to.by_method));
         for (written, name, by_method) in sites.chain(receivers) {
@@ -519,36 +671,7 @@ impl<T> Shape<T> {
         region: usize,
         judge: &mut impl FnMut(Call<'t, '_>) -> T,
     ) {
-        let is_quoting = |name: &str| QUOTING.contains(&last_name(&compact_path(name)));
-        if node
-            .child_by_field_name("macro")
-            .is_some_and(|name| is_quoting(text(name, source)))
-        {
-            return;
-        }
-        let mut calls = Vec::new();
-        let mut opaque = false;
-        let mut pending = vec![node];
-        while let Some(tree) = pending.pop() {
-            let mut cursor = tree.walk();
-            let (mut name, mut before) = ("", "");
-            for token in tree.children(&mut cursor) {
-                let word = text(token, source);
-                let quoted = before == "!" && is_quoting(name);
-                (name, before) = (before, word);
-                if token.kind() == "token_tree" {
-                    if !quoted {
-                        pending.push(token);
-                    }
-                } else {
-                    opaque |=
-                        matches!(word, "|" | "||" | "async" | "fn") || OFFLOADERS.contains(&word);
-                }
-            }
-            if tree.kind() == "token_tree" {
-                calls.extend(token_calls(tree, source));
-            }
-        }
+        let (calls, opaque) = macro_calls(node, source);
         if opaque {
             if !calls.is_empty() {
                 self.unread_macros.push(region);
@@ -582,56 +705,123 @@ impl<T> Shape<T> {
     /// The class of each region. `helper` says what a function of the
     /// repository does with a closure it is given, when it knows.
     pub(super) fn classes(&self, helper: impl Fn(&Receiver) -> Option<ClosureUse>) -> Vec<Class> {
-        let mut classes: Vec<Class> = Vec::with_capacity(self.regions.len());
-        // A region comes after the one around it.
-        for region in &self.regions {
-            let outer = classes.get(region.parent).copied();
-            let class = match (&region.kind, outer) {
-                (RegionKind::Body(class), _) => *class,
-                (_, None) => Class::Unjudged,
-                (RegionKind::Async(context), Some(outer)) => {
-                    // `block_on` polls it on this very thread.
-                    let polled_here = region
-                        .handed
-                        .taker()
-                        .is_some_and(|to| to.name == "block_on");
-                    if polled_here && outer == Class::Offloaded {
-                        Class::Offloaded
-                    } else {
-                        Class::Async(*context)
-                    }
+        // A region waits for the one around it, and a closure in a lazy
+        // iterator for the later ones that pull the items.
+        let mut classes: Vec<Option<Class>> = vec![None; self.regions.len()];
+        loop {
+            let mut found = false;
+            for (index, region) in self.regions.iter().enumerate() {
+                if classes[index].is_none() {
+                    classes[index] = self.class_of(region, &classes, &helper);
+                    found |= classes[index].is_some();
                 }
-                (RegionKind::Closure, Some(Class::Offloaded)) => Class::Offloaded,
-                (RegionKind::Closure, Some(outer)) => match region.handed.closure_use(&helper) {
-                    Some(ClosureUse::Offloads) => Class::Offloaded,
-                    Some(ClosureUse::CallsHere) => outer,
-                    None => Class::Unjudged,
-                },
-            };
-            classes.push(class);
+            }
+            if !found {
+                break;
+            }
         }
         classes
+            .into_iter()
+            .map(|class| class.unwrap_or(Class::Unjudged))
+            .collect()
     }
 
-    /// What this function does with a closure it is given, when its body says.
-    pub(super) fn closure_use(&self) -> Option<ClosureUse> {
+    /// The class of `region`, once those it depends on are in `classes`.
+    fn class_of(
+        &self,
+        region: &Region,
+        classes: &[Option<Class>],
+        helper: impl Fn(&Receiver) -> Option<ClosureUse>,
+    ) -> Option<Class> {
+        if let RegionKind::Body(class) = region.kind {
+            return Some(class);
+        }
+        let outer = classes[region.parent]?;
+        if outer == Class::Never {
+            return Some(outer);
+        }
+        if let RegionKind::Async(context) = region.kind {
+            // `block_on` polls it on this very thread.
+            let polled_here = region
+                .handed
+                .taker()
+                .is_some_and(|to| to.name == "block_on");
+            return Some(if polled_here && outer == Class::Offloaded {
+                outer
+            } else {
+                Class::Async(context)
+            });
+        }
+        if let Some(uses) = region.handed.pulled_at(&helper) {
+            return self.class_of_uses(uses, classes);
+        }
+        if outer == Class::Offloaded {
+            return Some(outer);
+        }
+        Some(match region.handed.closure_use(helper) {
+            Some(ClosureUse::Offloads) => Class::Offloaded,
+            Some(ClosureUse::CallsHere) => outer,
+            Some(ClosureUse::Drops) => Class::Never,
+            None => Class::Unjudged,
+        })
+    }
+
+    /// The class of a closure that runs at each of `uses`, once theirs are in
+    /// `classes`.
+    fn class_of_uses(&self, uses: &lazy::Uses, classes: &[Option<Class>]) -> Option<Class> {
+        let mut all = uses
+            .at
+            .iter()
+            .map(|at| {
+                // The last region that holds it is the innermost.
+                let region = self
+                    .regions
+                    .iter()
+                    .rposition(|region| region.bytes.contains(at))?;
+                classes[region]
+            })
+            .collect::<Option<BTreeSet<Class>>>()?;
+        if uses.hidden {
+            all.insert(Class::Unjudged);
+        }
+        Some(Class::of_all(&all))
+    }
+
+    /// What this function does with the closure it is given as the argument at
+    /// `position`, when its body says.
+    pub(super) fn closure_use(&self, position: usize) -> Option<ClosureUse> {
+        let parameter = self
+            .closures
+            .iter()
+            .find(|parameter| parameter.position == position)?;
+        if !parameter.is_mentioned {
+            return Some(ClosureUse::Drops);
+        }
         let classes = self.classes(|_| None);
-        let on = |region: usize| match classes[region] {
+        let on = |class: Class| match class {
             Class::Offloaded => Some(ClosureUse::Offloads),
             Class::Async(AsyncContext::Function | AsyncContext::Entry) | Class::Caller => {
                 Some(ClosureUse::CallsHere)
             }
-            Class::Async(_) | Class::Unjudged => None,
+            Class::Async(_) | Class::Unjudged | Class::Never => None,
         };
         let called = self
             .sites
             .iter()
-            .filter(|site| self.closures.contains(&site.written))
-            .map(|site| on(site.region));
-        let handed_on = self.handed_on.iter().map(|(region, to)| {
-            // Off this thread at either step is off this thread.
-            Some(on(*region)?.max(to.closure_use(|_| None)?))
-        });
+            .filter(|site| site.written == parameter.name)
+            .map(|site| on(classes[site.region]));
+        let known: Vec<Option<Class>> = classes.iter().copied().map(Some).collect();
+        let handed_on = self
+            .handed_on
+            .iter()
+            .filter(|(_, name, _)| *name == parameter.name)
+            .map(|(region, _, to)| {
+                if let Some(uses) = to.pulled_at(|_| None) {
+                    return on(self.class_of_uses(uses, &known)?);
+                }
+                // Off this thread at either step is off this thread.
+                Some(on(classes[*region])?.max(to.closure_use(|_| None)?))
+            });
         let uses: BTreeSet<Option<ClosureUse>> = called.chain(handed_on).collect();
         match uses.into_iter().collect::<Vec<_>>().as_slice() {
             [only] => *only,
@@ -661,6 +851,8 @@ pub(super) enum ClosureUse {
     CallsHere,
     /// Calls it on a thread that may block.
     Offloads,
+    /// Never calls it.
+    Drops,
 }
 
 /// Whether something called `name` runs a closure at once, on the thread and
@@ -670,6 +862,7 @@ pub(in crate::query) fn runs_closure_here(name: &str, by_method: bool) -> Option
         written: String::new(),
         name: name.to_owned(),
         by_method,
+        position: 0,
     })
     .map(|closure_use| closure_use == ClosureUse::CallsHere)
 }
@@ -710,6 +903,7 @@ mod tests {
                     Class::Caller => "caller",
                     Class::Offloaded => "offloaded",
                     Class::Unjudged => "unjudged",
+                    Class::Never => "never",
                 };
                 format!("{}: {class}", site.written)
             })
@@ -819,5 +1013,6 @@ mod tests {
         assert!(IMMEDIATE.iter().all(|name| !OFFLOADERS.contains(name)));
         let distinct: BTreeSet<&str> = IMMEDIATE.into_iter().collect();
         assert_eq!(distinct.len(), IMMEDIATE.len());
+        assert!(LAZY.iter().all(|name| distinct.contains(name)));
     }
 }

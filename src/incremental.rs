@@ -219,10 +219,13 @@ use crate::{
 /// 51 -> 52: a path call carries the functions of its own file that it names
 /// (issue #739). A cache written before would keep the missing and wrong
 /// same-file edges of `super::f()`; caches must rebuild.
+/// 52 -> 53: a bare call carries the functions of its own file that a glob
+/// import brings in (issue #847). A cache written before would keep the edge of
+/// `load()` under `use super::*` to a method; caches must rebuild.
 /// Independent of this version, the cache records the writing binary's
 /// producer signature (issue #234): a signature mismatch invalidates reuse
 /// without a schema bump, and caches missing the signature always rebuild.
-pub(crate) const CACHE_SCHEMA_VERSION: u32 = 52;
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 53;
 
 /// Result of an incremental repository scan.
 #[derive(Debug, Clone, Eq, PartialEq)]

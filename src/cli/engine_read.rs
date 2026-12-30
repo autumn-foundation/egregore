@@ -273,6 +273,7 @@ fn plan_now(subcommand: &QuerySubcommand) -> Option<EngineRead> {
         | Q::AsyncBlocking(_)
         | Q::DroppedErrors(_)
         | Q::LockOrder(_)
+        | Q::WhoMatches(_)
         | Q::TestHazards { .. }
         | Q::HashOrder { .. }
         | Q::CallHabits { .. }

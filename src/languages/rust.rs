@@ -380,8 +380,16 @@ struct RustExtractor<'graph, 'source> {
     /// Where each `(module, bound name)` pair in [`Self::module_imports`] can
     /// be named; the widest of several `use` items.
     import_visibilities: BTreeMap<(Vec<String>, String), Visibility>,
-    /// Modules with a glob import, which can bind any name.
-    glob_import_modules: BTreeSet<Vec<String>>,
+    /// The module-level glob imports of each module that has one. A glob can
+    /// bind any name.
+    glob_imports: BTreeMap<Vec<String>, Vec<GlobImport>>,
+    /// Record IDs of the functions with a `cfg` of their own.
+    conditional_functions: BTreeSet<String>,
+    /// Paths of the modules with a `cfg` of their own.
+    conditional_modules: BTreeSet<Vec<String>>,
+    /// Qualified names of the `const`, `static` and `extern` items. A bare call
+    /// can name one, and it hides the globs of its module.
+    other_value_items: BTreeSet<String>,
     /// Qualified names of types with an inherent `impl` in this file. The
     /// crate must declare such a type, even when a macro hides the item.
     inherent_impl_types: BTreeSet<String>,
@@ -403,6 +411,28 @@ struct UnboundPath {
     local: Option<LocalName>,
     /// An enclosing block has a glob import.
     in_glob_block: bool,
+}
+
+/// One `*` leaf of a module-level `use`.
+struct GlobImport {
+    /// Crate-root-relative path of the module that it opens, `None` when the
+    /// module is certainly outside this file or its path is unknown here.
+    opened: Option<String>,
+    /// Where the names that it brings in can be named.
+    visibility: Visibility,
+    /// Whether the `use` item is under a `cfg`.
+    is_conditional: bool,
+}
+
+/// The module-level functions of one file. Methods and trait methods are not
+/// among them: a bare call never reaches one.
+#[derive(Default)]
+struct FreeFunctions {
+    /// Record IDs by qualified name, several for `cfg` alternatives.
+    by_path: BTreeMap<String, Vec<String>>,
+    /// Where each record ID can be named.
+    visibilities: BTreeMap<String, Visibility>,
+    simple_names: BTreeSet<String>,
 }
 
 /// The fact a bound path is stored on, by index.
@@ -522,7 +552,10 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             local_scopes: LocalScopes::default(),
             module_imports: BTreeMap::new(),
             import_visibilities: BTreeMap::new(),
-            glob_import_modules: BTreeSet::new(),
+            glob_imports: BTreeMap::new(),
+            conditional_functions: BTreeSet::new(),
+            conditional_modules: BTreeSet::new(),
+            other_value_items: BTreeSet::new(),
             inherent_impl_types: BTreeSet::new(),
             unbound_paths: Vec::new(),
             factless_calls: BTreeSet::new(),
@@ -650,6 +683,9 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
 
         let inline_has_path_override = is_inline && self.has_path_attribute(&run);
         self.module_names.push(local_name.clone());
+        if !own_cfg_gates(node, &run, self.source).is_empty() {
+            self.conditional_modules.insert(self.module_names.clone());
+        }
         self.owner_ids.push(id);
         if is_inline {
             self.inline_module_stack.push(local_name);
@@ -773,8 +809,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 imports.entry(simple).or_default().insert(path);
             }
             if has_glob_import(node) {
-                self.glob_import_modules.insert(self.module_names.clone());
-                self.record_glob_reexports(node);
+                self.record_glob_imports(node, &visibility);
             }
         }
         let name = import_name(self.node_text(node));
@@ -857,6 +892,9 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         };
         let qualified_name = self.qualify(&local_name);
         let id = self.add_symbol(node, symbol_kind, &qualified_name);
+        if matches!(symbol_kind, "const" | "static") {
+            self.other_value_items.insert(qualified_name.clone());
+        }
         self.definitions.insert(local_name.clone(), id.clone());
         self.definitions.insert(qualified_name.clone(), id.clone());
         // A trait body's simple name threads into its methods' match segments
@@ -1330,15 +1368,35 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         self.facts.call_sites.push(fact);
     }
 
-    /// Records the modules that a `pub use …::*;` re-exports, as the `*` of the
-    /// current module.
-    fn record_glob_reexports(&mut self, node: Node<'_>) {
+    /// Records the modules that a `use …::*;` opens in the current module. A
+    /// `pub use` re-exports them too, as the `*` of the module.
+    fn record_glob_imports(&mut self, node: Node<'_>, visibility: &Visibility) {
+        let mut opened = Vec::new();
+        collect_glob_paths(node, self.source, "", &mut opened);
+        let is_conditional =
+            !own_cfg_gates(node, &leading_attribute_run(node), self.source).is_empty();
+        for module in &opened {
+            let is_known = self.knows_crate_root() || module.split("::").next() != Some("crate");
+            let target = match bind_glob_path(module, &self.module_names) {
+                Some(PathBinding::InCrate(path)) if is_known => Some(path),
+                // A child module, unless the path starts at another crate.
+                Some(PathBinding::Named(path)) if !module.starts_with("::") => {
+                    Some(qualify_in(&self.module_names, &path))
+                }
+                _ => None,
+            };
+            self.glob_imports
+                .entry(self.module_names.clone())
+                .or_default()
+                .push(GlobImport {
+                    opened: target,
+                    visibility: visibility.clone(),
+                    is_conditional,
+                });
+        }
         if visibility_modifier(node).is_none() {
             return;
         }
-        let visibility = item_visibility(node, self.source, &self.module_names);
-        let mut opened = Vec::new();
-        collect_glob_paths(node, self.source, "", &mut opened);
         let path = self.module_names.iter().map(String::as_str).chain(["*"]);
         let path = path.collect::<Vec<_>>().join("::");
         for module in opened {
@@ -1355,9 +1413,9 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     /// Stores what every queued path refers to, now that the file's items and
     /// imports are all known.
     fn bind_paths(&mut self) {
-        let module_functions = self.module_functions();
+        let functions = self.free_functions();
         for unbound in std::mem::take(&mut self.unbound_paths) {
-            let binding = self.path_binding(&unbound, &module_functions);
+            let binding = self.path_binding(&unbound, &functions);
             match unbound.user {
                 PathUser::Definition(index) => {
                     self.facts.definitions[index].owner_path = binding;
@@ -1365,16 +1423,12 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 PathUser::CallSite(index) => {
                     let call = &self.facts.call_sites[index];
                     let own_functions = match (call.call_kind, call.callee_segments.last()) {
-                        (CallKind::Direct, _) => self.own_functions(&unbound, &module_functions),
-                        (CallKind::Path, Some(name)) => self.functions_at_path(
-                            &unbound,
-                            binding.as_ref(),
-                            name,
-                            &module_functions,
-                        ),
-                        _ => &[],
-                    }
-                    .to_vec();
+                        (CallKind::Direct, _) => self.own_functions(&unbound, &functions),
+                        (CallKind::Path, Some(name)) => self
+                            .functions_at_path(&unbound, binding.as_ref(), name, &functions)
+                            .to_vec(),
+                        _ => Vec::new(),
+                    };
                     let call = &mut self.facts.call_sites[index];
                     call.own_functions = own_functions;
                     call.callee_path = binding;
@@ -1407,14 +1461,19 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         }
     }
 
-    /// The record IDs of this file's module-level functions by qualified name,
-    /// several for `cfg` alternatives. Methods and trait methods are not among
-    /// them: a bare call never reaches one.
-    fn module_functions(&self) -> BTreeMap<String, Vec<String>> {
-        let mut functions: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    /// This file's module-level functions.
+    fn free_functions(&self) -> FreeFunctions {
+        let mut functions = FreeFunctions::default();
         for definition in &self.facts.definitions {
             if is_free_function(definition) {
                 functions
+                    .simple_names
+                    .insert(definition.simple_name.clone());
+                functions
+                    .visibilities
+                    .insert(definition.id.clone(), definition.visibility.clone());
+                functions
+                    .by_path
                     .entry(definition.qualified_name.clone())
                     .or_default()
                     .push(definition.id.clone());
@@ -1427,22 +1486,113 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     /// #716), empty when something nearer can bind the name: an enclosing
     /// block, a block's glob import, or a module-level import. An import and a
     /// function of one name are `cfg` alternatives, or the import is a type or
-    /// a module. A module-level glob import never wins over the module's items.
-    fn own_functions<'functions>(
-        &self,
-        unbound: &UnboundPath,
-        module_functions: &'functions BTreeMap<String, Vec<String>>,
-    ) -> &'functions [String] {
+    /// a module. A module-level glob import never wins over the module's items;
+    /// without one of that name, it can bring the function in (issue #847).
+    fn own_functions(&self, unbound: &UnboundPath, functions: &FreeFunctions) -> Vec<String> {
         let module = &unbound.module_names;
         if unbound.local.is_some()
             || unbound.in_glob_block
             || self.module_binds(module, &unbound.path)
         {
-            return &[];
+            return Vec::new();
         }
-        module_functions
+        functions
+            .by_path
             .get(&qualify_in(module, &unbound.path))
-            .map_or(&[], Vec::as_slice)
+            .cloned()
+            .unwrap_or_else(|| self.functions_through_globs(module, &unbound.path, functions))
+    }
+
+    /// The functions of this file that the glob imports of `module` bring in as
+    /// `name`, through the globs of the opened modules too.
+    ///
+    /// A second glob that supplies another `name` is a compile error, so a glob
+    /// that leads out of the file does not make the answer less certain. The
+    /// exception is a `cfg` alternative: next to another glob, a glob or a
+    /// module on the way or a found function under a `cfg` can give way to that
+    /// other glob. A `cfg` on a module around the caller holds for both.
+    /// Then the result is empty, as when a module on the way has another item
+    /// or an import called `name`.
+    fn functions_through_globs(
+        &self,
+        module: &[String],
+        name: &str,
+        functions: &FreeFunctions,
+    ) -> Vec<String> {
+        if !functions.simple_names.contains(name)
+            || self.other_value_items.contains(&qualify_in(module, name))
+        {
+            return Vec::new();
+        }
+        let mut found: BTreeSet<&String> = BTreeSet::new();
+        let mut has_other_globs = false;
+        let mut is_conditional = false;
+        // Each module to read, with the innermost module that holds every glob
+        // on the way there: an item passes them all when it is visible there.
+        let mut pending = vec![(module.to_vec(), module.to_vec())];
+        let mut seen: BTreeSet<(Vec<String>, Vec<String>)> = BTreeSet::new();
+        while let Some((reader, viewer)) = pending.pop() {
+            let globs = self
+                .glob_imports
+                .get(&reader)
+                .map_or(&[][..], Vec::as_slice);
+            has_other_globs |= globs.len() > 1;
+            is_conditional |= globs.iter().any(|glob| glob.is_conditional);
+            let viewer_path = viewer.join("::");
+            for glob in globs {
+                let Some(opened) = &glob.opened else {
+                    continue;
+                };
+                let target: Vec<String> = opened
+                    .split("::")
+                    .filter(|segment| !segment.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect();
+                if !glob.visibility.reaches(&viewer_path) || self.path_is_imported(&target) {
+                    continue;
+                }
+                is_conditional |= (1..=target.len()).any(|depth| {
+                    let path = &target[..depth];
+                    !module.starts_with(path) && self.conditional_modules.contains(path)
+                });
+                let item = qualify_in(&target, name);
+                if self.module_binds(&target, name) || self.other_value_items.contains(&item) {
+                    return Vec::new();
+                }
+                if let Some(ids) = functions.by_path.get(&item) {
+                    // An item hides the globs of its module, visible or not.
+                    found.extend(ids.iter().filter(|id| {
+                        functions
+                            .visibilities
+                            .get(*id)
+                            .is_some_and(|visibility| visibility.reaches(&viewer_path))
+                    }));
+                    continue;
+                }
+                let shared = viewer
+                    .iter()
+                    .zip(&target)
+                    .take_while(|(one, two)| one == two)
+                    .count();
+                let next = (target, viewer[..shared].to_vec());
+                if seen.insert(next.clone()) {
+                    pending.push(next);
+                }
+            }
+        }
+        is_conditional |= found
+            .iter()
+            .any(|id| self.conditional_functions.contains(*id));
+        if has_other_globs && is_conditional {
+            return Vec::new();
+        }
+        found.into_iter().cloned().collect()
+    }
+
+    /// Whether a module-level import can bind a segment of the
+    /// crate-root-relative path `segments`.
+    fn path_is_imported(&self, segments: &[String]) -> bool {
+        (0..segments.len()).any(|at| self.module_binds(&segments[..at], &segments[at]))
     }
 
     /// The functions of this file that the call `<path>::name()` certainly means
@@ -1453,7 +1603,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         unbound: &UnboundPath,
         binding: Option<&PathBinding>,
         name: &str,
-        module_functions: &'functions BTreeMap<String, Vec<String>>,
+        functions: &'functions FreeFunctions,
     ) -> &'functions [String] {
         let head = unbound.path.split("::").next().unwrap_or_default();
         let written = if matches!(head, "self" | "super") {
@@ -1481,12 +1631,10 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             return &[];
         };
         let segments: Vec<String> = path.split("::").map(ToOwned::to_owned).collect();
-        let is_imported =
-            (0..segments.len()).any(|at| self.module_binds(&segments[..at], &segments[at]));
-        if is_imported {
+        if self.path_is_imported(&segments) {
             return &[];
         }
-        module_functions.get(&path).map_or(&[], Vec::as_slice)
+        functions.by_path.get(&path).map_or(&[], Vec::as_slice)
     }
 
     /// Whether a module-level import of `module` binds `name`.
@@ -1509,7 +1657,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     fn path_binding(
         &self,
         unbound: &UnboundPath,
-        module_functions: &BTreeMap<String, Vec<String>>,
+        functions: &FreeFunctions,
     ) -> Option<PathBinding> {
         let module = &unbound.module_names;
         let (head, rest) = unbound
@@ -1523,7 +1671,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         }
         let qualified = qualify_in(module, head);
         let is_function_name = rest.is_none() && !head.starts_with(char::is_uppercase);
-        if is_function_name && unbound.local.is_none() && module_functions.contains_key(&qualified)
+        if is_function_name && unbound.local.is_none() && functions.by_path.contains_key(&qualified)
         {
             // The module's own function; an import of the same name can only be
             // a type or a module.
@@ -1559,7 +1707,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         // A prelude type, unless a glob import can shadow it.
         (matches!(head, "Box" | "Option" | "Result" | "String" | "Vec")
             && !unbound.in_glob_block
-            && !self.glob_import_modules.contains(module))
+            && !self.glob_imports.contains_key(module))
         .then_some(PathBinding::External)
     }
 
@@ -2753,6 +2901,9 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             self.emit_unsafe_site(node, "fn");
         }
         if !signature_is_trait_method(node) {
+            if let Some(name) = node_name(node, self.source) {
+                self.other_value_items.insert(self.qualify(&name));
+            }
             // Foreign (`extern` block) declaration: symbol-less, out of scope.
             self.walk_children(node);
             return;
@@ -3020,6 +3171,9 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         // Stamped only when the chain is non-empty — ungated symbols carry no
         // `cfg` field, never a fabricated gate. Additive, never an identity
         // input.
+        if node.kind() == "function_item" && !own_cfg_gates(node, run, self.source).is_empty() {
+            self.conditional_functions.insert(id.clone());
+        }
         let cfg_gates = self.cfg_gate_chain(node, run);
         if !cfg_gates.is_empty() {
             record = record.with_cfg(cfg_gates);

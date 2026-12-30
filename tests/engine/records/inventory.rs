@@ -123,6 +123,12 @@ fn many_kinds(root: &Path) {
     };
     put("src/lib.rs", CODE);
     put("src/twins.rs", &twins());
+    put(
+        "src/signal.rs",
+        "pub enum Signal { Go, Slow, Stop }\n\
+         pub fn moves(s: &Signal) -> bool { match s { Signal::Go | Signal::Slow => true, _ => false } }\n\
+         pub fn halts(s: &Signal) -> bool { matches!(s, Signal::Stop) }\n",
+    );
     put("src/broken.rs", "pub fn whole() {}\npub fn half( {\n");
     put(
         "tool.py",
@@ -170,6 +176,8 @@ fn a_lane_that_lists_code_answers_from_the_store_as_from_a_scan() {
         &["call-habits"],
         &["call-habits", "--min-support", "3"],
         &["lock-order"],
+        &["who-matches", "Signal"],
+        &["who-matches", "Signal", "--names", "Slow"],
         &["unwrap-expect"],
         &["debt-markers"],
         &["manifest-deps"],
