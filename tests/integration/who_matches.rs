@@ -1076,7 +1076,11 @@ fn beside_a_glob(source: &str) -> Vec<String> {
         ),
         (
             "src/t.rs",
-            "pub struct fallback { pub x: u8 } pub enum other {}",
+            "pub struct fallback { pub x: u8 } pub enum other {} pub struct Thing { pub x: u8 }
+             pub mod renamed { pub use super::Thing as fallback; pub use super::Thing as middle; }
+             pub mod module { pub use crate::d::inner::fallback; }
+             pub mod glob { pub use super::*; pub use super::circle::*; }
+             pub mod circle { pub use super::glob::*; }",
         ),
     ])
 }
@@ -1110,6 +1114,10 @@ fn what_is_no_nearer_value_does_not_hide_a_lowercase_constant() {
         format!("use c::*; use d::inner::fallback; {G}"),
         format!("use c::*; use t::fallback; {G}"),
         format!("use c::*; use t::other as fallback; {G}"),
+        format!("use c::*; use t::renamed::fallback; {G}"),
+        format!("use c::*; use t::renamed::middle as fallback; {G}"),
+        format!("use c::*; use t::module::fallback; {G}"),
+        format!("use c::*; use t::glob::fallback; {G}"),
         format!("use c::*; pub struct S; impl S {{ pub fn fallback() {{}} }} {G}"),
         format!("use c::*; pub trait T {{ fn fallback(); }} {G}"),
         format!("use c::*; pub fn h() {{ fn fallback() {{}} }} {G}"),

@@ -261,11 +261,19 @@ impl<'a, 'g> Constants<'a, 'g> {
         if constants.names.is_empty() {
             return constants;
         }
-        let originals: BTreeSet<&str> = renames
-            .iter()
-            .filter(|(bound, _)| constants.names.contains(bound))
-            .map(|(_, path)| last_name(path))
-            .collect();
+        // What those names stand for, through each rename on the way.
+        let mut originals: BTreeSet<&str> = BTreeSet::new();
+        loop {
+            let known = originals.len();
+            for (bound, path) in &renames {
+                if constants.names.contains(bound) || originals.contains(bound.as_str()) {
+                    originals.insert(last_name(path));
+                }
+            }
+            if originals.len() == known {
+                break;
+            }
+        }
         found.retain(|(name, .., meaning, _)| {
             *meaning == Meaning::Constant
                 || constants.names.contains(*name)
@@ -427,8 +435,9 @@ impl<'a, 'g> Constants<'a, 'g> {
                 .filter_map(|(_, path)| path.rsplit_once("::"))
                 .filter_map(|(owner, last)| {
                     let owner = self.opened(owner, from);
-                    self.value(&owner, last, from, seen)
-                        .or_else(|| (!self.is_type(&owner, last)).then_some(false))
+                    self.value(&owner, last, from, seen).or_else(|| {
+                        (!self.is_type(&owner, last, &mut BTreeSet::new())).then_some(false)
+                    })
                 }),
         )
     }
@@ -442,17 +451,44 @@ impl<'a, 'g> Constants<'a, 'g> {
         )
     }
 
-    /// Whether `module` declares a type or a module `name`.
-    fn is_type(&self, module: &Module<'a>, name: &str) -> bool {
+    /// Whether `module` declares or re-exports a type or a module `name`.
+    /// `seen` ends a circle of re-exports.
+    fn is_type(
+        &self,
+        module: &Module<'a>,
+        name: &str,
+        seen: &mut BTreeSet<(Module<'a>, String)>,
+    ) -> bool {
+        if !seen.insert((module.clone(), name.to_owned())) {
+            return false;
+        }
         let path = if module.path.is_empty() {
             name.to_owned()
         } else {
             format!("{}::{name}", module.path)
         };
-        self.files.has_module(module.package.as_ref(), &path)
+        let is_declared = self.files.has_module(module.package.as_ref(), &path)
             || self.declared.iter().any(|item| {
                 item.meaning == Meaning::Type && item.name == name && module.is(&item.module)
-            })
+            });
+        is_declared
+            || self
+                .imports
+                .iter()
+                .filter(|import| module.is(&import.module))
+                .any(|import| {
+                    let from = &import.module;
+                    let mut named = import.bindings.iter().filter(|(bound, _)| bound == name);
+                    named.any(|(_, path)| {
+                        // One segment is a crate or a module.
+                        path.rsplit_once("::").is_none_or(|(owner, last)| {
+                            self.is_type(&self.opened(owner, from), last, seen)
+                        })
+                    }) || import
+                        .globs
+                        .iter()
+                        .any(|path| self.is_type(&self.opened(path, from), name, seen))
+                })
     }
 
     /// The module that `path` means in a `use` of the module `from`.
