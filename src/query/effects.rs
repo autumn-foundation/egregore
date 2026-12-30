@@ -1021,6 +1021,11 @@ pub(super) struct Function<'a> {
 
 impl<'a> Function<'a> {
     pub(super) fn read(record: &'a GraphRecord) -> Option<Self> {
+        Self::read_kinds(record, &["function", "method", "test"])
+    }
+
+    /// The same facts of a Rust `Symbol` whose kind is one of `kinds`.
+    pub(super) fn read_kinds(record: &'a GraphRecord, kinds: &[&str]) -> Option<Self> {
         let GraphRecord::Node {
             kind: NodeKind::Symbol,
             symbol_kind: Some(symbol_kind),
@@ -1035,15 +1040,14 @@ impl<'a> Function<'a> {
         else {
             return None;
         };
-        (language == "rust" && matches!(symbol_kind.as_str(), "function" | "method" | "test"))
-            .then_some(Self {
-                name,
-                path,
-                span: *span,
-                role: role.map(SymbolRole::as_str),
-                is_test: is_test_symbol(record),
-                body: stored_body(summary),
-            })
+        (language == "rust" && kinds.contains(&symbol_kind.as_str())).then_some(Self {
+            name,
+            path,
+            span: *span,
+            role: role.map(SymbolRole::as_str),
+            is_test: is_test_symbol(record),
+            body: stored_body(summary),
+        })
     }
 }
 
