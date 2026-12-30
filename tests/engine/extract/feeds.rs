@@ -14,7 +14,9 @@ use aletheia_egregore::engine::store::{
 use aletheia_egregore::feed_formats::{import_span_rollups, pick_repository_id};
 use aletheia_egregore::github::import::ImportOptions;
 use aletheia_egregore::github::state::State;
-use aletheia_egregore::ir::GraphRecord;
+use aletheia_egregore::ir::{
+    GraphRecord, NodeKind, agent_memory_stable_id, verification_stable_id,
+};
 use aletheia_egregore::local_project::{self, import_local_tasks};
 use tempfile::TempDir;
 
@@ -410,6 +412,47 @@ fn a_copied_deletion_leaves_what_a_feed_said_later() {
     assert!(live_after(Some(&new), &[gone]));
     // With no later word of a feed, the deletion counts.
     assert!(!live_after(None, &both));
+}
+
+/// Warden: what an agent says that it ran is agent memory, also when the
+/// record has the kind of a check. A `CommandEvidence` is always agent memory, so
+/// its kind tells: see `a_check_that_an_agent_wrote_verifies_no_claim`.
+#[test]
+fn what_an_agent_ran_is_no_check() {
+    let kinds = [
+        NodeKind::Verification,
+        NodeKind::TestRun,
+        NodeKind::CommandRun,
+        NodeKind::CIStatus,
+        NodeKind::BenchmarkRun,
+        NodeKind::CoverageReport,
+        NodeKind::ProofResult,
+    ];
+    for kind in kinds {
+        let (_dir, store) = open();
+        let said = |id: &str| {
+            let summary = "CommandRun exit=0".to_owned();
+            let mut record = GraphRecord::node(id.to_owned(), kind, None, None, None, summary);
+            if let GraphRecord::Node {
+                observed_at,
+                exit_code,
+                ..
+            } = &mut record
+            {
+                *observed_at = Some("2026-12-07T10:00:00Z".into());
+                *exit_code = Some(0);
+            }
+            record
+        };
+        let ran = agent_memory_stable_id(&["node", "ran"]);
+        let checked = verification_stable_id(&["node", "checked"]);
+        let records = [said(&ran), said(&checked)];
+        let done = copy_reports(&store, &records, &Copied::All).unwrap();
+        assert_eq!(find(&store, &ran).unwrap(), None, "{kind:?}");
+        assert_eq!(done.no_place, BTreeMap::from([(kind.as_str(), 1)]));
+        let check = find(&store, &checked).unwrap().unwrap();
+        assert_eq!(check.label, NodeLabel::Check, "{kind:?}");
+    }
 }
 
 #[test]

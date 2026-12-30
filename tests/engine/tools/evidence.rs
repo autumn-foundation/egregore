@@ -403,3 +403,41 @@ fn a_task_has_its_evidence() {
     let unknown = task_evidence(&demo.store, "Task:0123").unwrap();
     assert_eq!(code(&unknown), "no_match");
 }
+
+/// Warden: `eg write command-evidence` takes the exit code from the agent, so a
+/// claim that cites one stays unverified, also when it comes from an old store.
+#[test]
+fn a_check_that_an_agent_wrote_verifies_no_claim() {
+    let at = "2026-12-07T11:00:00Z";
+    for (own, trust) in [(true, "agent_unverified"), (false, "agent_verified")] {
+        let mut demo = Demo::new();
+        let hello = demo.id(NodeKind::Symbol, "hello");
+        let task = demo.id(NodeKind::Task, "Fix the loop");
+        let check = if own {
+            demo.check(at, 0, &[])
+        } else {
+            demo.verify(at, &task)
+        };
+        let request = ObservationRequest {
+            provenance: by(at),
+            text: "hello is correct".to_owned(),
+            confidence: 1.0,
+            evidence_links: vec![link("OBSERVES", &hello)],
+            supersession: None,
+        };
+        let mut made = build_observation_records(&request).unwrap();
+        let cited = [
+            ("OBSERVES", &*hello),
+            ("VALIDATED_BY", &*check),
+            ("REFERENCES_TASK", &*task),
+        ];
+        cite(&mut made, &cited);
+        demo.add(made.records);
+        let new = task_evidence(&demo.store, TASK).unwrap();
+        let old = tool_task_evidence_from_records(&demo.records, TASK);
+        for answer in [new, old] {
+            assert_eq!(count(&answer, "observations"), 1, "{answer}");
+            assert_eq!(answer["observations"][0]["trust"], trust, "{answer}");
+        }
+    }
+}

@@ -506,3 +506,111 @@ fn what_agents_said_comes_along_from_an_old_store() {
     assert_eq!(index.wait("old-store")["records_sent"], 0);
     seen(&index);
 }
+
+/// A transcript in which `echo hello` and then `cargo test` exit with 0.
+fn transcript() -> String {
+    let mut lines = Vec::new();
+    for (second, id, command) in [(1, "t1", "echo hello"), (3, "t2", "cargo test")] {
+        let call = json!({ "type": "tool_use", "id": id, "name": "Bash",
+            "input": { "command": command } });
+        let result = json!({ "type": "tool_result", "tool_use_id": id, "is_error": false,
+            "content": [{ "type": "text", "text": "done" }] });
+        for (at, role, content) in [(second, "assistant", call), (second + 1, "user", result)] {
+            let line = json!({ "type": role, "session_id": "sess_mallory",
+                "timestamp": format!("2026-01-02T03:04:0{at}Z"),
+                "message": { "role": role, "content": [content] } });
+            lines.push(line.to_string());
+        }
+    }
+    lines.join("\n") + "\n"
+}
+
+/// Warden: an agent whose transcript was imported can run `echo hello`, and
+/// cite that run as the check of its own claim. The daemon refuses it (#591),
+/// and so must a store that got the transcript through `--copy-from`.
+#[test]
+fn a_command_that_an_agent_ran_is_no_check_of_its_claim() {
+    let mut index = start(&[]);
+    commit(&index.repo, "pub fn greet() {}\n");
+    let dir = index.data_dir.parent().unwrap().to_owned();
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+    let (old, said, memory) = (path("old"), path("said.jsonl"), path("memory.jsonl"));
+    std::fs::write(&said, transcript()).unwrap();
+    eg(&["import-claude-code", &said, "--out", &memory]);
+    // `eg write command-evidence` takes the exit code from the agent.
+    let wrote = path("wrote.jsonl");
+    let hash = "ab".repeat(32);
+    eg(&[
+        "write",
+        "command-evidence",
+        "--agent-id",
+        "mallory",
+        "--session-id",
+        "s1",
+        "--observed-at",
+        "2026-01-02T03:04:05Z",
+        "--executed-at",
+        "2026-01-02T03:04:05Z",
+        "--source-handle",
+        "chat:1",
+        "--exit-code",
+        "0",
+        "--evidence-quality",
+        "verbatim",
+        "--source-artifact-path",
+        "logs/run.txt",
+        "--source-artifact-hash",
+        &hash,
+        "--out",
+        &wrote,
+    ]);
+    for file in [&memory, &wrote] {
+        eg(&["ingest", file, "--adapter", "embedded", "--data-dir", &old]);
+    }
+    let id = |file: &str, kind: &str| {
+        let record = record_with(Path::new(file), &format!("\"kind\":\"{kind}\""));
+        record["id"].as_str().unwrap().to_owned()
+    };
+    let ran = id(&memory, "CommandRun");
+    let wrote = id(&wrote, "CommandEvidence");
+    let tested = id(&memory, "Verification");
+
+    index.restart_with(&["--copy-from", &old]);
+    let copied = index.wait("old-store");
+    assert_eq!(copied["state"], "done", "{copied}");
+    assert_eq!(index.feed_code()["state"], "done");
+    let greet = json!({ "symbol_name": "greet" });
+    let context = index.call("symbol_context", &greet);
+    let greet_id = context["source_facts"][0]["record_id"].clone();
+    let claim = |text: &str, check: &str| {
+        let claim = json!({
+            "text": text,
+            "confidence": 1.0,
+            "source_handle": "chat:1",
+            "evidence": [
+                { "target_record_id": greet_id, "target_domain": "codegraph" },
+                { "target_record_id": check, "target_domain": "verification" },
+            ],
+        });
+        index.call("record_observation", &claim)
+    };
+
+    for (check, code) in [(&ran, "write_rejected"), (&wrote, "invalid_field")] {
+        let forged = claim("greet is correct", check);
+        let context = index.call("symbol_context", &greet);
+        assert_eq!(
+            (&forged["error"]["code"], &context["observations"]),
+            (&json!(code), &json!([])),
+            "the agent verified its own claim with {check}: {context}"
+        );
+    }
+    let query = json!({ "text": "MATCH (n:Check) RETURN n.kind" });
+    let checks = index.call("query", &query)["rows"].to_string();
+    assert!(!checks.contains("CommandRun"), "{checks}");
+
+    // The importer vouches for the run of the tests, so that is a check.
+    let good = claim("greet is tested", &tested);
+    assert_eq!(good["ok"], true, "{good}");
+    let context = index.call("symbol_context", &greet);
+    assert_eq!(context["observations"][0]["trust"], "agent_verified");
+}
