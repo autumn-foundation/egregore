@@ -3546,10 +3546,24 @@ impl EmbeddedAletheiaSink {
 
 impl GraphSink for EmbeddedAletheiaSink {
     fn has_observation_at_commit(&self, record_id: &str, git_commit: &str) -> bool {
-        self.node_lookup
+        if self
+            .node_lookup
             .node_for_commit(record_id, git_commit)
             .is_some()
-            || self.history.holds_at(record_id, git_commit)
+        {
+            return true;
+        }
+        // The versions know what was there. The markers of such a store do not
+        // name what a commit retired.
+        if self.history.has_commit(git_commit) {
+            return self.history.holds_at(record_id, git_commit);
+        }
+        // Only a replayed fact carries over to the commits that leave it out:
+        // a captured benchmark run describes its own commit alone.
+        self.node_lookup
+            .delta_live_node(record_id, git_commit)
+            .and_then(|node| self.read_node_record_internal(record_id, node).ok())
+            .is_some_and(|record| crate::history_delta::is_replay_owned(&record))
     }
 
     fn temporal_observation_count(&self, record_id: &str) -> usize {
