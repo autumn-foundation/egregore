@@ -282,6 +282,126 @@ fn a_released_guard_is_not_held() {
     }
 }
 
+const B_THEN_A: &str = "consistent S.b > S.a @ f";
+
+/// The bodies that give other rows than `expected`, with those rows.
+fn wrong_rows<'c>(cases: &[(&'c str, &[&str])]) -> Vec<(&'c str, Vec<String>)> {
+    cases
+        .iter()
+        .map(|(body, expected)| (*body, *expected, body_rows(body)))
+        .filter(|(_, expected, rows)| rows != expected)
+        .map(|(body, _, rows)| (body, rows))
+        .collect()
+}
+
+#[test]
+fn an_assignment_works_out_its_right_side_first() {
+    let wrong = wrong_rows(&[
+        (
+            "*self.a.lock().unwrap() = make(*self.b.lock().unwrap());",
+            &[B_THEN_A],
+        ),
+        (
+            "*self.b.lock().unwrap() = self.a.lock().unwrap()[0];",
+            &[A_THEN_B],
+        ),
+        (
+            "self.a.lock().unwrap()[0] = *self.b.lock().unwrap();",
+            &[B_THEN_A],
+        ),
+        // A guard on the right is stored under the lock of the left side.
+        (
+            "let g = self.a.lock().unwrap(); *self.b.lock().unwrap() = g;",
+            &[A_THEN_B],
+        ),
+        // Both end with the statement.
+        (
+            "*self.a.lock().unwrap() = make(1); *self.b.lock().unwrap() = 1;",
+            &[],
+        ),
+        // `+=` on numbers is the same, on another type the left side is first.
+        (
+            "*self.b.lock().unwrap() += self.a.lock().unwrap()[0];",
+            &[A_THEN_B],
+        ),
+        (
+            "*self.a.lock().unwrap() += *self.b.lock().unwrap();",
+            &[A_THEN_B],
+        ),
+    ]);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_reference_into_a_guard_does_not_release_it() {
+    let wrong = wrong_rows(&[
+        (
+            "let data = &*self.a.lock().unwrap(); read(data); self.b.lock().unwrap();",
+            &[A_THEN_B],
+        ),
+        (
+            "let data = &*self.b.lock().unwrap(); read(data); self.a.lock().unwrap();",
+            &[B_THEN_A],
+        ),
+        (
+            "let data = &mut *self.a.lock().unwrap(); drop(data); self.b.lock().unwrap();",
+            &[A_THEN_B],
+        ),
+        (
+            "let mut data = &*self.a.lock().unwrap(); data = other(); self.b.lock().unwrap();",
+            &[A_THEN_B],
+        ),
+        (
+            "let data = &*self.a.lock().unwrap(); let d = data; drop(d); self.b.lock().unwrap();",
+            &[A_THEN_B],
+        ),
+        (
+            "let data = &*self.a.lock().unwrap(); { let d = data; } self.b.lock().unwrap();",
+            &[A_THEN_B],
+        ),
+        (
+            "let data = Some(&*self.a.lock().unwrap()); read(data); self.b.lock().unwrap();",
+            &[A_THEN_B],
+        ),
+        (
+            "let first = &self.a.lock().unwrap()[0]; read(first); self.b.lock().unwrap();",
+            &[A_THEN_B],
+        ),
+        (
+            "if let [x] = &*self.a.lock().unwrap() { read(x); self.b.lock().unwrap(); }",
+            &[A_THEN_B],
+        ),
+        (
+            "match &*self.a.lock().unwrap() { x => { read(x); self.b.lock().unwrap(); } }",
+            &[A_THEN_B],
+        ),
+        (
+            "read(Some(&*self.a.lock().unwrap()), 1).max(*self.b.lock().unwrap());",
+            &[A_THEN_B],
+        ),
+        // It ends with its block.
+        (
+            "{ let data = &*self.a.lock().unwrap(); read(data); } self.b.lock().unwrap();",
+            &[],
+        ),
+        // The guard next to a reference is still one.
+        (
+            "let (x, g) = (&*self.w.try_read().unwrap(), self.a.lock().unwrap()); drop(g); self.b.lock().unwrap();",
+            &["consistent S.w > S.a @ f", "consistent S.w > S.b @ f"],
+        ),
+        // A reference to a guard variable does not move it.
+        (
+            "let g = self.a.lock().unwrap(); read(Some(&g)); self.b.lock().unwrap();",
+            &[A_THEN_B],
+        ),
+        (
+            "let g = self.a.lock().unwrap(); let n = { &*g }; drop(g); self.b.lock().unwrap();",
+            &[],
+        ),
+    ]);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn a_guard_is_followed_from_variable_to_variable() {
     for (body, held) in [
