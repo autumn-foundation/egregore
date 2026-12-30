@@ -392,10 +392,9 @@ fn every_kind_of_impl_block_resolves() {
                 "resolved src/lib.rs:31",
             ),
             ("exported", "resolved src/lib.rs:30"),
-            // The compiler prints this type in another way than the source.
             (
                 "<dyn core::ops::function::Fn<(u8,), Output = u8> + core::marker::Send as f::Tr>::d",
-                "unresolved",
+                "resolved src/lib.rs:19",
             ),
         ],
     );
@@ -505,6 +504,257 @@ fn a_type_inside_another_is_told_from_one_with_its_name() {
             ("<(u8, app::c::P) as app::Job>::go", "unresolved"),
         ],
     );
+}
+
+/// Each type of an `impl` block, and its frame by rustc 1.95.0 and 1.100.1.
+/// `P` and `T` are in the modules `a` and `b`.
+const FUNCTION_TYPES: &[[&str; 3]] = &[
+    [
+        "fn(a::P)",
+        "<fn(app::a::P) as app::Job>::go",
+        "<fn(app::a::P) as app::Job>::go",
+    ],
+    [
+        "fn(b::P)",
+        "<fn(app::b::P) as app::Job>::go",
+        "<fn(app::b::P) as app::Job>::go",
+    ],
+    [
+        "fn(a::P, b::P) -> a::P",
+        "<fn(app::a::P,app::b::P) .> app::a::P as app::Job>::go",
+        "<fn(app::a::P, app::b::P) -> app::a::P as app::Job>::go",
+    ],
+    [
+        "fn() -> b::P",
+        "<fn() .> app::b::P as app::Job>::go",
+        "<fn() -> app::b::P as app::Job>::go",
+    ],
+    ["fn()", "<fn() as app::Job>::go", "<fn() as app::Job>::go"],
+    [
+        "fn(u8,) -> ()",
+        "<fn(u8) as app::Job>::go",
+        "<fn(u8) as app::Job>::go",
+    ],
+    [
+        "unsafe fn(a::P)",
+        "<unsafe fn(app::a::P) as app::Job>::go",
+        "<unsafe fn(app::a::P) as app::Job>::go",
+    ],
+    [
+        r#"extern "C" fn(a::P)"#,
+        r#"<extern "C" fn(app::a::P) as app::Job>::go"#,
+        r#"<extern "C" fn(app::a::P) as app::Job>::go"#,
+    ],
+    [
+        r#"unsafe extern "C" fn(a::P, ...)"#,
+        r#"<unsafe extern "C" fn(app::a::P, ::.) as app::Job>::go"#,
+        r#"<unsafe extern "C" fn(app::a::P, ...) as app::Job>::go"#,
+    ],
+    [
+        r#"extern "system" fn(b::P)"#,
+        r#"<extern "system" fn(app::b::P) as app::Job>::go"#,
+        r#"<extern "system" fn(app::b::P) as app::Job>::go"#,
+    ],
+    [
+        "for<'x> fn(&'x a::P) -> &'x u8",
+        "<fn(&app::a::P) .> &u8 as app::Job>::go",
+        "<for<'a> fn(&'a app::a::P) -> &'a u8 as app::Job>::go",
+    ],
+    [
+        "fn(x: b::P, _: u8)",
+        "<fn(app::b::P,u8) as app::Job>::go",
+        "<fn(app::b::P, u8) as app::Job>::go",
+    ],
+    [
+        "fn(fn(a::P) -> u8) -> fn(b::P)",
+        "<fn(fn(app::a::P) .> u8) .> fn(app::b::P) as app::Job>::go",
+        "<fn(fn(app::a::P) -> u8) -> fn(app::b::P) as app::Job>::go",
+    ],
+    [
+        "Option<fn(a::P)>",
+        "<core::option::Option<fn(app::a::P)> as app::Job>::go",
+        "<core::option::Option<fn(app::a::P)> as app::Job>::go",
+    ],
+    [
+        "fn() -> !",
+        "<fn() .> ! as app::Job>::go",
+        "<fn() -> ! as app::Job>::go",
+    ],
+    [
+        "Box<dyn Fn(a::P) -> u8>",
+        "<alloc::boxed::Box<dyn core::ops::function::Fn<(app::a::P,)>+Output = u8> as app::Job>::go",
+        "<alloc::boxed::Box<dyn core::ops::function::Fn<(app::a::P,), Output = u8>> as app::Job>::go",
+    ],
+    [
+        "Box<dyn Fn(b::P) -> u8>",
+        "<alloc::boxed::Box<dyn core::ops::function::Fn<(app::b::P,)>+Output = u8> as app::Job>::go",
+        "<alloc::boxed::Box<dyn core::ops::function::Fn<(app::b::P,), Output = u8>> as app::Job>::go",
+    ],
+    [
+        "Box<dyn Fn(a::P)>",
+        "<alloc::boxed::Box<dyn core::ops::function::Fn<(app::a::P,)>+Output = ()> as app::Job>::go",
+        "<alloc::boxed::Box<dyn core::ops::function::Fn<(app::a::P,), Output = ()>> as app::Job>::go",
+    ],
+    [
+        "Box<dyn FnMut() + Send>",
+        "<alloc::boxed::Box<dyn core::ops::function::FnMut<()>+Output = ()+core::marker::Send> as app::Job>::go",
+        "<alloc::boxed::Box<dyn core::ops::function::FnMut<(), Output = ()> + core::marker::Send> as app::Job>::go",
+    ],
+    [
+        "Box<dyn FnOnce(a::P, b::P) -> b::P + Send + Sync + 'static>",
+        "<alloc::boxed::Box<dyn core::ops::function::FnOnce<(app::a::P,app::b::P)>+Output = app::b::P+core::marker::Sync+core::marker::Send> as app::Job>::go",
+        "<alloc::boxed::Box<dyn core::ops::function::FnOnce<(app::a::P, app::b::P), Output = app::b::P> + core::marker::Send + core::marker::Sync> as app::Job>::go",
+    ],
+    [
+        "Box<dyn Send + a::T + Sync>",
+        "<alloc::boxed::Box<dyn app::a::T+core::marker::Sync+core::marker::Send> as app::Job>::go",
+        "<alloc::boxed::Box<dyn app::a::T + core::marker::Send + core::marker::Sync> as app::Job>::go",
+    ],
+    [
+        "Box<dyn (Fn(u8) -> u8) + Send>",
+        "<alloc::boxed::Box<dyn core::ops::function::Fn<(u8,)>+Output = u8+core::marker::Send> as app::Job>::go",
+        "<alloc::boxed::Box<dyn core::ops::function::Fn<(u8,), Output = u8> + core::marker::Send> as app::Job>::go",
+    ],
+    [
+        "*const fn(a::P)",
+        "<*const fn(app::a::P) as app::Job>::go",
+        "<*const fn(app::a::P) as app::Job>::go",
+    ],
+    [
+        "[fn(b::P);3]",
+        "<[fn(app::b::P); 3] as app::Job>::go",
+        "<[fn(app::b::P); 3] as app::Job>::go",
+    ],
+    [
+        "dyn a::T",
+        "<dyn app::a::T as app::Job>::go",
+        "<dyn app::a::T as app::Job>::go",
+    ],
+    [
+        "dyn b::T",
+        "<dyn app::b::T as app::Job>::go",
+        "<dyn app::b::T as app::Job>::go",
+    ],
+    [
+        "dyn a::T + Send",
+        "<dyn app::a::T+core::marker::Send as app::Job>::go",
+        "<dyn app::a::T + core::marker::Send as app::Job>::go",
+    ],
+    [
+        "dyn for<'x> Fn(&'x a::P) -> &'x u8",
+        "<dyn core::ops::function::Fn<(&app::a::P,)>+Output = &u8 as app::Job>::go",
+        "<dyn for<'a> core::ops::function::Fn<(&'a app::a::P,), Output = &'a u8> as app::Job>::go",
+    ],
+    [
+        "dyn a::G<a::P, O = b::P>",
+        "<dyn app::a::G<app::a::P>+O = app::b::P as app::Job>::go",
+        "<dyn app::a::G<app::a::P, O = app::b::P> as app::Job>::go",
+    ],
+    [
+        "dyn a::G<b::P, O=u8>",
+        "<dyn app::a::G<app::b::P>+O = u8 as app::Job>::go",
+        "<dyn app::a::G<app::b::P, O = u8> as app::Job>::go",
+    ],
+    [
+        "dyn std::any::Any + Send",
+        "<dyn core::any::Any+core::marker::Send as app::Job>::go",
+        "<dyn core::any::Any + core::marker::Send as app::Job>::go",
+    ],
+    [
+        "dyn Iterator<Item = a::P>",
+        "<dyn core::iter::traits::iterator::Iterator+Item = app::a::P as app::Job>::go",
+        "<dyn core::iter::traits::iterator::Iterator<Item = app::a::P> as app::Job>::go",
+    ],
+    [
+        "dyn Fn((u8,a::P))",
+        "<dyn core::ops::function::Fn<((u8,app::a::P),)>+Output = () as app::Job>::go",
+        "<dyn core::ops::function::Fn<((u8, app::a::P),), Output = ()> as app::Job>::go",
+    ],
+    [
+        "dyn Send",
+        "<dyn core::marker::Send as app::Job>::go",
+        "<dyn core::marker::Send as app::Job>::go",
+    ],
+    [
+        "dyn Fn(&dyn a::T)",
+        "<dyn core::ops::function::Fn<(&dyn app::a::T,)>+Output = () as app::Job>::go",
+        "<dyn for<'a> core::ops::function::Fn<(&'a dyn app::a::T + 'a,), Output = ()> as app::Job>::go",
+    ],
+];
+
+fn function_types(types: &[&str]) -> String {
+    let mut source = "pub mod a { pub struct P; pub trait T {} pub trait G<X> { type O; } }\n\
+         pub mod b { pub struct P; pub trait T {} }\n\
+         pub trait Job { fn go(&self); }\n"
+        .to_owned();
+    for of in types {
+        writeln!(source, "impl Job for {of} {{ fn go(&self) {{}} }}").expect("write");
+    }
+    source
+}
+
+/// Issue #868: types with one name in two modules, in a function pointer or a
+/// trait object.
+#[test]
+fn a_function_type_is_told_from_another_with_its_names() {
+    let types: Vec<&str> = FUNCTION_TYPES.iter().map(|[of, ..]| *of).collect();
+    let source = function_types(&types);
+    let files = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        ),
+        ("src/lib.rs", source.as_str()),
+    ];
+    let expected: Vec<String> = (0..types.len())
+        .map(|index| format!("resolved src/lib.rs:{}", index + 4))
+        .collect();
+    for compiler in [1, 2] {
+        let frames: Vec<&str> = FUNCTION_TYPES.iter().map(|row| row[compiler]).collect();
+        let found = places(&files, &frames);
+        for ((frame, found), expected) in frames.iter().zip(&found).zip(&expected) {
+            assert_eq!(found, expected, "{frame}");
+        }
+    }
+}
+
+/// A macro makes the block for `b`, so the scan has only the one for `a`.
+#[test]
+fn a_function_type_that_the_scan_does_not_have_is_not_another_one() {
+    for (of, frame) in [
+        ("fn(a::P)", "<fn(app::b::P) as app::Job>::go"),
+        ("fn() -> a::P", "<fn() -> app::b::P as app::Job>::go"),
+        ("fn() -> a::P", "<fn() .> app::b::P as app::Job>::go"),
+        ("fn(a::P)", "<unsafe fn(app::a::P) as app::Job>::go"),
+        ("fn(a::P)", "<fn(app::a::P, u8) as app::Job>::go"),
+        ("dyn a::T", "<dyn app::b::T as app::Job>::go"),
+        (
+            "dyn a::T",
+            "<dyn app::a::T + core::marker::Send as app::Job>::go",
+        ),
+        (
+            "Box<dyn Fn(a::P)>",
+            "<alloc::boxed::Box<dyn core::ops::function::Fn<(app::b::P,), Output = ()>> as app::Job>::go",
+        ),
+        (
+            "dyn Fn() -> a::P",
+            "<dyn core::ops::function::Fn<(), Output = app::b::P> as app::Job>::go",
+        ),
+        (
+            "dyn Iterator<Item = a::P>",
+            "<dyn core::iter::traits::iterator::Iterator+Item = app::b::P as app::Job>::go",
+        ),
+    ] {
+        let source = function_types(&[of]);
+        let files = [
+            (
+                "Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+            ),
+            ("src/lib.rs", source.as_str()),
+        ];
+        assert_eq!(places(&files, &[frame]), ["unresolved"], "{of} and {frame}");
+    }
 }
 
 #[test]

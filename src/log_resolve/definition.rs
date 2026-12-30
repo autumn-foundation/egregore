@@ -16,6 +16,7 @@ use super::frame_name::{
     FrameName, Segment, generics, is_ident, is_ident_char, split_once_outside, split_outside,
     without_generics,
 };
+use super::type_shape::{Bound, FnPointer, bounds_of, unwrapped};
 
 /// What a match reads of one symbol.
 #[derive(Debug, Clone, Copy)]
@@ -395,12 +396,25 @@ fn tight(text: &str) -> String {
     while let Some(c) = left.chars().next() {
         if c == '\'' {
             left = left[1..].trim_start_matches(is_ident_char).trim_start();
-            // The comma after a lifetime goes with it.
-            left = left.strip_prefix(',').unwrap_or(left);
+            // The comma after a lifetime argument goes with it. The one after
+            // the bound of `dyn Job + 'a, u8` does not.
+            if out.ends_with(['<', ',']) {
+                left = left.strip_prefix(',').unwrap_or(left);
+            }
         } else if is_ident_char(c) {
             let end = left.find(|c| !is_ident_char(c)).unwrap_or(left.len());
             let (word, after) = left.split_at(end);
             left = after;
+            if word == "for"
+                && let Some((_, after)) = after
+                    .trim_start()
+                    .strip_prefix('<')
+                    .and_then(|list| list.split_once('>'))
+            {
+                // `for<'a>` has only lifetimes.
+                left = after;
+                continue;
+            }
             if out.ends_with(is_ident_char) {
                 out.push(' ');
             }
@@ -434,6 +448,9 @@ impl Scope<'_> {
 
     /// Compares two types, or two traits, that [`tight`] made.
     fn type_fit(&self, shown: &str, written: &str, is_trait: bool) -> Fit {
+        let (shown, written) = (unwrapped(shown), unwrapped(written));
+        // `::std::fmt::Error`
+        let written = written.strip_prefix("::").unwrap_or(written);
         if shown == written && !shown.contains("::") {
             return Fit::Exact;
         }
@@ -460,17 +477,58 @@ impl Scope<'_> {
             let args = self.args_fit(split_args(shown).1, split_args(written).1);
             return args.min(self.path_fit(&path, &names, is_trait));
         }
-        // Types of functions and trait objects.
+        if let (Some(shown), Some(written)) = (FnPointer::parse(shown), FnPointer::parse(written)) {
+            return self.fn_fit(&shown, &written);
+        }
+        if let (Some(shown), Some(written)) = (bounds_of(shown), bounds_of(written)) {
+            return self.bounds_fit(&shown, &written);
+        }
         if without_paths(shown) == without_paths(written) {
-            return Fit::Exact;
+            Fit::Unknown
+        } else {
+            Fit::No
         }
-        let mut words = written.split(|c| !is_ident_char(c));
-        if words.any(|word| self.is_parameter(word))
-            && shown.chars().next() == written.chars().next()
-        {
-            return Fit::General;
+    }
+
+    fn fn_fit(&self, shown: &FnPointer<'_>, written: &FnPointer<'_>) -> Fit {
+        if shown.qualifiers != written.qualifiers || shown.inputs.len() != written.inputs.len() {
+            return Fit::No;
         }
-        Fit::No
+        let inputs = shown.inputs.iter().zip(&written.inputs);
+        inputs
+            .chain([(&shown.output, &written.output)])
+            .map(|(shown, written)| self.type_fit(shown, written, false))
+            .min()
+            .unwrap_or(Fit::Exact)
+    }
+
+    /// Compares the traits of two trait objects. Both are sorted by name,
+    /// because the compiler has an order of its own.
+    fn bounds_fit(&self, shown: &[Bound<'_>], written: &[Bound<'_>]) -> Fit {
+        if shown.len() != written.len() {
+            return Fit::No;
+        }
+        let both = shown.iter().zip(written);
+        let fits = both.map(|(shown, written)| self.bound_fit(shown, written));
+        fits.min().unwrap_or(Fit::Exact)
+    }
+
+    fn bound_fit(&self, shown: &Bound<'_>, written: &Bound<'_>) -> Fit {
+        let path = self.type_fit(shown.path, written.path, true);
+        let args = self.lists_fit(&shown.args, &written.args);
+        let of = |bound: &Bound<'_>, name: &str| -> Option<String> {
+            let mut types = bound.outputs.iter();
+            types
+                .find(|(other, _)| *other == name)
+                .map(|(_, of)| (*of).to_owned())
+        };
+        // The frame may show a type that a supertrait sets.
+        let names = shown.outputs.iter().chain(&written.outputs);
+        let outputs = names.map(|(name, _)| match (of(shown, name), of(written, name)) {
+            (Some(shown), Some(written)) => self.type_fit(&shown, &written, false),
+            _ => Fit::Unknown,
+        });
+        outputs.min().unwrap_or(Fit::Exact).min(path).min(args)
     }
 
     /// Compares the members of a tuple, or the type and the length of an array.
@@ -480,6 +538,8 @@ impl Scope<'_> {
             for part in split_outside(text, ",")? {
                 members.extend(split_outside(part, ";")?);
             }
+            // The comma of `(u8,)`.
+            members.pop_if(|last| last.is_empty());
             Some(members)
         };
         match (split(shown), split(written)) {
@@ -601,7 +661,11 @@ impl Scope<'_> {
         ) else {
             return Fit::Unknown;
         };
-        let both = shown.iter().zip(&written);
+        self.lists_fit(&shown, &written)
+    }
+
+    fn lists_fit(&self, shown: &[String], written: &[String]) -> Fit {
+        let both = shown.iter().zip(written);
         let both = both.map(|(shown, written)| self.type_fit(shown, written, false));
         // The compiler leaves a default argument out. The one of `PartialEq` is the
         // type itself. Any other that only the source writes may not be a default,

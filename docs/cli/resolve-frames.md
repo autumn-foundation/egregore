@@ -70,6 +70,7 @@ and no `at file:line` (issue #839). The name is matched as a whole:
 | `app::store::load` | The function `load` in the module `store` of the crate `app`. Never a `load` somewhere else. |
 | The crate | The package name, with `_` for `-`. A file in `src/bin`, `tests`, `examples` or `benches` is a crate of its own. |
 | `<app::Pool as app::Job>::run`, `app::a::<impl app::Job for app::Pool>::run` | The method in the `impl` block for that type and trait. Generic arguments tell `From<A>` from `From<B>`. |
+| `<fn(app::a::P) -> u8 as app::Job>::go`, `<dyn core::ops::function::Fn<(app::a::P,), Output = u8> as app::Job>::go` | The method in the block for `fn(a::P) -> u8`, or for `dyn Fn(a::P) -> u8`. Each input, the output, `unsafe`, the ABI, each trait and each associated type must fit. |
 | `app::Job::stop`, `<app::Pool as app::Job>::stop` | The default method of the trait, when no block of the type has the method. |
 | `app::load::{closure#0}` | A closure counts as the function that it is in. |
 | `app::outer::inner` | A function in a function. |
@@ -86,8 +87,8 @@ and no `at file:line` (issue #839). The name is matched as a whole:
 - **What cannot be told apart is not guessed.** When an `impl` block writes a
   type by an imported name, and the crate has several types with that name, the
   frame is `unresolved`. So is a function that a macro or a `derive` makes, a
-  trait object whose type the compiler spells in another way, a function in a
-  submodule of a test target, and a name that is cut off at 200 characters.
+  function in a submodule of a test target, and a name that is cut off at 200
+  characters.
 - A trait that the source writes without a path (`impl Write for Pool`) is taken
   for the one in the frame. The scan does not follow the import to its crate.
 

@@ -55,6 +55,7 @@ use frame_name::FrameName;
 pub(crate) mod definition;
 pub(crate) mod frame_name;
 mod spans;
+mod type_shape;
 
 pub use spans::{SpanBasis, SpanOutcome, SpanResolution, SpanTarget, resolve_spans, span_frame};
 
