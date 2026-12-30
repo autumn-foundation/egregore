@@ -19,8 +19,6 @@ use crate::engine::tools::view::{View, place};
 
 /// A deleted symbol or file, as it was just before.
 pub struct Gone {
-    /// The last time that it was there, on the line of `HEAD` where it was.
-    pub at: ValidTime,
     pub span: Option<Span>,
     /// The commit that gave it the content and the place that it had last.
     pub commit: Option<String>,
@@ -61,7 +59,6 @@ pub fn gone(view: &View<'_>, entry: &Entry) -> Result<Option<Gone>, ToolError> {
     };
     let since = placed(view, entry, at, span)?;
     Ok(Some(Gone {
-        at,
         span,
         commit: view.commit_at(repo, since)?,
         deletion,

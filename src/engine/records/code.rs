@@ -981,11 +981,11 @@ impl<'s> Code<'s> {
         gone(&self.view, entry)
     }
 
-    /// The record of a deleted node, as it was `at` its last time.
-    pub fn last_record(&self, entry: &Entry, at: ValidTime) -> Outcome<GraphRecord> {
-        let span = match entry.label {
-            NodeLabel::Symbol => self.view.span_at(entry, at, None)?,
-            _ => self.view.span(entry)?,
+    /// The record of a deleted node, with the place that it had last.
+    pub fn last_record(&self, entry: &Entry) -> Outcome<GraphRecord> {
+        let span = match self.gone(entry)? {
+            Some(gone) => gone.span,
+            None => self.view.span(entry)?,
         };
         self.record(entry, span)
     }

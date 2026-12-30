@@ -76,14 +76,10 @@ pub fn deleted(store: &Store, selectors: &[Selector]) -> Result<Deleted, ToolErr
         };
         for entry in entries.iter().filter(|entry| !entry.live) {
             if seen.insert(entry.id()) {
-                let gone = code.gone(entry)?;
-                let last = gone
-                    .as_ref()
-                    .map_or_else(|| crate::engine::tools::gone::before(entry), |gone| gone.at);
-                let node = code.last_record(entry, last)?;
+                let node = code.last_record(entry)?;
                 let id = node.id().to_owned();
                 let at = time(entry.since).unwrap_or_default();
-                if let Some(gone) = gone {
+                if let Some(gone) = code.gone(entry)? {
                     found.deletions.insert(id.clone(), gone.deletion);
                 }
                 found.tombstones.push(GraphRecord::Tombstone {
