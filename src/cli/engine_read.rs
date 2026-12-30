@@ -150,7 +150,7 @@ impl EngineRead {
         let retired = RetiredCode {
             nodes: deleted.nodes,
             parents: deleted.parents,
-            commits: deleted.commits,
+            deletions: deleted.deletions,
         };
         Ok((records, retired))
     }

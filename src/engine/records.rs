@@ -50,9 +50,8 @@ pub struct Deleted {
     pub tombstones: Vec<GraphRecord>,
     /// What held each of them, by record ID, up to the repository.
     pub parents: BTreeMap<String, String>,
-    /// The commit that deleted them and its time, by record ID, where the
-    /// store has the commit.
-    pub commits: BTreeMap<String, (String, String)>,
+    /// What deleted each of them, by record ID.
+    pub deletions: BTreeMap<String, crate::query::SymbolDeletion>,
 }
 
 /// The deleted code that `selectors` name by ID, name or path, or all of it.
@@ -80,8 +79,8 @@ pub fn deleted(store: &Store, selectors: &[Selector]) -> Result<Deleted, ToolErr
                 let node = code.last_record(entry)?;
                 let id = node.id().to_owned();
                 let at = time(entry.since).unwrap_or_default();
-                if let Some(commit) = code.commit(entry)? {
-                    found.commits.insert(id.clone(), (commit, at.clone()));
+                if let Some(gone) = code.gone(entry)? {
+                    found.deletions.insert(id.clone(), gone.deletion);
                 }
                 found.tombstones.push(GraphRecord::Tombstone {
                     id: stable_id(&["tombstone", &id, &at]),

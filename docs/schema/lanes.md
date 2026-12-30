@@ -84,8 +84,9 @@ repository. `tests/engine/records/same.rs` allows these differences and no other
 An import, a mark or an unknown name has no node of its own, so its record ID is
 looked for file by file. A mark is not found by its name.
 
-A deleted symbol comes back as `status: deleted`. When the store has the commit
-that deleted it, the basis is `commit`; when not, it is `refresh`.
+A deleted symbol comes back as `status: deleted`, with the same `deletion` as in the
+[tools](tools.md#what-is-different-from-today): `commit`, `absent_at_head`, or
+`refresh` for a working tree with uncommitted changes, and no `tombstone_record_id`.
 
 A store that `eg serve --engine` made before this page needs the next code feed
 before a lane can read it. Until then the error says that the repository has no
