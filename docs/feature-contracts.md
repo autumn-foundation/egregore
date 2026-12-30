@@ -2692,6 +2692,26 @@ eligible, ADR 0015). Exit 0 answer; 1 `invalid_limit` / `ambiguous_lock` / bad `
 in the source, and neither a missing row nor a missing cycle proves safety. See
 `docs/cli/lock-order.md`.
 
+### `eg query who-matches`
+
+`eg query who-matches <ENUM>` says what one more variant of a Rust enum does at each place that tells
+its values apart. It reads the patterns of the stored bodies of functions, `const`s and `static`s as
+rustc does: per place in the matched value (`position`, such as `Some.0`), a new variant goes to the
+first unguarded arm that accepts anything there. Row `outcome`, in answer order: `absorbed` (a
+catch-all arm takes it), `unclear` (only arms that also look at another part of the value could),
+`returns_error`, `panics` (what the catch-all arm ends in), `unmatched` (`if let`, `while let`,
+`let .. else`, `matches!`, `==`, `!=` say no) and `stops_compiling` (E0004, E0005). A row has
+`form`, `named_variants`, `unnamed_variants` (they go today where a new one would) and
+`site_ordinal`; places with the fewest unnamed variants come first. `<ENUM>` is a record ID, a
+qualified name or the end of one. Paths are followed through imports, globs, `Self` and re-exports;
+when several types of the name are left, the place is counted, never guessed. Counted, not listed:
+`test_site_count` (unless `--include-tests`), `unproven_site_count`, `unread_site_count`,
+`unreadable_item_count`. `--names <VARIANT>` keeps the places that name an existing variant.
+HEAD-anchored over history (head-view eligible, ADR 0015). Exit 0 answer; 1 `invalid_limit` /
+`ambiguous_symbol` / `not_an_enum` / `unknown_variant` / bad `--repo`; 2 `no_match` / `no_variants` /
+`scope_not_found` / `no_match_sites`. Leads, never proof (`disclaimer`): most catch-all arms are
+meant, and only rustc proves that a `match` stops compiling. See `docs/cli/who-matches.md`.
+
 ### `eg query dropped-errors`
 
 `eg query dropped-errors` lists the places where a Rust function throws away the error of a file,
