@@ -1333,6 +1333,28 @@ fn conditional_reexport_behind_one_of_several_globs_is_not_certain() {
     assert_eq!(scan.call("b::go", "far::load"), Some("ambiguous"));
 }
 
+/// The same with the `cfg` on the module. One around the caller too is no
+/// reason for doubt.
+#[test]
+fn conditional_module_behind_one_of_several_globs_is_not_certain() {
+    let scan = scan(&[
+        (
+            "src/lib.rs",
+            "mod far;\n\n#[cfg(unix)]\nmod a {\n    pub fn load() {}\n}\n#[cfg(not(unix))]\nmod a {}\n\nmod b {\n    use super::a::*;\n    use super::far::*;\n\n    fn go() {\n        load();\n    }\n}\n\n#[cfg(test)]\nmod tests {\n    fn store() {}\n\n    mod inner {\n        use super::*;\n        use proptest::prelude::*;\n\n        fn t() {\n            store();\n        }\n    }\n}\n",
+        ),
+        (
+            "src/far.rs",
+            "#[cfg(not(unix))]\npub fn load() {}\n\npub mod other {\n    pub fn store() {}\n}\n",
+        ),
+    ]);
+    assert_eq!(scan.call("b::go", "a::load"), Some("ambiguous"));
+    assert_eq!(scan.call("b::go", "far::load"), Some("ambiguous"));
+    assert_eq!(
+        scan.call("tests::inner::t", "tests::store"),
+        Some("resolved")
+    );
+}
+
 /// A `const`, `static` or `extern` item hides the globs of its module too.
 #[test]
 fn value_item_hides_the_globs_of_its_module() {

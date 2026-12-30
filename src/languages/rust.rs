@@ -385,6 +385,8 @@ struct RustExtractor<'graph, 'source> {
     glob_imports: BTreeMap<Vec<String>, Vec<GlobImport>>,
     /// Record IDs of the functions with a `cfg` of their own.
     conditional_functions: BTreeSet<String>,
+    /// Paths of the modules with a `cfg` of their own.
+    conditional_modules: BTreeSet<Vec<String>>,
     /// Qualified names of the `const`, `static` and `extern` items. A bare call
     /// can name one, and it hides the globs of its module.
     other_value_items: BTreeSet<String>,
@@ -552,6 +554,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             import_visibilities: BTreeMap::new(),
             glob_imports: BTreeMap::new(),
             conditional_functions: BTreeSet::new(),
+            conditional_modules: BTreeSet::new(),
             other_value_items: BTreeSet::new(),
             inherent_impl_types: BTreeSet::new(),
             unbound_paths: Vec::new(),
@@ -680,6 +683,9 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
 
         let inline_has_path_override = is_inline && self.has_path_attribute(&run);
         self.module_names.push(local_name.clone());
+        if !own_cfg_gates(node, &run, self.source).is_empty() {
+            self.conditional_modules.insert(self.module_names.clone());
+        }
         self.owner_ids.push(id);
         if is_inline {
             self.inline_module_stack.push(local_name);
@@ -1502,8 +1508,9 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     ///
     /// A second glob that supplies another `name` is a compile error, so a glob
     /// that leads out of the file does not make the answer less certain. The
-    /// exception is a `cfg` alternative: next to another glob, a glob on the
-    /// way or a found function under a `cfg` can give way to that other glob.
+    /// exception is a `cfg` alternative: next to another glob, a glob or a
+    /// module on the way or a found function under a `cfg` can give way to that
+    /// other glob. A `cfg` on a module around the caller holds for both.
     /// Then the result is empty, as when a module on the way has another item
     /// or an import called `name`.
     fn functions_through_globs(
@@ -1544,6 +1551,10 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 if !glob.visibility.reaches(&viewer_path) || self.path_is_imported(&target) {
                     continue;
                 }
+                is_conditional |= (1..=target.len()).any(|depth| {
+                    let path = &target[..depth];
+                    !module.starts_with(path) && self.conditional_modules.contains(path)
+                });
                 let item = qualify_in(&target, name);
                 if self.module_binds(&target, name) || self.other_value_items.contains(&item) {
                     return Vec::new();
