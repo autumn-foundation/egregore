@@ -962,3 +962,239 @@ fn the_command_answers_with_stable_codes() {
         assert_eq!((got, got_name.as_str()), (Some(code), name));
     }
 }
+
+/// The answer for `source`, with one more row so that there is one. Gives
+/// (rows, offloaded, unjudged, unproven) without that row.
+fn counts_of(source: &str) -> (usize, usize, usize, usize) {
+    let report = answer_of(&format!(
+        "{source}\npub async fn anchor() {{ std::process::Command::new(\"git\").output(); }}\n"
+    ))
+    .unwrap_or_else(|error| panic!("{error}: {source}"));
+    let coverage = &report.coverage;
+    (
+        report.total_row_count - 1,
+        coverage.offloaded_call_count,
+        coverage.unjudged_call_count,
+        coverage.unproven_call_count,
+    )
+}
+
+/// Issue #827: `inner::load` ends with `load`, and is not what `crate::load`
+/// names.
+#[test]
+fn a_path_from_the_crate_down_names_one_function() {
+    for (source, expected) in [
+        (
+            "pub fn load() {}\n\
+             pub mod inner { pub fn load() { std::fs::read(\"a\").unwrap(); } }\n\
+             pub async fn f() { crate::load(); spawn_blocking(|| crate::inner::load()).await; }",
+            (0, 1, 0, 0),
+        ),
+        // The other way round, the row stays.
+        (
+            "pub fn load() { std::fs::read(\"a\").unwrap(); }\n\
+             pub mod inner { pub fn load() {} }\n\
+             pub async fn f() { crate::load(); spawn_blocking(|| crate::inner::load()).await; }",
+            (1, 0, 0, 0),
+        ),
+        // The same with an import, and with paths from the module of the caller.
+        (
+            "use crate::load as top;\npub fn load() {}\n\
+             pub mod inner { pub fn load() { std::fs::read(\"a\").unwrap(); } }\n\
+             pub async fn f() { top(); spawn_blocking(|| crate::inner::load()).await; }",
+            (0, 1, 0, 0),
+        ),
+        (
+            "pub mod a { pub fn load() {} }\n\
+             pub mod b { pub mod a { pub fn load() { std::fs::read(\"a\").unwrap(); } } }\n\
+             pub async fn f() { a::load(); spawn_blocking(|| b::a::load()).await; }",
+            (0, 1, 0, 0),
+        ),
+        (
+            "pub mod a { pub fn load() {} }\n\
+             pub mod b { pub mod a { pub fn load() { std::fs::read(\"a\").unwrap(); } }\n\
+             pub async fn f() { a::load(); spawn_blocking(|| crate::a::load()).await; } }",
+            (1, 0, 0, 0),
+        ),
+        (
+            "pub fn load() {}\n\
+             pub mod b { pub fn load() { std::fs::read(\"a\").unwrap(); }\n\
+             pub async fn f() { super::load(); spawn_blocking(|| self::load()).await; } }",
+            (0, 1, 0, 0),
+        ),
+    ] {
+        assert_eq!(counts_of(source), expected, "{source}");
+    }
+}
+
+/// A binary in `src/server/main.rs` is a crate: its names start with `server::`
+/// and its paths with `crate::`.
+#[test]
+fn a_crate_path_in_a_nested_binary_starts_at_that_binary() {
+    let records = scan_files(&[
+        ("src/lib.rs", "pub fn load() {}\n"),
+        (
+            "src/server/main.rs",
+            "fn load() { std::fs::read(\"a\").unwrap(); }\n\
+             async fn f() { crate::load(); spawn_blocking(|| asyncfix::load()).await; }\n\
+             fn main() {}\n",
+        ),
+    ]);
+    let options = AsyncBlockingOptions {
+        include_ambiguous: true,
+        ..AsyncBlockingOptions::default()
+    };
+    let report = ask(&records, &options).expect("answer");
+    assert_eq!(
+        lines(&report),
+        ["f: async_fn crate::load -> load -> std::fs::read fs_read"]
+    );
+}
+
+/// Issue #832: a lazy iterator calls its closures where its items are pulled.
+#[test]
+fn a_lazy_closure_runs_where_the_iterator_is_consumed() {
+    let count = |body: &str| {
+        counts_of(&format!(
+            "pub async fn f(paths: Vec<String>, one: Option<String>) {{ {body} }}"
+        ))
+    };
+    let (row, offloaded, unjudged, nothing) =
+        ((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 0));
+    for (body, expected) in [
+        // Bound here, consumed there.
+        (
+            "let reads = paths.into_iter().map(|p| std::fs::read(p)); \
+             tokio::task::spawn_blocking(move || reads.collect::<Vec<_>>()).await;",
+            offloaded,
+        ),
+        (
+            "let reads = paths.iter().map(|p| std::fs::read(p)).enumerate(); \
+             let mut more = reads.rev(); \
+             std::thread::spawn(move || { for r in &mut more {} });",
+            offloaded,
+        ),
+        // The consumer alone says that it is an iterator.
+        (
+            "let reads = source.map(|p| std::fs::read(p)); \
+             spawn_blocking(move || reads.count()).await;",
+            offloaded,
+        ),
+        (
+            "let reads = paths.iter().map(|p| std::fs::read(p)); \
+             spawn_blocking(move || other.iter().chain(reads).count()).await;",
+            offloaded,
+        ),
+        (
+            "let reads = paths.iter().map(|p| std::fs::read(p)); register(move || reads.count());",
+            unjudged,
+        ),
+        (
+            "let reads = paths.iter().map(|p| std::fs::read(p)); \
+             tokio::join!(spawn_blocking(move || reads.count()));",
+            unjudged,
+        ),
+        (
+            "let _reads = paths.iter().map(|p| std::fs::read(p));",
+            nothing,
+        ),
+        // Consumed on this thread, at least in part.
+        ("paths.iter().map(|p| std::fs::read(p)).count();", row),
+        (
+            "let reads = paths.iter().map(|p| std::fs::read(p)); for r in reads {}",
+            row,
+        ),
+        (
+            "let mut reads = paths.into_iter().map(|p| std::fs::read(p)); \
+             let first = reads.next(); spawn_blocking(move || reads.count()).await;",
+            row,
+        ),
+        (
+            "let reads = paths.iter().map(|p| std::fs::read(p)); println!(\"{}\", reads.count());",
+            row,
+        ),
+        (
+            "let reads = paths.iter().map(|p| std::fs::read(p)); \
+             tokio::spawn(async move { reads.count() });",
+            row,
+        ),
+        // A later variable of that name is another one.
+        (
+            "let reads = paths.iter().map(|p| std::fs::read(p)); let reads = reads.count(); \
+             spawn_blocking(move || reads.count()).await;",
+            row,
+        ),
+        // `Option::map` runs at once.
+        (
+            "let text = one.map(|p| std::fs::read(p)); spawn_blocking(move || store(text)).await;",
+            row,
+        ),
+        (
+            "let text = paths.iter().next().map(|p| std::fs::read(p)); \
+             spawn_blocking(move || store(text)).await;",
+            row,
+        ),
+    ] {
+        assert_eq!(count(body), expected, "{body}");
+    }
+}
+
+/// Issue #833: each closure of a call has an answer of its own.
+#[test]
+fn a_function_answers_for_each_of_its_closures() {
+    let count = |body: &str| {
+        let body = body.replace("SLEEP", "|| std::thread::sleep(WAIT)");
+        counts_of(&format!(
+            "pub struct S;\n\
+             impl S {{\n\
+                 fn m<F: FnOnce(), G: FnOnce()>(&self, a: F, b: G) {{ a(); std::thread::spawn(b); }}\n\
+                 fn boxed<F: FnOnce()>(self: Box<Self>, _a: F, b: impl Fn()) {{ b(); }}\n\
+                 pub async fn f(self) {{ {body} }}\n\
+             }}\n\
+             pub trait Each {{ fn each<F: FnOnce()>(&self, _work: F) {{}} }}\n\
+             fn run<F: FnOnce(), G: FnOnce()>(first: F, _second: G) {{ first(); }}\n\
+             fn both<F: FnOnce(), G: FnOnce()>(here: F, there: G) {{\n\
+                 here(); std::thread::spawn(there);\n\
+             }}\n\
+             fn keep<F: FnOnce(), G: FnOnce()>(here: F, kept: G) -> Kept<G> {{\n\
+                 here(); Kept {{ kept }}\n\
+             }}\n\
+             fn lazily<F: Fn(u8)>(work: F) {{\n\
+                 let all = (0..9).map(work); std::thread::spawn(move || all.count());\n\
+             }}\n\
+"
+        ))
+    };
+    let (row, offloaded, unjudged, nothing) =
+        ((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 0));
+    for (body, expected) in [
+        ("run(|| {}, SLEEP);", nothing),
+        ("run(SLEEP, || {});", row),
+        (
+            "run(|| {}, || { tokio::spawn(async { std::thread::sleep(WAIT) }); });",
+            nothing,
+        ),
+        ("both(SLEEP, || {});", row),
+        ("both(|| {}, SLEEP);", offloaded),
+        ("both(std::panic::AssertUnwindSafe(SLEEP), || {});", row),
+        (
+            "both(|| {}, std::panic::AssertUnwindSafe(SLEEP));",
+            offloaded,
+        ),
+        ("both(/* first */ SLEEP, || {});", row),
+        ("keep(|| {}, SLEEP);", unjudged),
+        ("keep(SLEEP, || {});", row),
+        ("lazily(SLEEP);", offloaded),
+        // `self` is the first argument of a path call only.
+        ("self.m(SLEEP, || {});", row),
+        ("self.m(|| {}, SLEEP);", offloaded),
+        ("S::m(&self, SLEEP, || {});", row),
+        ("S::m(&self, || {}, SLEEP);", offloaded),
+        ("S::boxed(self, SLEEP, || {});", nothing),
+        ("S::boxed(self, || {}, SLEEP);", row),
+        // An `impl` may do more than the trait does.
+        ("Each::each(&self, SLEEP);", unjudged),
+    ] {
+        assert_eq!(count(body), expected, "{body}");
+    }
+}

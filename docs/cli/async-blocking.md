@@ -79,12 +79,23 @@ code, except in a closure:
 | --- | --- |
 | `spawn_blocking`, `block_in_place`, `thread::spawn`, a `Builder`'s or scope's `spawn`, `asyncify`, `unblock` | run where blocking is fine: counted in `offloaded_call_count` |
 | a method that calls it at once (`map`, `for_each`, `unwrap_or_else`, `get_or_init`, ...) | run where the method is called |
-| a function of the repository | run where its body calls the parameter, or hands it on: on its caller's thread, or in one of the offloading calls above |
+| a lazy iterator (`map`, `filter`, `flat_map`, ...) bound to a variable | run where the variable is used, see below |
+| a function of the repository | run where its body calls that parameter, or hands it on: on its caller's thread, or in one of the offloading calls above. Each closure of a call has its own answer. One that the body never names does not run, and is not counted |
 | anything else, or a variable | are not known: counted in `unjudged_call_count` |
 
 `AssertUnwindSafe(..)` only wraps a closure: the call around it decides, as in
 `catch_unwind(AssertUnwindSafe(|| ..))`. With no call around it, the closure
 counts as a variable. A closure called on the spot, `(|| ..)()`, runs there.
+
+An iterator calls its closures when its items are pulled. The calls in
+`let reads = paths.into_iter().map(|p| fs::read(p));` run where `reads` is used,
+so `spawn_blocking(move || reads.count())` moves them off the worker. The lane
+follows the variable through further `let` bindings. When any use is on the
+worker, the row stays. `Option` and `Result` have a `map` too, which runs at once,
+so this needs a method that only iterators have (`iter`, `rev`, `count`, a `for`
+loop, ...), in the chain or on the variable. A variable that is never used runs
+nothing. An iterator that is put into a struct, given to a function or returned
+counts as used at that place.
 
 An `async` block is async code wherever it is written, except one that is handed
 to `block_on` on a thread that may block.
@@ -102,7 +113,10 @@ The graph keeps one edge per callee, not per call. When a function writes calls
 of one name in several ways (`a.save()` and `b.save()`) on different threads, the
 graph does not say which of them the edge is. That is counted in
 `unproven_call_count` too, never guessed. Calls whose full path or import proves
-that they are the callee are placed one by one. An edge whose call is not found
+that they are the callee are placed one by one. A path from the crate or the
+module down (`crate::load`, `self::load`, `store::load`) that names one function in
+full is a call of that function, not of another whose name ends the same way
+(`inner::load`). An edge whose call is not found
 in the body, for example because it is in an unread macro, is counted there as
 well.
 
@@ -182,4 +196,5 @@ not see:
 - calls in a macro that also holds a closure or an `async` block, methods of a
   `Command` in a macro, and functions passed by name (`map(load)`);
 - trait-object and generic dispatch, and dependencies without `--also`;
+- a closure that a function of the repository leaves out only under some `#[cfg]`;
 - languages other than Rust.

@@ -2616,7 +2616,8 @@ dependencies are out of scope. See `docs/cli/effects.md`.
 hand-written `poll`) that block the thread they run on. It parses each stored body and gives every
 call a thread: an async worker, the caller's, one that may block (a closure handed to
 `spawn_blocking`, `block_in_place`, `thread::spawn`, or to a function of the repository that does
-so), or unknown. From each call on a worker it follows resolved `CALLS` through synchronous functions
+so, judged per parameter), or unknown. The closure of a lazy iterator runs where the variable that
+holds the iterator is used. From each call on a worker it follows resolved `CALLS` through synchronous functions
 to the nearest API of a closed catalog (`kind`, worst first: `block_on`, `sleep`, `process`,
 `network`, `fs_write`, `fs_read`; `--also KIND=PATH` adds a dependency's). One row is one callee in one
 context, with `hop`, `witness`, `path_resolution`, `reached_kinds` and `site_count`. The walk stops at
