@@ -13,6 +13,7 @@ use crate::engine::store::read::{Entry, EntryId, Way};
 use crate::engine::store::{EdgeLabel, NodeLabel, Store, ValidTime, Value};
 
 use crate::engine::tools::error::ToolError;
+use crate::engine::tools::gone::Lines;
 use crate::engine::tools::questions;
 
 /// The store as one answer sees it.
@@ -23,6 +24,7 @@ pub struct View<'s> {
     entries: RefCell<HashMap<EntryId, Rc<Entry>>>,
     files: RefCell<HashMap<String, Rc<[Entry]>>>,
     commits: RefCell<HashMap<(ValidTime, String), Option<String>>>,
+    pub(super) lines: RefCell<Lines>,
 }
 
 /// A failed choice of a repository.
@@ -53,6 +55,7 @@ impl<'s> View<'s> {
             entries: RefCell::default(),
             files: RefCell::default(),
             commits: RefCell::default(),
+            lines: RefCell::default(),
         })
     }
 
@@ -149,10 +152,19 @@ impl<'s> View<'s> {
 
     /// The path of a node in its repository.
     pub fn path<'e>(&self, entry: &'e Entry) -> Result<Option<&'e str>, ToolError> {
+        self.path_at(entry, None)
+    }
+
+    /// The path of a node that was live `at` a time, or that is live now.
+    pub fn path_at<'e>(
+        &self,
+        entry: &'e Entry,
+        at: Option<ValidTime>,
+    ) -> Result<Option<&'e str>, ToolError> {
         let Some(path) = entry.stored.text("path") else {
             return Ok(None);
         };
-        let owner = self.owner(entry)?;
+        let owner = self.owner_at(entry, at)?;
         Ok(Some(
             owner.and_then(|repo| inside(repo, path)).unwrap_or(path),
         ))
@@ -200,26 +212,44 @@ impl<'s> View<'s> {
 
     /// The commit whose code a version comes from, where the store knows it.
     pub fn commit(&self, entry: &Entry) -> Result<Option<String>, ToolError> {
-        let owner = self.owner(entry)?.map(Entry::key).unwrap_or_default();
-        let at = (entry.since, owner.to_owned());
+        let Some(repo) = self.owner(entry)? else {
+            return Ok(None);
+        };
+        self.commit_at(repo, entry.since)
+    }
+
+    /// The commit whose code the store has from this time on.
+    pub fn commit_at(&self, repo: &Entry, time: ValidTime) -> Result<Option<String>, ToolError> {
+        let at = (time, repo.key().to_owned());
         if let Some(commit) = self.commits.borrow().get(&at) {
             return Ok(commit.clone());
         }
-        let time = [("time", Value::from(entry.since.micros()))];
-        let find = |question: questions::Question, property| {
-            let found = question.ask(self.store, &time)?;
-            let mut own = found
-                .iter()
-                .filter(|found| found.live && found.stored.text("repo") == Some(owner));
-            let commit = own.find_map(|found| found.stored.text(property));
-            Ok::<_, ToolError>(commit.map(str::to_owned))
+        let text = |found: Option<Entry>, property| {
+            found.and_then(|found| found.stored.text(property).map(str::to_owned))
         };
-        let commit = match find(questions::COMMITTED_AT, "sha")? {
+        let commit = match text(self.committed(repo, time)?, "sha") {
             Some(sha) => Some(sha),
-            None => find(questions::WRITTEN_AT, "commit")?,
+            None => text(self.at(questions::WRITTEN_AT, repo, time)?, "commit"),
         };
         self.commits.borrow_mut().insert(at, commit.clone());
         Ok(commit)
+    }
+
+    /// The commit of a repository at this time.
+    pub fn committed(&self, repo: &Entry, time: ValidTime) -> Result<Option<Entry>, ToolError> {
+        self.at(questions::COMMITTED_AT, repo, time)
+    }
+
+    fn at(
+        &self,
+        question: questions::Question,
+        repo: &Entry,
+        time: ValidTime,
+    ) -> Result<Option<Entry>, ToolError> {
+        let time = [("time", Value::from(time.micros()))];
+        let found = question.ask(self.store, &time)?;
+        let own = |found: &Entry| found.live && found.stored.text("repo") == Some(repo.key());
+        Ok(found.into_iter().find(own))
     }
 }
 
@@ -229,7 +259,7 @@ pub fn inside<'p>(repo: &Entry, path: &'p str) -> Option<&'p str> {
 }
 
 /// The place of the symbol with this key, in the one of `files` that has it.
-fn place(files: &[Entry], key: &str) -> Result<Option<Span>, ToolError> {
+pub fn place(files: &[Entry], key: &str) -> Result<Option<Span>, ToolError> {
     for file in files {
         if let Some(lines) = file.stored.bytes("lines")
             && let Some(span) = find_line(lines, key)?

@@ -60,6 +60,9 @@ An answer keeps the fields of [mcp.md](mcp.md) §4. These are the differences:
 - A list has at most 200 rows. `counts` has the totals.
 - A `range` reads the files that its commits list, at both ends, and no others.
   A merge counts as one commit. Today its second parent counts too.
+- The anchors of a `range` are live. A symbol or a file that the range removed is
+  in `range.removed_symbols` or `range.removed_files` only, because its links ended
+  with it. Today it is an anchor too.
 - Tasks, attempts, errors and spans come from the whole radius. A group has at
   most 200 rows, and `truncations` says when it has more. `counts` has the totals.
 - A task also comes in through a link that an observation itself gives. Today only
@@ -70,6 +73,23 @@ An answer keeps the fields of [mcp.md](mcp.md) §4. These are the differences:
   store. Spans also count when the code of their repository is not in the store.
 - `edge_record_id` of an error is its link to the place in the backtrace.
 - `drift_history` and `policy` are empty. Step 6 brings what they need.
+
+**Deleted code** (`error.deleted` of `symbol_context` and `failure_history`, and
+`source_facts` of `task_evidence`)
+
+- The row has the fields of [mcp.md](mcp.md) §5.8. `span` and `git_commit` are
+  those of the last change of its content or its place.
+- `deletion.basis` is `commit` when a commit that the current `HEAD` comes from
+  removed the code. The commits are the first parents of the default branch, so a
+  merge is one commit.
+- It is `absent_at_head` when no such commit did: the branch went back, a push
+  replaced the commit, or a newer `eg` no longer extracts the code. It then names no
+  commit.
+- It is `refresh` only when the store took a working tree with changes that are not
+  committed. `eg serve --engine` never does.
+- There is no `tombstone_record_id`, because this store has no tombstones.
+- `failure_history` answers `stale_handle` for deleted code. Today it can be
+  `no_match`.
 
 **`symbol_context`**: the same source facts and the same sections, with the
 differences above.
