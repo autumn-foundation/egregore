@@ -1299,6 +1299,26 @@ fn glob_paths_within_one_file_lead_to_their_module() {
     }
 }
 
+/// A function under a `cfg` can give way to another glob's function (Codex on
+/// PR 863). Alone behind the globs, it is still the callee.
+#[test]
+fn conditional_function_behind_one_of_several_globs_is_not_certain() {
+    let scan = scan(&[
+        (
+            "src/lib.rs",
+            "mod far;\n\nmod a {\n    #[cfg(unix)]\n    pub fn load() {}\n\n    #[cfg(unix)]\n    pub fn store() {}\n}\n\nmod b {\n    use super::a::*;\n    use super::far::*;\n\n    fn go() {\n        load();\n    }\n}\n\nmod c {\n    use super::a::*;\n\n    fn go() {\n        store();\n    }\n}\n",
+        ),
+        (
+            "src/far.rs",
+            "#[cfg(not(unix))]\npub fn load() {}\n\npub mod other {\n    pub fn store() {}\n}\n",
+        ),
+    ]);
+    assert_eq!(scan.call("b::go", "a::load"), Some("ambiguous"));
+    assert_eq!(scan.call("b::go", "far::load"), Some("ambiguous"));
+    assert_eq!(scan.call("c::go", "a::store"), Some("resolved"));
+    assert_eq!(scan.call("c::go", "far::other::store"), None);
+}
+
 /// Where the globs of the file do not decide the callee, every function of the
 /// name is a candidate, and a method never is.
 #[test]

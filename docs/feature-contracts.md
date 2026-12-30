@@ -931,8 +931,8 @@ to the file's last definition named `load`, a method included. Now:
   a `Drop::drop` in the file.
 
 A private function passes only the globs inside the module that can see it (#728). The
-older `ambiguous` answer stays when the module has several globs and one is under a
-`cfg`, when an opened module imports the name, and when the glob is in a block.
+older `ambiguous` answer stays when the module has several globs and one of them, or the function itself, is
+under a `cfg`, when an opened module imports the name, and when the glob is in a block.
 
 Measured with `eg scan` before and after (2026-12-30), `CALLS` edges:
 
