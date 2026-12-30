@@ -34,6 +34,19 @@ impl Module<'_> {
             && self.package == other.package
             && (self.file.is_none() || self.file == other.file)
     }
+
+    /// Whether code here may name what `holder` declares: a private item is
+    /// for its own module and those below it. A `pub(..)` counts as public.
+    fn may_name(&self, holder: &Module<'_>, is_public: bool) -> bool {
+        let is_below = || {
+            holder.path.is_empty()
+                || self
+                    .path
+                    .strip_prefix(&holder.path)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+        };
+        is_public || (self.package == holder.package && is_below())
+    }
 }
 
 /// An item of a block that can say what a name in a pattern means.
@@ -45,9 +58,18 @@ pub(super) enum BlockItem {
     Use(String),
 }
 
+/// A constant that a module declares.
+struct Constant<'a> {
+    module: Module<'a>,
+    name: &'a str,
+    is_public: bool,
+}
+
 /// One `use` declaration that may bring a constant into scope.
 struct Import<'a> {
     module: Module<'a>,
+    /// Whether it re-exports what it names.
+    is_public: bool,
     /// Bound names, each with its path.
     bindings: Vec<(String, String)>,
     /// Paths opened with a glob.
@@ -64,6 +86,7 @@ impl<'a> Import<'a> {
         }
         Self {
             module,
+            is_public: text.trim_start().starts_with("pub"),
             bindings,
             globs,
         }
@@ -142,7 +165,7 @@ pub(super) struct Constants<'a, 'g> {
     /// Lowercase names that some constant has or is given by an import.
     names: BTreeSet<String>,
     /// Constants of a module, by module: none of an `impl`, trait or body.
-    declared: Vec<(Module<'a>, &'a str)>,
+    declared: Vec<Constant<'a>>,
     imports: Vec<Import<'a>>,
     files: Files<'a>,
     packages: &'g BTreeSet<String>,
@@ -169,7 +192,9 @@ impl<'a, 'g> Constants<'a, 'g> {
         let mut found = Vec::new();
         for (record, kind, symbol) in rust_symbols(graph).filter(|(.., it)| in_repo(it.id)) {
             let GraphRecord::Node {
-                span: Some(span), ..
+                span: Some(span),
+                visibility,
+                ..
             } = record
             else {
                 continue;
@@ -177,12 +202,13 @@ impl<'a, 'g> Constants<'a, 'g> {
             let symbols = constants.files.symbols.entry(symbol.path).or_default();
             symbols.push(*span);
             if kind == "const" {
-                found.push((symbol, *span));
+                let is_public = visibility.as_deref() != Some("private");
+                found.push((symbol, *span, is_public));
             }
         }
         let (modules, imports) = modules_and_imports(graph, &in_repo);
         constants.names = lowercase_names(
-            found.iter().map(|(symbol, _)| last_name(symbol.name)),
+            found.iter().map(|(symbol, ..)| last_name(symbol.name)),
             &imports,
             &mut reader,
         );
@@ -220,12 +246,11 @@ impl<'a, 'g> Constants<'a, 'g> {
         let files = &constants.files;
         constants.declared = found
             .iter()
-            .filter(|(symbol, span)| !files.is_inside_symbol(symbol.path, *span))
-            .map(|(symbol, span)| {
-                (
-                    files.module_at(symbol.path, span.start_byte),
-                    last_name(symbol.name),
-                )
+            .filter(|(symbol, span, _)| !files.is_inside_symbol(symbol.path, *span))
+            .map(|(symbol, span, is_public)| Constant {
+                module: files.module_at(symbol.path, span.start_byte),
+                name: last_name(symbol.name),
+                is_public: *is_public,
             })
             .collect();
         // A `use` in a body ends with its block: see `is_in_scope`.
@@ -264,40 +289,43 @@ impl<'a, 'g> Constants<'a, 'g> {
                 }
             }
         }
-        self.has(&module, name, &mut BTreeSet::new())
+        self.has(&module, name, &module, &mut BTreeSet::new())
     }
 
-    /// Whether `name` is a constant in `module`. `seen` ends a circle of
-    /// re-exports.
-    fn has(&self, module: &Module<'a>, name: &str, seen: &mut Seen<'a>) -> bool {
-        if !seen.insert((module.clone(), name.to_owned())) {
+    /// Whether `name` is a constant in `module` that the module `from` may
+    /// name. `seen` ends a circle of re-exports.
+    fn has(&self, module: &Module<'a>, name: &str, from: &Module<'a>, seen: &mut Seen<'a>) -> bool {
+        if !seen.insert((module.clone(), from.clone(), name.to_owned())) {
             return false;
         }
-        let is_declared = self
-            .declared
-            .iter()
-            .any(|(holder, constant)| *constant == name && module.is(holder));
+        let is_declared = self.declared.iter().any(|constant| {
+            constant.name == name
+                && module.is(&constant.module)
+                && from.may_name(&constant.module, constant.is_public)
+        });
         is_declared
             || self
                 .imports
                 .iter()
                 .filter(|import| module.is(&import.module))
+                .filter(|import| from.may_name(&import.module, import.is_public))
                 .any(|import| self.brings(import, name, seen))
     }
 
     /// Whether `import` gives the name `name` to a constant.
     fn brings(&self, import: &Import<'a>, name: &str, seen: &mut Seen<'a>) -> bool {
+        let from = &import.module;
         let is_bound = import
             .bindings
             .iter()
             .filter(|(bound, _)| bound == name)
             .filter_map(|(_, path)| path.rsplit_once("::"))
-            .any(|(owner, last)| self.has(&self.opened(owner, &import.module), last, seen));
+            .any(|(owner, last)| self.has(&self.opened(owner, from), last, from, seen));
         is_bound
             || import
                 .globs
                 .iter()
-                .any(|path| self.has(&self.opened(path, &import.module), name, seen))
+                .any(|path| self.has(&self.opened(path, from), name, from, seen))
     }
 
     /// The module that `path` means in a `use` of the module `from`.
@@ -337,8 +365,8 @@ impl<'a, 'g> Constants<'a, 'g> {
     }
 }
 
-/// The names already looked up, each with its module.
-type Seen<'a> = BTreeSet<(Module<'a>, String)>;
+/// The names already looked up: in which module, and for which one.
+type Seen<'a> = BTreeSet<(Module<'a>, Module<'a>, String)>;
 
 type Positioned<'a> = Vec<(&'a str, SourceSpan, &'a str)>;
 

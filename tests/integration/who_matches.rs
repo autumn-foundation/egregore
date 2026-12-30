@@ -899,7 +899,7 @@ const FALLBACK: &str = "pub const fallback: K = K::B;";
 fn a_lowercase_constant_in_scope_is_no_catch_all() {
     let same_file = format!("mod k; use k::K; {FALLBACK} {G}");
     let in_a_module = format!("mod k; mod m {{ use crate::k::K; {FALLBACK} {G} }}");
-    let above = format!("mod k; use k::K; {FALLBACK} mod m {{ use super::*; {G} }}");
+    let above = format!("mod k; use k::K; const fallback: K = K::B; mod m {{ use super::*; {G} }}");
     let in_the_body = "mod k; use k::K; pub fn g(k: K) { const fallback: K = K::B; \
         match k { K::A => {}, fallback => {} } }";
     let around_a_macro = "mod k; use k::K; pub fn g(k: K) -> bool { const fallback: K = K::B; \
@@ -1017,6 +1017,17 @@ fn a_binding_named_like_a_constant_elsewhere_is_a_catch_all() {
             "mod k; mod c; use k::K; pub fn g(k: K) { { use crate::c::fallback; } \
              match k { K::A => {}, fallback => {} } }"
                 .to_owned(),
+        ),
+        (
+            "a private constant behind a glob",
+            format!(
+                "mod k; mod c; mod p {{ const fallback: super::K = super::K::B; }} \
+                     use k::K; use p::*; {G}"
+            ),
+        ),
+        (
+            "a private import behind a glob",
+            format!("mod k; mod c; mod p {{ use crate::c::fallback; }} use k::K; use p::*; {G}"),
         ),
         (
             "a nearer import of a function",
