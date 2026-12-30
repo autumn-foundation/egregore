@@ -336,7 +336,10 @@ mirrored by an `EvidenceLink` on the signature. The ladder mirrors
 silently picks one; `unresolved` targets a `Diagnostic` carrying the redacted
 frame text, never an invented symbol; `path_only` targets the `File` node.
 Frames into stdlib/deps are classified `external` in a per-signature tally and
-mint no edge. Accepts `--data-dir` and `--at`/`--as-of` (mutually exclusive).
+mint no edge. A frame without `file:line` (a release build, #839) binds only to
+the symbol with its whole path in the crate it names, so `app::store::load` never
+binds to another `load`; a crate that no package here has is `unresolved`. `eg serve
+--engine` uses the same rules. Accepts `--data-dir` and `--at`/`--as-of` (mutually exclusive).
 The output ingests into the `scan-history` store it was resolved in (#766): the
 edge has no commit, and the store links it to the newest version of the target.
 Frames are non-identity. A binding proves the frame NAMES the symbol, never that

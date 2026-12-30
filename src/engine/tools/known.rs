@@ -11,6 +11,7 @@ use crate::engine::store::{EdgeLabel, NodeLabel, Value as Stored};
 use crate::evidence_answers::{diagnostic_row, failure_rows, node_handle, span_window};
 use crate::ir::FrameResolution;
 use crate::log_resolve::SpanOutcome;
+use crate::log_resolve::definition::{is_code, last_name};
 use crate::query::{
     FailureTargetKind, ResolvedFailureTarget, SPAN_WINDOW_HOURS, SpanBuckets, SpanWindow,
     TASK_OVERLAP_IN_FLIGHT_STATUSES, TASK_OVERLAP_TRUST, failure_history_context,
@@ -174,7 +175,7 @@ struct Named<'v, 's> {
     ids: BTreeSet<String>,
     /// The paths of the files in their repositories.
     files: BTreeSet<String>,
-    /// The names of the symbols.
+    /// The last parts of the names of the functions.
     functions: BTreeSet<String>,
 }
 
@@ -195,10 +196,9 @@ impl<'v, 's> Named<'v, 's> {
             {
                 named.files.insert(path.to_owned());
             }
-            // A log can only find a name that is a whole one.
-            let name = entry.stored.text("name").unwrap_or_default();
-            if entry.label == NodeLabel::Symbol && !name.contains("::") {
-                named.functions.insert(name.to_owned());
+            let name = entry.stored.text("short_name").unwrap_or_default();
+            if entry.label == NodeLabel::Symbol && is_code(entry.stored.text("kind")) {
+                named.functions.insert(last_name(name).to_owned());
             }
         }
         Ok(named)
@@ -238,7 +238,7 @@ impl<'v, 's> Named<'v, 's> {
             let outcome = if let Some((file, line)) = line_of(&frame) {
                 self.in_any(places, file, line)?
             } else {
-                let name = frame.stored.text("function").unwrap_or_default();
+                let name = frame.stored.text("module").unwrap_or_default();
                 places.by_name(None, name, None)?
             };
             let Some((target, how)) = self.here(outcome) else {
