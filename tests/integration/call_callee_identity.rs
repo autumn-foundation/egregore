@@ -1319,6 +1319,39 @@ fn conditional_function_behind_one_of_several_globs_is_not_certain() {
     assert_eq!(scan.call("c::go", "far::other::store"), None);
 }
 
+/// The same with the `cfg` on a re-export between the caller and the function.
+#[test]
+fn conditional_reexport_behind_one_of_several_globs_is_not_certain() {
+    let scan = scan(&[
+        (
+            "src/lib.rs",
+            "mod far;\n\nmod a {\n    pub fn load() {}\n}\n\nmod relay {\n    #[cfg(unix)]\n    pub use super::a::*;\n}\n\nmod b {\n    use super::far::*;\n    use super::relay::*;\n\n    fn go() {\n        load();\n    }\n}\n",
+        ),
+        ("src/far.rs", "#[cfg(not(unix))]\npub fn load() {}\n"),
+    ]);
+    assert_eq!(scan.call("b::go", "a::load"), Some("ambiguous"));
+    assert_eq!(scan.call("b::go", "far::load"), Some("ambiguous"));
+}
+
+/// A `const`, `static` or `extern` item hides the globs of its module too.
+#[test]
+fn value_item_hides_the_globs_of_its_module() {
+    let scan = scan(&[
+        (
+            "src/lib.rs",
+            "mod far;\n\nmod b {\n    pub fn load() {}\n}\n\nfn actual() {}\n\nmod constant {\n    pub use super::b::*;\n    pub const load: fn() = super::actual;\n\n    fn go() {\n        load();\n    }\n}\n\nmod foreign {\n    pub use super::b::*;\n\n    unsafe extern \"C\" {\n        pub safe fn load();\n    }\n}\n\nmod through_constant {\n    use super::constant::*;\n\n    fn go() {\n        load();\n    }\n}\n\nmod through_foreign {\n    use super::foreign::*;\n\n    fn go() {\n        load();\n    }\n}\n",
+        ),
+        ("src/far.rs", "pub fn load() {}\n"),
+    ]);
+    for caller in [
+        "constant::go",
+        "through_constant::go",
+        "through_foreign::go",
+    ] {
+        assert_ne!(scan.call(caller, "b::load"), Some("resolved"), "{caller}");
+    }
+}
+
 /// Where the globs of the file do not decide the callee, every function of the
 /// name is a candidate, and a method never is.
 #[test]

@@ -385,6 +385,9 @@ struct RustExtractor<'graph, 'source> {
     glob_imports: BTreeMap<Vec<String>, Vec<GlobImport>>,
     /// Record IDs of the functions with a `cfg` of their own.
     conditional_functions: BTreeSet<String>,
+    /// Qualified names of the `const`, `static` and `extern` items. A bare call
+    /// can name one, and it hides the globs of its module.
+    other_value_items: BTreeSet<String>,
     /// Qualified names of types with an inherent `impl` in this file. The
     /// crate must declare such a type, even when a macro hides the item.
     inherent_impl_types: BTreeSet<String>,
@@ -549,6 +552,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             import_visibilities: BTreeMap::new(),
             glob_imports: BTreeMap::new(),
             conditional_functions: BTreeSet::new(),
+            other_value_items: BTreeSet::new(),
             inherent_impl_types: BTreeSet::new(),
             unbound_paths: Vec::new(),
             factless_calls: BTreeSet::new(),
@@ -882,6 +886,9 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         };
         let qualified_name = self.qualify(&local_name);
         let id = self.add_symbol(node, symbol_kind, &qualified_name);
+        if matches!(symbol_kind, "const" | "static") {
+            self.other_value_items.insert(qualified_name.clone());
+        }
         self.definitions.insert(local_name.clone(), id.clone());
         self.definitions.insert(qualified_name.clone(), id.clone());
         // A trait body's simple name threads into its methods' match segments
@@ -1495,20 +1502,24 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     ///
     /// A second glob that supplies another `name` is a compile error, so a glob
     /// that leads out of the file does not make the answer less certain. The
-    /// exception is a `cfg` alternative: next to another glob, a glob or a
-    /// found function under a `cfg` can give way to that other glob. Then the
-    /// result is empty, as when an opened module imports `name`.
+    /// exception is a `cfg` alternative: next to another glob, a glob on the
+    /// way or a found function under a `cfg` can give way to that other glob.
+    /// Then the result is empty, as when a module on the way has another item
+    /// or an import called `name`.
     fn functions_through_globs(
         &self,
         module: &[String],
         name: &str,
         functions: &FreeFunctions,
     ) -> Vec<String> {
-        if !functions.simple_names.contains(name) {
+        if !functions.simple_names.contains(name)
+            || self.other_value_items.contains(&qualify_in(module, name))
+        {
             return Vec::new();
         }
         let mut found: BTreeSet<&String> = BTreeSet::new();
         let mut has_other_globs = false;
+        let mut is_conditional = false;
         // Each module to read, with the innermost module that holds every glob
         // on the way there: an item passes them all when it is visible there.
         let mut pending = vec![(module.to_vec(), module.to_vec())];
@@ -1518,12 +1529,8 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 .glob_imports
                 .get(&reader)
                 .map_or(&[][..], Vec::as_slice);
-            if globs.len() > 1 {
-                has_other_globs = true;
-                if globs.iter().any(|glob| glob.is_conditional) {
-                    return Vec::new();
-                }
-            }
+            has_other_globs |= globs.len() > 1;
+            is_conditional |= globs.iter().any(|glob| glob.is_conditional);
             let viewer_path = viewer.join("::");
             for glob in globs {
                 let Some(opened) = &glob.opened else {
@@ -1537,10 +1544,11 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 if !glob.visibility.reaches(&viewer_path) || self.path_is_imported(&target) {
                     continue;
                 }
-                if self.module_binds(&target, name) {
+                let item = qualify_in(&target, name);
+                if self.module_binds(&target, name) || self.other_value_items.contains(&item) {
                     return Vec::new();
                 }
-                if let Some(ids) = functions.by_path.get(&qualify_in(&target, name)) {
+                if let Some(ids) = functions.by_path.get(&item) {
                     // An item hides the globs of its module, visible or not.
                     found.extend(ids.iter().filter(|id| {
                         functions
@@ -1561,11 +1569,10 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 }
             }
         }
-        if has_other_globs
-            && found
-                .iter()
-                .any(|id| self.conditional_functions.contains(*id))
-        {
+        is_conditional |= found
+            .iter()
+            .any(|id| self.conditional_functions.contains(*id));
+        if has_other_globs && is_conditional {
             return Vec::new();
         }
         found.into_iter().cloned().collect()
@@ -2883,6 +2890,9 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             self.emit_unsafe_site(node, "fn");
         }
         if !signature_is_trait_method(node) {
+            if let Some(name) = node_name(node, self.source) {
+                self.other_value_items.insert(self.qualify(&name));
+            }
             // Foreign (`extern` block) declaration: symbol-less, out of scope.
             self.walk_children(node);
             return;
