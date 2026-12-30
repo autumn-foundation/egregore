@@ -220,10 +220,12 @@ pub(super) struct SiteReader<'r> {
     /// `Present` that an import renamed.
     pub(super) constructors: &'r dyn Fn(&str) -> String,
     /// Whether a lowercase name is a constant that is declared outside the
-    /// body and in scope there.
-    pub(super) is_constant: &'r dyn Fn(&str) -> bool,
+    /// body and in scope there, given the `use` declarations in the body.
+    pub(super) is_constant: &'r dyn Fn(&str, &[String]) -> bool,
     /// The constants of the blocks around the place that is read.
     pub(super) constants_here: Vec<String>,
+    /// Their `use` declarations.
+    pub(super) uses_here: Vec<String>,
     /// The last segment of the enum's own name.
     pub(super) enum_name: &'r str,
     pub(super) parse: &'r dyn Fn(&str) -> Option<Tree>,
@@ -264,19 +266,26 @@ impl SiteReader<'_> {
             }
             _ => {}
         }
-        let outside = self.constants_here.len();
+        let outside = (self.constants_here.len(), self.uses_here.len());
         if node.kind() == "block" {
-            let constants = children(node)
-                .into_iter()
-                .filter(|child| child.kind() == "const_item")
-                .filter_map(|item| item.child_by_field_name("name"))
-                .map(|name| text(name, source).to_owned());
-            self.constants_here.extend(constants);
+            for item in children(node) {
+                match (item.kind(), item.child_by_field_name("name")) {
+                    ("const_item", Some(name)) => {
+                        self.constants_here.push(text(name, source).to_owned());
+                    }
+                    ("use_declaration", _) => {
+                        let written = text(item, source).trim_end_matches(';');
+                        self.uses_here.push(written.to_owned());
+                    }
+                    _ => {}
+                }
+            }
         }
         for child in children(node) {
             self.walk(child, source);
         }
-        self.constants_here.truncate(outside);
+        self.constants_here.truncate(outside.0);
+        self.uses_here.truncate(outside.1);
     }
 
     fn read_match(&mut self, node: Node<'_>, source: &str, form: &'static str) {
@@ -517,7 +526,9 @@ impl SiteReader<'_> {
 
     /// A lowercase name alone: a binding, unless a constant has that name.
     fn lowercase(&self, name: &str) -> Pattern {
-        if self.constants_here.iter().any(|constant| constant == name) || (self.is_constant)(name) {
+        if self.constants_here.iter().any(|constant| constant == name)
+            || (self.is_constant)(name, &self.uses_here)
+        {
             Pattern::Other
         } else {
             Pattern::Any

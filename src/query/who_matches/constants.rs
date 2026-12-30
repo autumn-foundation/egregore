@@ -7,6 +7,7 @@
 //! bindings. A function or a module does not count, because a pattern may
 //! shadow it, and a static does not, because rustc refuses it there.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::async_blocking::regions::last_name;
@@ -38,12 +39,26 @@ impl Module<'_> {
 /// One `use` declaration that may bring a constant into scope.
 struct Import<'a> {
     module: Module<'a>,
-    /// Where it starts, when it stands in the body of an item.
-    inside_item: Option<usize>,
     /// Bound names, each with its path.
     bindings: Vec<(String, String)>,
     /// Paths opened with a glob.
     globs: Vec<String>,
+}
+
+impl<'a> Import<'a> {
+    fn read(text: &str, module: Module<'a>, reader: &mut ImportBindingReader) -> Self {
+        let bindings = reader.bindings(text);
+        let mut globs = Vec::new();
+        if text.contains('*') {
+            globs = reader.named_paths(text);
+            globs.retain(|path| bindings.iter().all(|(_, bound)| bound != path));
+        }
+        Self {
+            module,
+            bindings,
+            globs,
+        }
+    }
 }
 
 /// What the files of one repository declare, by position.
@@ -101,6 +116,7 @@ pub(super) struct Constants<'a, 'g> {
     imports: Vec<Import<'a>>,
     files: Files<'a>,
     packages: &'g BTreeSet<String>,
+    reader: Option<RefCell<ImportBindingReader>>,
 }
 
 impl<'a, 'g> Constants<'a, 'g> {
@@ -115,6 +131,7 @@ impl<'a, 'g> Constants<'a, 'g> {
             imports: Vec::new(),
             files: Files::default(),
             packages,
+            reader: None,
         };
         let Some(mut reader) = ImportBindingReader::new() else {
             return constants;
@@ -180,49 +197,39 @@ impl<'a, 'g> Constants<'a, 'g> {
                 )
             })
             .collect();
+        // A `use` in a body ends with its block: see `is_in_scope`.
         constants.imports = imports
             .into_iter()
+            .filter(|(file, span, _)| !files.is_inside_symbol(file, *span))
             .map(|(file, span, text)| {
-                let bindings = reader.bindings(text);
-                let globs = if text.contains('*') {
-                    let mut paths = reader.named_paths(text);
-                    paths.retain(|path| bindings.iter().all(|(_, bound)| bound != path));
-                    paths
-                } else {
-                    Vec::new()
-                };
-                Import {
-                    module: files.module_at(file, span.start_byte),
-                    inside_item: files
-                        .is_inside_symbol(file, span)
-                        .then_some(span.start_byte),
-                    bindings,
-                    globs,
-                }
+                Import::read(text, files.module_at(file, span.start_byte), &mut reader)
             })
             .collect();
+        constants.reader = Some(RefCell::new(reader));
         constants
     }
 
     /// Whether `name`, alone in a pattern of `item`, is a constant that is
-    /// declared outside the item's body.
-    pub(super) fn is_in_scope(&self, name: &str, item: &Item<'a>) -> bool {
+    /// declared outside the item's body. `uses` are the `use` declarations of
+    /// the blocks around the pattern.
+    pub(super) fn is_in_scope(&self, name: &str, uses: &[String], item: &Item<'a>) -> bool {
         let Some(span) = item.function.span.filter(|_| self.names.contains(name)) else {
             return false;
         };
         let module = self.files.module_at(item.function.path, span.start_byte);
-        self.has(&module, name, Some(span), &mut BTreeSet::new())
+        let seen = &mut BTreeSet::new();
+        self.has(&module, name, seen)
+            || self.reader.as_ref().is_some_and(|reader| {
+                uses.iter().any(|text| {
+                    let import = Import::read(text, module.clone(), &mut reader.borrow_mut());
+                    self.brings(&import, name, seen)
+                })
+            })
     }
 
-    /// Whether `name` is a constant in `module`, or in the body `within` of an
-    /// item there. `seen` ends a circle of re-exports.
-    fn has(
-        &self,
-        module: &Module<'a>,
-        name: &str,
-        within: Option<SourceSpan>,
-        seen: &mut BTreeSet<(Module<'a>, String)>,
-    ) -> bool {
+    /// Whether `name` is a constant in `module`. `seen` ends a circle of
+    /// re-exports.
+    fn has(&self, module: &Module<'a>, name: &str, seen: &mut Seen<'a>) -> bool {
         if !seen.insert((module.clone(), name.to_owned())) {
             return false;
         }
@@ -235,25 +242,22 @@ impl<'a, 'g> Constants<'a, 'g> {
                 .imports
                 .iter()
                 .filter(|import| module.is(&import.module))
-                .filter(|import| {
-                    import.inside_item.is_none_or(|at| {
-                        within.is_some_and(|body| body.start_byte < at && at < body.end_byte)
-                    })
-                })
-                .any(|import| {
-                    let is_bound = import
-                        .bindings
-                        .iter()
-                        .filter(|(bound, _)| bound == name)
-                        .filter_map(|(_, path)| path.rsplit_once("::"))
-                        .any(|(owner, last)| {
-                            self.has(&self.opened(owner, &import.module), last, None, seen)
-                        });
-                    is_bound
-                        || import.globs.iter().any(|path| {
-                            self.has(&self.opened(path, &import.module), name, None, seen)
-                        })
-                })
+                .any(|import| self.brings(import, name, seen))
+    }
+
+    /// Whether `import` gives the name `name` to a constant.
+    fn brings(&self, import: &Import<'a>, name: &str, seen: &mut Seen<'a>) -> bool {
+        let is_bound = import
+            .bindings
+            .iter()
+            .filter(|(bound, _)| bound == name)
+            .filter_map(|(_, path)| path.rsplit_once("::"))
+            .any(|(owner, last)| self.has(&self.opened(owner, &import.module), last, seen));
+        is_bound
+            || import
+                .globs
+                .iter()
+                .any(|path| self.has(&self.opened(path, &import.module), name, seen))
     }
 
     /// The module that `path` means in a `use` of the module `from`.
@@ -288,6 +292,9 @@ impl<'a, 'g> Constants<'a, 'g> {
         }
     }
 }
+
+/// The names already looked up, each with its module.
+type Seen<'a> = BTreeSet<(Module<'a>, String)>;
 
 type Positioned<'a> = Vec<(&'a str, SourceSpan, &'a str)>;
 

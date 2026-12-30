@@ -949,13 +949,18 @@ fn an_imported_lowercase_constant_is_no_catch_all() {
             "{import} {reexport}"
         );
     }
-    // The import stands in the body, or in the module above another file.
-    let in_the_body = "mod k; mod c; use k::K; pub fn g(k: K) { use crate::c::fallback; \
-        match k { K::A => {}, fallback => {} } }";
-    assert_eq!(
-        lowercase_arm(&[("src/lib.rs", in_the_body), ("src/c.rs", &constants)]),
-        ["stops_compiling"]
-    );
+    for import in ["c::fallback", "c::*", "c::OTHER as fallback"] {
+        let in_the_body = format!(
+            "mod k; mod c; use k::K; pub fn g(k: K) {{ use crate::{import}; \
+             {{ match k {{ K::A => {{}}, fallback => {{}} }} }} }}"
+        );
+        assert_eq!(
+            lowercase_arm(&[("src/lib.rs", &in_the_body), ("src/c.rs", &constants)]),
+            ["stops_compiling"],
+            "{import} in the body"
+        );
+    }
+    // The import stands in the module above another file.
     let root = "mod k; mod c; mod m; use k::K; use c::fallback;";
     let child = format!("use super::*; {G}");
     assert_eq!(
@@ -1004,6 +1009,12 @@ fn a_binding_named_like_a_constant_elsewhere_is_a_catch_all() {
         (
             "a block that has ended",
             "mod k; mod c; use k::K; pub fn g(k: K) { { const fallback: K = K::B; } \
+             match k { K::A => {}, fallback => {} } }"
+                .to_owned(),
+        ),
+        (
+            "an import in a block that has ended",
+            "mod k; mod c; use k::K; pub fn g(k: K) { { use crate::c::fallback; } \
              match k { K::A => {}, fallback => {} } }"
                 .to_owned(),
         ),
