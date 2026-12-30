@@ -219,6 +219,11 @@ pub(super) struct SiteReader<'r> {
     /// The declared name of a constructor, without its path: `Some` for a
     /// `Present` that an import renamed.
     pub(super) constructors: &'r dyn Fn(&str) -> String,
+    /// Whether a lowercase name is a constant that is declared outside the
+    /// body and in scope there.
+    pub(super) is_constant: &'r dyn Fn(&str) -> bool,
+    /// The constants of the blocks around the place that is read.
+    pub(super) constants_here: Vec<String>,
     /// The last segment of the enum's own name.
     pub(super) enum_name: &'r str,
     pub(super) parse: &'r dyn Fn(&str) -> Option<Tree>,
@@ -259,9 +264,19 @@ impl SiteReader<'_> {
             }
             _ => {}
         }
+        let outside = self.constants_here.len();
+        if node.kind() == "block" {
+            let constants = children(node)
+                .into_iter()
+                .filter(|child| child.kind() == "const_item")
+                .filter_map(|item| item.child_by_field_name("name"))
+                .map(|name| text(name, source).to_owned());
+            self.constants_here.extend(constants);
+        }
         for child in children(node) {
             self.walk(child, source);
         }
+        self.constants_here.truncate(outside);
     }
 
     fn read_match(&mut self, node: Node<'_>, source: &str, form: &'static str) {
@@ -425,7 +440,7 @@ impl SiteReader<'_> {
             "identifier" => {
                 let name = text(node, source);
                 match self.constructor(name) {
-                    (_, None) if !name.starts_with(char::is_uppercase) => Pattern::Any,
+                    (_, None) if !name.starts_with(char::is_uppercase) => self.lowercase(name),
                     (_, None) if (self.names)(name) == Name::Unknown => Pattern::Unread,
                     (_, None) => Pattern::Other,
                     (constructor, variant) => Pattern::Parts {
@@ -482,9 +497,10 @@ impl SiteReader<'_> {
                     .filter(|part| part.kind() == "field_pattern")
                     .filter_map(|part| {
                         let name = part.child_by_field_name("name")?;
-                        let pattern = part
-                            .child_by_field_name("pattern")
-                            .map_or(Pattern::Any, |inner| self.pattern(inner, source));
+                        let pattern = match part.child_by_field_name("pattern") {
+                            Some(inner) => self.pattern(inner, source),
+                            None => self.lowercase(text(name, source)),
+                        };
                         Some((text(name, source).to_owned(), pattern))
                     })
                     .collect();
@@ -496,6 +512,15 @@ impl SiteReader<'_> {
             }
             "slice_pattern" | "macro_invocation" | "generic_pattern" => self.unread(node, source),
             _ => Pattern::Other,
+        }
+    }
+
+    /// A lowercase name alone: a binding, unless a constant has that name.
+    fn lowercase(&self, name: &str) -> Pattern {
+        if self.constants_here.iter().any(|constant| constant == name) || (self.is_constant)(name) {
+            Pattern::Other
+        } else {
+            Pattern::Any
         }
     }
 

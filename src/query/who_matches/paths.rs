@@ -566,7 +566,7 @@ fn agreed<T: PartialEq>(mut found: impl Iterator<Item = T>, unproven: T) -> Opti
 }
 
 /// A package's name as paths write it.
-fn crate_name(package: &str) -> String {
+pub(super) fn crate_name(package: &str) -> String {
     package.replace('-', "_")
 }
 
@@ -730,7 +730,7 @@ fn read_aliases(
 
 /// The names that `bindings` give to a path that `is_start` takes, or to one
 /// that ends in such a name.
-fn closure_of(
+pub(super) fn closure_of(
     mut bindings: Vec<(String, String)>,
     is_start: impl Fn(&str) -> bool,
 ) -> BTreeSet<String> {
