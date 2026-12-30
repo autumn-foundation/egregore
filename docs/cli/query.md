@@ -113,6 +113,10 @@ eg query since --tx-after <RFC3339> --graph <PATH> [--domain <DOMAIN>]... [--rep
 eg query since --tx-after <RFC3339> --data-dir <DIR> [--domain <DOMAIN>]... [--repo <SELECTOR>] [--limit N] [--format json|text]
 ```
 
+`--data-dir` can also name the store of `eg serve --engine`. The lanes about the
+structure of the code read it, and the others say that they do not yet:
+[lanes.md](../schema/lanes.md).
+
 Evidence-backed audit subcommands have their own pages:
 
 - `eg query context` — evidence-backed context for a **symbol** (issue #38).

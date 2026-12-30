@@ -474,7 +474,7 @@ pub fn repeatable_node_id(
 /// gets a `References` edge. Self-references (body ID == target ID) and
 /// name-equality guard loops (name == body name) are skipped.
 ///
-/// `suppressed_calls` holds (body ID, definition name) pairs whose `Calls`
+/// `suppressed_calls` holds (body ID, [`last_segment`]) pairs whose `Calls`
 /// edge is owned by a repo-wide resolution pass instead of this textual one
 /// (issue #267: trait-dispatch call pairs, same-file included — the cross-file
 /// pass emits them with their resolution labels). Skipping them here keeps the
@@ -524,7 +524,7 @@ pub fn emit_reference_edges(
                 // Issue #267: trait-dispatch pairs are repo-wide owned; the
                 // textual pass stays silent so it never shadows the owning
                 // pass's resolution-labeled edge with an unlabeled twin.
-                if suppressed_calls.contains(&(body.id.clone(), (*name).clone())) {
+                if suppressed_calls.contains(&(body.id.clone(), last_segment(name).to_owned())) {
                     continue;
                 }
                 add_graph_edge(
@@ -545,6 +545,12 @@ pub fn emit_reference_edges(
             }
         }
     }
+}
+
+/// How `suppressed_calls` of [`emit_reference_edges`] names the key `name`:
+/// `now` for `now`, and `::now` for every qualified key such as `a::now`.
+fn last_segment(name: &str) -> &str {
+    name.rfind("::").map_or(name, |at| &name[at..])
 }
 
 /// The definitions of one file, split into identifier runs once per file
@@ -1728,7 +1734,8 @@ mod tests {
                     continue;
                 }
                 let label = if identifiers.looks_like_call(&body.text, name) {
-                    if suppressed_calls.contains(&(body.id.clone(), name.clone())) {
+                    if suppressed_calls.contains(&(body.id.clone(), last_segment(name).to_owned()))
+                    {
                         continue;
                     }
                     (EdgeLabel::Calls, "calls")

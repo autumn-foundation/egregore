@@ -217,7 +217,7 @@ pub struct GraphIndexBody {
 
 /// The six lookup tables, in on-disk order.
 #[derive(Debug, Clone, Copy)]
-enum Table {
+pub(crate) enum Table {
     ById,
     DeletedId,
     Name,
@@ -783,7 +783,7 @@ impl FileTable<'_> {
 }
 
 /// What the closure walk needs from an index: posting lists and record reads.
-trait IndexView {
+pub(crate) trait IndexView {
     fn postings(&self, table: Table, key: &str) -> Vec<u64>;
     fn record_at(&self, offset: u64) -> Option<Rc<GraphRecord>>;
 }
@@ -1287,7 +1287,7 @@ impl LazyGraphIndex {
 }
 
 /// Computes the closure offsets for a selector over any [`IndexView`].
-fn closure_offsets_in<V: IndexView>(view: &V, selector: &Selector) -> Option<Vec<u64>> {
+pub(crate) fn closure_offsets_in<V: IndexView>(view: &V, selector: &Selector) -> Option<Vec<u64>> {
     let mut walk = Closure {
         view,
         offsets: BTreeSet::new(),

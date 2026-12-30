@@ -19,6 +19,7 @@ This file is deliberately short. Detailed behavior lives in docs; read the relev
 - `docs/schema/extractor.md` — how `src/engine/extract` reads code into that store, where each fact goes, and the comparison with `eg scan`. A change of what `eg scan` extracts needs the same change there: `cargo xtask store` compares the two.
 - `docs/schema/reports.md` — tasks, reviews, checks, claims, posts, errors and spans in that store, and the feeds that write them.
 - `docs/schema/tools.md` — the tools on that store (`src/engine/tools`) and how each answer differs from the one of a server without `--engine`. A query of a tool is a constant in `questions.rs`; a test fails when its plan reads a whole label.
+- `docs/schema/lanes.md` — which `eg query` lanes read that store, and what differs. A lane says what it reads in `src/cli/engine_read.rs`; one that is not there refuses the store. A difference in a record that `tests/engine/records/same.rs` allows is on that page.
 - `docs/adr/` — architecture decisions (e.g. ADR-0004 symbol identity). `docs/prd/`, `docs/rfcs/`, `docs/design/`, `docs/plans/` hold product and design history.
 - `docs/cli/store-upgrade.md` — AletheiaDB upgrade notes and store compatibility.
 - `docs/ci/test-health.md` — CI verdict path timings, the flake census, the quarantine ledger and the `cargo xtask rerun` protocol.

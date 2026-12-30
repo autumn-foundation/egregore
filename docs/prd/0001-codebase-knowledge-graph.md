@@ -148,7 +148,8 @@ Every edge emitted by the repo-wide pass carries a `resolution` field. Same-file
 `CALLS` edges backed by a Tree-sitter call site carry the same field, computed
 against the repo-wide definition index (issue #134): a same-file call whose simple
 name also matches definitions in other files is labeled `ambiguous`, unless it is a
-bare call of a function of the caller's own module (issue #716), and an
+bare call of a function of the caller's own module (issue #716) or a path call
+that leads to a function of the same file (issue #739), and an
 `ambiguous` label clears the asserted `1.0` confidence. Per-file `CALLS` edges with
 no corresponding Tree-sitter call site (constructor-style textual matches,
 `<T as Trait>::name()` calls) carry no `resolution` field — absence means
@@ -176,6 +177,8 @@ The resolution scope is a documented contract, not folklore:
   that name in the caller's own module, if the module defines one. The edge is
   `resolved` and no other definition is a candidate (issue #716). `cfg`
   alternatives of that function are `ambiguous` among themselves only.
+- A path call that leads to a function of the caller's own file (`super::f()`,
+  `crate::a::f()`) means that function under the same rules (issue #739).
 - **Out of scope:** cross-crate resolution into external dependency source, trait
   dynamic dispatch, macro-expanded call sites, generic monomorphization, and
   cross-language resolution. Method calls with no in-repo candidate and

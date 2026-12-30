@@ -143,8 +143,29 @@ impl Store {
     /// When `dir` holds something else, another process has it open, or two of
     /// its nodes have one key.
     pub fn open(dir: &Path) -> Result<Self, StoreError> {
+        Self::open_with(dir, true)
+    }
+
+    /// Opens a copy of a store that nobody opens again. Its close does not
+    /// write the indexes.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::open`].
+    pub(crate) fn open_copy(dir: &Path) -> Result<Self, StoreError> {
+        Self::open_with(dir, false)
+    }
+
+    /// Whether `dir` holds a store of this kind, in this layout or another.
+    #[must_use]
+    pub fn is_in(dir: &Path) -> bool {
+        dir.join(LAYOUT_FILE).is_file()
+    }
+
+    fn open_with(dir: &Path, save_on_close: bool) -> Result<Self, StoreError> {
         claim(dir)?;
         let mut config = durable_config_for_data_dir(dir);
+        config.persistence.persist_on_shutdown = save_on_close;
         // A read of a past moment stops at this many nodes and gives no error.
         // The default is 50,000.
         config.historical.max_schema_as_of_entities = usize::MAX;
