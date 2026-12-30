@@ -34,9 +34,10 @@ static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 type Outcome<T> = Result<T, Box<dyn std::error::Error>>;
 
 /// Memory after the questions. It was 544 MB on 2026-12-28, of which 388 MB for
-/// the code. The old layout takes 1,593 MB for the code alone, before the first
-/// question.
-const MEMORY_MB: u64 = 600;
+/// the code. It is 602 MB since each report keeps its records, of which these
+/// are 28 MB. The old layout takes 1,593 MB for the code alone, before the first
+/// question, and the stop rule is half of that.
+const MEMORY_MB: u64 = 650;
 /// The slowest answer. It was 0.1 s on 2026-12-28, on 4 cores. Today `blast_radius` takes 5 to 6 s here.
 const SLOWEST: Duration = Duration::from_secs(2);
 /// Symbols asked about, spread over the code.

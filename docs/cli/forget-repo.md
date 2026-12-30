@@ -224,3 +224,8 @@ records retained for history views. On a non-temporal store the section is empty
 Read-only in dry-run, redaction-safe (record IDs, domains, kinds, handles,
 counts, and the redacted reason/actor only), deterministic and byte-identical
 across runs.
+
+## A store of the new kind
+
+`--data-dir` can name a store that `eg serve --engine` made. The commits go too: see
+[`docs/schema/lanes.md`](../schema/lanes.md#forget-repo).

@@ -222,3 +222,8 @@ indicates store damage, not version skew).
 Graph traversal questions belong to the `eg query` verbs; daemon-transport
 inspection belongs to #47; store repair/compaction belongs to #72/#49;
 store-vs-working-tree staleness belongs to `eg freshness` (#82).
+
+## A store of the new kind
+
+`--data-dir` can name a store that `eg serve --engine` made. It counts nodes and links: see
+[`docs/schema/lanes.md`](../schema/lanes.md#inspect).

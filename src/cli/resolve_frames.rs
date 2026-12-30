@@ -37,6 +37,8 @@ pub(crate) fn resolve_frames_cmd(
         std::process::exit(1);
     }
 
+    #[cfg(feature = "embedded-aletheiadb")]
+    engine_read::select_reports(at, as_of);
     // Load the union of code + log records.
     let records = match (log_graph, graph, data_dir) {
         (Some(log_path), Some(code_path), None) => {

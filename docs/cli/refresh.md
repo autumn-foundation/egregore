@@ -404,3 +404,8 @@ are both deterministic).
 | `--cache <path>` | `<data-dir>/codegraph-cache.json` | Incremental scan cache file |
 | `--format json\|text` | `text` | Report format |
 | `--embed` | off | Refresh semantic embeddings for changed nodes |
+
+## A store of the new kind
+
+`--data-dir` can name a store that `eg serve --engine` made. The history step and the cache differ: see
+[`docs/schema/lanes.md`](../schema/lanes.md#refresh).

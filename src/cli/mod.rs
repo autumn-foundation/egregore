@@ -70,7 +70,13 @@ mod drift_reach;
 mod dropped_errors;
 mod effects;
 #[cfg(feature = "embedded-aletheiadb")]
+mod engine_forget;
+#[cfg(feature = "embedded-aletheiadb")]
 mod engine_read;
+#[cfg(feature = "embedded-aletheiadb")]
+mod engine_refresh;
+#[cfg(feature = "embedded-aletheiadb")]
+mod engine_write;
 mod error_context;
 mod error_owners;
 mod eval;
@@ -200,6 +206,8 @@ mod diagram;
 mod suppressions;
 // Appended (issue #154); kept at the end to minimize cross-lane merge conflicts.
 mod similar;
+// Search by meaning over either kind of store.
+mod meaning;
 
 pub(crate) use advisories::*;
 pub(crate) use advisory_paths::*;
@@ -8215,12 +8223,32 @@ pub fn run() -> Result<()> {
     run_cli(parse_args())
 }
 
+/// Whether a command reads a whole store and never writes to one. `write` makes
+/// a file, and reads the store to check what its record replaces.
+#[cfg(feature = "embedded-aletheiadb")]
+const fn reads_all(command: &Commands) -> bool {
+    matches!(
+        command,
+        Commands::Audit { .. }
+            | Commands::Brief { .. }
+            | Commands::Bundle { .. }
+            | Commands::Export { .. }
+            | Commands::Freshness { .. }
+            | Commands::Repos { .. }
+            | Commands::Write { .. }
+    )
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn run_cli(cli: Cli) -> Result<()> {
     // `eg risk` takes its scope and rules from the base commit, never from the
     // config in the working tree, which the reviewed change may have edited.
     if !matches!(cli.command, Commands::Risk { .. }) {
         apply_scan_scope()?;
+    }
+    #[cfg(feature = "embedded-aletheiadb")]
+    if reads_all(&cli.command) {
+        engine_read::select_all();
     }
     match cli.command {
         Commands::Scan {
@@ -9358,6 +9386,14 @@ impl<'a> SemanticResult<'a> {
             completeness,
         }
     }
+
+    /// The same row, judged by the floors of the model that made the vectors.
+    pub(crate) const fn judged(mut self, floors: meaning::Floors) -> Self {
+        let is_strong = self.score >= floors.confident;
+        self.confidence_band = if is_strong { "strong" } else { "weak" };
+        self.selection_threshold = floors.confident;
+        self
+    }
 }
 
 /// The query outcome containing info on who last changed a given symbol.
@@ -9383,7 +9419,9 @@ pub(crate) struct WhoResult<'a> {
     freshness: Option<&'a str>,
     /// `at_or_before_window_start` when the commit changed the file but its
     /// parent is outside the indexed history, so the symbol itself may have
-    /// last changed earlier. Absent when the last change is known.
+    /// last changed earlier. `last_in_merge` when several commits of one merge
+    /// changed the file, and this is the last of them. Absent when the last
+    /// change is known.
     #[serde(skip_serializing_if = "Option::is_none")]
     last_change_basis: Option<&'static str>,
     /// Corpus this answer was read from (issue #427): `commit_pinned` under
@@ -11095,6 +11133,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
 
                     let (corpus_mode, corpus_mode_source, corpus_disclaimer) =
                         disclose_head_anchored_corpus(&records, at.is_some() || as_of.is_some());
+                    let window_start = at_window_start.then_some(query::RECENCY_BASIS_WINDOW_START);
                     let result = WhoResult {
                         symbol_name: &name,
                         commit_sha,
@@ -11103,8 +11142,8 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                         valid_time,
                         repo_relative_path,
                         freshness,
-                        last_change_basis: at_window_start
-                            .then_some(query::RECENCY_BASIS_WINDOW_START),
+                        last_change_basis: window_start
+                            .or_else(|| held_snapshots().basis(commit_sha)),
                         corpus_mode,
                         corpus_mode_source,
                         corpus_disclaimer,

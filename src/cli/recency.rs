@@ -13,7 +13,7 @@ pub(crate) fn query_recency_cmd(
     limit: usize,
     format: OutputFormat,
 ) -> Result<()> {
-    match query::symbol_recency(records, repo_id, limit) {
+    match query::symbol_recency_held(records, &held_snapshots(), repo_id, limit) {
         Ok(report) => {
             match format {
                 OutputFormat::Json => {

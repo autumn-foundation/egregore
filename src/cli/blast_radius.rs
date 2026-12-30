@@ -199,7 +199,13 @@ fn range_payload(
             1,
         );
     }
-    let deltas = match query::range_deltas(records, base, head, options.repo_scope) {
+    let deltas = match query::range_deltas_held(
+        records,
+        &super::records::held_snapshots(),
+        base,
+        head,
+        options.repo_scope,
+    ) {
         Ok(deltas) => deltas,
         Err(err) => {
             let code = match &err {

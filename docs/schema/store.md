@@ -23,7 +23,10 @@ The store adds three properties to each node:
 
 Properties marked `fixed` never change in the life of a node. Property indexes
 hold the current state only, so a question about the past finds the node by a
-fixed property and then reads it at the time.
+fixed property and then reads it at the time. A node that was deleted and comes
+back starts another life, and its fixed properties can differ. Then a lookup by
+the old value no longer finds the first life. Only a repository that somebody
+forgot and scanned again has such nodes: its commits.
 
 ## How a write works
 

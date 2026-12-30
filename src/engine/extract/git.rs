@@ -14,17 +14,49 @@ use crate::engine::extract::error::ExtractError;
 /// names, and a subject with it only loses its end.
 const FIELD: char = '\u{1f}';
 
-/// One commit of the first-parent chain.
+/// What [`Commit::read`] reads.
+const FORMAT: &str = "%H%x1f%P%x1f%ct%x1f%at%x1f%an%x1f%ae%x1f%s";
+
+/// Starts a commit in a log that lists files too. No path starts with it.
+const COMMIT: char = '\u{1e}';
+
+/// One commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Commit {
     pub sha: String,
-    /// Its first parent, also when a shallow clone does not have it.
-    pub parent: Option<String>,
+    /// Its parents, also when a shallow clone does not have them.
+    pub parents: Vec<String>,
     /// When it was committed, in seconds.
     pub time: i64,
+    /// When it was written, in seconds.
+    pub authored: i64,
     pub author: String,
     pub email: String,
     pub subject: String,
+}
+
+impl Commit {
+    /// Its first parent.
+    pub fn parent(&self) -> Option<&str> {
+        self.parents.first().map(String::as_str)
+    }
+
+    /// Reads a line of [`FORMAT`].
+    fn read(line: &str) -> Result<Self, ExtractError> {
+        let mut fields = line.split(FIELD);
+        let mut field = || fields.next().unwrap_or_default().trim().to_owned();
+        let seconds = |field: String| field.parse().map_err(|error| failed("log", error));
+        let (sha, parents) = (field(), field());
+        Ok(Self {
+            sha,
+            parents: parents.split_whitespace().map(str::to_owned).collect(),
+            time: seconds(field())?,
+            authored: seconds(field())?,
+            author: field(),
+            email: field(),
+            subject: field(),
+        })
+    }
 }
 
 /// The files of a commit with their object IDs. A symbolic link and a submodule
@@ -58,9 +90,9 @@ fn output(root: &Path, args: &[&str]) -> Result<Vec<u8>, ExtractError> {
 /// The commits from `HEAD` along the first parents, the oldest first. `newest`
 /// leaves out older ones.
 pub fn commits(root: &Path, newest: Option<usize>) -> Result<Vec<Commit>, ExtractError> {
-    let format = "--format=%H%x1f%P%x1f%ct%x1f%an%x1f%ae%x1f%s";
+    let format = format!("--format={FORMAT}");
     let count = newest.map(|newest| format!("--max-count={newest}"));
-    let mut args = vec!["log", "--first-parent", "-z", format];
+    let mut args = vec!["log", "--first-parent", "-z", &format];
     args.extend(count.as_deref());
     // A branch named `HEAD` or a file with the name cannot take its place.
     args.extend(["HEAD", "--"]);
@@ -70,21 +102,66 @@ pub fn commits(root: &Path, newest: Option<usize>) -> Result<Vec<Commit>, Extrac
         if entry.is_empty() {
             continue;
         }
-        let entry = String::from_utf8_lossy(entry);
-        let mut fields = entry.split(FIELD);
-        let mut field = || fields.next().unwrap_or_default().trim().to_owned();
-        let (sha, parents, time) = (field(), field(), field());
-        commits.push(Commit {
-            parent: parents.split_whitespace().next().map(str::to_owned),
-            time: time.parse().map_err(|error| failed("log", error))?,
-            author: field(),
-            email: field(),
-            subject: field(),
-            sha,
-        });
+        commits.push(Commit::read(&String::from_utf8_lossy(entry))?);
     }
     commits.reverse();
     Ok(commits)
+}
+
+/// The other commits that `merge` brought in, the oldest first, each with its
+/// `A path`, `M path` or `D path` lines against its first parent.
+pub fn merged(root: &Path, merge: &Commit) -> Result<Vec<(Commit, String)>, ExtractError> {
+    let [first, others @ ..] = merge.parents.as_slice() else {
+        return Ok(Vec::new());
+    };
+    // A shallow clone does not have all of them.
+    let others: Vec<&str> = others
+        .iter()
+        .map(String::as_str)
+        .filter(|parent| has(root, parent))
+        .collect();
+    if others.is_empty() || !has(root, first) {
+        return Ok(Vec::new());
+    }
+    let format = format!("--format=%x1e{FORMAT}");
+    let without = format!("^{first}");
+    let mut args = vec![
+        "log",
+        "--topo-order",
+        "--reverse",
+        "-z",
+        "--name-status",
+        "--no-renames",
+        "--diff-merges=first-parent",
+        &format,
+    ];
+    args.extend(others);
+    args.extend([without.as_str(), "--"]);
+    let log = output(root, &args)?;
+    let mut found: Vec<(Commit, String)> = Vec::new();
+    let mut entries = log
+        .split(|byte| *byte == 0)
+        .map(|entry| String::from_utf8_lossy(entry));
+    while let Some(entry) = entries.next() {
+        // A line feed is between a commit and its first file.
+        let entry = entry.trim_start_matches('\n');
+        if let Some(commit) = entry.strip_prefix(COMMIT) {
+            found.push((Commit::read(commit)?, String::new()));
+        } else if let (Some(how), Some((_, changed))) = (entry.chars().next(), found.last_mut())
+            && let Some(path) = entries.next()
+            && !path.contains(['\n', '\r', char::REPLACEMENT_CHARACTER])
+        {
+            // A file that became a link has the letter `T`.
+            let how = if matches!(how, 'A' | 'D') { how } else { 'M' };
+            if !changed.is_empty() {
+                changed.push('\n');
+            }
+            changed.push(how);
+            changed.push(' ');
+            changed.push_str(&path);
+        }
+    }
+    Ok(found)
 }
 
 /// The files of a commit.

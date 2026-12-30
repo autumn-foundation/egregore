@@ -353,7 +353,6 @@ pub fn record_syntax_errors(
     // The shape of a macro marker's ID, so every reader that finds the
     // repository of a marker by its ID finds this one's too.
     let id = stable_id(&["node", "diagnostic", repository_id, path, SYNTAX_ERROR, "0"]);
-    let noun = if places == 1 { "place" } else { "places" };
     graph.push(GraphRecord::syntax_node(
         id.clone(),
         NodeKind::Diagnostic,
@@ -361,10 +360,7 @@ pub fn record_syntax_errors(
         span(first),
         SYNTAX_ERROR.to_owned(),
         language,
-        format!(
-            "syntax error: {places} {noun} in this file did not parse, \
-             symbols can be missing"
-        ),
+        syntax_error_summary(places),
     ));
     add_graph_edge(
         graph,
@@ -373,6 +369,20 @@ pub fn record_syntax_errors(
         id,
         format!("{path} contains a syntax error"),
     );
+}
+
+/// What the marker of a file says when this many places did not parse.
+#[must_use]
+pub fn syntax_error_summary(places: usize) -> String {
+    let noun = if places == 1 { "place" } else { "places" };
+    format!("syntax error: {places} {noun} in this file did not parse, symbols can be missing")
+}
+
+/// The count in a [`syntax_error_summary`].
+#[must_use]
+pub fn syntax_error_places(summary: &str) -> Option<usize> {
+    let count = summary.strip_prefix("syntax error: ")?;
+    count.split(' ').next()?.parse().ok()
 }
 
 /// The first outermost `ERROR` or `MISSING` node of `tree`, and how many there

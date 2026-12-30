@@ -3419,18 +3419,18 @@ pub(crate) fn collect_semantic_input(
     let Some(dir) = data_dir else {
         return SemanticInput::default();
     };
-    let Ok(sink) = EmbeddedAletheiaSink::open_read_snapshot(dir) else {
+    let Ok(vectors) = meaning::Vectors::open(dir, meaning::Topic::Code) else {
         return SemanticInput::Disabled {
             reason: "embedded_store_unavailable",
         };
     };
-    let Ok(query_vector) = embed_query_text("foo") else {
+    let Ok(query_vector) = vectors.embed("foo") else {
         return SemanticInput::Disabled {
             reason: "embedding_unavailable",
         };
     };
     let fetch = records.len().max(10);
-    let Ok(mut matches) = sink.semantic_search(&query_vector, fetch) else {
+    let Ok(mut matches) = vectors.search(records, &query_vector, fetch) else {
         return SemanticInput::Disabled {
             reason: "semantic_index_unavailable",
         };

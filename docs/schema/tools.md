@@ -200,7 +200,8 @@ A new tool. An agent asks its own question in Cypher or AQL.
 
 - `cargo xtask store` asks each tool about 200 symbols of
   this repository, next to 2,000 tasks, 6,000 claims, 500 kinds of error and
-  84,000 span hours. It fails past 600 MB or 2 s for an answer.
+  84,000 span hours. It fails past 650 MB or 2 s for an answer.
+  It takes 602 MB, of which 28 MB are the kept records of the reports.
 - A test compares each tool with a scan of a small repository. To compare
   another one:
 

@@ -114,6 +114,23 @@ pub(crate) fn ingest(
     #[cfg(not(feature = "embedded-aletheiadb"))]
     let _ = (data_dir, agent_id, session_id, idempotency_key);
 
+    #[cfg(feature = "embedded-aletheiadb")]
+    if adapter == IngestAdapter::Embedded && engine_write::is_new(&data_dir) {
+        #[cfg(feature = "embeddings")]
+        let embeds = embed;
+        #[cfg(not(feature = "embeddings"))]
+        let embeds = false;
+        anyhow::ensure!(
+            !(embeds || encrypted || history_versions),
+            "--embed, --encrypted and --history-versions are for a store of the old layout"
+        );
+        let jsonl = fs::read_to_string(graph)
+            .with_context(|| format!("failed to read graph JSONL from {}", graph.display()))?;
+        let records = records_from_jsonl(&jsonl).context("failed to parse graph JSONL")?;
+        let report = engine_write::ingest(&records, &data_dir, dangling_citation_policy)?;
+        return finish_ingest(&report, graph, no_index);
+    }
+
     // Encrypted local store mode (issue #54): validate the flag combination
     // before touching the store. The key source is pinned at creation; the
     // flags are refused for non-embedded adapters and refused without
