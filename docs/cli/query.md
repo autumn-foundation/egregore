@@ -911,8 +911,8 @@ of history: a feature branch, or commits that a force push dropped. A removal
 there is not the removal on this line, so the row names the commit of this line
 or answers `absent_at_head`. The same answer comes back when the store cannot
 connect a removal to HEAD: it lies before a gap between two replayed windows,
-or `eg refresh` reported `diverged` and HEAD itself is not in the recorded
-history. `eg query lifeline` lists the removals on every recorded line.
+or HEAD itself is not in the recorded history (`eg refresh` reported `diverged`,
+or ran with `--no-history`). `eg query lifeline` lists the removals on every recorded line.
 
 The rest of the row is the symbol's LAST recorded version on the line of HEAD
 (path, span, signature, `git_commit` of that version), so the old code can be
