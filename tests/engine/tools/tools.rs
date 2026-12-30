@@ -6,7 +6,9 @@ use std::fs;
 use aletheia_egregore::code_search::Embed;
 use aletheia_egregore::engine::extract::{Extractor, Repository};
 use aletheia_egregore::engine::store::schema::{Index, KEY};
-use aletheia_egregore::engine::store::{NodeLabel, Store, ValidTime, Value as Stored};
+use aletheia_egregore::engine::store::{
+    Batch, NodeLabel, NodeRef, Store, ValidTime, Value as Stored,
+};
 use aletheia_egregore::engine::tools::questions::{self, Reads, Sample};
 use aletheia_egregore::engine::tools::{
     Asked, AtQuestion, BrowseQuery, CodeVectors, Cursors, RadiusQuestion, RangeQuestion,
@@ -196,10 +198,39 @@ mod the_queries {
                             .any(|known| known.name == property && known.index != Index::None);
                     assert!(has_index, "{label:?} has no index of {property}");
                 }
-                Reads::Few => assert_eq!(label, NodeLabel::Repo),
                 Reads::WholeCode(why) => assert!(!why.is_empty()),
             }
         }
+    }
+
+    #[test]
+    fn the_repositories_are_all_those_of_the_label() {
+        let demo = Demo::new();
+        demo.scan("other", 20);
+        demo.scan("third", 30);
+        let ask = |question: questions::Question| {
+            let found = demo.store.ask(question.text, &[]).unwrap();
+            let mut found: Vec<(String, bool)> = found
+                .iter()
+                .map(|repo| (repo.key().to_owned(), repo.live))
+                .collect();
+            found.sort();
+            found
+        };
+        let all = ask(questions::REPOS);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all, ask(questions::every(NodeLabel::Repo)));
+
+        // `View` drops a deleted one itself.
+        let mut batch = Batch::new(at(40));
+        batch
+            .remove(NodeRef::new(NodeLabel::Repo, all[0].0.as_str()))
+            .unwrap();
+        demo.store.apply(&batch).unwrap();
+        let left = ask(questions::REPOS);
+        assert_eq!(left[0], (all[0].0.clone(), false));
+        assert_eq!(left[1..], all[1..]);
+        assert_eq!(left, ask(questions::every(NodeLabel::Repo)));
     }
 
     #[test]

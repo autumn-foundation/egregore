@@ -12,8 +12,6 @@ use crate::engine::store::{NodeLabel, Store, StoreError};
 pub enum Reads {
     /// The nodes that an index of this property gives.
     Index(&'static str),
-    /// All nodes of a label that has a few nodes for each repository.
-    Few,
     /// All nodes of a label that grows with the code. The text says why.
     WholeCode(&'static str),
 }
@@ -49,11 +47,14 @@ impl Question {
     }
 }
 
-/// The repositories.
+/// The repositories, deleted ones too.
+///
+/// Every answer asks this, and every node has a key. Without the range on it,
+/// the engine looks at each node of the store to find the few of this label.
 pub const REPOS: Question = Question {
-    text: "MATCH (r:Repo) RETURN r",
+    text: "MATCH (r:Repo) WHERE r.key > '' RETURN r",
     parameters: &[],
-    reads: Reads::Few,
+    reads: Reads::Index("key"),
 };
 
 /// The file at a path. Two repositories can have one name, so there can be
