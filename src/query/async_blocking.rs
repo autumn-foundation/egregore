@@ -20,6 +20,7 @@
 //! Order is byte-stable: kind, hop, path, function start, function name,
 //! context, operation, record ID, edge ID.
 
+mod lazy;
 pub(super) mod regions;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::Node;
 
 use self::regions::{
-    AsyncContext, Call, Class, Shape, Site, function_item, last_name, parameters, read,
+    AsyncContext, Call, Class, ClosureUse, Shape, Site, function_item, last_name, parameters, read,
 };
 use super::dropped_errors::{callee, method_call, spaced, text};
 use super::effects::{
@@ -39,6 +40,8 @@ use super::panic_reach::{OutEdge, PanicWitnessStep, ReachGraph, walk, witness_ch
 use super::who_imports::{is_segment_prefix, parse_query_path};
 use super::{RepositoryIndex, path_is_under_prefix};
 use crate::ir::{CallResolution, GraphRecord, SourceSpan};
+use crate::languages::cross_file::split_crate_prefix;
+use crate::languages::rust::file_module_path;
 use crate::languages::rust_parse::parse_rust;
 
 /// Default `--limit` for `eg query async-blocking`.
@@ -728,6 +731,46 @@ fn fit(path: &str, name: &str) -> Fit {
     }
 }
 
+/// The module that holds `function`, by its name. `None` when the name does not
+/// say, as in `store::Load for store::Page::load`.
+fn module_of<'a>(function: &Function<'a>, is_method: bool) -> Option<&'a str> {
+    let name = function.name;
+    if name.contains([' ', '<']) {
+        return None;
+    }
+    let parent = |name: &'a str| name.rsplit_once("::").map_or("", |(parent, _)| parent);
+    let owner = parent(name);
+    Some(if is_method { parent(owner) } else { owner })
+}
+
+/// The one name that a function called by `path` from `module` has, when the
+/// path starts at the crate or at a module. `root` is the module path that the
+/// names of the caller's crate start with.
+fn spelled_out(path: &str, module: Option<&str>, root: &str) -> Option<String> {
+    let (head, mut rest) = path.split_once("::")?;
+    let mut module = match head {
+        "crate" => root,
+        "" | "Self" => return None,
+        "self" => module?,
+        "super" => module?.rsplit_once("::").map_or("", |(outer, _)| outer),
+        _ => {
+            rest = path;
+            module?
+        }
+    };
+    if head == "super" {
+        while let Some(inner) = rest.strip_prefix("super::") {
+            rest = inner;
+            module = module.rsplit_once("::").map_or("", |(outer, _)| outer);
+        }
+    }
+    Some(if module.is_empty() {
+        rest.to_owned()
+    } else {
+        format!("{module}::{rest}")
+    })
+}
+
 /// A function whose body was read.
 struct Read {
     shape: Shape<Fact>,
@@ -772,7 +815,35 @@ struct Lane<'a, 'i, 'o> {
     placed: BTreeMap<&'a str, Vec<Placed<'a>>>,
     /// Edges that a synchronous function follows on its caller's thread.
     inline: BTreeMap<&'a str, Vec<OutEdge<'a>>>,
+    /// Per directory with a `main.rs` below `src`, the module path that the
+    /// names of that binary start with.
+    crate_roots: BTreeMap<&'a str, String>,
+    /// The name of every function outside of traits, with its package.
+    items: BTreeSet<(Package<'i>, String)>,
+    /// Functions that a trait declares or provides.
+    in_traits: BTreeSet<&'a str>,
+    index: &'i RepositoryIndex,
     options: &'o AsyncBlockingOptions<'o>,
+}
+
+/// A repository and the directory of a package in it.
+type Package<'i> = (Option<&'i str>, String);
+
+fn package_of<'i>(repo: Option<&'i str>, function: &Function<'_>) -> Package<'i> {
+    (repo, split_crate_prefix(function.path).0)
+}
+
+/// See [`Lane::crate_roots`]: `src/server/main.rs` is a crate of its own, and
+/// the names in it start with `server::`.
+fn crate_roots<'a>(functions: &BTreeMap<&'a str, Function<'a>>) -> BTreeMap<&'a str, String> {
+    functions
+        .values()
+        .filter_map(|function| {
+            let directory = function.path.strip_suffix("/main.rs")?;
+            let root = file_module_path(function.path).join("::");
+            (!root.is_empty()).then_some((directory, root))
+        })
+        .collect()
 }
 
 fn is_method(graph: &ReachGraph<'_, '_>, id: &str) -> bool {
@@ -783,6 +854,18 @@ fn is_method(graph: &ReachGraph<'_, '_>, id: &str) -> bool {
 }
 
 impl<'a> Lane<'a, '_, '_> {
+    /// What the names in the crate that holds the file `path` start with.
+    fn crate_root(&self, path: &str) -> &str {
+        let mut directory = path;
+        while let Some((outer, _)) = directory.rsplit_once('/') {
+            if let Some(root) = self.crate_roots.get(outer) {
+                return root;
+            }
+            directory = outer;
+        }
+        ""
+    }
+
     /// The calls of `caller` that its edge to `target` can stand for, and
     /// whether each is proven to be one.
     fn sites_of(
@@ -797,6 +880,27 @@ impl<'a> Lane<'a, '_, '_> {
         };
         let name = last_name(function.name);
         let by_method = is_method(&self.graph, target);
+        // The function that a call names from its crate or module down, if any:
+        // a name that only ends the same way is another one.
+        let spelled = |site: &Site<Fact>, path: &str| {
+            let calling = self.functions.get(caller)?;
+            // An import may stand in another module of the file.
+            let is_relative = !path.starts_with("crate::");
+            if is_relative && path != site.written {
+                return None;
+            }
+            // Outside `src` a name leaves its modules out.
+            let (_, file) = split_crate_prefix(calling.path);
+            if file.first().is_none_or(|directory| directory != "src") {
+                return None;
+            }
+            let module = module_of(calling, is_method(&self.graph, caller));
+            let full = spelled_out(path, module, self.crate_root(calling.path))?;
+            let package = package_of(self.index.owner_of(caller), calling);
+            self.items
+                .contains(&(package, full.clone()))
+                .then_some(full)
+        };
         let is_another = |path: &str| {
             edges
                 .iter()
@@ -811,14 +915,19 @@ impl<'a> Lane<'a, '_, '_> {
             .zip(&read.paths)
             .filter(|(site, _)| site.name == name)
             .filter(|(site, _)| site.by_method == by_method || site.written.contains("::"))
-            .map(|(site, path)| {
-                let fit =
-                    path.as_deref()
-                        .map_or(Fit::MayBe, |path| match fit(path, function.name) {
-                            Fit::MayBe if is_another(path) => Fit::IsNot,
-                            fit => fit,
-                        });
-                (site, fit)
+            .filter_map(|(site, path)| {
+                let Some(path) = path.as_deref() else {
+                    return Some((site, Fit::MayBe));
+                };
+                if let Some(full) = spelled(site, path) {
+                    let is_target = full == function.name && !self.in_traits.contains(target);
+                    return is_target.then_some((site, Fit::Is));
+                }
+                let fit = match fit(path, function.name) {
+                    Fit::MayBe if is_another(path) => Fit::IsNot,
+                    fit => fit,
+                };
+                Some((site, fit))
             })
             .collect();
         // One call that is the callee for sure rules out those that are not.
@@ -995,18 +1104,36 @@ pub fn async_blocking(
     let include_tests = options.include_tests || entry.is_some();
     let outbound = graph.outbound(records, options.include_ambiguous);
     let imports = read_imports(records, &graph, index);
+    let in_traits = functions_in_traits(&graph, &functions, index);
     let read = read_bodies(
-        &graph,
-        &functions,
-        &outbound,
-        &imports,
-        index,
+        &Corpus {
+            graph: &graph,
+            functions: &functions,
+            outbound: &outbound,
+            imports: &imports,
+            index,
+            in_traits: &in_traits,
+        },
         options.also,
         entry,
     );
+    let items = functions
+        .iter()
+        .filter(|(id, _)| !in_traits.contains(*id))
+        .map(|(id, function)| {
+            (
+                package_of(index.owner_of(id), function),
+                function.name.to_owned(),
+            )
+        })
+        .collect();
     let mut coverage = AsyncBlockingCoverage::default();
     let mut lane = Lane {
         graph,
+        crate_roots: crate_roots(&functions),
+        items,
+        in_traits,
+        index,
         functions,
         read,
         placed: BTreeMap::new(),
@@ -1100,16 +1227,68 @@ pub fn async_blocking(
     })
 }
 
-/// Reads every body that parses, and which thread each part of it runs on.
-fn read_bodies<'a>(
+/// The functions that a trait declares or provides. Their names do not say so:
+/// `each` of `trait Each` is called `each`.
+fn functions_in_traits<'a>(
     graph: &ReachGraph<'a, '_>,
     functions: &BTreeMap<&'a str, Function<'a>>,
-    outbound: &BTreeMap<&'a str, Vec<OutEdge<'a>>>,
-    imports: &Imports<'a>,
     index: &RepositoryIndex,
+) -> BTreeSet<&'a str> {
+    let mut traits: BTreeMap<FileKey<'_>, Vec<SourceSpan>> = BTreeMap::new();
+    for (id, node) in &graph.nodes {
+        if let GraphRecord::Node {
+            symbol_kind: Some(kind),
+            repo_relative_path: Some(path),
+            span: Some(span),
+            ..
+        } = node
+            && kind == "trait"
+        {
+            let file = (index.owner_of(id), path.as_str());
+            traits.entry(file).or_default().push(*span);
+        }
+    }
+    functions
+        .iter()
+        .filter(|(id, function)| {
+            traits
+                .get(&(index.owner_of(id), function.path))
+                .zip(function.span)
+                .is_some_and(|(traits, span)| {
+                    traits.iter().any(|outer| {
+                        outer.start_byte <= span.start_byte && span.end_byte <= outer.end_byte
+                    })
+                })
+        })
+        .map(|(id, _)| *id)
+        .collect()
+}
+
+/// What the bodies are read against.
+struct Corpus<'r, 'a> {
+    graph: &'r ReachGraph<'a, 'r>,
+    functions: &'r BTreeMap<&'a str, Function<'a>>,
+    outbound: &'r BTreeMap<&'a str, Vec<OutEdge<'a>>>,
+    imports: &'r Imports<'a>,
+    index: &'r RepositoryIndex,
+    /// See [`functions_in_traits`].
+    in_traits: &'r BTreeSet<&'a str>,
+}
+
+/// Reads every body that parses, and which thread each part of it runs on.
+fn read_bodies<'a>(
+    corpus: &Corpus<'_, 'a>,
     also: &[BlockingRule],
     entry: Option<&str>,
 ) -> BTreeMap<&'a str, Read> {
+    let Corpus {
+        graph,
+        functions,
+        outbound,
+        imports,
+        index,
+        in_traits,
+    } = *corpus;
     // No parser means the grammar cannot load; then no body is readable.
     let Some(mut parser) = rust_parser() else {
         return BTreeMap::new();
@@ -1183,7 +1362,13 @@ fn read_bodies<'a>(
                             .get(edge.0)
                             .is_some_and(|function| last_name(function.name) == receiver.name)
                     })
-                    .map(|edge| shapes.get(edge.0).and_then(Shape::closure_use));
+                    .map(|edge| {
+                        let closure_use = shapes.get(edge.0)?.closure_use(receiver.position)?;
+                        // An `impl` may replace what a trait provides.
+                        let is_open =
+                            closure_use == ClosureUse::Drops && in_traits.contains(edge.0);
+                        (!is_open).then_some(closure_use)
+                    });
                 let first = uses.next()?;
                 uses.all(|other| other == first).then_some(first)?
             })
@@ -1265,7 +1450,7 @@ fn blocking_calls<'a>(
         let class = site.class(&read.classes);
         match (&site.fact, class) {
             (Fact::Quiet, _)
-            | (_, Class::Caller)
+            | (_, Class::Caller | Class::Never)
             | (Fact::Unproven, Class::Offloaded | Class::Unjudged) => {}
             (Fact::Unproven, Class::Async(_)) => out.unproven += 1,
             (Fact::Blocks(..), Class::Offloaded) => out.offloaded += 1,
@@ -1302,7 +1487,7 @@ fn blocking_calls<'a>(
         let below = known.entry(target).or_insert_with(|| lane.below(target));
         for (class, (operation, site_count)) in &placed.by_class {
             match class {
-                Class::Caller => {}
+                Class::Caller | Class::Never => {}
                 Class::Offloaded => {
                     out.offloaded += site_count * usize::from(!below.kinds.is_empty());
                 }

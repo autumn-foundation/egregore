@@ -25,7 +25,7 @@ use tree_sitter::{Node, Parser};
 
 pub use self::shapes::ErrorLoss;
 use self::shapes::{Drop, Needs, Spellings, carried_call, drops};
-pub(super) use self::shapes::{callee, method_call, text, token_calls};
+pub(super) use self::shapes::{TokenCall, callee, method_call, text, token_calls};
 use super::effects::{
     EFFECTS_DEFAULT_MAX_DEPTH, EFFECTS_MAX_DEPTH, EffectAnchor, EffectKind, EffectReach, EffectRow,
     EffectsError, EffectsOptions, Function, compact_path, effects, find_function,
