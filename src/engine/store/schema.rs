@@ -181,6 +181,8 @@ const fn indexed(name: &'static str, kind: Kind, index: Index) -> Property {
 
 const REPO: &[Property] = &[
     fixed("name", Kind::Text, Index::None),
+    // The whole record ID. The record IDs of the code start from it.
+    plain("record", Kind::Text),
     // What the identity of the repository comes from.
     plain("identity", Kind::Text),
     plain("remote", Kind::Text),
@@ -206,6 +208,8 @@ const FILE: &[Property] = &[
     // The hash of the code without its layout and comments.
     plain("code_hash", Kind::Text),
     plain("line_count", Kind::Integer),
+    // Where the last line ends.
+    plain("end_column", Kind::Integer),
     plain("size", Kind::Integer),
     // The place of each symbol in the file. A commit that moves every symbol
     // adds one version here, and none to the symbols.
