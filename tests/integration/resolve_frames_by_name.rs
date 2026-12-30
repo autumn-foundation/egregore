@@ -508,6 +508,30 @@ fn a_type_inside_another_is_told_from_one_with_its_name() {
 }
 
 #[test]
+fn a_test_and_a_raw_name_resolve() {
+    let files = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "pub fn r#type() {}\nmod tests {\n    #[test]\n    fn checks() { fn inner() {} inner(); }\n}\n",
+        ),
+    ];
+    check(
+        &files,
+        &[
+            ("app::type", "resolved src/lib.rs:1"),
+            ("app::r#type", "resolved src/lib.rs:1"),
+            ("app::tests::checks", "resolved src/lib.rs:4"),
+            ("app::tests::checks::{{closure}}", "resolved src/lib.rs:4"),
+            ("app::tests::checks::inner", "resolved src/lib.rs:4"),
+        ],
+    );
+}
+
+#[test]
 fn a_python_function_is_never_a_rust_frame() {
     let files = [
         (

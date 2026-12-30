@@ -67,7 +67,7 @@ struct Block {
 
 /// Whether a symbol of this kind can be a frame. Its closures count as it.
 pub fn is_code(kind: Option<&str>) -> bool {
-    kind.is_none_or(|kind| matches!(kind, "function" | "method" | "const" | "static"))
+    kind.is_none_or(|kind| matches!(kind, "function" | "test" | "method" | "const" | "static"))
 }
 
 /// Whether a symbol of this kind is a [`Type`].
@@ -112,7 +112,7 @@ impl Definition {
         let declared = symbol
             .signature
             .is_some_and(|text| text.trim_end().ends_with(';'));
-        let is_function = matches!(symbol.kind, Some("function" | "method"));
+        let is_function = matches!(symbol.kind, Some("function" | "test" | "method"));
         if !is_code(symbol.kind) || (is_function && declared) {
             return None;
         }

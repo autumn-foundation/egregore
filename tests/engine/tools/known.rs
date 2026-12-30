@@ -359,7 +359,7 @@ fn an_error_with_no_line_finds_the_whole_path_in_its_crate() {
         "src/store.rs",
         "pub fn far() {}\npub struct Pool;\npub trait Job {\n    fn go(&self) {}\n    fn run(&self);\n}\n\
          impl Job for Pool {\n    fn run(&self) {}\n}\nimpl Pool {\n    pub fn open(&self) {\n        \
-         fn inner() {}\n        inner();\n    }\n}\n",
+         fn inner() {}\n        inner();\n    }\n}\npub fn r#type() {}\n#[test]\nfn checks() {}\n",
     );
     demo.scan("demo", 20);
     let frames = [
@@ -371,6 +371,8 @@ fn an_error_with_no_line_finds_the_whole_path_in_its_crate() {
         "<my_demo::store::Pool as my_demo::store::Job>::run",
         "<my_demo::store::Pool as my_demo::store::Job>::go::{closure#0}",
         "<my_demo::Pool as my_demo::store::Job>::run",
+        "my_demo::store::r#type",
+        "my_demo::store::checks",
     ];
     let lines = frames.iter().enumerate();
     let lines = lines.map(|(index, name)| format!("   {index}: {name}\n"));
@@ -383,6 +385,8 @@ fn an_error_with_no_line_finds_the_whole_path_in_its_crate() {
         ("store::inner", vec![3, 4]),
         ("store::Job for Pool::run", vec![5]),
         ("store::go", vec![6]),
+        ("store::r#type", vec![8]),
+        ("store::checks", vec![9]),
     ] {
         let answer = demo.radius(name);
         let rows = answer["runtime"].as_array().unwrap();

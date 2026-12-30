@@ -185,9 +185,14 @@ impl<'v, 's> Places<'v, 's> {
         last: &str,
         moment: Option<ValidTime>,
     ) -> Result<Vec<(Entry, Rc<Code>, Place)>, ToolError> {
-        let with = [("name", Stored::from(last))];
+        // The store keeps the mark of a raw identifier.
+        let mut symbols = Vec::new();
+        for name in [last.to_owned(), format!("r#{last}")] {
+            let with = [("name", Stored::from(name.as_str()))];
+            symbols.extend(questions::ENDS_WITH.ask(self.view.store, &with)?);
+        }
         let mut found = Vec::new();
-        for symbol in questions::ENDS_WITH.ask(self.view.store, &with)? {
+        for symbol in symbols {
             let Some(symbol) = self.then(repo, &symbol, moment)? else {
                 continue;
             };

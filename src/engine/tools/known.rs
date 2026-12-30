@@ -11,7 +11,7 @@ use crate::engine::store::{EdgeLabel, NodeLabel, Value as Stored};
 use crate::evidence_answers::{diagnostic_row, failure_rows, node_handle, span_window};
 use crate::ir::FrameResolution;
 use crate::log_resolve::SpanOutcome;
-use crate::log_resolve::definition::is_code;
+use crate::log_resolve::definition::{is_code, last_name};
 use crate::query::{
     FailureTargetKind, ResolvedFailureTarget, SPAN_WINDOW_HOURS, SpanBuckets, SpanWindow,
     TASK_OVERLAP_IN_FLIGHT_STATUSES, TASK_OVERLAP_TRUST, failure_history_context,
@@ -198,7 +198,7 @@ impl<'v, 's> Named<'v, 's> {
             }
             let name = entry.stored.text("short_name").unwrap_or_default();
             if entry.label == NodeLabel::Symbol && is_code(entry.stored.text("kind")) {
-                named.functions.insert(name.to_owned());
+                named.functions.insert(last_name(name).to_owned());
             }
         }
         Ok(named)
