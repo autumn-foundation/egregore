@@ -850,9 +850,9 @@ On this repository `ambiguous` edges fell from 677,792 to 369,338, records from
 874,942 to 579,737 and the graph file from 710 MB to 494 MB.
 
 Honest limits: a function that a macro generates is not in the graph, so its
-callers keep the old fan-out. A function under a `#[cfg]` is `resolved` even when a
-glob import supplies the name in the other configuration. No record shape
-changed, so `SCHEMA_VERSION` is unchanged; `CACHE_SCHEMA_VERSION` went 42 → 43.
+callers keep the old fan-out. A function under a `#[cfg]` in a module with a glob
+import follows the rules of #867 below. No record shape changed, so
+`SCHEMA_VERSION` is unchanged; `CACHE_SCHEMA_VERSION` went 42 → 43.
 Tests: `tests/integration/call_callee_identity.rs`.
 
 ### A declared name is no call (#738)
@@ -935,8 +935,18 @@ to the file's last definition named `load`, a method included. Now:
 A private function passes only the globs inside the module that can see it (#728). The
 older `ambiguous` answer stays when there are several globs and one on the way, a
 module that it opens, or the function itself is under a `cfg`. It also stays when a module on the way imports the
-name or has a `const`, `static` or `extern` item of it, and when the glob is in a
-block.
+name or has an `extern` item of it, and when the glob is in a block.
+
+Two items hide a glob in a special way (#867):
+
+- A function under a `#[cfg]` hides the globs of its module only while the `cfg` is
+  on. What they bring in is a candidate too, and both edges are `ambiguous`. When such
+  a glob opens another file or crate, every function of the name is a candidate. The
+  function stays the only callee when the caller is under the same `cfg`, or when a
+  second one of its name has the opposite `cfg` (`unix` and `not(unix)`). The same holds
+  for a function of the caller's own module.
+- A `const`, a `static` and the constructor of a tuple or unit struct are the callee
+  themselves. The call has an edge to that item and none to a function of the name.
 
 Measured with `eg scan` before and after (2026-12-30), `CALLS` edges:
 
@@ -953,9 +963,10 @@ tokio, one test lost its seven candidates and has no `CALLS` edge now: it calls
 `REFERENCES` edge, as it does for a function of the caller's own module.
 
 Honest limits: `use super::*` in an out-of-line `tests.rs` opens another file, so its
-calls stay `ambiguous`. A function that a macro generates is not in the graph. No
-record shape changed, so `SCHEMA_VERSION` is unchanged; `CACHE_SCHEMA_VERSION` went
-52 → 53. Tests: `tests/integration/call_callee_identity.rs`.
+calls stay `ambiguous`. A function that a macro generates is not in the graph. A
+`const` or a struct under a `cfg` leaves the callee open, so a single function of the
+name in the repository can still be `resolved`. No record shape changed, so
+`SCHEMA_VERSION` is unchanged; `CACHE_SCHEMA_VERSION` went 52 → 53. Tests: `tests/integration/call_callee_identity.rs`.
 
 ### A receiver of unknown type means every method of the name, in its own file too (#853)
 

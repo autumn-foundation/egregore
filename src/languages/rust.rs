@@ -383,13 +383,17 @@ struct RustExtractor<'graph, 'source> {
     /// The module-level glob imports of each module that has one. A glob can
     /// bind any name.
     glob_imports: BTreeMap<Vec<String>, Vec<GlobImport>>,
-    /// Record IDs of the functions with a `cfg` of their own.
-    conditional_functions: BTreeSet<String>,
+    /// The `cfg` predicates of each function that has some, by record ID.
+    function_gates: BTreeMap<String, FunctionGates>,
     /// Paths of the modules with a `cfg` of their own.
     conditional_modules: BTreeSet<Vec<String>>,
-    /// Qualified names of the `const`, `static` and `extern` items. A bare call
-    /// can name one, and it hides the globs of its module.
-    other_value_items: BTreeSet<String>,
+    /// The module-level items other than functions that a bare call can name,
+    /// by qualified name: `const`, `static` and `extern` items, and the
+    /// constructors of tuple and unit structs. One hides the globs of its module.
+    other_value_items: BTreeMap<String, ValueItem>,
+    /// Paths of the modules and enums whose items this file shows. A glob of
+    /// one brings in no function that the file does not have.
+    readable_scopes: BTreeSet<Vec<String>>,
     /// Qualified names of types with an inherent `impl` in this file. The
     /// crate must declare such a type, even when a macro hides the item.
     inherent_impl_types: BTreeSet<String>,
@@ -399,6 +403,33 @@ struct RustExtractor<'graph, 'source> {
     /// `(caller ID, callee name)` of each path call that has no call-site fact:
     /// `<B as T>::f()`, `Set::<u8>::new()`. Only the textual pass sees these.
     factless_calls: BTreeSet<(String, String)>,
+}
+
+/// The `cfg` predicates that a function is under.
+struct FunctionGates {
+    /// Those of its own `#[cfg(…)]` attributes, not of a `#[cfg_attr(…)]`,
+    /// which leaves the function in place.
+    own: Vec<String>,
+    /// Those of every item around it.
+    enclosing: Vec<String>,
+}
+
+/// An item other than a function that a bare call can name.
+enum ValueItem {
+    /// A `const`, a `static` or a struct that is always there.
+    Certain { id: String, visibility: Visibility },
+    /// An `extern` item, which has no record, or an item under a `cfg`.
+    Undecided,
+}
+
+/// What a bare call names, as far as its file decides it.
+enum BareCallee {
+    /// One of these functions, by record ID.
+    Functions(Vec<String>),
+    /// This `const`, `static` or struct, by record ID.
+    Value(String),
+    /// The file does not decide it.
+    Unknown,
 }
 
 /// A written path whose [`PathBinding`] waits for the end of the walk.
@@ -553,9 +584,10 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             module_imports: BTreeMap::new(),
             import_visibilities: BTreeMap::new(),
             glob_imports: BTreeMap::new(),
-            conditional_functions: BTreeSet::new(),
+            function_gates: BTreeMap::new(),
             conditional_modules: BTreeSet::new(),
-            other_value_items: BTreeSet::new(),
+            other_value_items: BTreeMap::new(),
+            readable_scopes: BTreeSet::new(),
             inherent_impl_types: BTreeSet::new(),
             unbound_paths: Vec::new(),
             factless_calls: BTreeSet::new(),
@@ -688,6 +720,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         }
         self.owner_ids.push(id);
         if is_inline {
+            self.readable_scopes.insert(self.module_names.clone());
             self.inline_module_stack.push(local_name);
         }
         if inline_has_path_override {
@@ -885,6 +918,44 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         scope_imports_bare_name(&self.imports_by_scope, module_names, bare)
     }
 
+    /// Records a module-level item that a bare call can name, or an enum that a
+    /// glob can open.
+    fn record_value_item(
+        &mut self,
+        node: Node<'_>,
+        symbol_kind: &str,
+        qualified_name: &str,
+        id: &str,
+    ) {
+        if !is_module_level(node) {
+            return;
+        }
+        match symbol_kind {
+            "const" | "static" => {}
+            // A struct with named fields has no constructor.
+            "struct"
+                if node
+                    .child_by_field_name("body")
+                    .is_none_or(|body| body.kind() != "field_declaration_list") => {}
+            "enum" => {
+                self.readable_scopes
+                    .insert(qualified_name.split("::").map(ToOwned::to_owned).collect());
+                return;
+            }
+            _ => return,
+        }
+        let item = if exact_cfg_gates(&leading_attribute_run(node), self.source).is_empty() {
+            ValueItem::Certain {
+                id: id.to_owned(),
+                visibility: item_visibility(node, self.source, &self.module_names),
+            }
+        } else {
+            ValueItem::Undecided
+        };
+        self.other_value_items
+            .insert(qualified_name.to_owned(), item);
+    }
+
     fn extract_named_symbol(&mut self, node: Node<'_>, symbol_kind: &str) {
         let Some(local_name) = node_name(node, self.source) else {
             self.walk_children(node);
@@ -892,9 +963,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         };
         let qualified_name = self.qualify(&local_name);
         let id = self.add_symbol(node, symbol_kind, &qualified_name);
-        if matches!(symbol_kind, "const" | "static") {
-            self.other_value_items.insert(qualified_name.clone());
-        }
+        self.record_value_item(node, symbol_kind, &qualified_name, &id);
         self.definitions.insert(local_name.clone(), id.clone());
         self.definitions.insert(qualified_name.clone(), id.clone());
         // A trait body's simple name threads into its methods' match segments
@@ -1414,6 +1483,9 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     /// imports are all known.
     fn bind_paths(&mut self) {
         let functions = self.free_functions();
+        // The base module of the file: its top level is readable too.
+        self.readable_scopes.insert(self.module_names.clone());
+        let mut value_calls: BTreeMap<(String, String), usize> = BTreeMap::new();
         for unbound in std::mem::take(&mut self.unbound_paths) {
             let binding = self.path_binding(&unbound, &functions);
             match unbound.user {
@@ -1423,7 +1495,16 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 PathUser::CallSite(index) => {
                     let call = &self.facts.call_sites[index];
                     let own_functions = match (call.call_kind, call.callee_segments.last()) {
-                        (CallKind::Direct, _) => self.own_functions(&unbound, &functions),
+                        (CallKind::Direct, _) => {
+                            match self.bare_callee(&unbound, &call.caller_id, &functions) {
+                                BareCallee::Functions(ids) => ids,
+                                BareCallee::Value(id) => {
+                                    value_calls.insert((call.caller_id.clone(), id), index);
+                                    Vec::new()
+                                }
+                                BareCallee::Unknown => Vec::new(),
+                            }
+                        }
                         (CallKind::Path, Some(name)) => self
                             .functions_at_path(&unbound, binding.as_ref(), name, &functions)
                             .to_vec(),
@@ -1435,6 +1516,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 }
             }
         }
+        self.link_value_calls(value_calls);
         for (module, imports) in &self.module_imports {
             for (name, paths) in imports {
                 // Functions are lowercase; two paths depend on a `cfg`.
@@ -1482,51 +1564,125 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         functions
     }
 
-    /// The functions of its own module that a bare name certainly means (issue
-    /// #716), empty when something nearer can bind the name: an enclosing
-    /// block, a block's glob import, or a module-level import. An import and a
-    /// function of one name are `cfg` alternatives, or the import is a type or
-    /// a module. A module-level glob import never wins over the module's items;
-    /// without one of that name, it can bring the function in (issue #847).
-    fn own_functions(&self, unbound: &UnboundPath, functions: &FreeFunctions) -> Vec<String> {
-        let module = &unbound.module_names;
-        if unbound.local.is_some()
-            || unbound.in_glob_block
-            || self.module_binds(module, &unbound.path)
-        {
-            return Vec::new();
+    /// Links each `(caller ID, item ID)` pair, with one of its call sites, and
+    /// keeps the call from matching a function of the same name (issue #867).
+    fn link_value_calls(&mut self, calls: BTreeMap<(String, String), usize>) {
+        let caller_names: BTreeMap<&str, &str> = self
+            .symbol_bodies
+            .iter()
+            .map(|body| (body.id.as_str(), body.name.as_str()))
+            .collect();
+        let mut edges = Vec::new();
+        for ((caller_id, item_id), index) in calls {
+            let call = &mut self.facts.call_sites[index];
+            call.calls_local_binding = true;
+            if let (Some(caller), Some(name)) = (
+                caller_names.get(caller_id.as_str()),
+                call.callee_segments.last(),
+            ) {
+                edges.push((format!("{caller} calls {name}"), caller_id, item_id));
+            }
         }
-        functions
-            .by_path
-            .get(&qualify_in(module, &unbound.path))
-            .cloned()
-            .unwrap_or_else(|| self.functions_through_globs(module, &unbound.path, functions))
+        for (summary, caller_id, item_id) in edges {
+            self.add_edge(EdgeLabel::Calls, caller_id, item_id, summary);
+        }
     }
 
-    /// The functions of this file that the glob imports of `module` bring in as
-    /// `name`, through the globs of the opened modules too.
+    /// What the bare name of a call in `caller_id` means: an item of its own
+    /// module (issue #716), or without one an item that a glob import of the
+    /// module brings in (issue #847). `Unknown` when something nearer can bind
+    /// the name: an enclosing block, a block's glob import, or a module-level
+    /// import. An import and a function of one name are `cfg` alternatives, or
+    /// the import is a type or a module.
+    fn bare_callee(
+        &self,
+        unbound: &UnboundPath,
+        caller_id: &str,
+        functions: &FreeFunctions,
+    ) -> BareCallee {
+        let module = &unbound.module_names;
+        let name = &unbound.path;
+        if unbound.local.is_some()
+            || unbound.in_glob_block
+            || !functions.simple_names.contains(name)
+            || self.module_binds(module, name)
+        {
+            return BareCallee::Unknown;
+        }
+        let item = qualify_in(module, name);
+        if let Some(ids) = functions.by_path.get(&item) {
+            if self.is_always_defined(ids, caller_id) || !self.glob_imports.contains_key(module) {
+                return BareCallee::Functions(ids.clone());
+            }
+            return self.callee_through_globs(module, name, caller_id, ids, functions);
+        }
+        match self.other_value_items.get(&item) {
+            Some(ValueItem::Certain { id, .. }) => BareCallee::Value(id.clone()),
+            Some(ValueItem::Undecided) => BareCallee::Unknown,
+            None => self.callee_through_globs(module, name, caller_id, &[], functions),
+        }
+    }
+
+    /// Whether one of the functions `ids`, which share a path, is there
+    /// whenever the function `caller_id` is: one has no `cfg`, one has only
+    /// those that the caller is under too, or two have opposite ones.
+    fn is_always_defined(&self, ids: &[String], caller_id: &str) -> bool {
+        let caller_gates: BTreeSet<&str> = self
+            .function_gates
+            .get(caller_id)
+            .into_iter()
+            .flat_map(|gates| gates.own.iter().chain(&gates.enclosing))
+            .flat_map(|gate| conjuncts(gate))
+            .collect();
+        let mut single_gates: BTreeSet<&str> = BTreeSet::new();
+        for id in ids {
+            let own = self
+                .function_gates
+                .get(id)
+                .map_or(&[][..], |gates| gates.own.as_slice());
+            if own
+                .iter()
+                .flat_map(|gate| conjuncts(gate))
+                .all(|gate| caller_gates.contains(gate))
+            {
+                return true;
+            }
+            if let [gate] = own {
+                single_gates.insert(gate);
+            }
+        }
+        single_gates
+            .iter()
+            .any(|gate| single_gates.contains(format!("not({gate})").as_str()))
+    }
+
+    /// What the glob imports of `module` bring in as `name`, through the globs
+    /// of the opened modules too. `own` are the functions of that name in
+    /// `module` itself, which hide the globs only while their `cfg` is on.
     ///
     /// A second glob that supplies another `name` is a compile error, so a glob
     /// that leads out of the file does not make the answer less certain. The
     /// exception is a `cfg` alternative: next to another glob, a glob or a
     /// module on the way or a found function under a `cfg` can give way to that
-    /// other glob. A `cfg` on a module around the caller holds for both.
-    /// Then the result is empty, as when a module on the way has another item
-    /// or an import called `name`.
-    fn functions_through_globs(
+    /// other glob. A `cfg` on a module around the caller holds for both. In
+    /// the same way, a function under a `cfg` gives way to the globs of its own
+    /// module (issue #867): what they bring in is a candidate too, and when one
+    /// leads out of the file, nothing is certain.
+    /// Then the result is `Unknown`, as when a module on the way has an import
+    /// called `name`.
+    fn callee_through_globs(
         &self,
         module: &[String],
         name: &str,
+        caller_id: &str,
+        own: &[String],
         functions: &FreeFunctions,
-    ) -> Vec<String> {
-        if !functions.simple_names.contains(name)
-            || self.other_value_items.contains(&qualify_in(module, name))
-        {
-            return Vec::new();
-        }
-        let mut found: BTreeSet<&String> = BTreeSet::new();
+    ) -> BareCallee {
+        let mut found: BTreeSet<&String> = own.iter().collect();
+        // Whether a function that was found can give way to a glob behind it.
+        let mut gives_way = !own.is_empty();
         let mut has_other_globs = false;
-        let mut is_conditional = false;
+        let mut is_conditional = gives_way;
         // Each module to read, with the innermost module that holds every glob
         // on the way there: an item passes them all when it is visible there.
         let mut pending = vec![(module.to_vec(), module.to_vec())];
@@ -1540,25 +1696,36 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             is_conditional |= globs.iter().any(|glob| glob.is_conditional);
             let viewer_path = viewer.join("::");
             for glob in globs {
-                let Some(opened) = &glob.opened else {
+                if !glob.visibility.reaches(&viewer_path) {
+                    continue;
+                }
+                let target: Option<Vec<String>> = glob.opened.as_ref().map(|opened| {
+                    opened
+                        .split("::")
+                        .filter(|segment| !segment.is_empty())
+                        .map(ToOwned::to_owned)
+                        .collect()
+                });
+                let is_readable = target.as_ref().is_some_and(|target| {
+                    self.readable_scopes.contains(target) && !self.path_is_imported(target)
+                });
+                if gives_way && !is_readable {
+                    return BareCallee::Unknown;
+                }
+                let Some(target) = target else {
                     continue;
                 };
-                let target: Vec<String> = opened
-                    .split("::")
-                    .filter(|segment| !segment.is_empty())
-                    .map(ToOwned::to_owned)
-                    .collect();
-                if !glob.visibility.reaches(&viewer_path) || self.path_is_imported(&target) {
+                if self.path_is_imported(&target) {
                     continue;
                 }
                 is_conditional |= (1..=target.len()).any(|depth| {
                     let path = &target[..depth];
                     !module.starts_with(path) && self.conditional_modules.contains(path)
                 });
-                let item = qualify_in(&target, name);
-                if self.module_binds(&target, name) || self.other_value_items.contains(&item) {
-                    return Vec::new();
+                if self.module_binds(&target, name) {
+                    return BareCallee::Unknown;
                 }
+                let item = qualify_in(&target, name);
                 if let Some(ids) = functions.by_path.get(&item) {
                     // An item hides the globs of its module, visible or not.
                     found.extend(ids.iter().filter(|id| {
@@ -1567,7 +1734,26 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                             .get(*id)
                             .is_some_and(|visibility| visibility.reaches(&viewer_path))
                     }));
-                    continue;
+                    if self.is_always_defined(ids, caller_id) {
+                        continue;
+                    }
+                    is_conditional = true;
+                    if !self.glob_imports.contains_key(&target) {
+                        continue;
+                    }
+                    gives_way = true;
+                } else if let Some(value) = self.other_value_items.get(&item) {
+                    return match value {
+                        // With one glob in each module, nothing else is left to read.
+                        ValueItem::Certain { id, visibility }
+                            if !has_other_globs
+                                && found.is_empty()
+                                && visibility.reaches(&viewer_path) =>
+                        {
+                            BareCallee::Value(id.clone())
+                        }
+                        _ => BareCallee::Unknown,
+                    };
                 }
                 let shared = viewer
                     .iter()
@@ -1580,13 +1766,10 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 }
             }
         }
-        is_conditional |= found
-            .iter()
-            .any(|id| self.conditional_functions.contains(*id));
-        if has_other_globs && is_conditional {
-            return Vec::new();
+        if found.is_empty() || (has_other_globs && is_conditional) {
+            return BareCallee::Unknown;
         }
-        found.into_iter().cloned().collect()
+        BareCallee::Functions(found.into_iter().cloned().collect())
     }
 
     /// Whether a module-level import can bind a segment of the
@@ -2902,7 +3085,8 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         }
         if !signature_is_trait_method(node) {
             if let Some(name) = node_name(node, self.source) {
-                self.other_value_items.insert(self.qualify(&name));
+                self.other_value_items
+                    .insert(self.qualify(&name), ValueItem::Undecided);
             }
             // Foreign (`extern` block) declaration: symbol-less, out of scope.
             self.walk_children(node);
@@ -3171,10 +3355,16 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         // Stamped only when the chain is non-empty — ungated symbols carry no
         // `cfg` field, never a fabricated gate. Additive, never an identity
         // input.
-        if node.kind() == "function_item" && !own_cfg_gates(node, run, self.source).is_empty() {
-            self.conditional_functions.insert(id.clone());
-        }
         let cfg_gates = self.cfg_gate_chain(node, run);
+        if node.kind() == "function_item" && !cfg_gates.is_empty() {
+            self.function_gates.insert(
+                id.clone(),
+                FunctionGates {
+                    own: exact_cfg_gates(run, self.source),
+                    enclosing: self.enclosing_cfg_gates(node),
+                },
+            );
+        }
         if !cfg_gates.is_empty() {
             record = record.with_cfg(cfg_gates);
         }
@@ -5388,6 +5578,50 @@ fn own_cfg_gates(node: Node<'_>, run: &[Node<'_>], source: &str) -> Vec<String> 
     gates.reverse();
     gates.extend(module_inner_cfg_gates(node, source));
     gates
+}
+
+/// The predicates of the `#[cfg(…)]` attributes in `run`, without those of a
+/// `#[cfg_attr(…)]`: the conditions for the item to be there at all.
+fn exact_cfg_gates(run: &[Node<'_>], source: &str) -> Vec<String> {
+    run.iter()
+        .filter(|sibling| {
+            sibling.kind() == "attribute_item"
+                && first_descendant_of_kind(**sibling, "attribute")
+                    .and_then(|attribute| attribute.named_child(0))
+                    .is_some_and(|name| node_source(name, source).trim() == "cfg")
+        })
+        .filter_map(|sibling| cfg_predicate_from_attribute(*sibling, source))
+        .collect()
+}
+
+/// The predicates that all hold where the cfg predicate `gate` does: those in
+/// an `all(…)`, or `gate` itself.
+fn conjuncts(gate: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    let mut pending = vec![gate];
+    while let Some(gate) = pending.pop() {
+        match gate
+            .strip_prefix("all(")
+            .and_then(|rest| rest.strip_suffix(')'))
+        {
+            Some(inner) => pending.extend(split_top_level(inner, ',').into_iter().map(str::trim)),
+            None => found.push(gate),
+        }
+    }
+    found.retain(|gate| !gate.is_empty());
+    found
+}
+
+/// Whether the item `node` is directly in a file or in an inline module, not in
+/// a block, an `impl` or a trait.
+fn is_module_level(node: Node<'_>) -> bool {
+    node.parent().is_some_and(|parent| {
+        parent.kind() == "source_file"
+            || (parent.kind() == "declaration_list"
+                && parent
+                    .parent()
+                    .is_some_and(|item| item.kind() == "mod_item"))
+    })
 }
 
 /// Collects the normalized cfg predicates from `#![cfg(...)]` /

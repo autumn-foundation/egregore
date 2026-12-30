@@ -1437,6 +1437,121 @@ fn value_item_hides_the_globs_of_its_module() {
     }
 }
 
+/// A function under a `cfg` hides a glob of its module only while the `cfg` is
+/// on (issue #867): what the glob brings in is a candidate too.
+#[test]
+fn conditional_function_does_not_hide_the_globs_of_its_module() {
+    let scan = scan(&[
+        (
+            "src/lib.rs",
+            r#"
+mod far;
+mod fallback { pub fn load() {} pub fn both() {} pub fn gated() {} pub fn remote() {} }
+mod relay {
+    pub use crate::fallback::*;
+    #[cfg(feature = "local")]
+    pub fn load() {}
+    #[cfg(unix)]
+    pub fn both() {}
+    #[cfg(not(unix))]
+    pub fn both() {}
+    #[cfg(unix)]
+    pub fn gated() {}
+    #[cfg(unix)]
+    pub fn alone() {}
+    fn own() { load(); }
+    fn own_both() { both(); }
+    #[cfg(unix)]
+    fn own_gated() { gated(); }
+    #[cfg(all(unix, feature = "local"))]
+    fn own_gated_twice() { gated(); }
+    fn own_alone() { alone(); }
+}
+mod user {
+    use crate::relay::*;
+    fn go() { load(); }
+    fn go_both() { both(); }
+}
+mod outside {
+    use crate::far::*;
+    #[cfg(unix)]
+    fn remote() {}
+    fn go() { remote(); }
+}
+"#,
+        ),
+        (
+            "src/far.rs",
+            "pub fn load() {}\npub fn remote() {}\npub mod other { pub fn alone() {} }\n",
+        ),
+    ]);
+    for caller in ["user::go", "relay::own"] {
+        for callee in ["relay::load", "fallback::load"] {
+            assert_eq!(scan.call(caller, callee), Some("ambiguous"), "{caller}");
+        }
+        assert_eq!(scan.call(caller, "far::load"), None, "{caller}");
+    }
+    // One of two opposite `cfg` alternatives is always there.
+    for caller in ["user::go_both", "relay::own_both"] {
+        assert_eq!(scan.call(caller, "relay::both"), Some("ambiguous"));
+        assert_eq!(scan.call(caller, "fallback::both"), None, "{caller}");
+    }
+    // The caller exists only while the function does.
+    for caller in ["relay::own_gated", "relay::own_gated_twice"] {
+        assert_eq!(scan.call(caller, "relay::gated"), Some("resolved"));
+        assert_eq!(scan.call(caller, "fallback::gated"), None, "{caller}");
+    }
+    // The glob brings in no such function.
+    assert_eq!(
+        scan.call("relay::own_alone", "relay::alone"),
+        Some("resolved")
+    );
+    assert_eq!(scan.call("relay::own_alone", "far::other::alone"), None);
+    // The file does not show what the glob brings in.
+    for callee in ["outside::remote", "far::remote"] {
+        assert_eq!(
+            scan.call("outside::go", callee),
+            Some("ambiguous"),
+            "{callee}"
+        );
+    }
+}
+
+/// The constructor of a tuple struct hides the globs of its module (issue
+/// #867). A struct with named fields has none.
+#[test]
+fn tuple_struct_hides_the_globs_of_its_module() {
+    let scan = scan(&[(
+        "src/lib.rs",
+        r"
+mod a {
+    pub use crate::b::*;
+    pub struct Load();
+    pub struct Named {}
+    pub const VALUE: fn() = crate::b::Load;
+    fn own() { Load(); }
+}
+mod user {
+    use crate::a::*;
+    fn go() { Load(); }
+    fn go_named() { Named(); }
+    fn go_value() { VALUE(); }
+    fn other() { struct Local(); }
+    fn go_local() { Local(); }
+}
+mod b { pub fn Load() {} pub fn Named() {} pub fn Local() {} pub fn VALUE() {} }
+",
+    )]);
+    for caller in ["a::own", "user::go"] {
+        assert!(scan.call(caller, "a::Load").is_some(), "{caller}");
+        assert_eq!(scan.call(caller, "b::Load"), None, "{caller}");
+    }
+    assert!(scan.call("user::go_value", "a::VALUE").is_some());
+    assert_eq!(scan.call("user::go_value", "b::VALUE"), None);
+    assert_eq!(scan.call("user::go_named", "b::Named"), Some("resolved"));
+    assert_eq!(scan.call("user::go_local", "b::Local"), Some("resolved"));
+}
+
 /// Where the globs of the file do not decide the callee, every function of the
 /// name is a candidate, and a method never is.
 #[test]

@@ -277,9 +277,10 @@ pub struct CallSiteFact {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub self_form: Option<SelfForm>,
     /// True when a bare call names a parameter, `let` or pattern binding
-    /// (issue #656). Its callee is a value, never a graph symbol, so the site
-    /// is `unresolved`; the fact keeps both same-file passes from matching it
-    /// by name.
+    /// (issue #656), or a `const`, `static` or struct of its file (issue #867).
+    /// Its callee is a value, never a function of the graph, so the site is
+    /// `unresolved`; the fact keeps both same-file passes from matching it by
+    /// name. The extractor itself links the item of the second case.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub calls_local_binding: bool,
     /// Record IDs of the functions of the caller's file that the call certainly
