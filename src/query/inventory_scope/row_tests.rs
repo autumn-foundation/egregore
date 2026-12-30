@@ -387,3 +387,31 @@ fn an_outer_suppression_reads_symbols_and_blockers_by_the_same_rule() {
         next(Some("near"))
     );
 }
+
+#[test]
+fn only_the_latest_write_of_a_blocker_vetoes() {
+    // An appended graph holds every write of an import or module. The one from
+    // before it moved must not veto (issue #829), as in the `--data-dir` read.
+    for kind in [NodeKind::Import, NodeKind::Module] {
+        let blocker = |start| node(kind, "use", PATH, Some(bytes(start, start + 5)), None);
+        let outcome = |writes: Vec<GraphRecord>| {
+            let mut records = two_repositories(Lane::Lint, false);
+            records.extend([symbol("next", 50, 95, None), contains("file-a", "next")]);
+            records.push(contains("file-a", "use"));
+            records.extend(writes);
+            rows(Lane::Lint, &records)
+        };
+        let next = want(&[("m", 20, Some("next"))]);
+        let vetoed = want(&[("m", 20, None)]);
+
+        // Moved out of the gap between attribute and symbol, or into it.
+        assert_eq!(outcome(vec![blocker(35), blocker(0)]), next, "{kind:?}");
+        assert_eq!(outcome(vec![blocker(0), blocker(35)]), vetoed, "{kind:?}");
+        // Deleted, then revived elsewhere.
+        assert_eq!(
+            outcome(vec![blocker(35), tomb("use"), blocker(0)]),
+            next,
+            "{kind:?}"
+        );
+    }
+}
