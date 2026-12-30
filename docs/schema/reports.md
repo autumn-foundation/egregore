@@ -63,7 +63,9 @@ and a question finds the code there, at the commit that ran when the store has
 it. No pass has to run after a feed.
 
 - `ErrorSignature -MENTIONS-> Frame`. A `Frame` has a `file` with a `line`, or
-  the last part of a name in `function`. Errors with the same place share it.
+  the whole name in `module` and the function that it ends with in `function`.
+  Errors with the same place share it. A name finds its code by the rules in
+  `docs/cli/resolve-frames.md`, "Names without a line".
 - A `SpanSignature` has the same properties for its one place.
 
 ## Hours of spans

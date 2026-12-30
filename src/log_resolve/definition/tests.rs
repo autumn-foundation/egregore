@@ -1,0 +1,101 @@
+use super::*;
+
+const fn named<'a>(name: &'a str, kind: &'a str) -> Named<'a> {
+    Named {
+        name,
+        kind: Some(kind),
+        signature: None,
+    }
+}
+
+fn place() -> Place {
+    Place {
+        repo: "r".to_owned(),
+        krate: Some("app".to_owned()),
+    }
+}
+
+fn path(symbol: Named<'_>, around: &[Named<'_>]) -> Option<String> {
+    let found = Definition::of(symbol, around, place())?;
+    let block = found.block.map(|block| {
+        let module = block.module.join("::");
+        let of_trait = block.of_trait.unwrap_or_default();
+        let parameters = block.parameters.join(",");
+        format!("[{module}|{parameters}|{of_trait}|{}]::", block.self_type)
+    });
+    Some(format!(
+        "{}{}",
+        block.unwrap_or_default(),
+        found.path.join("::")
+    ))
+}
+
+#[test]
+fn the_symbols_around_one_complete_its_path() {
+    let outer = named("a::outer", "function");
+    let inner = named("a::q::inner", "function");
+    assert_eq!(path(inner, &[outer]).unwrap(), "a::outer::q::inner");
+    let job = named("a::Job", "trait");
+    assert_eq!(
+        path(named("a::stop", "function"), &[job]).unwrap(),
+        "a::Job::stop"
+    );
+    let block = named(
+        "a::impl<'x, T: Fn(u8) -> u8, const N: usize> b::Job<T> for Pool<T, N> where T: Copy",
+        "impl",
+    );
+    assert_eq!(
+        path(
+            named("a::q::inner", "function"),
+            &[outer, block, named("a::x::run", "method")]
+        )
+        .unwrap(),
+        "[a|T,N|b::Job<T>|Pool<T, N>]::run::q::inner"
+    );
+}
+
+#[test]
+fn what_never_runs_has_no_path() {
+    assert_eq!(path(named("a::Pool", "struct"), &[]), None);
+    assert_eq!(path(named("a::Pool::run", "method"), &[]), None);
+    let declared = Named {
+        signature: Some("fn run(&self);"),
+        ..named("a::run", "function")
+    };
+    assert_eq!(path(declared, &[named("a::Job", "trait")]), None);
+}
+
+#[test]
+fn a_target_with_its_own_file_is_its_own_crate() {
+    let of = |path: &str| crate_of(path, "my-app", "crates/my/Cargo.toml");
+    assert_eq!(of("crates/my/src/lib.rs"), "my_app");
+    assert_eq!(of("crates/my/src/a/bin/b.rs"), "my_app");
+    assert_eq!(of("crates/my/src/bin/other-tool.rs"), "other_tool");
+    assert_eq!(of("crates/my/src/bin/tool/main.rs"), "tool");
+    assert_eq!(of("crates/my/tests/it.rs"), "it");
+    assert_eq!(of("crates/my/build.rs"), "build_script_build");
+    assert_eq!(crate_of("src/lib.rs", "app", "Cargo.toml"), "app");
+}
+
+#[test]
+fn types_fit_as_the_compiler_prints_them() {
+    let block = Block::parse("impl<T> X for Y<T>").unwrap();
+    let fit = |shown: &str, written: &str| text_fit(&tight(shown), &tight(written), false, &block);
+    for (shown, written, expected) in [
+        ("app::Pool", "Pool", Fit::Exact),
+        ("app::Pool<u32>", "Pool<u32>", Fit::Exact),
+        ("app::Pool<u32>", "Pool<T>", Fit::General),
+        ("app::Pool<u32>", "Pool<u64>", Fit::No),
+        ("app::Pool<u32, std::A>", "Pool<u32>", Fit::General),
+        ("&mut app::Pool", "&'a mut Pool", Fit::Exact),
+        ("&app::Pool", "&T", Fit::General),
+        ("&app::Pool", "Pool", Fit::No),
+        ("[u8; 4_usize]", "[u8; 4]", Fit::Exact),
+        ("(u8, app::Pool)", "(T, Pool)", Fit::General),
+        ("std::io::error::Error", "io::Error", Fit::Exact),
+        ("std::io::error::Error", "std::fmt::Error", Fit::Unknown),
+        ("app::Ref", "Ref<'_>", Fit::Exact),
+    ] {
+        assert_eq!(fit(shown, written), expected, "{shown} and {written}");
+    }
+}

@@ -255,6 +255,7 @@ mod repeated_imports;
 mod repo_catalog;
 mod repo_scope;
 mod resolve_frames;
+mod resolve_frames_by_name;
 mod retire;
 mod review_coverage;
 mod route_registration;
