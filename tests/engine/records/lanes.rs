@@ -327,7 +327,7 @@ fn a_lane_names_deleted_code() {
 #[test]
 fn a_lane_that_cannot_read_the_store_says_so() {
     let both = Both::of(Pair::fixtures());
-    for lane in [&["producer-drift"][..]] {
+    for lane in [&["drift"][..], &["eg", "audit", "schema-constraints"][..]] {
         let (status, lines) = Both::ask("--data-dir", &both.store, lane);
         assert_ne!(status, Some(0), "{lane:?}");
         let said = lines.join("\n");

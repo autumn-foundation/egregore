@@ -35,6 +35,8 @@ pub(super) enum EngineRead {
     Past(Past),
     /// Every report, and this code.
     Reports(Beside),
+    /// The code and the reports, each link with what read its file.
+    Produced,
     /// What another read names, in the code of this commit.
     At(Trees, Box<Self>),
     /// What another read names, in the code of each commit.
@@ -140,6 +142,7 @@ fn plan(subcommand: &QuerySubcommand) -> Option<EngineRead> {
         Q::Lifeline { symbol, .. } => {
             return Some(EngineRead::Past(Past::Symbol(symbol.clone())));
         }
+        Q::ProducerDrift { .. } => return Some(EngineRead::Produced),
         Q::Symbol {
             name,
             tx_as_of: Some(_),
@@ -507,6 +510,7 @@ impl EngineRead {
             }
             Self::Changes(trees) => Ok(records::changes(store, trees, window)?),
             Self::Reports(beside) => reports(store, beside, window),
+            Self::Produced => Ok(produced(reports(store, &Beside::Code, window)?)),
             Self::Past(past) => {
                 let (records, held) = records::past(store, past, window)?;
                 keep_held(held);
@@ -524,7 +528,9 @@ impl EngineRead {
         let whole = || get(&[Selector::Whole]);
         match self {
             // The others have no code of one moment.
-            Self::Whole | Self::Changes(_) | Self::Past(_) | Self::Reports(_) => whole(),
+            Self::Whole | Self::Produced | Self::Changes(_) | Self::Past(_) | Self::Reports(_) => {
+                whole()
+            }
             Self::At(_, read) | Self::AtEach(read) => read.from(get),
             Self::Only(selectors) => get(selectors),
             Self::Symbol(handle) => {
@@ -641,6 +647,34 @@ pub(super) fn reports(
     records.retain(|record| !known.contains(record.id()));
     records.extend(code);
     Ok(records)
+}
+
+/// Says for each link of the code what read the file that it comes from. The
+/// store says it for a file, and the records of the nodes have it.
+fn produced(mut records: Vec<GraphRecord>) -> Vec<GraphRecord> {
+    let of_node = |record: &GraphRecord| match record {
+        GraphRecord::Node {
+            id,
+            producer: Some(producer),
+            ..
+        } => Some((id.clone(), producer.clone())),
+        _ => None,
+    };
+    let producers: HashMap<_, _> = records.iter().filter_map(of_node).collect();
+    for record in &mut records {
+        if let GraphRecord::Edge {
+            source,
+            target,
+            producer: own @ None,
+            ..
+        } = record
+        {
+            // The link from a repository to a file comes from the file.
+            let found = producers.get(&*source).or_else(|| producers.get(&*target));
+            *own = found.cloned();
+        }
+    }
+    records
 }
 
 fn keep_held(held: Held) {

@@ -1224,6 +1224,10 @@ pub(crate) fn load_tombstoned_record_parents_from_db(
 ) -> Result<BTreeMap<String, String>> {
     #[cfg(feature = "embedded-aletheiadb")]
     {
+        // The new store has no tombstones in its records.
+        if engine_read::selected(data_dir).is_some() {
+            return Ok(BTreeMap::default());
+        }
         validate_existing_embedded_store(data_dir)?;
         let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
             .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;

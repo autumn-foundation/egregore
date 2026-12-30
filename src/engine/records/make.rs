@@ -2,17 +2,19 @@
 
 use std::rc::Rc;
 
+use crate::engine::reader;
 use crate::engine::store::ValidTime;
 use crate::engine::store::pack::{Mark, Span};
 use crate::engine::store::read::Entry;
 use crate::ir::{
     CrateAttribution, CrateAttributionReason, CrateAttributionStatus, DependencyDeclarationPayload,
     DeprecationMark, EntryPointKind, EntryPointMark, GraphRecord, IdentitySource,
-    LintSuppressionFacts, LintSuppressionScope, NodeKind, RepositoryIdentityPayload,
+    LintSuppressionFacts, LintSuppressionScope, NodeKind, Producer, RepositoryIdentityPayload,
     RouteAnnotation, SnapshotHead, SourceSnapshotPayload, SourceSpan, SymbolRole, stable_id,
 };
 use crate::languages::common::{SYNTAX_ERROR, syntax_error_summary};
 use crate::redaction::REDACTION_POLICY_VERSION;
+use crate::shared_value::Shared;
 
 /// The languages, as a record names them and as its summary does.
 const LANGUAGES: [(&str, &str); 4] = [
@@ -30,6 +32,8 @@ pub struct Home {
     pub path: String,
     pub language: String,
     pub package: Option<CrateAttribution>,
+    /// What read the file. An older store does not say it.
+    pub producer: Option<Shared<Producer>>,
 }
 
 impl Home {
@@ -66,6 +70,10 @@ impl Home {
     }
 
     fn packaged(&self, node: GraphRecord) -> GraphRecord {
+        let node = match &self.producer {
+            Some(producer) => node.with_producer(producer.clone()),
+            None => node,
+        };
         match &self.package {
             Some(package) => node.with_crate_attribution(package.clone()),
             None => node,
@@ -83,6 +91,13 @@ pub fn place(span: Span) -> SourceSpan {
         start_column: span.columns.map(|(start, _)| whole(start)),
         end_column: span.columns.map(|(_, end)| whole(end)),
     }
+}
+
+/// What read a file.
+pub fn producer(file: &Entry) -> Option<Shared<Producer>> {
+    let stamp = file.stored.text("reader")?;
+    let at = crate::engine::tools::time(file.since).unwrap_or_default();
+    Some(Shared::from(reader::producer(stamp, at)))
 }
 
 /// Says from when a record is true, and what says so.

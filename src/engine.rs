@@ -6,6 +6,7 @@
 //! know each other in that order only.
 
 pub mod extract;
+mod reader;
 pub mod records;
 pub mod service;
 pub mod store;

@@ -543,6 +543,50 @@ fn fresh(both: &Both, root: &Path) {
     assert_eq!(status, Some(0), "{said:?}");
 }
 
+/// A link of the store names a block by its whole name, and nothing else differs.
+fn whole_names(both: &Both) {
+    let [scan, store] =
+        [("--graph", &both.graph), ("--data-dir", &both.store)].map(|(from, path)| {
+            let lane = ["subsystem", "lib.rs", "--all-history"];
+            let (status, mut lines) = Both::ask(from, path, &lane);
+            lines.retain(|line| !line.contains("\"summary\""));
+            (status, lines)
+        });
+    assert_eq!(store.0, Some(0));
+    assert_eq!(store, scan);
+}
+
+/// A scan gives these the code of every commit, also what was new later. The
+/// store gives them the code of the commits that they name. Of several links
+/// to one file, each answer cites another one.
+fn code_of_named_commits(both: &Both, error: &str, base: &str, range: &str) {
+    for lane in [
+        &["error-context", error, "--at", base][..],
+        &["blast-radius", "--range", range],
+    ] {
+        let named = |from, path| -> BTreeSet<String> {
+            let (status, said) = Both::ask(from, path, lane);
+            assert_eq!(status, Some(0), "{lane:?}: {said:?}");
+            let named = said.iter().filter(|line| line.contains("\"record_id\": "));
+            named
+                .map(|line| line.trim_matches([' ', ',']).to_owned())
+                .collect()
+        };
+        let (scan, store) = (
+            named("--graph", &both.graph),
+            named("--data-dir", &both.store),
+        );
+        assert!(store.len() > 8, "{lane:?}: {store:?}");
+        assert!(
+            store.is_subset(&scan),
+            "{lane:?}: {:?}",
+            store.difference(&scan)
+        );
+        let later: Vec<_> = scan.difference(&store).collect();
+        assert!(later.len() < 2, "{lane:?}: {later:?}");
+    }
+}
+
 /// A lane that joins reports with the history gives one answer too.
 #[test]
 fn a_lane_about_reports_and_old_code_answers_from_the_store_as_from_a_file() {
@@ -622,44 +666,8 @@ fn a_lane_about_reports_and_old_code_answers_from_the_store_as_from_a_file() {
     // No link leads from the one to the other, in both.
     let seen = id_of(&made.batches[0], NodeKind::Observation);
     wrong.extend(both.differs(&["evidence-path", &seen, &error, "--all-history"]));
-    // A link of the store names a block by its whole name.
-    let lane = ["subsystem", "lib.rs", "--all-history"];
-    let [scan, store] =
-        [("--graph", &both.graph), ("--data-dir", &both.store)].map(|(from, path)| {
-            let (status, mut lines) = Both::ask(from, path, &lane);
-            lines.retain(|line| !line.contains("\"summary\""));
-            (status, lines)
-        });
-    assert_eq!(store.0, Some(0));
-    assert_eq!(store, scan);
+    whole_names(&both);
     fresh(&both, root.path());
-    // A scan gives these the code of every commit, also what was new later. The
-    // store gives them the code of the commits that they name. Of several links
-    // to one file, each answer cites another one.
-    for lane in [
-        &["error-context", &error, "--at", base][..],
-        &["blast-radius", "--range", &range],
-    ] {
-        let named = |from, path| -> BTreeSet<String> {
-            let (status, said) = Both::ask(from, path, lane);
-            assert_eq!(status, Some(0), "{lane:?}: {said:?}");
-            let named = said.iter().filter(|line| line.contains("\"record_id\": "));
-            named
-                .map(|line| line.trim_matches([' ', ',']).to_owned())
-                .collect()
-        };
-        let (scan, store) = (
-            named("--graph", &both.graph),
-            named("--data-dir", &both.store),
-        );
-        assert!(store.len() > 8, "{lane:?}: {store:?}");
-        assert!(
-            store.is_subset(&scan),
-            "{lane:?}: {:?}",
-            store.difference(&scan)
-        );
-        let later: Vec<_> = scan.difference(&store).collect();
-        assert!(later.len() < 2, "{lane:?}: {later:?}");
-    }
+    code_of_named_commits(&both, &error, base, &range);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

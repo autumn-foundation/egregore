@@ -217,6 +217,8 @@ const FILE: &[Property] = &[
     // Where the last line ends.
     plain("end_column", Kind::Integer),
     plain("size", Kind::Integer),
+    // The versions of the `eg` that read the file, one in each line.
+    plain("reader", Kind::Text),
     // The place of each symbol in the file. A commit that moves every symbol
     // adds one version here, and none to the symbols.
     plain("lines", Kind::Bytes),

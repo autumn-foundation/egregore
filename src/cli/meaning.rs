@@ -69,8 +69,8 @@ pub(crate) enum Vectors {
     New {
         data_dir: PathBuf,
         topic: Topic,
-        model: OnceCell<CodeModel>,
-        index: OnceCell<VectorIndex>,
+        model: Box<OnceCell<CodeModel>>,
+        index: Box<OnceCell<VectorIndex>>,
     },
 }
 
@@ -80,8 +80,8 @@ impl Vectors {
             return Ok(Self::New {
                 data_dir: data_dir.to_owned(),
                 topic,
-                model: OnceCell::new(),
-                index: OnceCell::new(),
+                model: Box::default(),
+                index: Box::default(),
             });
         }
         validate_existing_embedded_store(data_dir)?;
@@ -312,13 +312,14 @@ fn indexed(model: &CodeModel, records: &[GraphRecord], topic: Topic) -> Result<V
     let workers = std::thread::available_parallelism().map_or(1, usize::from);
     let made: Vec<Result<Vec<Vec<f32>>, String>> = std::thread::scope(|scope| {
         let parts = texts.chunks(texts.len().div_ceil(workers));
-        let work = parts.map(|part| {
+        // Each thread starts before the first one is waited for.
+        let mut work = Vec::new();
+        work.extend(parts.map(|part| {
             scope.spawn(move || {
                 let part: Vec<&str> = part.iter().map(|(_, text)| text.as_str()).collect();
                 model.embed(&part)
             })
-        });
-        let work: Vec<_> = work.collect();
+        }));
         let done = work.into_iter().map(|part| {
             let stopped = |_| Err("a thread of the model stopped".to_owned());
             part.join().unwrap_or_else(stopped)

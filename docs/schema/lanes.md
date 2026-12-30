@@ -52,6 +52,13 @@ what was true. Each version has the time of its write in the database, and that 
 these read. The time of a row is the later one of the version and its commit. The answer
 of `semantic` says 0 for `temporal_snapshots`, because it reads the versions themselves.
 
+`producer-drift` compares the `eg` that runs with the one that read each file. A file node
+says that in `reader` (`src/engine/reader.rs`), and its symbols and links have it from
+there. A commit reads only the files that it changed, so after a new `eg` the others keep the
+older one. `eg refresh` of a tree with an uncommitted edit reads every file again. A
+repository, and a file that an `eg` from before this wrote, says nothing, and counts as
+`legacy_pre_v1`.
+
 A scan of the history has each symbol again at each commit. The store has a version
 for each change. So `recency`, `hotspots` and `clone-divergence` read one record
 for a version, and `Held` (`src/query/held.rs`) says for which commits it stands. No
@@ -69,11 +76,10 @@ answer.
 These say that they do not read the new store yet, and end with an error. They never
 give an empty answer:
 
-- `producer-drift`, because the store does not say for a record which `eg` wrote it.
 - `drift` and `drift-reach`, which need records that no `eg` command writes.
-- `eg audit schema-constraints`, which is about the layout of the old store.
-
-The tools of `eg serve` answer most of these questions today ([tools.md](tools.md)).
+- `eg audit schema-constraints`, which declares rules for the layout of the old store. The new
+  store needs no such rules. It checks each write against its own schema
+  (`src/engine/store/schema.rs`) and refuses one that does not fit.
 
 ## The other commands that read a store
 
@@ -145,7 +151,7 @@ back.
 ### `inspect`
 
 It counts the nodes and links of the store by label, and not the records of a scan.
-`coverage`, `producer_kinds` and `egregore_versions` are empty, because the store has none.
+`coverage`, `producer_kinds` and `egregore_versions` are empty, because it does not read the code.
 
 ### `link-logs` and `resolve-frames`
 
@@ -227,7 +233,8 @@ repository. `tests/engine/records/same.rs` allows these differences and no other
 
 - **Time.** `valid_time` says from when the code is as it is. A scan gives the time
   when it ran.
-- **Who wrote it.** There is no `producer`.
+- **Who wrote it.** `producer` says which `eg` read the file, and its time is that of the
+  version of the file.
 - **Text of a file.** The summary of a `File` has its first line only. The source
   of a symbol is there.
 - **Words.** The summary of an edge is made again. A scan can take a part of a long

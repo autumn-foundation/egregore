@@ -482,6 +482,24 @@ impl PrintText for ConfidenceVerdictLine<'_> {
     }
 }
 
+/// The prefix of `--under` without its last slashes. An empty one ends the command.
+fn under_prefix_or_exit(raw: &str) -> Result<&str> {
+    let normalized = raw.trim_end_matches('/');
+    if normalized.is_empty() {
+        let envelope = serde_json::json!({
+            "ok": false,
+            "error": {
+                "code": "malformed_under_prefix",
+                "under": raw,
+                "message": "--under prefix must be non-empty after stripping trailing slashes"
+            }
+        });
+        println!("{}", serde_json::to_string(&envelope)?);
+        std::process::exit(1);
+    }
+    Ok(normalized)
+}
+
 /// Semantic similarity search against an embedded store.
 ///
 /// `under` optionally scopes results to a repo-relative path prefix (issue #198,
@@ -505,25 +523,7 @@ pub(crate) fn query_semantic(
     // input fails fast with a machine-readable diagnostic (AC5), mirroring the
     // `eg query subsystem` prefix contract. `path_is_under_prefix` trims the
     // trailing slash itself; the empty check is all that remains here.
-    let under_prefix = match under {
-        Some(raw) => {
-            let normalized = raw.trim_end_matches('/');
-            if normalized.is_empty() {
-                let envelope = serde_json::json!({
-                    "ok": false,
-                    "error": {
-                        "code": "malformed_under_prefix",
-                        "under": raw,
-                        "message": "--under prefix must be non-empty after stripping trailing slashes"
-                    }
-                });
-                println!("{}", serde_json::to_string(&envelope)?);
-                std::process::exit(1);
-            }
-            Some(normalized)
-        }
-        None => None,
-    };
+    let under_prefix = under.map(under_prefix_or_exit).transpose()?;
 
     if let Some(raw) = tx_as_of
         && !super::engine_write::is_new(data_dir)
@@ -1451,7 +1451,7 @@ fn emit_collapsed_answer(
             return Ok(());
         }
         eprintln!(
-            "no memory results — store may lack embedded memory (re-run ingest with --embed) or all hits were filtered"
+            "no memory results — nothing in memory is close enough, every hit was filtered, or the store has no embedded memory (an old store gets it from `eg ingest --embed`)"
         );
         std::process::exit(2);
     }
@@ -1796,7 +1796,7 @@ pub(crate) fn query_semantic_memory(
     // Without `--collapse` a missing index is a no-result exit 2, as before.
     if index_absent {
         eprintln!(
-            "no memory results — store may lack embedded memory (re-run ingest with --embed) or all hits were filtered"
+            "no memory results — nothing in memory is close enough, every hit was filtered, or the store has no embedded memory (an old store gets it from `eg ingest --embed`)"
         );
         std::process::exit(2);
     }
@@ -2096,7 +2096,7 @@ pub(crate) fn query_semantic_memory(
             return Ok(());
         }
         eprintln!(
-            "no memory results — store may lack embedded memory (re-run ingest with --embed) or all hits were filtered"
+            "no memory results — nothing in memory is close enough, every hit was filtered, or the store has no embedded memory (an old store gets it from `eg ingest --embed`)"
         );
         std::process::exit(2);
     }

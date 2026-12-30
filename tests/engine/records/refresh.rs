@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use aletheia_egregore::engine::extract::{Extractor, Repository};
-use aletheia_egregore::engine::store::Store;
+use aletheia_egregore::engine::store::{Batch, Store, ValidTime};
 use serde_json::{Value, json};
 
 use super::lanes::commit_as;
@@ -66,12 +66,7 @@ impl Work {
         let new = tempfile::tempdir().unwrap();
         let store = Store::open(new.path()).unwrap();
         let mut extractor = Extractor::new(&store, Repository::of(self.root.path(), None));
-        extractor
-            .scan(
-                self.root.path(),
-                aletheia_egregore::engine::store::ValidTime::now(),
-            )
-            .unwrap();
+        extractor.scan(self.root.path(), ValidTime::now()).unwrap();
         store.save().unwrap();
         drop(store);
         let ask = |store: &Path| {
@@ -207,6 +202,52 @@ fn eg_name(work: &Work) -> String {
     let output = work.run(&["inspect"]);
     let said: Value = serde_json::from_slice(&output.stdout).unwrap();
     said["repositories"][0]["id"].as_str().unwrap().to_owned()
+}
+
+/// A commit reads only what it changed, so a file can keep what an older `eg`
+/// read. The store says so.
+#[test]
+fn the_store_says_which_eg_read_a_file() {
+    let work = Work::new();
+    work.refresh(&[]);
+    let ask = || {
+        let output = work.run(&["query", "producer-drift"]);
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let said = ask();
+    let said = &said["counts"];
+    assert_eq!(said["drifted"], 0, "{said}");
+    assert!(said["current"].as_u64() > Some(6), "{said}");
+
+    // The store as an older grammar left it.
+    let store = Store::open(work.store.path()).unwrap();
+    let file = Repository::of(work.root.path(), None).file("one.rs");
+    let mut properties = store
+        .get(&file)
+        .unwrap()
+        .unwrap()
+        .live()
+        .unwrap()
+        .properties;
+    let old = "egregore 0.0.9\ntree_sitter 0.1.0";
+    properties.insert("reader", old.into());
+    let mut batch = Batch::new(ValidTime::now());
+    batch.put(file, properties).unwrap();
+    store.apply(&batch).unwrap();
+    store.save().unwrap();
+    drop(store);
+    let said = ask();
+    let counts = &said["counts"];
+    assert!(counts["drifted"].as_u64() > Some(2), "{said}");
+    assert!(counts["current"].as_u64() > Some(2), "{said}");
+    assert!(said.to_string().contains("0.0.9"), "{said}");
+
+    // Another commit of the file reads it again.
+    work.put("one.rs", "pub fn one() -> u8 { 2 }\n");
+    save(work.root.path(), 300);
+    work.refresh(&[]);
+    assert_eq!(ask()["counts"]["drifted"], 0);
 }
 
 /// `--tx-as-of` is about what the store knew, and not about what was true.

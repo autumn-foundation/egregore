@@ -303,6 +303,7 @@ impl<'s> Code<'s> {
             path: inside(repo, path).unwrap_or(path).to_owned(),
             language: file.stored.text("language").unwrap_or_default().to_owned(),
             package: make::package(&file),
+            producer: make::producer(&file),
         });
         self.homes.borrow_mut().insert(file.id(), Rc::clone(&home));
         Ok(home)
