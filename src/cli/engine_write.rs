@@ -111,7 +111,7 @@ pub(super) fn is_new(data_dir: &Path) -> bool {
 impl NewStore {
     /// Opens the store to write to it.
     pub(super) fn open(data_dir: &Path) -> Result<Self> {
-        let store = Store::open(data_dir).map_err(|error| open_error(data_dir, error))?;
+        let store = open_store(data_dir)?;
         let live = HashMap::new();
         Ok(Self { store, live })
     }
@@ -187,6 +187,11 @@ impl StoredLookup for NewStore {
     fn read_all_records_physical(&self) -> AdapterResult<Vec<GraphRecord>> {
         Ok(self.live.values().cloned().collect())
     }
+}
+
+/// Opens a new store to write to it.
+pub(super) fn open_store(data_dir: &Path) -> Result<Store> {
+    Store::open(data_dir).map_err(|error| open_error(data_dir, error))
 }
 
 /// `eg ingest` of reports.

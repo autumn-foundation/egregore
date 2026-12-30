@@ -1,0 +1,146 @@
+//! `eg refresh` of a new store (ADR `the-database-is-the-engine`, step 6).
+//!
+//! The extractor compares each file with the store itself, so there is no
+//! cache and no frontier. The new commits go first, and then what the working
+//! tree has besides them.
+
+use anyhow::{Context, Result};
+
+use super::cli_project_config;
+use super::config::note_scan_scope;
+use super::engine_write::open_store;
+use super::freshness_cmd::store_exclusions_including_egregore;
+use super::refresh_history::{
+    HISTORY_ADVANCED, HISTORY_BOOTSTRAPPED, HISTORY_CURRENT, HISTORY_NONE, HistoryCatchUpReport,
+};
+use super::scan::{RefreshOptions, RefreshReport};
+use crate::engine::extract::{Extractor, Repository};
+use crate::engine::store::{Receipt, ValidTime};
+use crate::freshness;
+use crate::identity::working_tree_snapshot_excluding;
+use crate::ir::{SnapshotHead, SourceSnapshotPayload};
+
+/// Makes the store say what the repository says.
+pub(super) fn refresh(options: &RefreshOptions) -> Result<RefreshReport> {
+    let (root, data_dir) = (options.repo_path.as_path(), options.data_dir.as_path());
+    let _scope_note = note_scan_scope();
+    let config = cli_project_config();
+    let config = config.as_ref().map(|loaded| &loaded.config);
+    let raw = options.raw_literals
+        || config
+            .and_then(|config| config.redaction.raw_literals)
+            .unwrap_or_default();
+    anyhow::ensure!(
+        !raw,
+        "a store of the new kind never keeps a secret in the source, so it takes no raw literals"
+    );
+    #[cfg(feature = "embeddings")]
+    anyhow::ensure!(
+        !options.embed,
+        "--embed is for a store of the old layout: see docs/schema/lanes.md"
+    );
+    let name = config.and_then(|config| config.repo_id_override.as_deref());
+    let repository = Repository::of(root, name);
+    let store = open_store(data_dir)?;
+    let mut extractor = Extractor::new(&store, repository);
+    let before = extractor.files()?;
+
+    let exclusions = store_exclusions_including_egregore(root, &[Some(data_dir)]);
+    let (head, dirty) = working_tree_snapshot_excluding(root, &exclusions);
+    let mut receipt = Receipt::default();
+    let history = history(
+        &mut extractor,
+        options,
+        &head,
+        dirty,
+        before.is_empty(),
+        &mut receipt,
+    )?;
+    // The commits are the whole of a clean tree.
+    let is_commit = matches!(head, SnapshotHead::Commit { .. });
+    if dirty || !is_commit || !options.history {
+        let report = extractor
+            .scan_as(root, &head, dirty, ValidTime::now())
+            .with_context(|| format!("failed to scan repository {}", root.display()))?;
+        add(&mut receipt, &report.receipt);
+    }
+    store.save().context("failed to save the indexes")?;
+
+    let after = extractor.files()?;
+    let (mut rebuilt_files, mut reused_files) = (Vec::new(), Vec::new());
+    for (path, since) in &after {
+        if before.get(path) == Some(since) {
+            reused_files.push(path.clone());
+        } else {
+            rebuilt_files.push(path.clone());
+        }
+    }
+    let gone = before.keys().filter(|path| !after.contains_key(*path));
+    let tombstoned_files: Vec<String> = gone.cloned().collect();
+    let written = crate::engine::service::versions(&receipt);
+    let snapshot = SourceSnapshotPayload {
+        head: head.clone(),
+        dirty,
+        repository_id: String::new(),
+        scanned_at: String::new(),
+    };
+    Ok(RefreshReport {
+        rebuilt_count: rebuilt_files.len(),
+        rebuilt_files,
+        reused_count: reused_files.len(),
+        reused_files,
+        tombstoned_count: tombstoned_files.len(),
+        tombstoned_files,
+        cold_cache_retired_records: 0,
+        head_stale_retired_records: 0,
+        ingest_attempted: written,
+        ingest_succeeded: written,
+        ingest_failed: 0,
+        embed_status: "not_requested".to_owned(),
+        freshness_after_refresh: freshness::classify(Some(&snapshot), &head, dirty)
+            .code()
+            .to_owned(),
+        history,
+    })
+}
+
+/// Writes the commits that the store does not have.
+fn history(
+    extractor: &mut Extractor<'_>,
+    options: &RefreshOptions,
+    head: &SnapshotHead,
+    dirty: bool,
+    is_first: bool,
+    receipt: &mut Receipt,
+) -> Result<HistoryCatchUpReport> {
+    if !options.history {
+        return Ok(HistoryCatchUpReport::not_requested());
+    }
+    let SnapshotHead::Commit { sha } = head else {
+        return Ok(HistoryCatchUpReport::of(HISTORY_NONE, None, 0));
+    };
+    let known = extractor.has_commit(sha)?;
+    // The store has the commit with the edits of the working tree, and the
+    // scan that follows compares with those.
+    if known && dirty {
+        return Ok(HistoryCatchUpReport::of(HISTORY_CURRENT, Some(sha), 0));
+    }
+    let done = extractor
+        .replay(&options.repo_path, None, |_| true)
+        .with_context(|| {
+            let root = options.repo_path.display();
+            format!("failed to read the history of {root}")
+        })?;
+    add(receipt, &done.receipt);
+    let status = match (done.written, is_first) {
+        (0, _) => HISTORY_CURRENT,
+        (_, true) => HISTORY_BOOTSTRAPPED,
+        (_, false) => HISTORY_ADVANCED,
+    };
+    Ok(HistoryCatchUpReport::of(status, Some(sha), done.written))
+}
+
+const fn add(to: &mut Receipt, other: &Receipt) {
+    to.nodes.add(other.nodes);
+    to.edges.add(other.edges);
+}

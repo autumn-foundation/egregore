@@ -101,6 +101,14 @@ impl HistoryCatchUpReport {
         }
     }
 
+    /// The report of a catch-up that wrote `commits`.
+    pub(crate) fn of(status: &'static str, tip: Option<&str>, commits: usize) -> Self {
+        Self {
+            processed_commits: commits,
+            ..Self::status(status, tip.map(str::to_owned), None)
+        }
+    }
+
     /// The report of a refresh run with `--no-history`.
     pub(crate) const fn not_requested() -> Self {
         Self {

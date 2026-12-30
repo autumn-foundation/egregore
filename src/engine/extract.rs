@@ -42,8 +42,9 @@ use std::path::Path;
 
 use crate::crate_attribution::{CrateAttributionIndex, ManifestPackageFact};
 use crate::engine::store::{
-    EdgeLabel, EdgeRef, NodeLabel, NodeRef, Properties, Receipt, Store, ValidTime, Value,
+    EdgeLabel, EdgeRef, Found, NodeLabel, NodeRef, Properties, Receipt, Store, ValidTime, Value,
 };
+use crate::engine::tools::questions;
 use crate::extract::{
     ReadSource, SYNTAX_ERROR, language_of, parser_versions, read_source, repository_name,
     settle_coverage,
@@ -190,6 +191,35 @@ impl<'s> Extractor<'s> {
         }
     }
 
+    /// The live files of the repository, and since when each one says what it
+    /// says.
+    ///
+    /// # Errors
+    ///
+    /// When the store cannot be read.
+    pub fn files(&self) -> Result<BTreeMap<String, ValidTime>, ExtractError> {
+        let inside = self.repository.path("");
+        let mut files = BTreeMap::new();
+        let every = questions::every(NodeLabel::File);
+        self.store.visit(every.text, &[], |file| {
+            let path = file.stored.text("path").unwrap_or_default();
+            if let Some(path) = path.strip_prefix(&inside).filter(|_| file.live) {
+                files.insert(path.to_owned(), file.since);
+            }
+        })?;
+        Ok(files)
+    }
+
+    /// Whether the store has the commit.
+    ///
+    /// # Errors
+    ///
+    /// When the store cannot be read.
+    pub fn has_commit(&self, sha: &str) -> Result<bool, ExtractError> {
+        let node = self.repository.commit(sha);
+        Ok(self.store.get(&node)?.and_then(Found::live).is_some())
+    }
+
     /// The store that it writes to.
     #[must_use]
     pub const fn store(&self) -> &'s Store {
@@ -248,6 +278,22 @@ impl<'s> Extractor<'s> {
     /// When the tree cannot be read or the store refuses.
     pub fn scan(&mut self, root: &Path, at: ValidTime) -> Result<Report, ExtractError> {
         let (head, dirty) = working_tree_snapshot(root);
+        self.scan_as(root, &head, dirty, at)
+    }
+
+    /// [`Self::scan`] of a tree that the caller has compared with its commit.
+    /// `dirty` says that they differ.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::scan`].
+    pub fn scan_as(
+        &mut self,
+        root: &Path,
+        head: &SnapshotHead,
+        dirty: bool,
+        at: ValidTime,
+    ) -> Result<Report, ExtractError> {
         let (sources, walk) = discover_source_files_with_coverage(root)?;
         let paths: BTreeSet<&str> = sources
             .iter()
@@ -267,7 +313,7 @@ impl<'s> Extractor<'s> {
         }
         let snapshot = Snapshot {
             commit: match head {
-                SnapshotHead::Commit { sha } => Some(sha),
+                SnapshotHead::Commit { sha } => Some(sha.clone()),
                 _ => None,
             },
             dirty,

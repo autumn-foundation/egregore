@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::engine::store::pack::{MergedCommit, pack_merged};
-use crate::engine::store::{Found, NodeLabel, NodeRef, Properties, Receipt, ValidTime, Value};
+use crate::engine::store::{NodeLabel, NodeRef, Properties, Receipt, ValidTime, Value};
 use crate::extract::language_of;
 use crate::manifest_deps::{scan_dependency_records, scan_manifest_package_facts};
 use crate::redaction::redact_secret_spans;
@@ -167,8 +167,7 @@ impl Extractor<'_> {
     /// that replaced commits, that is the last one before them.
     fn first_unknown(&self, commits: &[Commit]) -> Result<usize, ExtractError> {
         for (position, commit) in commits.iter().enumerate().rev() {
-            let node = self.repository.commit(&commit.sha);
-            if self.store.get(&node)?.and_then(Found::live).is_some() {
+            if self.has_commit(&commit.sha)? {
                 return Ok(position + 1);
             }
         }

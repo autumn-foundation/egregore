@@ -72,6 +72,8 @@ mod effects;
 #[cfg(feature = "embedded-aletheiadb")]
 mod engine_read;
 #[cfg(feature = "embedded-aletheiadb")]
+mod engine_refresh;
+#[cfg(feature = "embedded-aletheiadb")]
 mod engine_write;
 mod error_context;
 mod error_owners;

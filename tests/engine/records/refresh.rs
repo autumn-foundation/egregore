@@ -1,0 +1,183 @@
+//! `eg refresh` makes a new store say what the repository says.
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+use aletheia_egregore::engine::extract::{Extractor, Repository};
+use aletheia_egregore::engine::store::Store;
+use serde_json::{Value, json};
+
+use super::lanes::commit_as;
+
+/// A repository with one commit, and an empty new store.
+struct Work {
+    root: tempfile::TempDir,
+    store: tempfile::TempDir,
+}
+
+fn save(root: &Path, seconds: i64) {
+    commit_as(root, "ann", seconds, &["add", "-A"]);
+    commit_as(root, "ann", seconds, &["commit", "-q", "-m", "more"]);
+}
+
+impl Work {
+    fn new() -> Self {
+        let work = Self {
+            root: tempfile::tempdir().unwrap(),
+            store: tempfile::tempdir().unwrap(),
+        };
+        drop(Store::open(work.store.path()).unwrap());
+        commit_as(work.root.path(), "ann", 100, &["init", "-q", "-b", "trunk"]);
+        work.put("one.rs", "pub fn one() -> u8 { 1 }\n");
+        work.put("two.rs", "pub fn two() -> u8 { crate::one::one() }\n");
+        save(work.root.path(), 100);
+        work
+    }
+
+    fn put(&self, name: &str, text: &str) {
+        std::fs::write(self.root.path().join(name), text).unwrap();
+    }
+
+    fn run(&self, words: &[&str]) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_eg"));
+        // The project file of this repository does not count.
+        command.current_dir(self.root.path()).args(words);
+        command.arg("--data-dir").arg(self.store.path());
+        command.output().unwrap()
+    }
+
+    #[track_caller]
+    fn refresh(&self, more: &[&str]) -> Value {
+        let root = self.root.path().to_str().unwrap();
+        let output = self.run(&[&["refresh", root, "--format", "json"], more].concat());
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    fn has(&self, symbol: &str) -> bool {
+        let output = self.run(&["query", "symbol", symbol]);
+        let said = String::from_utf8(output.stdout).unwrap();
+        output.status.success() && !said.contains("\"deleted\"")
+    }
+
+    /// The store has the live code that a new store of this tree has.
+    #[track_caller]
+    fn is_as_new(&self) {
+        let new = tempfile::tempdir().unwrap();
+        let store = Store::open(new.path()).unwrap();
+        let mut extractor = Extractor::new(&store, Repository::of(self.root.path(), None));
+        extractor
+            .scan(
+                self.root.path(),
+                aletheia_egregore::engine::store::ValidTime::now(),
+            )
+            .unwrap();
+        store.save().unwrap();
+        drop(store);
+        let ask = |store: &Path| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_eg"));
+            command.args(["query", "symbols", "*", "--data-dir"]);
+            let output = command.arg(store).output().unwrap();
+            let said = String::from_utf8(output.stdout).unwrap();
+            let rows = said.lines().filter_map(|line| {
+                let mut row: Value = serde_json::from_str(line).unwrap();
+                if row["status"] == "deleted" {
+                    return None;
+                }
+                // A new store of a tree has no commits.
+                row.as_object_mut().unwrap().remove("git_commit");
+                row["corpus_disclaimer"].take();
+                Some(row.to_string())
+            });
+            rows.collect::<Vec<_>>()
+        };
+        let (here, there) = (ask(self.store.path()), ask(new.path()));
+        assert!(!here.is_empty());
+        assert_eq!(here, there);
+    }
+}
+
+#[test]
+fn a_refresh_writes_what_changed() {
+    let work = Work::new();
+    let first = work.refresh(&[]);
+    assert_eq!(first["rebuilt_files"], json!(["one.rs", "two.rs"]));
+    assert_eq!(first["history"]["status"], "bootstrapped");
+    assert_eq!(first["freshness_after_refresh"], "fresh");
+    work.is_as_new();
+
+    let again = work.refresh(&[]);
+    assert_eq!(again["rebuilt_count"], 0, "{again}");
+    assert_eq!(again["reused_count"], 2, "{again}");
+    assert_eq!(again["ingest_attempted"], 0, "{again}");
+    assert_eq!(again["history"]["status"], "current");
+
+    // An edit that no commit has.
+    work.put("one.rs", "pub fn one() -> u8 { 1 }\npub fn three() {}\n");
+    let edited = work.refresh(&[]);
+    assert_eq!(edited["rebuilt_files"], json!(["one.rs"]));
+    assert_eq!(edited["freshness_after_refresh"], "stale_dirty");
+    assert!(work.has("three"));
+    work.is_as_new();
+
+    // The edit goes away, and the commit is what counts again.
+    work.put("one.rs", "pub fn one() -> u8 { 1 }\n");
+    let back = work.refresh(&[]);
+    assert_eq!(back["rebuilt_files"], json!(["one.rs"]));
+    assert_eq!(back["freshness_after_refresh"], "fresh");
+    assert!(!work.has("three"));
+    work.is_as_new();
+
+    // Two commits, and one of them deletes a file.
+    work.put("four.rs", "pub fn four() {}\n");
+    save(work.root.path(), 200);
+    std::fs::remove_file(work.root.path().join("two.rs")).unwrap();
+    save(work.root.path(), 300);
+    let ahead = work.refresh(&[]);
+    assert_eq!(ahead["tombstoned_files"], json!(["two.rs"]));
+    assert_eq!(ahead["rebuilt_files"], json!(["four.rs"]));
+    assert_eq!(ahead["history"]["status"], "advanced");
+    assert_eq!(ahead["history"]["processed_commits"], 2);
+    work.is_as_new();
+}
+
+#[test]
+fn a_refresh_without_history_writes_the_working_tree_only() {
+    let work = Work::new();
+    let done = work.refresh(&["--no-history"]);
+    assert_eq!(done["rebuilt_count"], 2);
+    assert_eq!(done["history"]["status"], "not_requested");
+    assert_eq!(done["freshness_after_refresh"], "fresh");
+    work.is_as_new();
+    let commits = work.run(&["query", "churn"]);
+    assert!(
+        !String::from_utf8(commits.stdout)
+            .unwrap()
+            .contains("one.rs")
+    );
+}
+
+#[test]
+fn a_refresh_reads_commits_and_edits_at_once() {
+    let work = Work::new();
+    work.refresh(&[]);
+    work.put("four.rs", "pub fn four() {}\n");
+    save(work.root.path(), 200);
+    work.put("one.rs", "pub fn one() -> u8 { 5 }\n");
+    let done = work.refresh(&[]);
+    assert_eq!(done["freshness_after_refresh"], "stale_dirty", "{done}");
+    assert_eq!(done["rebuilt_files"], json!(["four.rs", "one.rs"]));
+    assert_eq!(done["history"]["processed_commits"], 1);
+    assert_eq!(done["freshness_after_refresh"], "stale_dirty");
+    work.is_as_new();
+}
+
+#[test]
+fn a_refresh_keeps_no_raw_literals() {
+    let work = Work::new();
+    let root = work.root.path().to_str().unwrap();
+    let output = work.run(&["refresh", root, "--raw-literals"]);
+    assert!(!output.status.success());
+    let said = String::from_utf8(output.stderr).unwrap();
+    assert!(said.contains("raw literals"), "{said}");
+}
