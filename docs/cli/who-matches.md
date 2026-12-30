@@ -43,7 +43,7 @@ A row is one place.
 | `outcome`, in answer order | What a new variant does there |
 | --- | --- |
 | `absorbed` | a catch-all arm (`_`, a name) takes it and carries on |
-| `unclear` | only arms that also look at another part of the value could take it, as `(_, None)` |
+| `unclear` | it depends on more than the variant: only arms that also look at another part of the value could take it, as `(_, None)`, or such an arm, or one with an `if`, ends differently than the catch-all behind it |
 | `returns_error` | a catch-all arm ends in `Err(..)` or `bail!` |
 | `panics` | a catch-all arm ends in `panic!`, `unreachable!`, `todo!` or `unimplemented!` |
 | `unmatched` | `if let`, `while let`, `let .. else`, `matches!`, `==` or `!=` treats it as none of the variants it names |
@@ -65,7 +65,8 @@ A row is one place.
 ## How a place is read
 
 The patterns are compared as rustc compares them. A guarded arm does not count as
-a catch-all. `Some(_)` takes a new variant in `Some(..)`; `None` does not. A
+a catch-all, but it makes the place `unclear` when it could take the new variant and
+ends differently. `Some(_)` takes a new variant in `Some(..)`; `None` does not. A
 `match` inside the input of another macro, such as `json!`, is read as well.
 
 A path is followed through `use` declarations, renames, `use Enum::*`, `Self` and
@@ -92,7 +93,7 @@ row leaves out a variant that is named, but only with an `if` guard. Two are in 
 function whose stored body does not parse.
 
 For `ir::NodeKind`, with 70 variants, the compiler finds 11 places in production
-code. 530 more take a new variant without a word.
+code. 529 more take a new variant without a word.
 
 ## Output
 

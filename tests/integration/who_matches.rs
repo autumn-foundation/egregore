@@ -122,10 +122,79 @@ fn a_catch_all_takes_the_new_variant_in_silence() {
         "match k { K::A => {}, ref other => {} }",
         "match k { K::A | _ => {} }",
         "match k { (K::A) => {}, (_) => {} }",
-        "match k { K::A => {}, _ if n > 1 => return Err(String::new()), _ => {} }",
+        "match k { K::A => {}, _ if n > 1 => {}, _ => {} }",
         "match k { K::A => {}, _ => { return Err(String::new()); drop(n) } }",
     ] {
         assert_eq!(body_rows(body), ["absorbed match A"], "{body}");
+    }
+}
+
+#[test]
+fn an_earlier_arm_that_may_do_something_else_makes_it_unclear() {
+    for (body, expected) in [
+        (
+            "match (k, n) { (K::A, _) => {}, (_, 0) => panic!(), (_, _) => {} }",
+            "unclear match@0 A",
+        ),
+        (
+            "match (k, n) { (K::A, _) => {}, (_, 0) => {}, _ => panic!() }",
+            "unclear match@0 A",
+        ),
+        (
+            "match k { K::A => {}, _ if n > 1 => return Err(String::new()), _ => {} }",
+            "unclear match A",
+        ),
+        (
+            "match k { K::A => {}, ref_mut!() => panic!(), _ => {} }",
+            "unclear match A",
+        ),
+        // The same end either way.
+        (
+            "match (k, n) { (K::A, _) => {}, (_, 0) => panic!(), _ => todo!() }",
+            "panics match@0 A",
+        ),
+        // These take nothing new, or stand behind the arm that takes all.
+        (
+            "match (k, n) { (K::A, 0) => panic!(), (_, _) => {}, (_, 1) => panic!() }",
+            "absorbed match@0 A",
+        ),
+        (
+            "match k { K::A if n > 1 => panic!(), K::A => {}, _ => {} }",
+            "absorbed match A",
+        ),
+    ] {
+        assert_eq!(body_rows(body), [expected], "{body}");
+    }
+}
+
+#[test]
+fn a_renamed_constructor_is_the_same_place() {
+    let found = |uses: &str, body: &str| {
+        let source = format!(
+            "{uses}\npub enum K {{ A, B }}\npub struct P {{ pub k: K }}\n\
+             impl P {{ pub fn f(self, o: Option<K>) {{ {body} }} }}\n"
+        );
+        rows(&[("src/lib.rs", &source)], "K")
+    };
+    let renamed = "use std::option::Option::Some as Present;";
+    for (uses, body, expected) in [
+        (
+            renamed,
+            "match o { Some(K::A) => {}, Present(_) => {}, None => {} }",
+            "P::f: absorbed match@Some.0 A",
+        ),
+        (
+            renamed,
+            "match o { Present(K::A) => {}, Present(K::B) => {}, None => {} }",
+            "P::f: stops_compiling match@Some.0 A+B",
+        ),
+        (
+            "",
+            "match self { Self { k: K::A } => {}, P { .. } => {} }",
+            "P::f: absorbed match@P.k A",
+        ),
+    ] {
+        assert_eq!(found(uses, body), [expected], "{body}");
     }
 }
 
@@ -776,6 +845,68 @@ fn sites_of_kinds(extra: &[(&str, &str)], options: &WhoMatchesOptions<'_>) -> (V
         }
         Err(other) => panic!("{other}"),
     }
+}
+
+#[test]
+fn a_renamed_reexport_is_followed() {
+    let body = "match k { Renamed::A => {}, _ => {} }";
+    let found = |reexport: &str, more: &[(&str, &str)], user: &str| {
+        let lib = format!("pub mod kinds; pub mod m; pub mod user; pub mod names;\n{reexport}\n");
+        let mut files = vec![
+            ("src/lib.rs", lib.as_str()),
+            ("src/m/mod.rs", "pub mod kinds;\n"),
+            ("src/user.rs", user),
+        ];
+        files.extend(more);
+        sites_of_kinds(&files, &about("kinds::Kind"))
+    };
+    let row = |name: &str| (vec![format!("user::{name}: absorbed match A")], 0);
+    let direct = "pub use kinds::Kind as Renamed;";
+    let imported = format!("use crate::Renamed;\npub fn f(k: Renamed) {{ {body} }}\n");
+    assert_eq!(found(direct, &[], &imported), row("f"));
+    for user in [
+        "pub fn f(k: crate::Renamed) { match k { crate::Renamed::A => {}, _ => {} } }\n".to_owned(),
+        format!("use super::Renamed;\npub fn f(k: Renamed) {{ {body} }}\n"),
+        "use crate::Renamed as Again;\npub fn f(k: Again) { match k { Again::A => {}, _ => {} } }\n"
+            .to_owned(),
+        "use crate::Renamed::*;\npub fn f(k: crate::Renamed) { match k { A => {}, _ => {} } }\n"
+            .to_owned(),
+        "use crate::Renamed::{self, A};\npub fn f(k: Renamed) { match k { A => {}, _ => {} } }\n"
+            .to_owned(),
+    ] {
+        assert_eq!(found(direct, &[], &user), row("f"), "{user}");
+    }
+    // Renamed twice, through a module of its own.
+    let names = [("src/names.rs", "pub use crate::kinds::Kind as First;\n")];
+    assert_eq!(
+        found("pub use names::First as Renamed;", &names, &imported),
+        row("f")
+    );
+    // The enum of the same name in the other module.
+    assert_eq!(
+        found("pub use m::kinds::Kind as Renamed;", &[], &imported),
+        (Vec::new(), 0)
+    );
+    // A type that really has the name, here or imported.
+    let own = format!("pub enum Renamed {{ A, B }}\npub fn f(k: Renamed) {{ {body} }}\n");
+    assert_eq!(found(direct, &[], &own), (Vec::new(), 0));
+    let names = [("src/names.rs", "pub enum Renamed { A, B }\n")];
+    let other = format!("use crate::names::Renamed;\npub fn f(k: Renamed) {{ {body} }}\n");
+    assert_eq!(found(direct, &names, &other), (Vec::new(), 0));
+    let foreign = format!("use elsewhere::Renamed;\npub fn f(k: Renamed) {{ {body} }}\n");
+    assert_eq!(found(direct, &[], &foreign), (Vec::new(), 0));
+    // A glob, or an inline module: which type it is cannot be read.
+    let glob = format!("use crate::*;\npub fn f(k: Renamed) {{ {body} }}\n");
+    assert_eq!(found(direct, &[], &glob), (Vec::new(), 1));
+    let inline = format!("use crate::api::Renamed;\npub fn f(k: Renamed) {{ {body} }}\n");
+    assert_eq!(
+        found(
+            "pub mod api { pub use crate::kinds::Kind as Renamed; }",
+            &[],
+            &inline
+        ),
+        (Vec::new(), 1)
+    );
 }
 
 #[test]

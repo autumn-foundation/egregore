@@ -355,6 +355,7 @@ fn sites_of(
     body: &str,
     enum_name: &str,
     names: &dyn Fn(&str) -> Name,
+    constructors: &dyn Fn(&str) -> String,
     parse: &dyn Fn(&str) -> Option<Tree>,
 ) -> Option<BodySites> {
     // A masked secret may be part of a name, which then no longer parses.
@@ -363,6 +364,7 @@ fn sites_of(
     let tree = parse(&source)?;
     let mut reader = SiteReader {
         names,
+        constructors,
         enum_name,
         parse,
         found: BodySites::default(),
@@ -412,7 +414,8 @@ pub fn who_matches(
         .map(|name| wanted_variant(name, target.name, &variants))
         .transpose()?;
 
-    let declared = read_declared(&graph, enum_name, in_repo);
+    let words = read_words(&graph, enum_name, in_repo);
+    let declared = read_declared(&graph, enum_name, &words, in_repo);
     let under = |item: &Item<'_>| {
         options
             .under
@@ -425,7 +428,6 @@ pub fn who_matches(
             prefix: prefix.to_owned(),
         });
     }
-    let words = read_words(&graph, enum_name, in_repo);
     let paths = EnumPaths::new(
         &target,
         &variants,
@@ -446,7 +448,8 @@ pub fn who_matches(
             continue;
         };
         let names = |written: &str| paths.name(written, item);
-        let Some(found) = sites_of(body, enum_name, &names, &parse) else {
+        let constructors = |written: &str| paths.constructor(written, item);
+        let Some(found) = sites_of(body, enum_name, &names, &constructors, &parse) else {
             coverage.unreadable_item_count += 1;
             continue;
         };

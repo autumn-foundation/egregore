@@ -31,8 +31,9 @@ pub(super) enum Name {
 pub enum MatchOutcome {
     /// A catch-all arm takes it and carries on.
     Absorbed,
-    /// Only arms that also look at something else could take it, or the
-    /// pattern is not read.
+    /// It depends on more than the variant: only arms that also look at
+    /// something else could take it, or such an arm does something else than
+    /// the catch-all behind it. Or the pattern is not read.
     Unclear,
     /// A catch-all arm turns it into an `Err`.
     ReturnsError,
@@ -213,6 +214,9 @@ struct Arm<'t> {
 pub(super) struct SiteReader<'r> {
     /// What a path written in the body names.
     pub(super) names: &'r dyn Fn(&str) -> Name,
+    /// The declared name of a constructor, without its path: `Some` for a
+    /// `Present` that an import renamed.
+    pub(super) constructors: &'r dyn Fn(&str) -> String,
     /// The last segment of the enum's own name.
     pub(super) enum_name: &'r str,
     pub(super) parse: &'r dyn Fn(&str) -> Option<Tree>,
@@ -406,25 +410,10 @@ impl SiteReader<'_> {
             arm.pattern.places(&mut Vec::new(), &mut places);
         }
         for (place, named) in places {
-            let taken = arms
-                .iter()
-                .filter(|arm| !arm.is_guarded)
-                .map(|arm| (arm.pattern.takes_new(&place), arm.value))
-                .collect::<Vec<_>>();
-            let outcome =
-                if let Some((_, value)) = taken.iter().find(|(takes, _)| *takes == Takes::Always) {
-                    value.map_or(MatchOutcome::Unclear, |value| fate(value, source))
-                } else if taken.iter().any(|(takes, _)| *takes == Takes::Sometimes) {
-                    MatchOutcome::Unclear
-                } else if matches!(form, "match" | "let") {
-                    MatchOutcome::StopsCompiling
-                } else {
-                    MatchOutcome::Unmatched
-                };
             self.found.sites.push(Site {
                 form,
                 position: written_place(&place),
-                outcome,
+                outcome: outcome_at(&place, form, arms, source),
                 named,
             });
         }
@@ -563,7 +552,44 @@ impl SiteReader<'_> {
             }
             Name::Other => None,
         };
-        (last_name(written).to_owned(), variant)
+        ((self.constructors)(written), variant)
+    }
+}
+
+/// What the arms, in source order, do with a value whose part at `place` is a
+/// new variant.
+fn outcome_at(place: &[Step], form: &str, arms: &[Arm<'_>], source: &str) -> MatchOutcome {
+    let fate_of = |arm: &Arm<'_>| {
+        arm.value
+            .map_or(MatchOutcome::Unclear, |value| fate(value, source))
+    };
+    // The fates of arms that take such a value only under a condition.
+    let mut earlier = BTreeSet::new();
+    let mut is_partial = false;
+    for arm in arms {
+        match arm.pattern.takes_new(place) {
+            Takes::Never => {}
+            Takes::Always if !arm.is_guarded => {
+                let last = fate_of(arm);
+                return if earlier.iter().all(|fate| *fate == last) {
+                    last
+                } else {
+                    MatchOutcome::Unclear
+                };
+            }
+            Takes::Always | Takes::Sometimes => {
+                // rustc does not count a guarded arm.
+                is_partial |= !arm.is_guarded;
+                earlier.insert(fate_of(arm));
+            }
+        }
+    }
+    if is_partial {
+        MatchOutcome::Unclear
+    } else if matches!(form, "match" | "let") {
+        MatchOutcome::StopsCompiling
+    } else {
+        MatchOutcome::Unmatched
     }
 }
 
