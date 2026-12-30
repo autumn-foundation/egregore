@@ -8,8 +8,8 @@
 //! at its newest indexed commit.
 //!
 //! The history lanes (`recency`, `churn`, `hotspots`, `clone-divergence`)
-//! read [`HistoryLine`]s: the same current commit, and the commits that lead
-//! to it. A store can hold another line of the same repository, from before a
+//! and the deletion marker of `eg query symbol` read [`HistoryLine`]s: the
+//! same current commit, and the commits that lead to it. A store can hold another line of the same repository, from before a
 //! force push or from a window with a gap after it (issue #795).
 
 use std::cmp::Reverse;
@@ -237,6 +237,31 @@ pub fn history_lines<'r>(
         .collect()
 }
 
+/// The [`HistoryLine`] of each repository scope of `records`.
+pub fn repository_lines<'r>(
+    records: &'r [GraphRecord],
+    index: &'r RepositoryIndex,
+) -> BTreeMap<Option<&'r str>, HistoryLine<'r>> {
+    let mut commits: BTreeMap<Option<&str>, IndexedCommits<'_>> = BTreeMap::new();
+    for record in records {
+        if let GraphRecord::Node {
+            id,
+            kind: NodeKind::Commit,
+            name: Some(sha),
+            temporal,
+            ..
+        } = record
+        {
+            let facts = temporal.as_deref().map(CommitFacts::from);
+            commits
+                .entry(index.owner_of(id))
+                .or_default()
+                .insert(sha, facts.unwrap_or_default());
+        }
+    }
+    history_lines(records, &commits)
+}
+
 /// Serde helper: a count of zero is left out of the answer.
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
 pub const fn is_zero(count: &usize) -> bool {
@@ -406,32 +431,10 @@ mod tests {
     /// `(anchor, on the line, off the line)` of `codegraph:r`.
     fn line(records: &[GraphRecord]) -> (String, Vec<String>, usize) {
         let index = RepositoryIndex::build(records);
-        let mut commits: BTreeMap<Option<&str>, IndexedCommits<'_>> = BTreeMap::new();
-        for record in records {
-            if let GraphRecord::Node {
-                id,
-                kind: NodeKind::Commit,
-                name: Some(sha),
-                temporal,
-                ..
-            } = record
-            {
-                commits.entry(index.owner_of(id)).or_default().insert(
-                    sha,
-                    temporal
-                        .as_deref()
-                        .map(CommitFacts::from)
-                        .unwrap_or_default(),
-                );
-            }
-        }
-        let lines = history_lines(records, &commits);
+        let lines = repository_lines(records, &index);
         let line = &lines[&Some("codegraph:r")];
-        let on_line = commits[&Some("codegraph:r")]
-            .keys()
-            .filter(|sha| line.contains(sha))
-            .map(|&sha| sha.to_owned())
-            .collect();
+        let mut on_line: Vec<String> = line.commits().map(str::to_owned).collect();
+        on_line.sort_unstable();
         (line.anchor.to_owned(), on_line, line.off_line_commit_count)
     }
 
