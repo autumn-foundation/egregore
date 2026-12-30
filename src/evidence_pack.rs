@@ -813,7 +813,7 @@ pub fn load_default_catalog() -> ControlCatalog {
 // `verify_pack` re-checks an assembled pack offline: Integrity (recompute the
 // per-record BLAKE3 over the scrubbed record + canonical `(valid_time, id)`
 // order), Coverage (the same citation thresholds), Safety (no raw sensitive
-// classes via `redaction::detect_secret`, scrubbed prose/handle fields None),
+// classes via `redaction::detect_secret_in_json`, scrubbed prose/handle fields None),
 // and Window-consistency (every row's resolved valid time inside the window).
 
 use crate::bundle::{BundleRecord, VerificationVerdict, scrub_record};
@@ -4855,7 +4855,7 @@ fn pack_safety(rows: &[BundleRecord]) -> (bool, String) {
     for br in rows {
         let record_id = br.record.id();
         let serialized = serde_json::to_string(&br.record).unwrap_or_default();
-        if let Some((class, _)) = crate::redaction::detect_secret(&serialized) {
+        if let Some((class, _)) = crate::redaction::detect_secret_in_json(&serialized) {
             return (
                 false,
                 format!(
@@ -4928,7 +4928,7 @@ fn pack_artifact_safety(pack: &EvidencePack, rows: &[BundleRecord]) -> (bool, St
     //     ANY string field (including one not enumerated above, e.g. a future
     //     field) still fails Safety.
     let serialized = serde_json::to_string(pack).unwrap_or_default();
-    if let Some((class, _)) = crate::redaction::detect_secret(&serialized) {
+    if let Some((class, _)) = crate::redaction::detect_secret_in_json(&serialized) {
         return (
             false,
             format!(
@@ -10326,6 +10326,28 @@ mod pack338_tests {
             report.safety.detail
         );
         assert!(report.ok, "clean pack verifies clean: {report:?}");
+    }
+
+    /// #834: eg's own mask in a record field is no secret, whatever field
+    /// follows it. A tail after the mask is.
+    #[test]
+    fn pack_safety_accepts_a_masked_assignment_in_a_record() {
+        for (tail, passed) in [("", true), ("!tail", false)] {
+            let record = GraphRecord::node(
+                "codegraph:v7:symbol:aaaa".to_owned(),
+                crate::ir::NodeKind::Symbol,
+                Some("app/settings.py".to_owned()),
+                None,
+                Some(format!("GITHUB_TOKEN=«redacted:secret»{tail}")),
+                "constant".to_owned(),
+            );
+            let rows = [crate::bundle::BundleRecord {
+                record,
+                hash: String::new(),
+            }];
+            let (ok, detail) = super::pack_safety(&rows);
+            assert_eq!(ok, passed, "{detail}");
+        }
     }
 
     /// Codex round-10 P1: a secret injected into a non-record field

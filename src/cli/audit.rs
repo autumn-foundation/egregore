@@ -888,7 +888,7 @@ pub(crate) fn evidence_pack_verify_cmd(path: &Path, format: OutputFormat) -> Res
     // detail we keep. The forced detail names the secret class plus a cheap byte
     // offset location hint — never the secret value (Codex round-12 P1 Finding 1).
     if report.safety.passed
-        && let Some((class, offset)) = crate::redaction::detect_secret(&text)
+        && let Some((class, offset)) = crate::redaction::detect_secret_in_json(&text)
     {
         report.safety = crate::bundle::VerificationVerdict {
             passed: false,

@@ -1048,7 +1048,7 @@ pub fn verify_bundle(bundle: &EvidenceBundle) -> VerificationReport {
 
         // Check for unredacted secrets in any part of the record (Node, Edge, Tombstone, etc.)
         let serialized = serde_json::to_string(&br.record).unwrap_or_default();
-        if let Some((class, _)) = crate::redaction::detect_secret(&serialized) {
+        if let Some((class, _)) = crate::redaction::detect_secret_in_json(&serialized) {
             safety_passed = false;
             let class_str = class.as_str();
             safety_msg = format!(
