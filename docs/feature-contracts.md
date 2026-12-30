@@ -912,8 +912,7 @@ import alias. On this repository 199 `resolved` edges are new.
 
 Honest limits: `super::f()` in an out-of-line `tests.rs` reaches another file, so
 it stays `ambiguous` among all functions named `f`. A receiver of unproven type
-still links only the last same-named method of its own file. No record shape
-changed, so `SCHEMA_VERSION` is unchanged; `CACHE_SCHEMA_VERSION` went
+has the rule of #853 below. No record shape changed, so `SCHEMA_VERSION` is unchanged; `CACHE_SCHEMA_VERSION` went
 51 → 52.
 Tests: `tests/integration/call_callee_identity.rs`.
 
@@ -957,6 +956,44 @@ Honest limits: `use super::*` in an out-of-line `tests.rs` opens another file, s
 calls stay `ambiguous`. A function that a macro generates is not in the graph. No
 record shape changed, so `SCHEMA_VERSION` is unchanged; `CACHE_SCHEMA_VERSION` went
 52 → 53. Tests: `tests/integration/call_callee_identity.rs`.
+
+### A receiver of unknown type means every method of the name, in its own file too (#853)
+
+`make().go()` can call each method `go`, and the `resolution` contract gives each one
+an `ambiguous` edge. In the caller's own file only the last definition named `go` got
+one, so `transitive-callers A::go` could answer `total=0` for a method that is called.
+Now the repo-wide pass owns such a call when the file has several methods of the name,
+or when its last definition of the name is no method:
+
+- Each method of the name gets its edge, wherever the caller is.
+- `x.go()` and `self.go()` never have an edge to a free function `go`. The text pass
+  made one when the function was the file's last `go`.
+- A receiver of known type still means that type's method only (#441, #739).
+
+There is no limit on the candidates. #748 decided that no edge is dropped, and code in
+two files always had all of them, so one file now costs what two files cost. Measured
+with `eg scan` before and after (2026-12-30), release build:
+
+| Repository | records before | after | new `ambiguous` edges | wrong edges gone | peak memory |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| this repository | 756,938 | 758,466 | 1,658 | 130 | 2,086 → 2,085 MB |
+| tokio 1.53.4 | 144,895 | 145,294 | 505 | 106 | 414 → 417 MB |
+| regex-automata 0.4.19 | 41,856 | 42,640 | 804 | 20 | 155 → 157 MB |
+| hashbrown 0.17.1 | 20,828 | 22,879 | 2,066 | 15 | 107 → 112 MB |
+| clap_builder 4.6.0 | 14,601 | 15,017 | 418 | 2 | 85 → 86 MB |
+| serde_json 1.0.157 | 11,793 | 12,068 | 279 | 4 | 75 → 77 MB |
+| aho-corasick 1.1.4 | 10,473 | 10,754 | 288 | 7 | 74 → 72 MB |
+| bstr 1.12.1 | 5,141 | 5,285 | 148 | 4 | 59 → 57 MB |
+| syn 3.0.10 | 86,039 | 157,899 | 73,355 | 1,495 | 274 → 454 MB |
+| 1,000 types × 1,000 calls, one file | 11,006 | 1,010,006 | 999,000 | 0 | 85 → 2,541 MB |
+
+syn is the shape that grows: generated files with hundreds of `impl`s of one method.
+
+Honest limits: a receiver whose type is a type alias (`input: ParseStream` in syn) is
+narrowed to the alias, which has no methods, so it has no edge. No record shape
+changed, so `SCHEMA_VERSION` is unchanged; `CACHE_SCHEMA_VERSION` went 53 → 54.
+Tests: `tests/integration/call_callee_identity.rs`,
+`tests/integration/scan_memory_peak.rs`.
 
 ### Attribute-macro route registration (#445)
 

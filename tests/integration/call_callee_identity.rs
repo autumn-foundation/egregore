@@ -1204,6 +1204,69 @@ fn method_call_means_the_named_types_own_method_within_one_file() {
     }
 }
 
+/// The issue #853 repro: a receiver of unknown type can have each method of the
+/// name, wherever the methods are. The file's last one is no better a guess.
+#[test]
+fn untyped_receiver_means_every_method_of_the_name() {
+    const TYPES: &str = "pub struct A;\n\nimpl A {\n    pub fn go(&self) {}\n}\n\npub struct B;\n\nimpl B {\n    pub fn go(&self) {}\n}\n\npub trait T {\n    fn go(&self) {}\n}\n\npub fn make() -> A {\n    A\n}\n";
+    const CALLER: &str = "pub fn caller() {\n    let x = make();\n    x.go();\n}\n";
+    let one_file = scan(&[("src/lib.rs", &format!("{TYPES}\n{CALLER}"))]);
+    let two_files = scan(&[
+        ("src/lib.rs", "mod types;\nmod user;\n"),
+        ("src/types.rs", TYPES),
+        (
+            "src/user.rs",
+            &format!("use crate::types::make;\n\n{CALLER}"),
+        ),
+    ]);
+    // The trait's method has the name `go`, without its trait.
+    for method in ["A::go", "B::go", "go"] {
+        assert_eq!(
+            one_file.call("caller", method),
+            Some("ambiguous"),
+            "{method}"
+        );
+        assert_eq!(
+            two_files.call("user::caller", &format!("types::{method}")),
+            Some("ambiguous"),
+            "{method}"
+        );
+    }
+}
+
+/// A known type still decides, and a body with both kinds of call has one edge
+/// per method, with the stronger label.
+#[test]
+fn untyped_receiver_does_not_weaken_a_typed_one() {
+    let scan = scan(&[(
+        "src/lib.rs",
+        "pub struct A;\n\nimpl A {\n    pub fn go(&self) {}\n}\n\npub struct B;\n\nimpl B {\n    pub fn go(&self) {}\n}\n\nfn first(a: &A) {\n    a.go();\n}\n\nfn last(b: &B) {\n    b.go();\n}\n\nfn both(a: &A) {\n    a.go();\n    make().go();\n}\n",
+    )]);
+    for (caller, a, b) in [
+        ("first", Some("resolved"), None),
+        ("last", None, Some("resolved")),
+        ("both", Some("resolved"), Some("ambiguous")),
+    ] {
+        assert_eq!(scan.call(caller, "A::go"), a, "{caller}");
+        assert_eq!(scan.call(caller, "B::go"), b, "{caller}");
+    }
+}
+
+/// `x.go()` never calls a function `go`, also when that is the file's last
+/// definition of the name.
+#[test]
+fn method_call_does_not_mean_a_function() {
+    let scan = scan(&[(
+        "src/lib.rs",
+        "pub struct A;\n\nimpl A {\n    pub fn go(&self) {}\n\n    pub fn on_self(&self) {\n        self.go();\n    }\n}\n\npub fn caller() {\n    make().go();\n}\n\npub fn go() {}\n",
+    )]);
+    assert_eq!(scan.call("caller", "A::go"), Some("ambiguous"));
+    assert_eq!(scan.call("A::on_self", "A::go"), Some("resolved"));
+    for caller in ["caller", "A::on_self"] {
+        assert_eq!(scan.call(caller, "go"), None, "{caller}");
+    }
+}
+
 /// A call form without a call-site fact keeps its textual edge next to a call
 /// that the repo-wide pass owns, and no edge is stored twice.
 #[test]
