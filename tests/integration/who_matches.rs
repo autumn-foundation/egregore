@@ -823,6 +823,32 @@ fn the_command_answers_in_json_and_text() {
     assert_eq!(run(&["K", "--limit", "0"]).0, 1);
 }
 
+#[test]
+fn commas_inside_matches_input_do_not_split_it() {
+    for (body, expected) in [
+        (
+            "matches!(convert::<K, u8>(k), K::A);",
+            vec!["unmatched matches_macro A"],
+        ),
+        (
+            "matches!(k, K::A if is::<K, u8>(n));",
+            vec!["unmatched matches_macro A"],
+        ),
+        (
+            "assert_matches!(pick::<K, u8>(k), K::A if is::<K, u8>(n), \"{} {}\", n, 1);",
+            vec!["unmatched matches_macro A"],
+        ),
+        (
+            "matches!(each(k, |a, b| a), K::A | K::B(_),);",
+            vec!["unmatched matches_macro A+B"],
+        ),
+        // No pattern to read: the value and the pattern are not one tuple.
+        ("matches!(k, K::A => 1, n);", vec![]),
+    ] {
+        assert_eq!(body_rows(body), expected, "{body}");
+    }
+}
+
 /// Adds a module `m` with a second `Kind` next to the module `kinds`.
 fn sites_of_kinds(extra: &[(&str, &str)], options: &WhoMatchesOptions<'_>) -> (Vec<String>, usize) {
     let mut files = vec![

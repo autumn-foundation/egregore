@@ -337,10 +337,7 @@ impl SiteReader<'_> {
 
     /// The input of a `matches!`, or `false` when it does not parse.
     fn read_matches(&mut self, tokens: Node<'_>, source: &str) -> bool {
-        let Some(expanded) = expand_matches(tokens, source) else {
-            return false;
-        };
-        let Some(tree) = (self.parse)(&expanded) else {
+        let Some((expanded, tree)) = expand_matches(tokens, source, self.parse) else {
             return false;
         };
         let Some(node) = first_match(tree.root_node()) else {
@@ -640,21 +637,59 @@ fn constructor_path(node: Node<'_>) -> Option<Node<'_>> {
 }
 
 /// `matches!`'s input as a function with a `match`: value, pattern, and
-/// anything after a second comma dropped.
-fn expand_matches(tokens: Node<'_>, source: &str) -> Option<String> {
+/// anything after a further comma dropped.
+///
+/// The tokens do not say which commas stand inside `::<A, B>`, so the first
+/// split that parses is taken.
+fn expand_matches(
+    tokens: Node<'_>,
+    source: &str,
+    parse: &dyn Fn(&str) -> Option<Tree>,
+) -> Option<(String, Tree)> {
     let mut cursor = tokens.walk();
     let commas: Vec<_> = tokens
         .children(&mut cursor)
         .filter(|child| text(*child, source) == ",")
         .map(|comma| comma.byte_range())
         .collect();
-    let first = commas.first()?;
-    let end = commas
-        .get(1)
-        .map_or(tokens.end_byte().checked_sub(1)?, |second| second.start);
-    let value = source.get(tokens.start_byte() + 1..first.start)?;
-    let pattern = source.get(first.end..end)?;
-    Some(format!("fn f(){{match ({value}) {{{pattern} => {{}}}}}}"))
+    let last = tokens.end_byte().checked_sub(1)?;
+    commas.iter().enumerate().find_map(|(at, split)| {
+        let value = source.get(tokens.start_byte() + 1..split.start)?;
+        // Without a comma of its own the value is no tuple.
+        parse(&format!("fn f(){{({value});}}")).filter(|tree| !is_tuple(tree))?;
+        commas[at + 1..]
+            .iter()
+            .map(|comma| comma.start)
+            .chain([last])
+            .find_map(|end| {
+                let pattern = source.get(split.end..end)?;
+                let expanded = format!("fn f(){{match ({value}) {{{pattern} => {{}}}}}}");
+                let tree = parse(&expanded).filter(has_one_arm)?;
+                Some((expanded, tree))
+            })
+    })
+}
+
+/// Whether the outermost `match` of `tree` has one arm: a pattern with an
+/// arrow of its own (`A => 1, b`) would be read as two.
+fn has_one_arm(tree: &Tree) -> bool {
+    first_match(tree.root_node())
+        .and_then(|node| node.child_by_field_name("body"))
+        .is_some_and(|body| children(body).len() == 1)
+}
+
+/// Whether the one statement of the function in `tree` is a tuple.
+fn is_tuple(tree: &Tree) -> bool {
+    let mut node = tree.root_node();
+    while let Some(inner) = children(node).pop() {
+        node = inner;
+        match node.kind() {
+            "tuple_expression" => return true,
+            "parenthesized_expression" => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The outermost `match` of a tree, in source order.
