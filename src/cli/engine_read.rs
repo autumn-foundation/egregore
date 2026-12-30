@@ -6,7 +6,7 @@
 //! through the indexes and the links. A lane that is not in [`plan`] refuses
 //! the new store. `docs/schema/lanes.md` has the list.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -14,10 +14,12 @@ use anyhow::{Context, Result};
 
 use super::{QuerySubcommand, RetiredCode, head_view_eligible, symbol_handle_selector};
 use crate::adapters::read_copy::{ReadCopyDir, copy_store_tree};
+use crate::current_view::SpanPins;
 use crate::engine::records::{self, Past, Trees};
 use crate::engine::store::{Store, ValidTime};
 use crate::graph_index::Selector;
-use crate::ir::{GraphRecord, NodeKind};
+use crate::ir::{EdgeLabel, GraphRecord, NodeKind};
+use crate::log_resolve::resolve_frames;
 use crate::query::Held;
 
 /// What a lane reads.
@@ -56,6 +58,17 @@ pub(super) enum Beside {
     At(Trees),
     /// The commits and the files that each one changed.
     Changes,
+    /// The commits, the files that each one changed, and all the code.
+    Owners,
+    /// The commits, and code of the past.
+    Past(Past),
+    /// All of the code at a commit, and at each commit what the frames of
+    /// errors name.
+    Frames(Trees),
+    /// All of the code, and what the spans of an older build ran.
+    Builds,
+    /// As [`Self::Builds`], and the symbols that differ between two commits.
+    Range(String, String),
 }
 
 static SELECTED: Mutex<Option<EngineRead>> = Mutex::new(None);
@@ -264,12 +277,6 @@ fn plan_reports(subcommand: &QuerySubcommand) -> Option<Beside> {
         | Q::Subsystem {
             all_history: false, ..
         }
-        | Q::BlastRadius {
-            range: None,
-            all_history: false,
-            ..
-        }
-        | Q::ErrorContext { at: None, .. }
         | Q::EvidencePath {
             all_history: false, ..
         }
@@ -290,15 +297,36 @@ fn plan_reports(subcommand: &QuerySubcommand) -> Option<Beside> {
         | Q::RedactionAudit { .. }
         | Q::VerificationCoverage { at: None, .. }
         | Q::VerificationFreshness { .. } => Some(Beside::Code),
-        Q::ErrorContext {
-            at, as_of: None, ..
-        }
-        | Q::VerificationCoverage { at, .. } => Some(Beside::At(trees(at.as_ref(), None))),
+        // `--as-of` is about the time of the errors.
+        Q::ErrorContext { at, .. } => Some(Beside::Frames(trees(at.as_ref(), None))),
+        Q::VerificationCoverage { at, .. } => Some(Beside::At(trees(at.as_ref(), None))),
         Q::Locate { at, as_of, .. } | Q::Resolve { at, as_of, .. } => {
             Some(Beside::At(trees(at.as_ref(), as_of.as_ref())))
         }
         // `--as-of` is about the time of the runs.
-        Q::Bench { .. } | Q::LogDeltas { .. } => Some(Beside::Changes),
+        Q::Bench { .. } => Some(Beside::Changes),
+        Q::LogDeltas { .. } => Some(Beside::Frames(Trees::Head)),
+        Q::ErrorOwners { .. } => Some(Beside::Owners),
+        Q::HotPaths { .. }
+        | Q::BlastRadius {
+            range: None,
+            all_history: false,
+            ..
+        } => Some(Beside::Builds),
+        Q::BlastRadius {
+            range: Some(range),
+            all_history: false,
+            ..
+        } => {
+            let (base, head) = range.split_once("..").unwrap_or((range, range));
+            Some(Beside::Range(base.to_owned(), head.to_owned()))
+        }
+        Q::EvidenceFreshness { .. } => Some(Beside::Past(Past::Versions)),
+        Q::Origin { symbol, .. } => Some(Beside::Past(Past::Symbol(symbol.clone()))),
+        Q::Changes { base, head, .. } => Some(Beside::Past(Past::Steps {
+            base: base.clone(),
+            head: head.clone(),
+        })),
         _ => None,
     }
 }
@@ -429,9 +457,7 @@ impl EngineRead {
             Self::Reports(beside) => reports(store, beside),
             Self::Past(past) => {
                 let (records, held) = records::past(store, past)?;
-                if let Ok(mut slot) = HELD.lock() {
-                    *slot = Some(held);
-                }
+                keep_held(held);
                 Ok(records)
             }
             _ => self.from(&|selectors| Ok(records::read(store, selectors)?)),
@@ -503,6 +529,29 @@ fn reports(store: &Store, beside: &Beside) -> Result<Vec<GraphRecord>> {
         Beside::Code => records::read(store, &[Selector::Whole])?,
         Beside::At(trees) => records::at(store, trees, &[Selector::Whole])?,
         Beside::Changes => records::changes(store, &Trees::Head)?,
+        Beside::Owners => {
+            let mut code = records::changes(store, &Trees::Head)?;
+            code.extend(records::read(store, &[Selector::Whole])?);
+            code
+        }
+        Beside::Past(past) => {
+            let (code, held) = records::past(store, past)?;
+            keep_held(held);
+            // Both have the commits, and only this one has those of a merge.
+            let mut all = records::changes(store, &Trees::Head)?;
+            let files: HashSet<_> = code.iter().filter(|r| is_file(r)).map(version).collect();
+            all.retain(|record| !is_file(record) || !files.contains(&version(record)));
+            let known: HashSet<(String, Option<String>)> = all.iter().map(version).collect();
+            all.extend(code.into_iter().filter(|r| !known.contains(&version(r))));
+            all
+        }
+        Beside::Frames(trees) => frames(store, &records, trees)?,
+        Beside::Builds => {
+            let (mut code, now) = builds(store, &records)?;
+            code.extend(now);
+            code
+        }
+        Beside::Range(base, head) => changed_between(store, &records, base, head)?,
         Beside::Named => {
             let named = named_code(&records);
             let named: Vec<Selector> = named.into_iter().map(Selector::ById).collect();
@@ -514,6 +563,138 @@ fn reports(store: &Store, beside: &Beside) -> Result<Vec<GraphRecord>> {
     records.retain(|record| !known.contains(record.id()));
     records.extend(code);
     Ok(records)
+}
+
+fn keep_held(held: Held) {
+    if let Ok(mut slot) = HELD.lock() {
+        *slot = Some(held);
+    }
+}
+
+/// What differs between two commits, before and with the code of now.
+fn changed_between(
+    store: &Store,
+    reports: &[GraphRecord],
+    base: &str,
+    head: &str,
+) -> Result<Vec<GraphRecord>> {
+    let range = Past::Range {
+        base: base.to_owned(),
+        head: head.to_owned(),
+        callers: false,
+    };
+    let (between, stands) = records::past(store, &range)?;
+    keep_held(stands);
+    let known: HashSet<_> = between.iter().map(version).collect();
+    let (older, now) = builds(store, reports)?;
+    let mut all = with_whole_files(store, older)?;
+    all.retain(|record| !known.contains(&version(record)));
+    // A link of now comes last, a file or symbol of the range stays.
+    let links: HashSet<_> = now.iter().filter(|r| is_edge(r)).map(version).collect();
+    all.extend(between.into_iter().filter(|r| !links.contains(&version(r))));
+    let is_new = |r: &GraphRecord| is_edge(r) || !known.contains(&version(r));
+    all.extend(now.into_iter().filter(is_new));
+    Ok(all)
+}
+
+const fn is_edge(record: &GraphRecord) -> bool {
+    matches!(record, GraphRecord::Edge { .. })
+}
+
+const fn is_file(record: &GraphRecord) -> bool {
+    matches!(
+        record,
+        GraphRecord::Node {
+            kind: NodeKind::File,
+            ..
+        }
+    )
+}
+
+/// `code`, with each file of an older commit as a range has it. A range
+/// compares files by all that they hold, and the code of one commit says less.
+fn with_whole_files(store: &Store, mut code: Vec<GraphRecord>) -> Result<Vec<GraphRecord>> {
+    let files = code.iter().filter(|record| is_file(record));
+    let older: BTreeSet<String> = files.map(|file| file.id().to_owned()).collect();
+    let (whole, _) = records::past(store, &Past::Named(older))?;
+    let whole = whole.into_iter().filter(is_file);
+    let mut whole: HashMap<_, _> = whole.map(|file| (version(&file), file)).collect();
+    for record in code.iter_mut().filter(|record| is_file(record)) {
+        if let Some(file) = whole.remove(&version(record)) {
+            *record = file;
+        }
+    }
+    Ok(code)
+}
+
+/// The commits, and all of the code at one of them. A repository without a
+/// history has code of now too.
+fn whole(store: &Store, trees: &Trees) -> Result<Vec<GraphRecord>> {
+    if !matches!(trees, Trees::Head) {
+        return Ok(records::at(store, trees, &[Selector::Whole])?);
+    }
+    let mut code = records::read(store, &[Selector::Whole])?;
+    let known: HashSet<String> = code.iter().map(|record| record.id().to_owned()).collect();
+    let (commits, _) = records::past(store, &Past::Named(BTreeSet::new()))?;
+    code.extend(commits.into_iter().filter(|r| !known.contains(r.id())));
+    Ok(code)
+}
+
+/// The ID of a record and the commit that it is of.
+fn version(record: &GraphRecord) -> (String, Option<String>) {
+    let (GraphRecord::Node { temporal, .. } | GraphRecord::Edge { temporal, .. }) = record else {
+        return (record.id().to_owned(), None);
+    };
+    let commit = temporal.as_ref().map(|at| at.git_commit.clone());
+    (record.id().to_owned(), commit)
+}
+
+/// All of the code at a commit, the commits, and at each commit the code that
+/// the frames of errors name, now and at that commit.
+fn frames(store: &Store, reports: &[GraphRecord], trees: &Trees) -> Result<Vec<GraphRecord>> {
+    let mut code = whole(store, trees)?;
+    let target = |record: &GraphRecord| match record {
+        GraphRecord::Edge {
+            label: EdgeLabel::FrameResolvesTo,
+            target,
+            ..
+        } => Some(target.clone()),
+        _ => None,
+    };
+    let mut named: BTreeSet<String> = reports.iter().filter_map(target).collect();
+    if let Trees::Sha(prefix) = trees {
+        let known: Vec<GraphRecord> = reports.iter().chain(&code).cloned().collect();
+        let shas = known.iter().filter_map(|record| match record {
+            GraphRecord::Node {
+                kind: NodeKind::Commit,
+                name: Some(sha),
+                ..
+            } => Some(sha),
+            _ => None,
+        });
+        for sha in shas.filter(|sha| sha.starts_with(prefix.as_str())) {
+            let found = resolve_frames(&known, Some(sha));
+            named.extend(found.records.iter().filter_map(target));
+        }
+    }
+    let (past, _) = records::past(store, &Past::Named(named))?;
+    code.extend(past);
+    Ok(code)
+}
+
+/// The code that spans name in the commit of their build, and the commits with
+/// all of the code of now. The second part goes last, because the last version
+/// speaks for an ID.
+fn builds(store: &Store, reports: &[GraphRecord]) -> Result<(Vec<GraphRecord>, Vec<GraphRecord>)> {
+    let code = whole(store, &Trees::Head)?;
+    let known: Vec<GraphRecord> = reports.iter().chain(&code).cloned().collect();
+    let mut older = Vec::new();
+    if let Some(pins) = SpanPins::of(&known) {
+        for (revision, selectors) in pins.selectors() {
+            older.extend(records::at(store, &Trees::Sha(revision), &selectors)?);
+        }
+    }
+    Ok((older, code))
 }
 
 /// The record IDs of the code that reports name.

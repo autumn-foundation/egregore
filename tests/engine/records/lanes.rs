@@ -145,6 +145,11 @@ fn told(mut value: Value) -> Value {
             if let Some(Value::String(email)) = fields.get_mut("author_email") {
                 *email = redact_secret_spans(email).0;
             }
+            // The store does not say which `eg` replayed a commit.
+            let is_replay = |by: &Value| by["producer_kind"] == "history_replay";
+            if fields.get("producer").is_some_and(is_replay) {
+                fields.remove("producer");
+            }
             for field in fields.values_mut() {
                 *field = told(field.take());
             }
@@ -316,7 +321,7 @@ fn a_lane_names_deleted_code() {
 fn a_lane_that_cannot_read_the_store_says_so() {
     let both = Both::of(Pair::fixtures());
     for lane in [
-        &["hot-paths"][..],
+        &["producer-drift"][..],
         &["symbol", "run", "--tx-as-of", "2026-01-02T00:00:00Z"],
         &["symbol", "run", "--all-history", "--max-commits", "2"],
         &["context", "run", "--all-history"],
@@ -383,6 +388,11 @@ fn with_merges(root: &Path) {
 
 /// Both a scan of the history and a store of it.
 pub fn replayed(root: &Path) -> Both {
+    Both::of(history(root))
+}
+
+/// A scan of the history, and an open store of it.
+pub fn history(root: &Path) -> Pair {
     let data = tempfile::tempdir().unwrap();
     let store = Store::open(data.path()).unwrap();
     let repository = Repository::of(root, Some("demo"));
@@ -391,7 +401,7 @@ pub fn replayed(root: &Path) -> Both {
         .unwrap();
     let scan = scan_repository_history_with_override(root, Some("demo")).unwrap();
     let scan = scan.records().to_vec();
-    Both::of(Pair { store, scan, data })
+    Pair { store, scan, data }
 }
 
 /// The SHAs of the first parents of `HEAD`, the oldest first.
@@ -408,7 +418,7 @@ pub fn main_line(root: &Path) -> Vec<String> {
 
 /// A repository without merges, in which code changes, moves, goes and comes
 /// back.
-fn without_merges(root: &Path) {
+pub fn without_merges(root: &Path) {
     let twin = |name: &str, extra: &str| {
         let lines = (0..12).map(|n| format!("    let v{n} = input.step({n}) + {n};\n"));
         let body = lines.collect::<Vec<_>>().concat();

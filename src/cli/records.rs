@@ -90,6 +90,11 @@ pub(crate) fn load_blast_radius_records(
     all_history: bool,
 ) -> Result<Vec<GraphRecord>> {
     let selected = load_query_records(graph, data_dir)?;
+    // The new store gives all of these records at once.
+    #[cfg(feature = "embedded-aletheiadb")]
+    if data_dir.is_some_and(|dir| engine_read::selected(dir).is_some()) {
+        return Ok(join_snapshots(selected, Vec::new()));
+    }
     if (all_history && !range) || selected_history_read().is_none() {
         return Ok(join_snapshots(selected, Vec::new()));
     }
@@ -1439,8 +1444,7 @@ pub(crate) fn load_records_from_db_history_log_retained_readonly(
 ) -> Result<Vec<GraphRecord>> {
     #[cfg(feature = "embedded-aletheiadb")]
     {
-        validate_existing_embedded_store(data_dir)?;
-        // The base loader already reads a private copy (`open_read_snapshot`).
+        // The base loader checks the store and reads a private copy.
         load_records_from_db_history_log_retained(data_dir)
     }
     #[cfg(not(feature = "embedded-aletheiadb"))]

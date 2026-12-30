@@ -41,6 +41,16 @@ pub enum Past {
         /// Whether to say what called the symbols that differ.
         callers: bool,
     },
+    /// The symbols and files with these IDs, at each commit.
+    Named(BTreeSet<String>),
+    /// The files that each commit from one to another changed, with their
+    /// symbols, as they were at the commit and at the one before it.
+    Steps {
+        /// The older one, which does not count.
+        base: String,
+        /// The newer one.
+        head: String,
+    },
     /// The symbols with this ID or name at some commits, and every commit that
     /// leads to these, also those that a merge brought in, with the files that
     /// it changed.
@@ -244,34 +254,25 @@ struct Run {
     version: usize,
 }
 
-/// The parts of `runs` from one commit to another. The last commit is a part of
-/// its own.
+/// The parts of `runs` from one commit to another. The last commit of the last
+/// run is a part of its own.
 fn between(runs: &[Run], start: usize, end: usize) -> Vec<Run> {
-    let mut parts = Vec::new();
-    for run in runs {
-        let (first, last) = (run.first.max(start), run.last.min(end));
-        if first > last {
-            continue;
-        }
-        if last == end && first < end {
-            let before = end - 1;
-            parts.push(Run {
-                first,
-                last: before,
-                ..*run
-            });
-            parts.push(Run {
-                first: end,
-                last: end,
-                ..*run
-            });
-        } else {
-            parts.push(Run {
-                first,
-                last,
-                ..*run
-            });
-        }
+    let clip = |run: &Run| Run {
+        first: run.first.max(start),
+        last: run.last.min(end),
+        ..*run
+    };
+    let mut parts: Vec<Run> = runs.iter().map(clip).collect();
+    parts.retain(|part| part.first <= part.last);
+    if let Some(part) = parts.last_mut()
+        && part.first < part.last
+    {
+        let last = Run {
+            first: part.last,
+            ..*part
+        };
+        part.last -= 1;
+        parts.push(last);
     }
     parts
 }
@@ -328,13 +329,21 @@ pub fn past(code: &Code<'_>, past: &Past) -> Outcome<(Vec<GraphRecord>, Held)> {
             writer.versions(symbols, &within, &mut held)?;
         }
         Past::Symbol(handle) => {
-            writer.write(symbols(code, handle)?, |_, runs, _| {
-                let each = |run: &Run| {
-                    let version = run.version;
-                    (run.first..=run.last).map(move |at| Place::on_line(at, version))
-                };
-                runs.iter().flat_map(each).collect()
-            })?;
+            writer.write(symbols(code, handle)?, |_, runs, _| at_each_commit(runs))?;
+        }
+        Past::Named(ids) => {
+            let mut nodes = Vec::with_capacity(ids.len());
+            for id in ids {
+                nodes.extend(code.with_id(id)?);
+            }
+            nodes.retain(|node| matches!(node.label, NodeLabel::Symbol | NodeLabel::File));
+            writer.write(nodes, |_, runs, _| at_each_commit(runs))?;
+        }
+        Past::Steps { base, head } => {
+            for prefix in [base, head] {
+                writer.has_code(prefix)?;
+            }
+            writer.steps(base, head)?;
         }
         Past::Range {
             base,
@@ -414,6 +423,15 @@ pub fn at_each(
     }
     writer.last_versions()?;
     Ok(Some(writer.records))
+}
+
+/// Every commit of the runs of a node.
+fn at_each_commit(runs: &[Run]) -> Vec<Place> {
+    let each = |run: &Run| {
+        let version = run.version;
+        (run.first..=run.last).map(move |at| Place::on_line(at, version))
+    };
+    runs.iter().flat_map(each).collect()
 }
 
 /// The symbols with an ID or a name, deleted or not.
@@ -623,18 +641,28 @@ impl<'c, 's> Writer<'c, 's> {
         Ok(record.with_temporal(temporal))
     }
 
-    /// Says which repository and file hold a symbol.
+    /// Says which repository and file hold a symbol, at the commit of the last
+    /// record.
     fn hold(&mut self, repository: &str, node: &Entry) -> Outcome<()> {
+        let at = match self.records.last() {
+            Some(GraphRecord::Node { temporal, .. }) => temporal.clone(),
+            _ => None,
+        };
         let edge = |label, source: &str, target: &str| {
             let words = format!("{source} holds {target}");
-            GraphRecord::edge(label, source.to_owned(), target.to_owned(), None, words)
+            let edge = GraphRecord::edge(label, source.to_owned(), target.to_owned(), None, words);
+            match &at {
+                Some(at) => edge.with_temporal(at.clone()),
+                None => edge,
+            }
         };
         let file = self.code.file_id(node)?;
-        self.records.push(edge(Said::Contains, repository, &file));
+        let mut links = vec![edge(Said::Contains, repository, &file)];
         if node.label != NodeLabel::File {
             let id = self.code.id(node)?;
-            self.records.push(edge(Said::Defines, &file, &id));
+            links.push(edge(Said::Defines, &file, &id));
         }
+        self.records.extend(links);
         Ok(())
     }
 
@@ -736,6 +764,69 @@ impl<'c, 's> Writer<'c, 's> {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Writes what each commit after `base` up to `head` changed: the symbols
+    /// and files of its files, at it and at the commit before it. A commit
+    /// changed what its merge brought in too, because only it has the code.
+    fn steps(&mut self, base: &str, head: &str) -> Outcome<()> {
+        let mut nodes = self.code.every(NodeLabel::Symbol)?;
+        nodes.extend(self.code.source_files()?);
+        let mut changed: HashMap<(String, String), BTreeSet<usize>> = HashMap::new();
+        for line in &self.lines {
+            let (Some(base), Some(head)) = (line.find(base), line.find(head)) else {
+                continue;
+            };
+            for at in (base + 1)..=head {
+                let step = &line.steps[at];
+                for commit in step.merged.iter().chain([&step.commit]) {
+                    for (_, path) in commit.changes() {
+                        let key = (line.repository.clone(), path.to_owned());
+                        changed.entry(key).or_default().insert(at);
+                    }
+                }
+            }
+        }
+        let places = |line: &Line, path: &str| {
+            let key = (line.repository.clone(), path.to_owned());
+            changed.get(&key).cloned().unwrap_or_default()
+        };
+        self.write(nodes, |line, runs, path| {
+            let own = places(line, path);
+            let before = own.iter().map(|at| at - 1);
+            let wanted: BTreeSet<usize> = own.iter().copied().chain(before).collect();
+            let mut places = at_each_commit(runs);
+            // An answer shows the last version of what a commit changed.
+            let last = places.last().filter(|_| !wanted.is_empty()).copied();
+            places.retain(|place| wanted.contains(&place.at));
+            let is_new = |last: &Place| places.last().is_some_and(|place| place.at != last.at);
+            let last = last.filter(is_new);
+            places.extend(last);
+            places
+        })?;
+        let mut links = Vec::new();
+        for line in &self.lines {
+            let by_sha: HashMap<&str, usize> =
+                line.steps.iter().map(|s| &*s.commit.sha).zip(0..).collect();
+            for record in &self.records {
+                let GraphRecord::Node {
+                    id,
+                    kind: NodeKind::Symbol | NodeKind::File,
+                    repo_relative_path: Some(path),
+                    temporal: Some(temporal),
+                    ..
+                } = record
+                else {
+                    continue;
+                };
+                let at = by_sha.get(&*temporal.git_commit);
+                if at.is_some_and(|at| places(line, path).contains(at)) {
+                    links.push(history::changed_in(&line.repository, id, temporal));
+                }
+            }
+        }
+        self.records.extend(links);
         Ok(())
     }
 

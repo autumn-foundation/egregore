@@ -23,8 +23,12 @@ IDs**. `src/cli/engine_read.rs` says what each lane needs:
 | All the code | `symbols`, `diagram`, `path`, `who-constructs`, `implementors`, `uses`, `cycles`, `load-bearing`, `stability`, `orient`; and `symbol --package`, `who-imports --repo` |
 | All the code, to list something of it | `public-api`, `undocumented`, `unreferenced`, `dead-code`, `deprecated-symbols`, `complexity`, `diagnostics`, `blind-spots`, `risk-markers`, `suppressions`, `unsafe-sites`, `unsafe-reach`, `panic-reach`, `effects`, `async-blocking`, `dropped-errors`, `lock-order`, `test-hazards`, `hash-order`, `call-habits`, `unwrap-expect`, `debt-markers`, `manifest-deps`, `advisories`, `advisory-paths`, `clones`, `near-clones`, `rename-slips`, `stale-mentions` |
 | Every report, and the code that reports name | `task-ready`, `task-overlap`, `task-evidence-gate`, `task-list`, `candidates`, `policy`, `audit`, `retirement`, `memory`, `belief-timeline`, `conflicts`, `sessions`, `session`, `track-record`, `cost` |
-| Every report, and all the code | `context`, `subsystem`, `locate`, `resolve`, `blast-radius`, `evidence-path`, `failures`, `failure-hotspots`, `task`, `error-context`, `verification-coverage`, `verification-freshness`, `trust-audit`, `redaction-audit` |
-| Every report, and the commits | `log-deltas`, `bench` |
+| Every report, and all the code | `context`, `subsystem`, `locate`, `resolve`, `evidence-path`, `failures`, `failure-hotspots`, `task`, `verification-coverage`, `verification-freshness`, `trust-audit`, `redaction-audit` |
+| Every report, and the commits | `bench` |
+| Every report, all the code, and at each commit what the frames of errors name | `error-context`, `log-deltas` |
+| Every report, all the code, and what the spans of an older build ran | `hot-paths`, `blast-radius`; with `--range` also what differs between the two commits |
+| Every report, all the code, and the commits with their files | `error-owners` |
+| Every report, the commits, and code of the past | `evidence-freshness` (each version), `origin` (one symbol), `changes` (the files of each commit in the range) |
 
 A handle that names nothing makes a lane of the first group read all the code,
 because its answer then suggests names.
@@ -54,12 +58,10 @@ Every other lane, and `ingest`, `refresh`, `export` and the audits, say that the
 do not read the new store yet, and end with an error. They never give an empty
 answer. The same is true for `--tx-as-of`, for `--max-commits` and
 `--commits-since`, for a handle of a task in a lane about code, such as
-`deps '#12'`, for `blast-radius --range`, and for `--all-history` of a lane that reads
-reports. The tools of `eg serve` answer most of these questions today
+`deps '#12'`, and for `--all-history` of a lane that reads reports. The tools of `eg serve` answer most of these questions today
 ([tools.md](tools.md)).
 
-`hot-paths`, `error-owners`, `evidence-freshness`, `changes` and `origin` join reports
-with versions of the code, so they come next. `since` reads every domain, and comes with
+`since` reads every domain, and comes with
 the audits. `drift` and `drift-reach` need records that no `eg` command writes.
 
 ## What a merge brought in
@@ -169,6 +171,13 @@ Of the reports ([reports.md](reports.md#the-records-of-a-report)):
   the numbers of one log.
 - **An agent or a session** that several reports have is that of the latest report. In a
   file, it is that of the last line.
+- **`error-context --at`** cites the code around a frame as it was at that commit, and
+  the target of the frame at each commit. A file with the history cites all of it at
+  each commit, also a symbol that came later.
+- **`changes`** gives what a merge brought in as one change, made by the merge. The
+  merged commits and the files that they changed are there too.
+- **A span or an error of a merged commit** resolves as one of an unknown revision,
+  because the store has no code for it.
 - **`trust-audit`** skips the code as `legacy_records_skipped`, because it has no
   `producer`. It checks each report.
 - **Problems of an import** (`Diagnostic`) are not there. The feed answers with them.

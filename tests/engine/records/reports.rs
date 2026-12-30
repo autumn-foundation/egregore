@@ -19,7 +19,7 @@ use aletheia_egregore::local_project::{self, import_local_tasks};
 use aletheia_egregore::log_graph::scan_log_records;
 
 use super::Pair;
-use super::lanes::Both;
+use super::lanes::{Both, history, main_line, without_merges};
 
 const CODE: &str =
     "//! A crate.\n\n/// Opens it.\npub fn open() -> u8 { read() }\n\nfn read() -> u8 { 1 }\n";
@@ -423,4 +423,108 @@ fn a_lane_about_reports_answers_from_the_store_as_from_a_file() {
         .filter(|lane| !answered.contains(*lane))
         .collect();
     assert!(silent.is_empty(), "{silent:?}");
+}
+
+/// A lane that joins reports with the history gives one answer too.
+#[test]
+fn a_lane_about_reports_and_old_code_answers_from_the_store_as_from_a_file() {
+    let root = tempfile::tempdir().unwrap();
+    without_merges(root.path());
+    let mut pair = history(root.path());
+    let line = main_line(root.path());
+    let mut made = Made {
+        dir: tempfile::tempdir().unwrap(),
+        batches: Vec::new(),
+    };
+    let repository = id_of(&pair.scan, NodeKind::Repository);
+    let ids: BTreeSet<String> = ["helper", "left", "more"]
+        .map(|name| symbol(&pair.scan, name))
+        .into();
+    for (day, id) in (1..).zip(&ids) {
+        made.write(
+            "observation",
+            &format!("1970-01-0{day}T12:00:00Z"),
+            &format!(
+                "--text|seen|--confidence|0.9|--evidence-target|{id}|--evidence-domain|codegraph"
+            ),
+        );
+    }
+    for (revision, path) in [
+        (&line[1], "lib.rs"),
+        (&line[2], "more.rs"),
+        (&line[7], "lib.rs"),
+    ] {
+        let span = SPANS[0]
+            .replace(
+                r#""service":"demo""#,
+                &format!(r#""service":"demo","revision":"{revision}""#),
+            )
+            .replace("src/lib.rs", path)
+            .replace(r#""line":4"#, r#""line":1"#);
+        let graph = import_span_rollups(&span, &repository).unwrap();
+        made.batches.push(graph.records().to_vec());
+    }
+    let log = "1970-01-05T10:00:00Z ERROR demo: it broke\n   0: demo::left\n             at twins.rs:3:5\n   1: helper\n             at lib.rs:1:1\n";
+    let file = made.dir.path().join("a.log");
+    std::fs::write(&file, log).unwrap();
+    let time = "1970-01-01T00:00:00Z";
+    let log = scan_log_records(&file, made.dir.path(), &repository, time, false).unwrap();
+    let error = id_of(&log.records, NodeKind::ErrorSignature);
+    made.batches.push(log.records);
+    for batch in &made.batches {
+        write_reports(&pair.store, batch, None, Dangling::LeaveOut).unwrap();
+        pair.scan.extend_from_slice(batch);
+    }
+    let both = Both::of(pair);
+    let (base, head) = (line[1].as_str(), line[7].as_str());
+    let range = format!("{base}..{head}");
+    let mut wrong = Vec::new();
+    for lane in [
+        &["hot-paths"][..],
+        &["hot-paths", "--range", &range],
+        &["evidence-freshness"],
+        &["changes", base, head],
+        &["log-deltas", base, head],
+        &["origin", "helper"],
+        &["origin", "more", "--at", head],
+        &["error-owners", &error],
+        &["error-context", &error],
+        &["error-context", &error, "--as-of", "1970-01-05T10:30:00Z"],
+        &["locate", "lib.rs:3", "--at", base],
+        &["context", "helper"],
+        &["blast-radius", "helper"],
+    ] {
+        let (status, said) = Both::ask("--data-dir", &both.store, lane);
+        assert_eq!(status, Some(0), "{lane:?}: {said:?}");
+        wrong.extend(both.differs(lane));
+    }
+    // A scan gives these the code of every commit, also what was new later. The
+    // store gives them the code of the commits that they name. Of several links
+    // to one file, each answer cites another one.
+    for lane in [
+        &["error-context", &error, "--at", base][..],
+        &["blast-radius", "--range", &range],
+    ] {
+        let named = |from, path| -> BTreeSet<String> {
+            let (status, said) = Both::ask(from, path, lane);
+            assert_eq!(status, Some(0), "{lane:?}: {said:?}");
+            let named = said.iter().filter(|line| line.contains("\"record_id\": "));
+            named
+                .map(|line| line.trim_matches([' ', ',']).to_owned())
+                .collect()
+        };
+        let (scan, store) = (
+            named("--graph", &both.graph),
+            named("--data-dir", &both.store),
+        );
+        assert!(store.len() > 8, "{lane:?}: {store:?}");
+        assert!(
+            store.is_subset(&scan),
+            "{lane:?}: {:?}",
+            store.difference(&scan)
+        );
+        let later: Vec<_> = scan.difference(&store).collect();
+        assert!(later.len() < 2, "{lane:?}: {later:?}");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

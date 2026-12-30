@@ -274,6 +274,18 @@ pub fn write(
     }
 }
 
+/// The link from what a commit changed to the commit.
+pub fn changed_in(repository: &str, source: &str, at: &TemporalMetadata) -> GraphRecord {
+    let commit = stable_id(&["node", "commit", repository, &at.git_commit]);
+    edge(
+        EdgeLabel::ChangedIn,
+        source,
+        &commit,
+        "changed in",
+        Some(at),
+    )
+}
+
 fn edge(
     label: EdgeLabel,
     source: &str,
