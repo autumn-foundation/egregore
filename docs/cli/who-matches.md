@@ -73,6 +73,12 @@ A capitalised name alone, as `Rest => ..`, takes nothing new when it is a consta
 an import that the graph shows. Otherwise it may be a catch-all, and the place is
 `unclear`.
 
+A lowercase name alone, as `rest => ..`, is a binding and so a catch-all, unless a
+`const` of that name is in scope: declared in the same module or in a block around
+the place, or brought in by a `use`, a rename, a glob or a re-export. A constant of
+that name elsewhere, an associated constant, and an imported function or module
+change nothing.
+
 A path is followed through `use` declarations, renames, `use Enum::*`, `Self` and
 re-exports, of the enum or of one variant, to the enum it means. When the repository has several types of that
 name and the source does not say which one is meant, the place is counted in
@@ -143,6 +149,8 @@ A missing row is no proof that nothing changes. The lane does not see:
   `no_match`;
 - places that a macro generates, and the arms of a `macro_rules!`;
 - a type alias of the enum (`type K = Kind; K::A`);
+- a lowercase constant that a macro declares, or that comes from another repository:
+  its name in a pattern is read as a catch-all;
 - function and closure parameters and `for` patterns that take the enum apart;
 - derived code, `as` casts, `#[serde]` names and strings that spell a variant;
 - a `HashMap` or an array with an entry for each variant;
