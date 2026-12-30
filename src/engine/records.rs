@@ -13,6 +13,7 @@ mod make;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::engine::store::Store;
+use crate::engine::tools::gone::before;
 use crate::engine::tools::{ToolError, time};
 use crate::graph_index::{IndexView, Selector, Table, closure_offsets_in};
 use crate::ir::{GraphRecord, NodeKind, SCHEMA_VERSION, stable_id};
@@ -76,10 +77,12 @@ pub fn deleted(store: &Store, selectors: &[Selector]) -> Result<Deleted, ToolErr
         };
         for entry in entries.iter().filter(|entry| !entry.live) {
             if seen.insert(entry.id()) {
-                let node = code.last_record(entry)?;
+                let gone = code.gone(entry)?;
+                let last = gone.as_ref().map_or_else(|| before(entry), |gone| gone.at);
+                let node = code.last_record(entry, last)?;
                 let id = node.id().to_owned();
                 let at = time(entry.since).unwrap_or_default();
-                if let Some(gone) = code.gone(entry)? {
+                if let Some(gone) = gone {
                     found.deletions.insert(id.clone(), gone.deletion);
                 }
                 found.tombstones.push(GraphRecord::Tombstone {

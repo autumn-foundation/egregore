@@ -229,7 +229,7 @@ impl<'s> View<'s> {
         };
         let commit = match text(self.committed(repo, time)?, "sha") {
             Some(sha) => Some(sha),
-            None => text(self.at(questions::WRITTEN_AT, repo, time)?, "commit"),
+            None => text(self.written(repo, time)?, "commit"),
         };
         self.commits.borrow_mut().insert(at, commit.clone());
         Ok(commit)
@@ -238,6 +238,11 @@ impl<'s> View<'s> {
     /// The commit of a repository at this time.
     pub fn committed(&self, repo: &Entry, time: ValidTime) -> Result<Option<Entry>, ToolError> {
         self.at(questions::COMMITTED_AT, repo, time)
+    }
+
+    /// The run that wrote a repository at this time.
+    pub fn written(&self, repo: &Entry, time: ValidTime) -> Result<Option<Entry>, ToolError> {
+        self.at(questions::WRITTEN_AT, repo, time)
     }
 
     fn at(

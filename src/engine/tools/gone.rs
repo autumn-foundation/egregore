@@ -4,11 +4,11 @@
 //! before, and the commit of that time. A deletion by a commit that the
 //! current code does not come from is never blamed on that commit.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{HashMap, hash_map};
 use std::rc::Rc;
 
 use crate::engine::store::pack::Span;
-use crate::engine::store::read::{Entry, EntryId, Way};
+use crate::engine::store::read::{Entry, Way};
 use crate::engine::store::{EdgeLabel, NodeLabel, ValidTime};
 use crate::query::SymbolDeletion;
 
@@ -19,17 +19,19 @@ use crate::engine::tools::view::{View, place};
 
 /// A deleted symbol or file, as it was just before.
 pub struct Gone {
+    /// The last time that it was there, on the line of `HEAD` where it was.
+    pub at: ValidTime,
     pub span: Option<Span>,
     /// The commit that gave it the content and the place that it had last.
     pub commit: Option<String>,
     pub deletion: SymbolDeletion,
 }
 
-/// The commits that the code of a repository comes from, as far back as an
-/// answer asked.
+/// The commits that the code of a repository comes from, the newest first, as
+/// far back as an answer asked.
 #[derive(Default)]
 pub struct Line {
-    seen: BTreeSet<EntryId>,
+    seen: Vec<Rc<Entry>>,
     next: Option<Rc<Entry>>,
 }
 
@@ -41,9 +43,17 @@ pub const fn before(entry: &Entry) -> ValidTime {
 /// What a deleted symbol or file was, and what deleted it. `None` when no
 /// repository of the store had it.
 pub fn gone(view: &View<'_>, entry: &Entry) -> Result<Option<Gone>, ToolError> {
-    let at = before(entry);
-    let Some(repo) = view.owner_at(entry, Some(at))? else {
+    let Some(repo) = view.owner_at(entry, Some(before(entry)))? else {
         return Ok(None);
+    };
+    let (at, deletion) = match removal(view, repo, entry)? {
+        Some((at, commit)) => {
+            let sha = commit.stored.text("sha").unwrap_or_default();
+            let time = row::time(ValidTime::from_micros(time_of(&commit)));
+            let deletion = SymbolDeletion::by_commit(sha, &time.unwrap_or_default());
+            (at, deletion)
+        }
+        None => (before(entry), without_commit(view, repo, entry.since)?),
     };
     let span = match entry.label {
         NodeLabel::Symbol => view.span_at(entry, at, None)?,
@@ -51,9 +61,10 @@ pub fn gone(view: &View<'_>, entry: &Entry) -> Result<Option<Gone>, ToolError> {
     };
     let since = placed(view, entry, at, span)?;
     Ok(Some(Gone {
+        at,
         span,
         commit: view.commit_at(repo, since)?,
-        deletion: deletion(view, repo, entry.since)?,
+        deletion,
     }))
 }
 
@@ -95,58 +106,92 @@ fn placed(
     Ok(content)
 }
 
-/// What ended a node of `repo` at a time.
-fn deletion(view: &View<'_>, repo: &Entry, at: ValidTime) -> Result<SymbolDeletion, ToolError> {
-    if let Some(commit) = view.committed(repo, at)?
-        && let Some(sha) = commit.stored.text("sha")
-        && on_line(view, repo, &commit)?
-    {
-        return Ok(SymbolDeletion::by_commit(
-            sha,
-            &row::time(at).unwrap_or_default(),
-        ));
+/// The commit on the line of `HEAD` that removed a node, and the last time that
+/// the node was there on that line.
+///
+/// The write that ended the node can be of another line: a push replaced its
+/// commit, or it was a scan of uncommitted work. Then the first commit of the
+/// line after it removed the node, when its parent had it.
+fn removal(
+    view: &View<'_>,
+    repo: &Entry,
+    entry: &Entry,
+) -> Result<Option<(ValidTime, Rc<Entry>)>, ToolError> {
+    let ended = entry.since.micros();
+    let Some((commit, parent)) = first_from(view, repo, ended)? else {
+        return Ok(None);
+    };
+    if time_of(&commit) == ended {
+        return Ok(Some((before(entry), commit)));
     }
+    // A newer `eg` ended it, and no change of the code.
+    let write = view.written(repo, entry.since)?;
+    if write.is_some_and(|write| write.stored.flag("corrects") == Some(true)) {
+        return Ok(None);
+    }
+    let Some(parent) = parent else {
+        return Ok(None);
+    };
+    let at = ValidTime::from_micros(time_of(&parent));
+    let then = view.store.entry_at(&entry.node(), at, None)?;
+    Ok(then.is_some_and(|then| then.live).then_some((at, commit)))
+}
+
+/// What to say about a node that no commit on the line of `HEAD` removed.
+fn without_commit(
+    view: &View<'_>,
+    repo: &Entry,
+    at: ValidTime,
+) -> Result<SymbolDeletion, ToolError> {
     // The repository says what tree the write came from.
     let then = view.store.entry_at(&repo.node(), at, None)?;
     let tree = then.as_ref().map(|then| &then.stored);
-    let clean =
-        tree.is_some_and(|tree| tree.flag("dirty") == Some(false) && tree.text("head").is_some());
-    Ok(if clean {
+    let head = tree.and_then(|tree| tree.text("head"));
+    let clean = tree.is_some_and(|tree| tree.flag("dirty") == Some(false));
+    Ok(if clean && head.is_some() {
         SymbolDeletion::absent_at_head()
     } else {
-        let head = tree.and_then(|tree| tree.text("head"));
         SymbolDeletion::by_scan(head.map(str::to_owned))
     })
 }
 
-/// Whether the code of now comes from this commit. A push can replace commits,
-/// and the store keeps the old ones.
-fn on_line(view: &View<'_>, repo: &Entry, commit: &Entry) -> Result<bool, ToolError> {
-    let time = |commit: &Entry| commit.stored.integer("time").unwrap_or_default();
+fn time_of(commit: &Entry) -> i64 {
+    commit.stored.integer("time").unwrap_or_default()
+}
+
+/// A commit and the one before it.
+type Step = (Rc<Entry>, Option<Rc<Entry>>);
+
+/// The first commit at or after a time, of those that the code of now comes
+/// from. A push can replace commits, and the store keeps the old ones.
+fn first_from(view: &View<'_>, repo: &Entry, time: i64) -> Result<Option<Step>, ToolError> {
     let mut lines = view.lines.borrow_mut();
-    if !lines.contains_key(repo.key()) {
-        let head = repo.stored.text("head").unwrap_or_default();
-        let head = commits(view.store, head)?
-            .into_iter()
-            .find(|head| head.live && head.stored.text("repo") == Some(repo.key()));
-        let line = Line {
-            seen: BTreeSet::new(),
-            next: head.map(Rc::new),
-        };
-        lines.insert(repo.key().to_owned(), line);
-    }
-    let Some(line) = lines.get_mut(repo.key()) else {
-        return Ok(false);
+    let line = match lines.entry(repo.key().to_owned()) {
+        hash_map::Entry::Occupied(known) => known.into_mut(),
+        hash_map::Entry::Vacant(place) => {
+            let head = repo.stored.text("head").unwrap_or_default();
+            let mut heads = commits(view.store, head)?.into_iter();
+            let own = |head: &Entry| head.live && head.stored.text("repo") == Some(repo.key());
+            place.insert(Line {
+                seen: Vec::new(),
+                next: heads.find(own).map(Rc::new),
+            })
+        }
     };
-    // The times of a chain go forward, so nothing before the commit leads to it.
-    while let Some(next) = line.next.take_if(|next| time(next) >= time(commit)) {
-        line.seen.insert(next.id());
+    // The times of a chain go forward, so nothing before the time leads to it.
+    while let Some(next) = line.next.take_if(|next| time_of(next) >= time) {
         let parent = view.store.arrows(next.id(), Way::In, EdgeLabel::ParentOf)?;
         if let Some(parent) = parent.first() {
             line.next = Some(view.entry(parent.other)?);
         }
+        line.seen.push(next);
     }
-    Ok(line.seen.contains(&commit.id()))
+    let count = line.seen.partition_point(|commit| time_of(commit) >= time);
+    let Some(first) = count.checked_sub(1) else {
+        return Ok(None);
+    };
+    let parent = line.seen.get(count).or(line.next.as_ref());
+    Ok(Some((Rc::clone(&line.seen[first]), parent.cloned())))
 }
 
 /// The lines that an answer knows, by the key of the repository.

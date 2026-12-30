@@ -82,9 +82,10 @@ An answer keeps the fields of [mcp.md](mcp.md) §4. These are the differences:
 - `deletion.basis` is `commit` when a commit that the current `HEAD` comes from
   removed the code. The commits are the first parents of the default branch, so a
   merge is one commit.
-- It is `absent_at_head` when no such commit did: the branch went back, a push
-  replaced the commit, or a newer `eg` no longer extracts the code. It then names no
-  commit.
+  When a push replaced the commit that removed it, the row names the commit of the
+  new line that did.
+- It is `absent_at_head` when no such commit did: only another line had the code, or
+  a newer `eg` no longer extracts it. It then names no commit.
 - It is `refresh` only when the store took a working tree with changes that are not
   committed. `eg serve --engine` never does.
 - There is no `tombstone_record_id`, because this store has no tombstones.

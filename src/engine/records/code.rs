@@ -13,7 +13,7 @@ use crate::engine::store::pack::{Span, unpack_marks, unpack_sites};
 use crate::engine::store::read::{Arrow, Entry, EntryId, Stored, Way};
 use crate::engine::store::{EdgeLabel, NodeLabel, NodeRef, Store, ValidTime, Value};
 use crate::engine::tools::ToolError;
-use crate::engine::tools::gone::{Gone, gone};
+use crate::engine::tools::gone::{Gone, before, gone};
 use crate::engine::tools::questions::{self, Question};
 use crate::engine::tools::view::{View, inside, record_key, repo_name};
 use crate::graph_index::{IndexView, Table};
@@ -959,7 +959,7 @@ impl<'s> Code<'s> {
     /// What held a deleted node just before, by record ID, up to the
     /// repository.
     pub fn holders(&self, entry: &Entry, into: &mut BTreeMap<String, String>) -> Outcome<()> {
-        let at = ValidTime::from_micros(entry.since.micros() - 1);
+        let at = before(entry);
         let mut held = Rc::new(entry.clone());
         // As deep as `View::owner` looks.
         for _ in 0..64 {
@@ -981,9 +981,8 @@ impl<'s> Code<'s> {
         gone(&self.view, entry)
     }
 
-    /// The record of a deleted node, as it was just before.
-    pub fn last_record(&self, entry: &Entry) -> Outcome<GraphRecord> {
-        let at = ValidTime::from_micros(entry.since.micros() - 1);
+    /// The record of a deleted node, as it was `at` its last time.
+    pub fn last_record(&self, entry: &Entry, at: ValidTime) -> Outcome<GraphRecord> {
         let span = match entry.label {
             NodeLabel::Symbol => self.view.span_at(entry, at, None)?,
             _ => self.view.span(entry)?,

@@ -175,9 +175,13 @@ fn a_commit_that_is_not_before_head_is_not_blamed() {
     let deletion = &told(&data.store, "goes")["deletion"];
     assert_eq!(deletion["deleted_in_commit"], replaced.as_str());
     work.git(300, &["reset", "-q", "--hard", &base]);
-    work.commit(400, "pub fn stays() {}\npub fn new() {}\n");
+    let removed = work.commit(400, "pub fn stays() {}\npub fn new() {}\n");
+    work.commit(500, "pub fn stays() {}\n");
     work.replay(&data.store, Some("demo"));
-    let deletion = &told(&data.store, "goes")["deletion"];
+    let row = told(&data.store, "goes");
+    assert_eq!(row["deletion"]["deleted_in_commit"], removed.as_str());
+    assert_eq!(row["deletion"]["deleted_at"], "1970-01-01T00:06:40Z");
+    let deletion = &told(&data.store, "wip")["deletion"];
     assert_eq!(deletion["basis"], "absent_at_head", "{deletion}");
 }
 
@@ -196,6 +200,51 @@ fn a_scan_of_uncommitted_work_names_no_commit() {
     assert_eq!(deletion["basis"], "refresh");
     assert_eq!(deletion["scanned_head_commit"], head.as_str());
     assert_eq!(deletion["tombstone_record_id"], Value::Null);
+}
+
+/// The history of `eg scan-history` is the oracle: one line, the same commits.
+#[test]
+fn a_replaced_push_gives_the_answer_of_a_fresh_history() {
+    let (work, data) = (Work::new(), Data::new());
+    let base = work.commit(100, "pub fn stays() {}\npub fn goes() {}\n");
+    // The old line moves `goes` and then removes it.
+    work.commit(200, "\n\npub fn stays() {}\npub fn goes() {}\n");
+    work.commit(300, "pub fn stays() {}\n");
+    work.replay(&data.store, Some("demo"));
+    work.git(300, &["reset", "-q", "--hard", &base]);
+    work.commit(
+        400,
+        "pub fn stays() {}\npub fn goes() {}\npub fn new() {}\n",
+    );
+    work.commit(500, "pub fn stays() {}\npub fn new() {}\n");
+    work.replay(&data.store, Some("demo"));
+    let from_tool = told(&data.store, "goes");
+    let graph = data.dir.path().join("history.jsonl");
+    let scanned = Command::new(env!("CARGO_BIN_EXE_eg"))
+        .arg("scan-history")
+        .arg(work.root())
+        .arg("--out")
+        .arg(&graph)
+        .output()
+        .unwrap();
+    assert!(scanned.status.success(), "{scanned:?}");
+    let Data { dir, store } = data;
+    drop(store);
+    let ask = |from: &str, path: &Path| {
+        let output = Command::new(env!("CARGO_BIN_EXE_eg"))
+            .args(["query", "symbol", "goes", from])
+            .arg(path)
+            .output()
+            .unwrap();
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let (new, old) = (ask("--data-dir", dir.path()), ask("--graph", &graph));
+    assert_eq!(old["deletion"]["basis"], "commit", "{old}");
+    for name in ["deletion", "span"] {
+        assert_eq!(new[name], old[name], "{name}");
+        assert_eq!(from_tool[name], old[name], "{name}");
+    }
+    assert_eq!(from_tool["git_commit"], old["git_commit"]);
 }
 
 /// The containment of deleted code ended with it, so only the past tells two
