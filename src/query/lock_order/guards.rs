@@ -273,7 +273,10 @@ fn is_borrowing_macro(node: Node<'_>, name: &str) -> bool {
 /// `source` with the macros of [`EXPRESSION_MACROS`] written as calls, of the
 /// same length: `assert!(a.lock())` becomes `assert (a.lock())`. The syntax
 /// tree then holds what they run. `parse` reads a body, if it can.
-pub(super) fn with_macros_as_calls(source: &str, parse: impl Fn(&str) -> Option<Tree>) -> String {
+pub(in crate::query) fn with_macros_as_calls(
+    source: &str,
+    parse: impl Fn(&str) -> Option<Tree>,
+) -> String {
     let mut best = source.to_owned();
     if !source.contains("!(") {
         return best;

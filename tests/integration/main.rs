@@ -343,3 +343,4 @@ mod long_name_scan;
 mod scan_memory_peak;
 // Issue #777: a file with a syntax error never answers `complete`.
 mod syntax_errors;
+mod who_matches;
