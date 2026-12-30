@@ -1510,7 +1510,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         for path in std::mem::take(&mut self.out_of_line_scopes) {
             self.readable_scopes.remove(&path);
         }
-        let mut value_calls: BTreeMap<(String, String), usize> = BTreeMap::new();
+        let mut value_calls: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
         for unbound in std::mem::take(&mut self.unbound_paths) {
             let binding = self.path_binding(&unbound, &functions);
             match unbound.user {
@@ -1524,7 +1524,10 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                             match self.bare_callee(&unbound, &call.caller_id, &functions) {
                                 BareCallee::Functions(ids) => ids,
                                 BareCallee::Value(id) => {
-                                    value_calls.insert((call.caller_id.clone(), id), index);
+                                    value_calls
+                                        .entry((call.caller_id.clone(), id))
+                                        .or_default()
+                                        .push(index);
                                     Vec::new()
                                 }
                                 BareCallee::Unknown => Vec::new(),
@@ -1589,22 +1592,24 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         functions
     }
 
-    /// Links each `(caller ID, item ID)` pair, with one of its call sites, and
-    /// keeps the call from matching a function of the same name (issue #867).
-    fn link_value_calls(&mut self, calls: BTreeMap<(String, String), usize>) {
+    /// Links each `(caller ID, item ID)` pair, given with its call sites, once,
+    /// and keeps every one of the calls from matching a function of the same name
+    /// (issue #867).
+    fn link_value_calls(&mut self, calls: BTreeMap<(String, String), Vec<usize>>) {
         let caller_names: BTreeMap<&str, &str> = self
             .symbol_bodies
             .iter()
             .map(|body| (body.id.as_str(), body.name.as_str()))
             .collect();
         let mut edges = Vec::new();
-        for ((caller_id, item_id), index) in calls {
-            let call = &mut self.facts.call_sites[index];
-            call.calls_local_binding = true;
-            if let (Some(caller), Some(name)) = (
-                caller_names.get(caller_id.as_str()),
-                call.callee_segments.last(),
-            ) {
+        for ((caller_id, item_id), sites) in calls {
+            let mut name = None;
+            for index in sites {
+                let call = &mut self.facts.call_sites[index];
+                call.calls_local_binding = true;
+                name = call.callee_segments.last().cloned();
+            }
+            if let (Some(caller), Some(name)) = (caller_names.get(caller_id.as_str()), name) {
                 edges.push((format!("{caller} calls {name}"), caller_id, item_id));
             }
         }
@@ -1731,8 +1736,8 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
     /// module on the way or a found function under a `cfg` can give way to that
     /// other glob. A `cfg` on a module around the caller holds for both. In
     /// the same way, a function under a `cfg` gives way to the globs of its own
-    /// module, or of a `cfg` alternative of it (issue #867): what they bring in is a candidate too, and when one
-    /// leads out of the file, nothing is certain.
+    /// module, or of a `cfg` alternative of it (issue #867): what they bring in
+    /// is a candidate too, and when one leads out of the file, nothing is certain.
     /// Then the result is `Unknown`, as when a module on the way has an import
     /// called `name`.
     fn callee_through_globs(

@@ -1656,6 +1656,7 @@ mod a {
 mod user {
     use crate::a::*;
     fn go() { Load(); }
+    fn go_twice() { Load(); Load(); }
     fn go_named() { Named(); }
     fn go_value() { VALUE(); }
     fn other() { struct Local(); }
@@ -1664,7 +1665,7 @@ mod user {
 mod b { pub fn Load() {} pub fn Named() {} pub fn Local() {} pub fn VALUE() {} }
 ",
     )]);
-    for caller in ["a::own", "user::go"] {
+    for caller in ["a::own", "user::go", "user::go_twice"] {
         assert!(scan.call(caller, "a::Load").is_some(), "{caller}");
         assert_eq!(scan.call(caller, "b::Load"), None, "{caller}");
     }
