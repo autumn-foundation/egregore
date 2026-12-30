@@ -212,13 +212,14 @@ fn a_replaced_push_gives_the_answer_of_a_fresh_history() {
     work.commit(300, "pub fn stays() {}\n");
     work.replay(&data.store, Some("demo"));
     work.git(300, &["reset", "-q", "--hard", &base]);
-    work.commit(
-        400,
-        "pub fn stays() {}\npub fn goes() {}\npub fn new() {}\n",
-    );
-    work.commit(500, "pub fn stays() {}\npub fn new() {}\n");
+    // The first commit of the new line removes it, so the store writes nothing.
+    work.commit(400, "pub fn stays() {}\n\npub fn new() {}\n");
+    work.commit(500, "pub fn stays() {}\n");
     work.replay(&data.store, Some("demo"));
     let from_tool = told(&data.store, "goes");
+    // The place in the row is a handle, also when the old line had another.
+    let picked = symbol_context(&data.store, "", Some("lib.rs:2-2")).unwrap();
+    assert_eq!(row(&picked), &from_tool);
     let graph = data.dir.path().join("history.jsonl");
     let scanned = Command::new(env!("CARGO_BIN_EXE_eg"))
         .arg("scan-history")

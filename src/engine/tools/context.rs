@@ -8,7 +8,7 @@ use crate::query::HandleScope;
 use serde_json::{Value, json};
 
 use crate::engine::tools::error::ToolError;
-use crate::engine::tools::gone::before;
+use crate::engine::tools::gone::{before, gone};
 use crate::engine::tools::records::{Records, record_id};
 use crate::engine::tools::view::{View, by_id, id_of, repo_name};
 use crate::engine::tools::{handle, questions, reports, row};
@@ -130,7 +130,8 @@ fn place(view: &View<'_>, symbol: &Entry) -> Result<String, ToolError> {
     }
     let at = before(symbol);
     let path = view.path_at(symbol, Some(at))?.unwrap_or_default();
-    Ok(row::place_handle(path, view.span_at(symbol, at, None)?))
+    let span = gone(view, symbol)?.and_then(|gone| gone.span);
+    Ok(row::place_handle(path, span))
 }
 
 /// Several symbols have the name. The answer lists them and picks none
