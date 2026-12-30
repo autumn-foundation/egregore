@@ -10,6 +10,7 @@
 //! - [`REDACTION_POLICY_VERSION`]: version string stamped on redacted records.
 //! - [`SecretClass`]: the seven named secret classes.
 //! - [`detect_secret`]: detect the first secret in a string value.
+//! - [`detect_secret_in_json`]: the same over JSON text, string by string.
 //! - [`redact_value`]: replace the value with a `<REDACTED:class:hash>` marker.
 //! - [`is_redacted`]: check whether a value already carries a redaction marker.
 //! - [`parse_redaction_markers`]: extract embedded `<REDACTED:...>` markers.
@@ -20,6 +21,9 @@ use crate::{
     error::{CodegraphError, Result},
     ir::{GraphRecord, NodeKind},
 };
+
+mod json;
+pub use json::detect_secret_in_json;
 
 /// Redaction policy version stamped on agent-authored records that passed
 /// through redaction.

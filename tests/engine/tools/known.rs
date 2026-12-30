@@ -344,6 +344,62 @@ fn an_error_with_no_line_finds_a_name() {
 }
 
 #[test]
+fn an_error_with_no_line_finds_the_whole_path_in_its_crate() {
+    let demo = Demo::new();
+    let put = |path: &str, text: &str| {
+        let path = demo.dir.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    put(
+        "Cargo.toml",
+        "[package]\nname = \"my-demo\"\nversion = \"0.1.0\"\n",
+    );
+    put(
+        "src/store.rs",
+        "pub fn far() {}\npub struct Pool;\npub trait Job {\n    fn go(&self) {}\n    fn run(&self);\n}\n\
+         impl Job for Pool {\n    fn run(&self) {}\n}\nimpl Pool {\n    pub fn open(&self) {\n        \
+         fn inner() {}\n        inner();\n    }\n}\npub fn r#type() {}\n#[test]\nfn checks() {}\n",
+    );
+    demo.scan("demo", 20);
+    let frames = [
+        "my_demo::store::far",
+        "my_demo::far",
+        "hyper::far",
+        "0x55e5 - <my_demo[75c470ab173128bd]::store::Pool>::open",
+        "my_demo::store::Pool::open::inner::h172704c319572b09",
+        "<my_demo::store::Pool as my_demo::store::Job>::run",
+        "<my_demo::store::Pool as my_demo::store::Job>::go::{closure#0}",
+        "<my_demo::Pool as my_demo::store::Job>::run",
+        "my_demo::store::r#type",
+        "my_demo::store::checks",
+    ];
+    let lines = frames.iter().enumerate();
+    let lines = lines.map(|(index, name)| format!("   {index}: {name}\n"));
+    feeds::logs(&demo.store, "vesper", &log(&lines.collect::<String>())).unwrap();
+    for (name, places) in [
+        ("store::far", vec![0]),
+        ("far", vec![1]),
+        // The function in it is in its radius, and it calls that function.
+        ("store::Pool::open", vec![3, 4]),
+        ("store::inner", vec![3, 4]),
+        ("store::Job for Pool::run", vec![5]),
+        ("store::go", vec![6]),
+        ("store::r#type", vec![8]),
+        ("store::checks", vec![9]),
+    ] {
+        let answer = demo.radius(name);
+        let rows = answer["runtime"].as_array().unwrap();
+        let mut found: Vec<u64> = rows
+            .iter()
+            .map(|row| row["frame_index"].as_u64().unwrap())
+            .collect();
+        found.sort_unstable();
+        assert_eq!(found, places, "{name}: {answer}");
+    }
+}
+
+#[test]
 fn a_radius_has_the_spans_of_its_code() {
     let demo = Demo::new();
     let span = |name: &str, code: &Value, hour: &str, count: u64| {

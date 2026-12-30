@@ -767,28 +767,33 @@ pub(crate) fn load_symbol_records_from_jsonl(
         }
         let symbol = super::symbol_handle_selector(handle);
         let closure = index.hydrate(&symbol).ok()??;
-        let paths: std::collections::BTreeSet<&str> = closure
-            .iter()
-            .filter_map(|record| match record {
-                GraphRecord::Node {
-                    id,
-                    kind: crate::NodeKind::Symbol,
-                    name,
-                    repo_relative_path: Some(path),
-                    ..
-                } if id == handle || name.as_deref() == Some(handle) => Some(path.as_str()),
-                _ => None,
-            })
-            .collect();
         let mut selectors = vec![symbol, Selector::ByKind("Repository".to_owned())];
         selectors.extend(
-            paths
+            paths_of_symbol(&closure, handle)
                 .into_iter()
-                .map(|path| Selector::ByPath(path.to_owned())),
+                .map(Selector::ByPath),
         );
         index.hydrate_many(&selectors).ok()?
     };
     indexed().map_or_else(|| load_records_from_jsonl(graph), Ok)
+}
+
+/// The files of the symbols that a record ID or a name stands for.
+pub(super) fn paths_of_symbol(
+    records: &[GraphRecord],
+    handle: &str,
+) -> std::collections::BTreeSet<String> {
+    let path = |record: &GraphRecord| match record {
+        GraphRecord::Node {
+            id,
+            kind: crate::NodeKind::Symbol,
+            name,
+            repo_relative_path: Some(path),
+            ..
+        } if id == handle || name.as_deref() == Some(handle) => Some(path.clone()),
+        _ => None,
+    };
+    records.iter().filter_map(path).collect()
 }
 
 /// Loads the records `eg query transitive-callers <handle> --graph` needs on
@@ -883,20 +888,31 @@ fn load_resolved_records_from_jsonl(
     handle: &str,
     selectors: &[crate::graph_index::Selector],
 ) -> Result<Vec<GraphRecord>> {
-    let task_shaped = handle.starts_with("project:")
-        || !matches!(
-            crate::query::resolve_task_ids(&[], handle),
-            Err(crate::query::TaskResolveError::Unsupported { .. })
-        );
-    if task_shaped {
+    if is_task_shaped(handle) {
         return load_records_from_jsonl(graph);
     }
     let records = load_records_from_jsonl_selected_many(graph, selectors)?;
-    let index = crate::query::RepositoryIndex::build(&records);
-    match crate::query::resolve_failure_handle(&records, handle, &index, None) {
-        Ok(target) if !target.is_empty() => Ok(records),
-        Ok(_) | Err(_) => load_records_from_jsonl(graph),
+    if resolves(&records, handle) {
+        Ok(records)
+    } else {
+        load_records_from_jsonl(graph)
     }
+}
+
+/// Whether a handle names a task and not code.
+pub(super) fn is_task_shaped(handle: &str) -> bool {
+    handle.starts_with("project:")
+        || !matches!(
+            crate::query::resolve_task_ids(&[], handle),
+            Err(crate::query::TaskResolveError::Unsupported { .. })
+        )
+}
+
+/// Whether `handle` names something in `records`.
+pub(super) fn resolves(records: &[GraphRecord], handle: &str) -> bool {
+    let index = crate::query::RepositoryIndex::build(records);
+    crate::query::resolve_failure_handle(records, handle, &index, None)
+        .is_ok_and(|target| !target.is_empty())
 }
 
 /// Loads the records `eg query tests <handle> --graph` needs on the plain
@@ -976,6 +992,13 @@ pub(crate) fn validate_existing_embedded_store(data_dir: &Path) -> Result<()> {
                     data_dir.display()
                 );
             }
+            if crate::engine::store::Store::is_in(data_dir) {
+                anyhow::bail!(
+                    "error: {} {}",
+                    data_dir.display(),
+                    crate::adapters::aletheiadb::ENGINE_STORE_ADVICE
+                );
+            }
             if !holds_embedded_store(data_dir) {
                 anyhow::bail!("{}", not_a_store_message(data_dir));
             }
@@ -1016,6 +1039,9 @@ fn not_a_store_message(data_dir: &Path) -> String {
 pub(crate) fn load_records_from_db(data_dir: &Path) -> Result<Vec<GraphRecord>> {
     #[cfg(feature = "embedded-aletheiadb")]
     {
+        if let Some(read) = engine_read::selected(data_dir) {
+            return Ok(read.load(data_dir, false)?.0);
+        }
         validate_existing_embedded_store(data_dir)?;
         let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
             .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
@@ -1049,6 +1075,9 @@ pub(crate) struct RetiredCode {
     pub nodes: Vec<GraphRecord>,
     /// See `EmbeddedAletheiaSink::tombstoned_record_parents`.
     pub parents: BTreeMap<String, String>,
+    /// The commit that deleted a node, and its time, by record ID. Only the
+    /// new store knows it without the history of the node.
+    pub commits: BTreeMap<String, (String, String)>,
 }
 
 /// [`load_records_selected`] plus, when `want_retired`, the [`RetiredCode`]
@@ -1091,6 +1120,9 @@ fn load_records_with_retired_from_db(
 ) -> Result<(Vec<GraphRecord>, RetiredCode)> {
     #[cfg(feature = "embedded-aletheiadb")]
     {
+        if let Some(read) = engine_read::selected(data_dir) {
+            return read.load(data_dir, want_retired);
+        }
         validate_existing_embedded_store(data_dir)?;
         let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
             .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
@@ -1100,6 +1132,7 @@ fn load_records_with_retired_from_db(
             RetiredCode {
                 nodes: sink.read_retired_code_nodes().map_err(read_err)?,
                 parents: sink.tombstoned_record_parents().map_err(read_err)?,
+                commits: BTreeMap::new(),
             }
         } else {
             RetiredCode::default()
@@ -1188,7 +1221,6 @@ pub(crate) fn readonly_audit_store(
 pub(crate) fn load_records_from_data_dir_readonly(data_dir: &Path) -> Result<Vec<GraphRecord>> {
     #[cfg(feature = "embedded-aletheiadb")]
     {
-        validate_existing_embedded_store(data_dir)?;
         // The base loader already reads a private copy (`open_read_snapshot`).
         load_records_from_db(data_dir)
     }

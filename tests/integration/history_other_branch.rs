@@ -161,3 +161,163 @@ fn lanes_answer_trunk_from_versioned_history_behind_a_branch() {
 fn lanes_answer_trunk_from_versioned_history_beside_a_branch() {
     assert_lanes_answer_trunk(true, &["--history-versions"], false);
 }
+
+/// The `(basis, removing commit, commit of the version shown)` of `name`.
+fn deletion(fx: &Fixture, name: &str, source: &[&str]) -> (String, Option<String>, String) {
+    let run = run_on(fx, &["symbol", name], source, false);
+    let row = run
+        .lines()
+        .find(|line| line.contains("\"status\":\"deleted\""))
+        .unwrap_or_else(|| panic!("no deleted row for {name}:\n{run}"));
+    let row: serde_json::Value = serde_json::from_str(row).expect("a JSON row");
+    let text = |value: &serde_json::Value| value.as_str().map(str::to_owned);
+    (
+        text(&row["deletion"]["basis"]).expect("a basis"),
+        text(&row["deletion"]["deleted_in_commit"]),
+        text(&row["git_commit"]).expect("a commit"),
+    )
+}
+
+fn commit_file(repo: &Path, file: &str, text: &str, date: &str) -> String {
+    fs::write(repo.join(file), text).expect("write");
+    git(repo, &["add", "-A"], date);
+    git(repo, &["commit", "-q", "-m", file], date);
+    head(repo)
+}
+
+fn head(repo: &Path) -> String {
+    let sha = git_command(repo, &["rev-parse", "HEAD"]);
+    sha.trim().to_owned()
+}
+
+fn git_command(repo: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .expect("git runs");
+    assert!(output.status.success(), "git {args:?}");
+    String::from_utf8(output.stdout).expect("utf-8")
+}
+
+/// `trunk` removes `old`. `feature`, cut before that, edits `old`, removes it
+/// later when `branch_removes`, and adds and removes `wip`. Returns the last
+/// commit of `trunk` with `old`, and the one that removed it.
+fn both_remove(fx: &Fixture, branch_removes: bool) -> (String, String) {
+    let repo = fx.root.join("repo");
+    let base = commit_file(&repo, "src/gone.rs", "pub fn old() {}\n", DAY);
+    let removed = commit_file(&repo, "src/gone.rs", "//\n", DAY);
+    git(&repo, &["checkout", "-q", "-b", "feature", &base], LATER);
+    let edited = "pub fn old() { let _ = 1; }\n";
+    commit_file(&repo, "src/gone.rs", edited, LATER);
+    commit_file(&repo, "src/wip.rs", "pub fn wip() {}\n", LATER);
+    commit_file(&repo, "src/wip.rs", "//\n", LATER);
+    if branch_removes {
+        commit_file(&repo, "src/gone.rs", "// gone\n", LATER);
+    }
+    (base, removed)
+}
+
+fn assert_removals_are_of_trunk(branch_removes: bool, flags: &[&str]) {
+    let fx = fixture();
+    let (base, removed) = both_remove(&fx, branch_removes);
+    let store = load(&fx, "both", flags);
+    let branch = fs::read_to_string(fx.root.join("checkout.jsonl")).expect("graph");
+    git(&fx.root.join("repo"), &["checkout", "-q", "trunk"], LATER);
+    load(&fx, "both", flags);
+    let trunk = fs::read_to_string(fx.root.join("checkout.jsonl")).expect("graph");
+    let appended = fx.root.join("appended.jsonl");
+    fs::write(&appended, branch + &trunk).expect("write");
+
+    for source in [["--data-dir", utf8(&store)], ["--graph", utf8(&appended)]] {
+        assert_eq!(
+            deletion(&fx, "gone::old", &source),
+            ("commit".to_owned(), Some(removed.clone()), base.clone()),
+            "{source:?}"
+        );
+        let (basis, commit, _) = deletion(&fx, "wip::wip", &source);
+        assert_eq!((basis.as_str(), commit), ("absent_at_head", None));
+    }
+}
+
+/// Issue #838: the removing commit is one that leads to `HEAD`.
+#[test]
+fn a_deletion_names_the_commit_of_trunk_not_the_later_one_of_a_branch() {
+    assert_removals_are_of_trunk(true, &[]);
+}
+
+#[test]
+fn a_deletion_names_the_commit_of_trunk_when_a_branch_still_has_the_code() {
+    assert_removals_are_of_trunk(false, &[]);
+}
+
+#[test]
+fn a_deletion_names_the_commit_of_trunk_from_versioned_history() {
+    assert_removals_are_of_trunk(true, &["--history-versions"]);
+}
+
+/// After a merge, the removal on the branch leads to `HEAD` too.
+#[test]
+fn a_deletion_names_the_commit_of_a_merged_branch() {
+    let fx = fixture();
+    let repo = fx.root.join("repo");
+    git(&repo, &["checkout", "-q", "-b", "feature"], DAY);
+    commit_file(&repo, "src/wip.rs", "pub fn wip() {}\n", DAY);
+    let removed = commit_file(&repo, "src/wip.rs", "//\n", DAY);
+    git(&repo, &["checkout", "-q", "trunk"], LATER);
+    commit_file(&repo, "src/more.rs", "pub fn more() {}\n", LATER);
+    let merge = ["merge", "-q", "--no-ff", "-m", "merge", "feature"];
+    git(&repo, &merge, LATER);
+    let store = load(&fx, "both", &[]);
+    let (basis, commit, _) = deletion(&fx, "wip::wip", &["--data-dir", utf8(&store)]);
+    assert_eq!((basis.as_str(), commit), ("commit", Some(removed)));
+}
+
+/// The everyday commands. `trunk` has a commit that the branch lacks, so the
+/// refresh replays nothing and the store does not know what leads to `HEAD`.
+#[test]
+fn a_refresh_on_another_line_names_no_commit_of_the_branch() {
+    for trunk_moves in [false, true] {
+        let fx = fixture();
+        let repo = fx.root.join("repo");
+        let store = fx.root.join("store");
+        git(&repo, &["checkout", "-q", "-b", "feature"], DAY);
+        commit_file(&repo, "src/wip.rs", "pub fn wip() {}\n", DAY);
+        commit_file(&repo, "src/wip.rs", "//\n", DAY);
+        let (repo_arg, store_arg) = (utf8(&repo), utf8(&store));
+        eg(&["init", repo_arg, "--no-embed", "--data-dir", store_arg]);
+        git(&repo, &["checkout", "-q", "trunk"], LATER);
+        if trunk_moves {
+            commit_file(&repo, "src/more.rs", "pub fn more() {}\n", LATER);
+        }
+        eg(&["refresh", repo_arg, "--data-dir", store_arg]);
+        let (basis, commit, _) = deletion(&fx, "wip::wip", &["--data-dir", store_arg]);
+        assert_eq!(
+            (basis.as_str(), commit),
+            ("absent_at_head", None),
+            "trunk moves: {trunk_moves}"
+        );
+    }
+}
+
+/// Nothing connects a window to `HEAD` across a gap, so the store cannot tell
+/// it from a line that was abandoned.
+#[test]
+fn a_removal_before_a_gap_in_the_history_is_not_called_the_removing_commit() {
+    let fx = fixture();
+    let repo = fx.root.join("repo");
+    commit_file(&repo, "src/gone.rs", "pub fn old() {}\n", DAY);
+    commit_file(&repo, "src/gone.rs", "//\n", DAY);
+    let store = load(&fx, "both", &[]);
+    commit_file(&repo, "src/more.rs", "pub fn more() {}\n", LATER);
+    commit_file(&repo, "src/more.rs", "pub fn most() {}\n", LATER);
+    let graph = fx.root.join("window.jsonl");
+    let (graph, store) = (utf8(&graph), utf8(&store));
+    let window = ["--max-commits", "1", "--no-index"];
+    eg(&[&["scan-history", utf8(&repo), "--out", graph], &window[..]].concat());
+    let ingest = ["ingest", graph, "--adapter", "embedded", "--no-index"];
+    eg(&[&ingest[..], &["--data-dir", store]].concat());
+    let (basis, commit, _) = deletion(&fx, "gone::old", &["--data-dir", store]);
+    assert_eq!((basis.as_str(), commit), ("absent_at_head", None));
+}

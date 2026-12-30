@@ -284,8 +284,9 @@ pub struct CallSiteFact {
     pub calls_local_binding: bool,
     /// Record IDs of the functions of the caller's file that the call certainly
     /// names: its own module's for a bare call (issue #716), those at the
-    /// written path for a path call (issue #739). More than one only for `cfg`
-    /// alternatives. When it is not empty, nothing else in the repository can
+    /// written path for a path call (issue #739), and those that a module-level
+    /// glob import brings in for a bare call (issue #847). More than one only
+    /// for `cfg` alternatives. When it is not empty, nothing else in the repository can
     /// be the callee.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub own_functions: Vec<String>,
@@ -334,7 +335,9 @@ impl CallSiteFact {
             return self.own_functions.contains(&target.id);
         }
         let names_its_type = match self.call_kind {
-            CallKind::Direct | CallKind::Method => false,
+            // A method is never in scope as a bare name (issue #847).
+            CallKind::Direct => return is_free_function(target),
+            CallKind::Method => false,
             CallKind::SelfMethod => true,
             // The first segment of `a::f()` can be a crate.
             CallKind::Path => self
@@ -665,7 +668,9 @@ impl FileFacts {
     /// The textual pass links a simple name to the file's last definition of
     /// it. A call can mean another one: its own module's function (issue #716),
     /// the function that an import or a path names, or the method of the type
-    /// that the call names (issue #739).
+    /// that the call names (issue #739). When the file does not decide what a
+    /// bare name means, each function of that name is a candidate and a method
+    /// is none (issue #847).
     pub(crate) fn textually_unmatchable_calls(&self) -> impl Iterator<Item = &CallSiteFact> {
         let last_by_name = self.last_definitions();
         // Definitions by owner and name, so that a call reads only those of the
@@ -675,6 +680,16 @@ impl FileFacts {
             if let [.., owner, name] = definition.match_segments.as_slice() {
                 by_owner.entry([owner, name]).or_default().push(definition);
             }
+        }
+        let mut function_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for definition in self
+            .definitions
+            .iter()
+            .filter(|fact| is_free_function(fact))
+        {
+            *function_counts
+                .entry(definition.simple_name.as_str())
+                .or_default() += 1;
         }
         self.call_sites.iter().filter(move |call| {
             if call.defies_name_match() {
@@ -692,7 +707,12 @@ impl FileFacts {
             }
             if call.call_kind == CallKind::Direct {
                 return match &call.callee_path {
-                    None => false,
+                    None => {
+                        !is_free_function(target)
+                            || function_counts
+                                .get(target.simple_name.as_str())
+                                .is_some_and(|count| *count > 1)
+                    }
                     Some(PathBinding::InCrate(path)) => *path != target.qualified_name,
                     Some(PathBinding::Named(_) | PathBinding::External) => true,
                 };

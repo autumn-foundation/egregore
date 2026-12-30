@@ -282,6 +282,8 @@ impl Tree {
             ("lines", Value::from(lines)),
         ]);
         properties.extend(language_of(path).map(|language| ("language", Value::from(language))));
+        let end = parsed.span.columns.map(|(_, end)| whole(end));
+        properties.extend(end.map(|end| ("end_column", end)));
         properties.extend(role(parsed.role));
         properties.extend(cfg(&parsed.cfg));
         if !marks.is_empty() {

@@ -53,7 +53,8 @@ check out `main`, and ingest again. `head_anchored` lanes then answer `main`,
 the commit that the last ingest stamped, also when the other branch has newer
 commits (issue #779). Code that only the other branch has is not live at HEAD:
 `eg query symbol` returns it as a `status: "deleted"` row with the
-`absent_at_head` basis.
+`absent_at_head` basis, also when a commit of that branch removed it again: the
+`commit` basis names only commits that lead to HEAD (issue #838).
 
 #### Two lines of one repository
 

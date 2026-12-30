@@ -1,0 +1,99 @@
+//! Reads code as the records that `eg scan` writes.
+//!
+//! ADR `the-database-is-the-engine`, step 6. The lanes of `eg query` take
+//! records. This module gives a lane the ones that its answer needs: it finds
+//! the nodes through an index and follows their links. A record ID is a hash of
+//! what the store has, so it is the same ID that a scan gives.
+//!
+//! `docs/schema/lanes.md` lists the differences from a scan.
+
+mod code;
+mod make;
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+use crate::engine::store::Store;
+use crate::engine::tools::{ToolError, time};
+use crate::graph_index::{IndexView, Selector, Table, closure_offsets_in};
+use crate::ir::{GraphRecord, NodeKind, SCHEMA_VERSION, stable_id};
+
+use code::Code;
+
+/// The records that `selectors` name, as an index of a scan would give them,
+/// and the repositories.
+///
+/// # Errors
+///
+/// When the store cannot be read, or its code came from an `eg` that did not
+/// keep what a record ID needs.
+pub fn read(store: &Store, selectors: &[Selector]) -> Result<Vec<GraphRecord>, ToolError> {
+    let code = Code::new(store)?;
+    let mut offsets: BTreeSet<u64> = code
+        .postings(Table::Kind, NodeKind::Repository.as_str())
+        .into_iter()
+        .collect();
+    for selector in selectors {
+        match closure_offsets_in(&code, selector) {
+            Some(closure) => offsets.extend(closure),
+            None => offsets.extend(code.everything()),
+        }
+    }
+    code.take(&offsets)
+}
+
+/// Deleted code, as its last records.
+#[derive(Debug, Default)]
+pub struct Deleted {
+    /// The nodes.
+    pub nodes: Vec<GraphRecord>,
+    /// The tombstone of each of them.
+    pub tombstones: Vec<GraphRecord>,
+    /// What held each of them, by record ID, up to the repository.
+    pub parents: BTreeMap<String, String>,
+    /// The commit that deleted them and its time, by record ID, where the
+    /// store has the commit.
+    pub commits: BTreeMap<String, (String, String)>,
+}
+
+/// The deleted code that `selectors` name by ID, name or path, or all of it.
+/// Another selector names none.
+///
+/// # Errors
+///
+/// As [`read`].
+pub fn deleted(store: &Store, selectors: &[Selector]) -> Result<Deleted, ToolError> {
+    let code = Code::new(store)?;
+    let mut found = Deleted::default();
+    let mut seen = HashSet::new();
+    for selector in selectors {
+        let entries = match selector {
+            Selector::ById(id) | Selector::Anchored(id) | Selector::Lineage(id) => {
+                code.with_id(id)?.into_iter().collect()
+            }
+            Selector::ByName(name) => code.named(name)?,
+            Selector::ByPath(path) => code.at_path(path)?,
+            Selector::Whole => code.deleted()?,
+            _ => Vec::new(),
+        };
+        for entry in entries.iter().filter(|entry| !entry.live) {
+            if seen.insert(entry.id()) {
+                let node = code.last_record(entry)?;
+                let id = node.id().to_owned();
+                let at = time(entry.since).unwrap_or_default();
+                if let Some(commit) = code.commit(entry)? {
+                    found.commits.insert(id.clone(), (commit, at.clone()));
+                }
+                found.tombstones.push(GraphRecord::Tombstone {
+                    id: stable_id(&["tombstone", &id, &at]),
+                    schema_version: SCHEMA_VERSION,
+                    summary: format!("{id} was deleted at {at}"),
+                    deleted_id: id,
+                    producer: None,
+                });
+                found.nodes.push(node);
+                code.holders(entry, &mut found.parents)?;
+            }
+        }
+    }
+    Ok(found)
+}

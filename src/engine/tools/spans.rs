@@ -14,9 +14,7 @@ use crate::evidence_answers::{HotPathsArgs, hot_paths_answer, hot_paths_options}
 use crate::ir::{
     GraphRecord, LogPayload, NodeKind, SpanBucketPayload, SpanCode, SpanSignaturePayload,
 };
-use crate::log_resolve::{
-    SpanBasis, SpanOutcome, SpanResolution, is_external, simple_name, span_frame,
-};
+use crate::log_resolve::{SpanBasis, SpanOutcome, SpanResolution, is_external, span_frame};
 use crate::query::{HotPathsOptions, SpanBuckets, hot_paths_of};
 use serde_json::Value;
 
@@ -296,8 +294,8 @@ pub fn resolve<'r>(
             let path = format!("{}/{path}", repo_name(repo));
             places.on_line(repo, &path, u64::from(*line), moment)?
         }
-        (Some(SpanCode::Function { .. }), Some(frame), Some(repo)) => {
-            places.by_name(Some(repo), simple_name(frame).unwrap_or_default(), moment)?
+        (Some(SpanCode::Function { function }), _, Some(repo)) => {
+            places.by_name(Some(repo), function, moment)?
         }
     };
     Ok(SpanResolution {

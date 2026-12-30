@@ -94,6 +94,8 @@ eg query async-blocking   --graph <PATH>    [--repo <SELECTOR>] [--under <PREFIX
 eg query async-blocking   --data-dir <DIR>  [--repo <SELECTOR>] [--under <PREFIX> | --entry <SYMBOL>] [--kind block_on,sleep,process,network,fs_write,fs_read] [--also KIND=PATH]... [--max-depth N] [--include-ambiguous] [--include-tests] [--limit N] [--format json|text]
 eg query lock-order       --graph <PATH>    [--repo <SELECTOR>] [--under <PREFIX>] [--lock <NAME|RECORD_ID>] [--verdict cycle,relock,same_declaration,consistent] [--max-depth N] [--include-ambiguous] [--include-tests] [--edition 2021|2024] [--limit N] [--format json|text]
 eg query lock-order       --data-dir <DIR>  [--repo <SELECTOR>] [--under <PREFIX>] [--lock <NAME|RECORD_ID>] [--verdict cycle,relock,same_declaration,consistent] [--max-depth N] [--include-ambiguous] [--include-tests] [--edition 2021|2024] [--limit N] [--format json|text]
+eg query who-matches <ENUM> --graph <PATH>    [--repo <SELECTOR>] [--under <PREFIX>] [--outcome absorbed,unclear,returns_error,panics,unmatched,stops_compiling] [--names <VARIANT>] [--include-tests] [--limit N] [--format json|text]
+eg query who-matches <ENUM> --data-dir <DIR>  [--repo <SELECTOR>] [--under <PREFIX>] [--outcome absorbed,unclear,returns_error,panics,unmatched,stops_compiling] [--names <VARIANT>] [--include-tests] [--limit N] [--format json|text]
 eg query dropped-errors   --graph <PATH>    [--repo <SELECTOR>] [--under <PREFIX>] [--effect fs_write,process,network,fs_read,fs_remove] [--loss silent|replaced] [--from <SYMBOL>] [--max-depth N] [--include-ambiguous] [--include-tests] [--limit N] [--format json|text]
 eg query dropped-errors   --data-dir <DIR>  [--repo <SELECTOR>] [--under <PREFIX>] [--effect fs_write,process,network,fs_read,fs_remove] [--loss silent|replaced] [--from <SYMBOL>] [--max-depth N] [--include-ambiguous] [--include-tests] [--limit N] [--format json|text]
 eg query test-hazards     --graph <PATH>    [--repo <SELECTOR>] [--hazard env_write,network,sleep,random,clock,env_read,process] [--also HAZARD=PATH]... [--under <PREFIX>] [--test <NAME>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
@@ -112,6 +114,10 @@ eg query producer-drift   --graph <PATH>   [--repo <SELECTOR>] [--format json|te
 eg query since --tx-after <RFC3339> --graph <PATH> [--domain <DOMAIN>]... [--repo <SELECTOR>] [--limit N] [--format json|text]
 eg query since --tx-after <RFC3339> --data-dir <DIR> [--domain <DOMAIN>]... [--repo <SELECTOR>] [--limit N] [--format json|text]
 ```
+
+`--data-dir` can also name the store of `eg serve --engine`. The lanes about the
+structure of the code read it, and the others say that they do not yet:
+[lanes.md](../schema/lanes.md).
 
 Evidence-backed audit subcommands have their own pages:
 
@@ -340,6 +346,11 @@ Evidence-backed audit subcommands have their own pages:
   in Rust code, itself or several calls down, with a witness call chain; orders
   that lead back to their first lock are a cycle, and taking the same lock
   twice is a `relock` ([lock-order.md](lock-order.md)).
+- `eg query who-matches` — **what happens when this enum gets one more
+  variant?** Every place that tells its values apart: a `match` that stops
+  compiling, and those that say nothing, because a catch-all arm takes the new
+  variant or `matches!`, `if let` and `==` say no
+  ([who-matches.md](who-matches.md)).
 - `eg query dropped-errors` — **which code throws an error away, and what was
   the failed call doing?** `let _ = save(..)`, `.ok()`, `unwrap_or_default()`,
   `Err(_) => {}` and the like, kept when the call writes or reads files, starts
@@ -890,13 +901,22 @@ row, after any live rows, marked `"status": "deleted"` and carrying a
 |---|---|---|
 | `commit` | A recorded commit at or before the stamped HEAD removed it (the same change detection as `eg query lifeline`'s `removed` event). | `deleted_in_commit`, `deleted_at` (the commit's valid time) |
 | `refresh` | `eg refresh` retired it: the working tree it scanned no longer has it (file deleted, symbol removed or renamed), and no recorded commit removes it. Whether that removal is committed is not recorded, and tombstones carry no clock, so neither is claimed. Once a refresh catches history up past the removing commit (ADR 0012), the row answers `commit` instead, exactly as a fresh `eg init` of the same history would. | `tombstone_record_id`, `scanned_head_commit` (the HEAD that tree sat on, when recorded) |
-| `absent_at_head` | Not present at the stamped HEAD and no removing commit is on record (for example, it only ever lived on another branch). | none |
+| `absent_at_head` | Not present at the stamped HEAD, and no commit that the store can place before it removed the symbol (for example, it only ever lived on another branch). | none |
 
 When a `scan-history` window leaves the stamped HEAD out, "HEAD" here is the
 newest indexed commit ([corpus modes](corpus-modes.md#a-window-that-leaves-head-out)).
 
-The rest of the row is the symbol's LAST recorded version (path, span,
-signature, `git_commit` of that version), so the old code can be located.
+Only the commits that lead to HEAD count (#838). A store can hold other lines
+of history: a feature branch, or commits that a force push dropped. A removal
+there is not the removal on this line, so the row names the commit of this line
+or answers `absent_at_head`. The same answer comes back when the store cannot
+connect a removal to HEAD: it lies before a gap between two replayed windows,
+or HEAD itself is not in the recorded history (`eg refresh` reported `diverged`,
+or ran with `--no-history`). `eg query lifeline` lists the removals on every recorded line.
+
+The rest of the row is the symbol's LAST recorded version on the line of HEAD
+(path, span, signature, `git_commit` of that version), so the old code can be
+located. Code that only another line had shows its last version there.
 A live row carries neither `status` nor `deletion`, so its shape is unchanged.
 `--format text` prints `status: DELETED (<basis>)` and the deletion fields
 under the row. Deleted rows go through the same `--repo`/`--package`/`--role`

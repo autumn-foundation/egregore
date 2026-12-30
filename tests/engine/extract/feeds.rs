@@ -225,6 +225,129 @@ fn a_log_is_its_errors_and_their_hours() {
     ));
 }
 
+const PANIC: &str = "thread 'main' panicked at src/a.rs:2:5:\nboom\n";
+
+/// Each hour of errors in the store: its start, its count and its moments, in
+/// microseconds.
+fn error_hours(store: &Store) -> Vec<(i64, i64, Vec<i64>)> {
+    let errors = ["error", "fatal"].map(|severity| {
+        let severity = Value::from(severity);
+        store
+            .with(NodeLabel::ErrorSignature, "severity", &severity)
+            .unwrap()
+    });
+    let errors = errors.concat();
+    let edges = errors.iter().flat_map(|error| store.links(error).unwrap());
+    let hours = edges.filter(|edge| edge.label == EdgeLabel::Contains);
+    let mut hours: Vec<_> = hours
+        .map(|edge| {
+            let hour = live(store, &edge.target);
+            let (
+                Some(Value::Integer(start)),
+                Some(Value::Integer(count)),
+                Some(Value::Bytes(times)),
+            ) = (hour.get("time"), hour.get("count"), hour.get("times"))
+            else {
+                panic!("{hour:?}");
+            };
+            let times = unpack_moments(times).unwrap().into_iter();
+            let times = times.map(|after| start + i64::try_from(after).unwrap());
+            (*start, *count, times.collect())
+        })
+        .collect();
+    hours.sort();
+    hours
+}
+
+fn micros(text: &str) -> i64 {
+    time(text).micros()
+}
+
+#[test]
+fn an_error_without_a_time_came_when_its_log_came() {
+    let (_dir, store) = open();
+    let before = ValidTime::now().micros();
+    feeds::logs(&store, "vesper", PANIC).unwrap();
+    let hours = error_hours(&store);
+    let [(start, 1, times)] = &hours[..] else {
+        panic!("{hours:?}");
+    };
+    // It has the precision of a second.
+    assert!(times[0] > before - 1_000_000 && times[0] <= ValidTime::now().micros());
+    assert!((0..3_600_000_000).contains(&(times[0] - start)));
+    let (error, _) = one(&store, NodeLabel::ErrorSignature, "severity", "fatal");
+    let since = store
+        .get(&error)
+        .unwrap()
+        .and_then(Found::live)
+        .unwrap()
+        .since
+        .micros();
+    assert_eq!(since, times[0]);
+}
+
+#[test]
+fn a_log_without_times_counts_once() {
+    let (_dir, store) = open();
+    // The last error is the first one again, with a time.
+    let mixed = format!("{PANIC}2026-12-07T09:30:00Z ERROR late\n{PANIC}ERROR late\n");
+    let first = time("2026-12-07T10:59:59Z");
+    let later = time("2026-12-07T11:00:01Z");
+    for text in [PANIC, &mixed] {
+        feeds::logs_at(&store, "vesper", text, first).unwrap();
+        let hours = error_hours(&store);
+        let again = feeds::logs_at(&store, "vesper", text, later).unwrap();
+        assert_eq!(again.receipt.nodes.versions(), 0, "{text}");
+        assert_eq!(again.receipt.edges.versions(), 0, "{text}");
+        assert_eq!(error_hours(&store), hours);
+    }
+    // Another text is another log, and has its own time.
+    let other = format!("{PANIC}{PANIC}");
+    feeds::logs_at(&store, "vesper", &other, later).unwrap();
+    let eleven = micros("2026-12-07T11:00:00Z");
+    let came = later.micros();
+    assert_eq!(
+        error_hours(&store).last(),
+        Some(&(eleven, 2, vec![came, came]))
+    );
+}
+
+#[test]
+fn a_time_in_the_log_wins_over_the_time_when_it_came() {
+    let (_dir, store) = open();
+    let text = format!("2026-12-07T09:30:00Z ERROR late\n{PANIC}");
+    feeds::logs_at(&store, "vesper", &text, time("2026-12-07T10:20:00Z")).unwrap();
+    let hour = |start: &str, at: &str| (micros(start), 1, vec![micros(at)]);
+    assert_eq!(
+        error_hours(&store),
+        [
+            hour("2026-12-07T09:00:00Z", "2026-12-07T09:30:00Z"),
+            hour("2026-12-07T10:00:00Z", "2026-12-07T10:20:00Z"),
+        ]
+    );
+}
+
+#[test]
+fn a_log_that_was_stored_under_1970_gets_its_time_when_it_comes_again() {
+    let (_dir, store) = open();
+    let text = format!("2026-12-07T09:30:00Z ERROR late\n{PANIC}");
+    let before = ValidTime::now().micros();
+    // An earlier version gave this time to a line without one.
+    feeds::logs_at(&store, "vesper", &text, ValidTime::from_micros(0)).unwrap();
+    let wrong = error_hours(&store);
+    assert_eq!(wrong[0], (0, 1, vec![0]));
+    feeds::logs_at(&store, "vesper", &text, time("2026-12-08T10:00:00Z")).unwrap();
+    let hours = error_hours(&store);
+    assert_eq!(hours.len(), 2, "{hours:?}");
+    assert_eq!(hours[0], wrong[1]);
+    // The store knows when it learned of the error.
+    let came = hours[1].2[0];
+    assert!(came > before - 1_000_000 && came <= ValidTime::now().micros());
+    let again = feeds::logs(&store, "vesper", &text).unwrap();
+    assert_eq!(again.receipt.nodes.versions(), 0);
+    assert_eq!(error_hours(&store), hours);
+}
+
 #[test]
 fn an_error_names_the_places_of_its_backtrace() {
     let (_dir, store) = open();
