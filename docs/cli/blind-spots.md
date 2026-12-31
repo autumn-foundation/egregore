@@ -197,7 +197,7 @@ evidence — verified vs stale is the freshness lanes' job (issues #243,
 #263, evidence-freshness); parser/extraction coverage gaps (#246) and
 structurally dead code (#240) — this lane is about cross-domain
 *knowledge* absence, not parse failure or unreferenced symbols; test
-coverage percentages or line-level instrumentation; and daemon/MCP verbs.
+coverage percentages or line-level instrumentation; and MCP verbs.
 
 ## Corpus scope
 

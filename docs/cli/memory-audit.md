@@ -196,6 +196,6 @@ eg query memory trajectories/run-1.traj --graph graph.jsonl --verified-only
 ## Scope
 
 This slice consumes existing agent-memory, user-context, project, artifact,
-verification, redaction, daemon-query, and evidence-link contracts. It introduces
+verification, redaction, and evidence-link contracts. It introduces
 no new graph domain, importer, edge vocabulary, trust model, hosted service,
 LLM-generated answer, preference-approval UI, or language expansion.

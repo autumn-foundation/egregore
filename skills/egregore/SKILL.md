@@ -12,36 +12,20 @@ The primary binary is `egregore`; `eg` is the short alias.
 
 ## Setup Workflow
 
-One command from zero to queryable. A second one adds semantic search.
+One command from zero to queryable.
 
-### Step 1 — Index the code and its history (structural)
+### Index the code and its history
 
 ```powershell
-egregore init . --data-dir .egregore --no-embed
+egregore init . --data-dir .egregore
 egregore inspect --data-dir .egregore --format text   # verify: nodes, edges, diagnostics counts
 ```
 
 Parses the tracked Rust, Python, TypeScript and Go files with Tree-sitter, replays Git history read-only, and writes both into a local AletheiaDB store. No server required. Does not modify the working checkout.
 
-History makes `--at`, `churn` and `deltas` answer. On a long-lived repository, bound it with `--max-commits 50`. A bounded store cannot answer for older commits, and `egregore refresh` does not add new commits to it: run the same `init` again.
+History makes `--at`, `churn` and `deltas` answer. On a long-lived repository, bound it with `--max-commits 50`. A bounded store cannot answer for older commits. `egregore refresh` adds the new ones.
 
-### Step 2 — Add embeddings (semantic, optional)
-
-**First time on a new machine** — prime the model cache via Python (Rust's TLS stack may not trust the OS cert store on Windows):
-
-```powershell
-pip install -U sentence-transformers
-python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')"
-```
-
-Then scan and ingest with embeddings:
-
-```powershell
-egregore scan . --out graph.jsonl
-egregore ingest graph.jsonl --adapter embedded --data-dir .egregore-semantic --embed
-```
-
-`--embed` generates a 384-dim dense vector for every file and symbol node and stores it in an HNSW index. Use a separate `--data-dir` so the fast structural store stays lean.
+Semantic search needs no step of its own. The first `query semantic` downloads a small code model, and later ones work offline.
 
 ## Querying
 
@@ -51,16 +35,16 @@ Exact-match, no embedding model needed. Works against either a store or the JSON
 
 ```powershell
 # Where is this symbol defined?
-egregore query symbol daemon::handle_query --data-dir .egregore --format text
+egregore query symbol server::handle_query --data-dir .egregore --format text
 
 # What symbols does this file define?
-egregore query file src/daemon.rs --data-dir .egregore --format text
+egregore query file src/server.rs --data-dir .egregore --format text
 
 # Which files changed most often in the ingested history?
 egregore query churn --data-dir .egregore --limit 10 --format text
 
 # What did this symbol look like at a specific commit? (full SHA or unique prefix)
-egregore query symbol daemon::handle_query --data-dir .egregore --at <sha>
+egregore query symbol server::handle_query --data-dir .egregore --at <sha>
 
 # Query directly from JSONL (no store required)
 egregore scan . --out graph.jsonl
@@ -69,15 +53,15 @@ egregore query symbol scan_repository --graph graph.jsonl
 
 ### Semantic queries
 
-Natural language. Requires a store ingested with `--embed`.
+Natural language, over the same store.
 
 ```powershell
-egregore query semantic "error handling and budget limits" --data-dir .egregore-semantic --format text
+egregore query semantic "error handling and budget limits" --data-dir .egregore --format text
 
-egregore query semantic "write nodes to database storage" --data-dir .egregore-semantic --format text --limit 5
+egregore query semantic "write nodes to database storage" --data-dir .egregore --format text --limit 5
 ```
 
-Results are ranked by cosine similarity. The model finds code by **concept**, not by name — `"write nodes to database storage"` surfaces `EmbeddedAletheiaSink::write_record` even though those words don't appear in the function name.
+Results are ranked by cosine similarity. The model finds code by **concept**, not by name — `"write nodes to database storage"` surfaces `Store::apply` even though those words don't appear in the function name.
 
 ## Output Format
 
@@ -85,8 +69,8 @@ All queries emit newline-delimited JSON by default (machine-readable, agent-frie
 
 Example text output:
 ```
-daemon::handle_query (Symbol) @ src/daemon.rs:1383
-daemon::check_query_budget score=0.2522 @ src/daemon.rs:1469
+server::handle_query (Symbol) @ src/server.rs:1383
+server::check_query_budget score=0.2522 @ src/server.rs:1469
 ```
 
 ## Choosing the Right Query
@@ -107,7 +91,7 @@ daemon::check_query_budget score=0.2522 @ src/daemon.rs:1469
 
 ## Interpreting Results
 
-- **score** on semantic results: cosine similarity (higher = more similar). Scores above ~0.35 are typically strong matches; 0.10–0.20 are thematically related.
+- **score** on semantic results: cosine similarity (higher = more similar). From 0.50 a match is confident, from 0.37 it is weak, and below it is no signal.
 - **span** (`start_line`): exact source location. Use `query symbol` with `--format json` to get machine-readable line numbers for follow-up reads.
 - **record_id**: stable content-addressed ID. Use this to correlate records across runs or with the raw JSONL.
 
@@ -115,7 +99,7 @@ daemon::check_query_budget score=0.2522 @ src/daemon.rs:1469
 
 When starting work on an unfamiliar codebase or planning a refactor:
 
-1. **Index** once with `egregore init`, then `egregore refresh` after edits (keep `.egregore/` and `.egregore-semantic/` out of git).
+1. **Index** once with `egregore init`, then `egregore refresh` after edits (keep `.egregore/` out of git).
 2. **Semantic search** to orient: `"how is authentication handled"`, `"where is the retry logic"`.
 3. **Structural queries** to zoom in: `query symbol` on the top hits, `query file` to see what else lives there.
 4. **Impact analysis** before changing anything: `query transitive-callers` for what depends on the target, `query deps` for what it depends on (see `references/query-patterns.md`).

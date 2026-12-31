@@ -44,7 +44,8 @@ pub const fn domain(label: NodeLabel) -> &'static str {
         | NodeLabel::Decision
         | NodeLabel::Failure
         | NodeLabel::Observation
-        | NodeLabel::Post => "agent_memory",
+        | NodeLabel::Post
+        | NodeLabel::Note => "agent_memory",
         NodeLabel::ErrorSignature
         | NodeLabel::Frame
         | NodeLabel::ErrorHour

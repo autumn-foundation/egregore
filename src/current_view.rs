@@ -1,7 +1,7 @@
 //! The records of a history store that a question about the current code
 //! reads.
 //!
-//! The daemon sends a delta-encoded history as it is stored: a record that no
+//! The write path sends a delta-encoded history as it is stored: a record that no
 //! later commit changed is there once, stamped with the commit that wrote it.
 //! Read as is, that record looks absent at `HEAD`. The functions here rebuild
 //! the head view first (ADR 0015).
@@ -12,12 +12,11 @@
 //! front of the head view ([`join_snapshots`]), so the version at `HEAD` still
 //! speaks for an ID.
 
+#[cfg(feature = "embedded-aletheiadb")]
+use crate::graph_index::Selector;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use crate::history_delta::{
-    CommitFilter, HistoryView, HistoryWindow, RecordClasses, StoreHistory,
-    materialize_in_store_order_with, planned_emission,
-};
+use crate::history_delta::{CommitFilter, HistoryView, HistoryWindow, RecordClasses, StoreHistory};
 use crate::ir::{
     EdgeLabel, GraphRecord, LogPayload, NodeKind, SnapshotHead, SpanCode, TemporalMetadata,
 };
@@ -29,85 +28,6 @@ pub const SNAPSHOT_CLASSES: RecordClasses = RecordClasses {
     nodes: &[NodeKind::File, NodeKind::Symbol, NodeKind::Commit],
     edges: &[EdgeLabel::ParentOf],
 };
-
-/// The current view of `stored`, a store read in store order.
-///
-/// It is the head view, plus the versions that a span of an older build ran.
-/// A store with no delta-encoded history comes back with the records that are
-/// not current at `HEAD` in front, and no other change.
-#[must_use]
-pub fn current_view(stored: Vec<GraphRecord>) -> Vec<GraphRecord> {
-    let pins = SpanPins::of(&stored);
-    joined(stored, pins.as_ref(), &[])
-}
-
-/// [`current_view`] with the files and symbols of the commits of
-/// `base..head` (each a SHA or a prefix of one).
-///
-/// # Errors
-///
-/// The number of records that the range would rebuild, when it is more than
-/// `budget`. Nothing is built then.
-pub fn range_view(
-    stored: Vec<GraphRecord>,
-    base: &str,
-    head: &str,
-    budget: usize,
-) -> Result<Vec<GraphRecord>, usize> {
-    let view = snapshot_view(CommitFilter::Range {
-        base: base.to_ascii_lowercase(),
-        head: head.to_ascii_lowercase(),
-    });
-    let is_delta = stored.iter().any(|record| record.history_delta().is_some());
-    if is_delta {
-        let planned = planned_emission(&stored, &view);
-        if planned > budget {
-            return Err(planned);
-        }
-    }
-    let pins = SpanPins::of(&stored);
-    Ok(joined(stored, pins.as_ref(), &[(view, &|_| true)]))
-}
-
-/// [`current_view`] with the versions of the symbol `name` at `commits`.
-#[must_use]
-pub fn symbol_view(
-    stored: Vec<GraphRecord>,
-    name: &str,
-    commits: CommitFilter,
-) -> Vec<GraphRecord> {
-    let wanted = |record: &GraphRecord| {
-        matches!(
-            record,
-            GraphRecord::Node { kind: NodeKind::Symbol, name: Some(symbol), .. } if symbol == name
-        )
-    };
-    joined(stored, None, &[(snapshot_view(commits), &wanted)])
-}
-
-type Snapshot<'w> = (HistoryView, &'w dyn Fn(&GraphRecord) -> bool);
-
-fn joined(
-    stored: Vec<GraphRecord>,
-    pins: Option<&SpanPins>,
-    snapshots: &[Snapshot<'_>],
-) -> Vec<GraphRecord> {
-    let mut versions = Vec::new();
-    if (pins.is_some() || !snapshots.is_empty())
-        && let Some(history) = StoreHistory::of(&stored)
-    {
-        if let Some(pins) = pins {
-            versions.extend(history.rebuild(&stored, &pins.view(), |record| pins.wants(record)));
-        }
-        for (view, wanted) in snapshots {
-            versions.extend(history.rebuild(&stored, view, wanted));
-        }
-    }
-    join_snapshots(
-        materialize_in_store_order_with(stored, &HistoryView::Head),
-        versions,
-    )
-}
 
 /// The view that rebuilds [`SNAPSHOT_CLASSES`] at `commits`.
 #[must_use]
@@ -234,6 +154,17 @@ impl SpanPins {
     #[must_use]
     pub fn commits(&self) -> CommitFilter {
         CommitFilter::Pinned(self.revisions.iter().cloned().collect())
+    }
+
+    /// The commits that the spans name, each with the code that they name.
+    #[cfg(feature = "embedded-aletheiadb")]
+    pub(crate) fn selectors(&self) -> impl Iterator<Item = (String, Vec<Selector>)> + '_ {
+        let paths = self.paths.iter().cloned().map(Selector::ByPath);
+        let names = self.names.iter().cloned().map(Selector::ByName);
+        let selectors: Vec<Selector> = paths.chain(names).collect();
+        self.revisions
+            .iter()
+            .map(move |revision| (revision.clone(), selectors.clone()))
     }
 
     /// The view that rebuilds the code at those commits.

@@ -316,6 +316,25 @@ fn aggregates_edge(source: &str, target: &str) -> GraphRecord {
     }
 }
 
+/// The records of one hour of the span signature with this name: the bucket,
+/// and its link to the signature.
+#[must_use]
+pub fn span_bucket_records(name: &str, bucket: SpanBucketPayload) -> [GraphRecord; 2] {
+    let id = span_bucket_id(&bucket.signature_id, &bucket.hour);
+    let hour = bucket.hour.clone();
+    let edge = aggregates_edge(&id, &bucket.signature_id);
+    let summary = format!(
+        "Span bucket {hour} x{} ({} errors, p95 {} us)",
+        bucket.count, bucket.errors, bucket.p95_us
+    );
+    let name = Some(format!("{name} {hour}"));
+    let node = GraphRecord::node(id, NodeKind::SpanBucket, None, None, name, summary)
+        .with_domain("log", LOG_SCHEMA_VERSION)
+        .with_log(LogPayload::SpanBucket(bucket))
+        .with_valid_time(hour, VALID_TIME_SOURCE_SPAN_HOUR);
+    [node, edge]
+}
+
 /// Whether `repo` is a pick name: `owner/name`, each part 1 to 100 of
 /// `A-Z`, `a-z`, `0-9`, `-`, `_` and `.`, and neither part `.` or `..`.
 #[must_use]
@@ -387,41 +406,26 @@ pub fn import_span_rollups(text: &str, repository_id: &str) -> Result<Graph, Fee
                 .with_valid_time(span.hour.clone(), VALID_TIME_SOURCE_SPAN_HOUR),
             );
         }
-        graph.push(
-            GraphRecord::node(
-                bucket_id.clone(),
-                NodeKind::SpanBucket,
-                None,
-                None,
-                Some(format!("{} {}", span.name, span.hour)),
-                format!(
-                    "Span bucket {} x{} ({} errors, p95 {} us)",
-                    span.hour, span.count, span.errors, span.p95_us
-                ),
-            )
-            .with_domain("log", LOG_SCHEMA_VERSION)
-            .with_log(LogPayload::SpanBucket(SpanBucketPayload {
-                repository_id: repository_id.to_owned(),
-                signature_id: signature_id.clone(),
-                hour: span.hour.clone(),
-                count: span.count,
-                errors: span.errors,
-                error_kinds: {
-                    let mut kinds = span.error_kinds.clone();
-                    kinds.sort();
-                    kinds.dedup();
-                    kinds
-                },
-                p50_us: span.p50_us,
-                p95_us: span.p95_us,
-                max_us: span.max_us,
-                histogram: span.histogram.counts.clone(),
-                exemplars: span.exemplars.clone(),
-                agents: span.agents.clone(),
-            }))
-            .with_valid_time(span.hour.clone(), VALID_TIME_SOURCE_SPAN_HOUR),
-        );
-        graph.push(aggregates_edge(&bucket_id, &signature_id));
+        let mut error_kinds = span.error_kinds.clone();
+        error_kinds.sort();
+        error_kinds.dedup();
+        let bucket = SpanBucketPayload {
+            repository_id: repository_id.to_owned(),
+            signature_id,
+            hour: span.hour.clone(),
+            count: span.count,
+            errors: span.errors,
+            error_kinds,
+            p50_us: span.p50_us,
+            p95_us: span.p95_us,
+            max_us: span.max_us,
+            histogram: span.histogram.counts.clone(),
+            exemplars: span.exemplars.clone(),
+            agents: span.agents.clone(),
+        };
+        for record in span_bucket_records(&span.name, bucket) {
+            graph.push(record);
+        }
     }
     Ok(graph)
 }

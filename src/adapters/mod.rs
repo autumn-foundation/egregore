@@ -12,54 +12,20 @@ use crate::{
     },
 };
 
-#[cfg(feature = "embedded-aletheiadb")]
-pub(crate) mod aletheiadb;
-
-/// Chunked JSONL ingest that streams a graph file instead of loading it (issue #519).
-pub mod chunked;
 /// The traversal edge behind each inline evidence link (issue #550).
 pub(crate) mod evidence_edges;
 
 #[cfg(feature = "embedded-aletheiadb")]
 pub(crate) mod read_copy;
 
-#[cfg(feature = "embeddings")]
-pub use aletheiadb::SemanticMatch;
-#[cfg(feature = "embeddings")]
-pub use aletheiadb::compare_semantic_matches;
-#[cfg(all(test, feature = "embedded-aletheiadb"))]
-pub(crate) use aletheiadb::read_snapshot_opens_for_test;
-#[cfg(feature = "embeddings")]
-pub use aletheiadb::{
-    CodeCursor, CodeText, ReembedNode, ReembedVectorUpdate, remove_persisted_vector_index,
-};
-#[cfg(feature = "embedded-aletheiadb")]
-pub use aletheiadb::{
-    EmbeddedAletheiaSink, HISTORY_VERSIONS_REFUSED_CODE, PlacedHistory, PlannedRead, PlannedView,
-    Question, Reach, SharedStoreFacts, StoreReadSnapshot, StoredVersion, StoredVersionBody,
-    StoredVersionClass,
-};
-#[cfg(feature = "embedded-aletheiadb")]
-pub use aletheiadb::{
-    RecordRepairAction, StoredRecordRepairReport, StoredRecordScan, StoredRecordType,
-    UndecodableReason, UndecodableRecord, repair_stored_records, scan_stored_records,
-};
 /// Result type for adapter operations.
 pub type AdapterResult<T> = std::result::Result<T, AdapterError>;
 
 /// Stable machine code carried by every embedded write-lease contention refusal.
 ///
 /// Documented in `docs/cli/embedded-concurrency.md` (issue #200); agents match
-/// on this code to decide between routing through the daemon and retrying.
+/// on this code to decide between routing through the write path and retrying.
 pub const STORE_CONTENDED_CODE: &str = "store_contended";
-
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-#[cfg(feature = "embedded-aletheiadb")]
-pub(crate) enum ExpectedRecordState {
-    Matched,
-    Mismatched,
-    Missing,
-}
 
 /// Adapter-layer errors.
 #[derive(Debug, Clone, Eq, PartialEq, thiserror::Error)]
@@ -82,69 +48,6 @@ pub enum AdapterError {
         message: String,
     },
 
-    /// Another live writer (embedded peer or daemon) holds the embedded
-    /// store's exclusive write lease (issue #200).
-    ///
-    /// The refused open performed no partial or interleaved write. The message
-    /// names the holder when it is identifiable and always names the remedy:
-    /// route concurrent writers through the daemon, or retry after the current
-    /// writer releases the store. The display form is prefixed with the stable
-    /// [`STORE_CONTENDED_CODE`] machine code.
-    #[error("store_contended: {message}")]
-    Contended {
-        /// Data directory whose write lease is held.
-        data_dir: String,
-        /// Diagnosis naming the holder (when known) and the remedy.
-        message: String,
-    },
-
-    /// The requested storage mode disagrees with the store's durable state
-    /// (issue #54).
-    ///
-    /// Raised when `--encrypted` targets an existing plaintext store (no live
-    /// migration), or when the Egregore storage-mode marker and `AletheiaDB`'s
-    /// durable encryption authority disagree. The refused open performed no
-    /// write. The display form is prefixed with the stable
-    /// [`crate::encrypted_store::STORAGE_MODE_MISMATCH_CODE`] machine code.
-    #[error("storage_mode_mismatch: {message}")]
-    StorageModeMismatch {
-        /// Data directory the refusal concerns.
-        data_dir: String,
-        /// Diagnosis naming the disagreement and the remedy.
-        message: String,
-    },
-
-    /// An encrypted store's key material cannot be loaded (issue #54).
-    ///
-    /// Raised before any open attempt when the key file is missing/unreadable
-    /// or the passphrase env var is unset. The display form is prefixed with
-    /// the stable
-    /// [`crate::encrypted_store::ENCRYPTED_STORE_KEY_UNAVAILABLE_CODE`]
-    /// machine code. The `key_source` names the source (path / variable
-    /// name), never key material.
-    #[error("encrypted_store_key_unavailable: {message}")]
-    EncryptedStoreKeyUnavailable {
-        /// Non-secret key-source reference.
-        key_source: String,
-        /// Diagnosis naming what is missing and the remedy.
-        message: String,
-    },
-
-    /// An encrypted store failed to open under its key material (issue #54).
-    ///
-    /// Raised when the key material loaded but decryption failed (wrong key,
-    /// or the key file changed since creation). Nothing was modified. The
-    /// display form is prefixed with the stable
-    /// [`crate::encrypted_store::ENCRYPTED_STORE_KEY_ERROR_CODE`] machine
-    /// code.
-    #[error("encrypted_store_key_error: {message}")]
-    EncryptedStoreKeyError {
-        /// Non-secret key-source reference.
-        key_source: String,
-        /// Upstream detail plus the remedy.
-        message: String,
-    },
-
     /// A write succeeded but read-back did not return the same record.
     #[error("read-back verification failed for record {record_id}: {message}")]
     ReadBack {
@@ -152,13 +55,6 @@ pub enum AdapterError {
         record_id: String,
         /// Verification failure.
         message: String,
-    },
-
-    /// A read-back operation exceeded its caller-supplied budget.
-    #[error("read-back timed out for record {record_id}")]
-    TimedOut {
-        /// Graph record ID.
-        record_id: String,
     },
 
     /// A record carried a schema-version tuple unknown to this reader.
@@ -318,8 +214,6 @@ pub struct IngestFailure {
     pub message: String,
 }
 
-use serde::{Deserialize, Serialize};
-
 /// Version-aware JSONL read report used by inspect-style commands.
 #[derive(Debug, Clone, Eq, PartialEq, Default)]
 pub struct JsonlRecordReport {
@@ -327,27 +221,6 @@ pub struct JsonlRecordReport {
     pub records: Vec<GraphRecord>,
     /// Unknown-version records that were rejected before concrete deserialization.
     pub unknown_schema_versions: Vec<UnknownSchemaVersion>,
-}
-
-/// Version-aware store inspection report returned by the daemon.
-#[derive(Debug, Clone, Eq, PartialEq, Default, Serialize, Deserialize)]
-pub struct InspectStoreReport {
-    /// Records whose `(domain, kind, schema_version)` tuple is known.
-    pub records: Vec<GraphRecord>,
-    /// Unknown-version records that were rejected before concrete deserialization.
-    pub unknown_schema_versions: Vec<UnknownSchemaVersion>,
-}
-
-/// Ingests graph records into a sink with read-back verification.
-///
-/// Dangling cross-domain evidence citations are enforced at the default
-/// [`DanglingCitationPolicy::Quarantine`]: records whose evidence links cite a
-/// target that resolves to no live node are skipped (with a machine-readable
-/// diagnostic) while the rest of the batch ingests. See
-/// [`ingest_records_with_policy`] for the policy-selected behavior.
-#[must_use]
-pub fn ingest_records<S: GraphSink>(records: &[GraphRecord], sink: &mut S) -> IngestReport {
-    ingest_records_with_policy(records, sink, DanglingCitationPolicy::default())
 }
 
 /// Stable machine code carried by every ingest-time dangling-citation
@@ -359,7 +232,7 @@ pub const DANGLING_EVIDENCE_CITATION_CODE: &str = "dangling_evidence_citation";
 /// does not resolve to a live node (issue #241).
 ///
 /// The offline `eg write` step is unchanged — it cannot see the store — so this
-/// policy is enforced at the ingest boundary (embedded and daemon adapters),
+/// policy is enforced at the ingest boundary (every adapter),
 /// which can see both the destination store and the batch.
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq, clap::ValueEnum)]
 pub enum DanglingCitationPolicy {
@@ -374,7 +247,7 @@ pub enum DanglingCitationPolicy {
 
 impl DanglingCitationPolicy {
     /// Stable wire string used by the `--dangling-citation-policy` CLI flag
-    /// and the daemon ingest payload (`dangling_citation_policy`).
+    /// and the write path ingest payload (`dangling_citation_policy`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -593,7 +466,7 @@ pub fn ingest_records_with_policy<S: GraphSink>(
     // written (an `as_of_commit` naming no observation of the target, or two
     // links to one edge that disagree) quarantines its citer up front, so the
     // node and its edges are written together or not at all, and citers of
-    // it cascade below. The daemon applier refuses the same links.
+    // it cascade below. The write path refuses the same links.
     let batch_observations = BatchObservations::new(records);
     let has_commit = |id: &str, commit: &str| batch_observations.holds_at(id, commit, sink);
     // Issue #580: a link that names no commit routes to the target's current
@@ -664,10 +537,10 @@ pub fn ingest_records_with_policy<S: GraphSink>(
 
     // Issue #550: every inline evidence link is also stored as its §5
     // traversal edge (`docs/schema/agent-memory.md`), whatever the transport.
-    // The daemon applier submits those edges with the batch; a batch written
+    // The write path submits those edges with the batch; a batch written
     // by `eg write … --out` carries only the inline links, so the edges are
     // built here. Quarantined citers get none, and an edge whose target does
-    // not resolve is left out, as the daemon leaves out an unresolved link.
+    // not resolve is left out, as the write path leaves out an unresolved link.
     let mut synthesized = evidence_edges::missing_inline_evidence_edges(records, &|id| {
         resolution.quarantined.contains(id)
     });
@@ -777,12 +650,12 @@ impl<'a> BatchObservations<'a> {
 
 /// The commit of `target`'s current observation when the batch and the
 /// store together hold several, else `None` (a target with zero or one
-/// observation needs no routing commit). "Current" follows the daemon's
+/// observation needs no routing commit). "Current" follows the write path's
 /// read-back rule: the newest by `(valid_time, observed_at, git_commit)`,
 /// times compared as UTC instants, among the batch's observations and the
 /// store's read-back. Ingest routes a no-commit evidence edge here (issue
 /// #550) and compares a no-commit link with a pinned one through it (issue
-/// #580), as the daemon's `resolve_evidence_target` does.
+/// #580), as the write path's `resolve_evidence_target` does.
 fn current_observation_commit<S: GraphSink>(
     target: &str,
     batch: &BatchObservations<'_>,
@@ -1307,7 +1180,14 @@ mod tests {
                 let mut sink = DryRunSink::default();
                 let mut batch = newer.to_vec();
                 if history_in_store {
-                    assert!(ingest_records(&older, &mut sink).is_success());
+                    assert!(
+                        ingest_records_with_policy(
+                            &older,
+                            &mut sink,
+                            DanglingCitationPolicy::Quarantine
+                        )
+                        .is_success()
+                    );
                 } else {
                     batch.extend(older.clone());
                 }
@@ -1315,7 +1195,11 @@ mod tests {
                     plain_node("agent_memory:v1:obs", NodeKind::Observation),
                     vec![observes_link(sym, "0.9", Some(commit))],
                 ));
-                let report = ingest_records(&batch, &mut sink);
+                let report = ingest_records_with_policy(
+                    &batch,
+                    &mut sink,
+                    DanglingCitationPolicy::Quarantine,
+                );
                 assert_eq!(
                     report.is_success(),
                     live,
@@ -1346,7 +1230,14 @@ mod tests {
             let mut sink = DryRunSink::default();
             let mut batch = vec![delta_commit("c2", Some("c1"), &[])];
             if run_in_store {
-                assert!(ingest_records(std::slice::from_ref(&run), &mut sink).is_success());
+                assert!(
+                    ingest_records_with_policy(
+                        std::slice::from_ref(&run),
+                        &mut sink,
+                        DanglingCitationPolicy::Quarantine
+                    )
+                    .is_success()
+                );
             } else {
                 batch.push(run.clone());
             }
@@ -1354,7 +1245,8 @@ mod tests {
                 plain_node("agent_memory:v1:obs", NodeKind::Observation),
                 vec![observes_link(bench, "0.9", Some("c2"))],
             ));
-            let report = ingest_records(&batch, &mut sink);
+            let report =
+                ingest_records_with_policy(&batch, &mut sink, DanglingCitationPolicy::Quarantine);
             assert_eq!(report.failed, 1, "store {run_in_store}: {report:?}");
         }
     }
@@ -1371,7 +1263,11 @@ mod tests {
                 vec![observes_link("codegraph:v1:sym", "0.9", Some("c1"))],
             ),
         ];
-        let report = ingest_records(&batch, &mut DryRunSink::default());
+        let report = ingest_records_with_policy(
+            &batch,
+            &mut DryRunSink::default(),
+            DanglingCitationPolicy::Quarantine,
+        );
         assert_eq!(report.failed, 1, "{report:?}");
     }
 
@@ -1792,7 +1688,8 @@ mod tests {
     fn first_ingest_reports_all_inserted_none_unchanged() {
         let records = reingest_fixture_records();
         let mut sink = FakeSink::default();
-        let report = ingest_records(&records, &mut sink);
+        let report =
+            ingest_records_with_policy(&records, &mut sink, DanglingCitationPolicy::Quarantine);
         assert!(report.is_success());
         assert_eq!(report.attempted, records.len());
         assert_eq!(report.succeeded, records.len());
@@ -1805,10 +1702,12 @@ mod tests {
     fn reingest_of_unchanged_batch_reports_all_unchanged_none_inserted() {
         let records = reingest_fixture_records();
         let mut sink = FakeSink::default();
-        let first = ingest_records(&records, &mut sink);
+        let first =
+            ingest_records_with_policy(&records, &mut sink, DanglingCitationPolicy::RejectBatch);
         assert!(first.is_success());
 
-        let second = ingest_records(&records, &mut sink);
+        let second =
+            ingest_records_with_policy(&records, &mut sink, DanglingCitationPolicy::RejectBatch);
         assert!(second.is_success());
         assert_eq!(second.attempted, records.len());
         assert_eq!(second.succeeded, records.len());
@@ -1824,7 +1723,11 @@ mod tests {
     #[test]
     fn changed_record_reingest_reports_inserted_not_unchanged() {
         let mut sink = FakeSink::default();
-        let first = ingest_records(&reingest_fixture_records(), &mut sink);
+        let first = ingest_records_with_policy(
+            &reingest_fixture_records(),
+            &mut sink,
+            DanglingCitationPolicy::Quarantine,
+        );
         assert!(first.is_success());
 
         // Same stable IDs, different payload: the changed record must count
@@ -1833,7 +1736,8 @@ mod tests {
         if let GraphRecord::Node { summary, .. } = &mut changed[0] {
             *summary = "changed summary".to_owned();
         }
-        let second = ingest_records(&changed, &mut sink);
+        let second =
+            ingest_records_with_policy(&changed, &mut sink, DanglingCitationPolicy::Quarantine);
         assert!(second.is_success());
         assert_eq!(second.inserted, 1);
         assert_eq!(second.unchanged, 1);

@@ -8,13 +8,13 @@ Before refactoring a function or changing a public API:
 
 ```powershell
 # 1. Find the symbol's stable record ID and location
-egregore query symbol daemon::handle_query --data-dir .egregore --format json
+egregore query symbol server::handle_query --data-dir .egregore --format json
 
 # 2. Who calls or references it directly? (raise --max-depth for indirect callers)
-egregore query transitive-callers daemon::handle_query --max-depth 1 --data-dir .egregore --format text
+egregore query transitive-callers server::handle_query --max-depth 1 --data-dir .egregore --format text
 
 # 3. What does it call, and which types and constants does it use?
-egregore query deps daemon::handle_query --data-dir .egregore --format text
+egregore query deps server::handle_query --data-dir .egregore --format text
 ```
 
 Reading results:
@@ -31,14 +31,14 @@ Before starting a refactor, establish the full contact surface:
 
 ```powershell
 # Which files import the target module? (`use` lines only; a full-path call
-# such as crate::daemon::f() shows up in transitive-callers instead)
-egregore query who-imports crate::daemon --data-dir .egregore --format text
+# such as crate::server::f() shows up in transitive-callers instead)
+egregore query who-imports crate::server --data-dir .egregore --format text
 
 # All symbols the module defines (the public API)
-egregore query file src/daemon.rs --data-dir .egregore --format text
+egregore query file src/server.rs --data-dir .egregore --format text
 
 # Semantic neighbors (related concepts that might need updating too)
-egregore query semantic "daemon request handling" --data-dir .egregore-semantic --format text --limit 15
+egregore query semantic "server request handling" --data-dir .egregore --format text --limit 15
 ```
 
 Combine structural (exact imports/callers) with semantic (related concepts) to avoid missing implicit dependencies.
@@ -51,16 +51,16 @@ When exploring an unfamiliar codebase without knowing the symbol names:
 
 ```powershell
 # Find rate limiting / throttling code
-egregore query semantic "rate limiting request throttling" --data-dir .egregore-semantic --format text
+egregore query semantic "rate limiting request throttling" --data-dir .egregore --format text
 
 # Find error recovery / retry logic
-egregore query semantic "retry backoff error recovery" --data-dir .egregore-semantic --format text
+egregore query semantic "retry backoff error recovery" --data-dir .egregore --format text
 
 # Find authentication / authorization
-egregore query semantic "authentication token verification" --data-dir .egregore-semantic --format text
+egregore query semantic "authentication token verification" --data-dir .egregore --format text
 
 # Find database write path
-egregore query semantic "persist write commit transaction" --data-dir .egregore-semantic --format text
+egregore query semantic "persist write commit transaction" --data-dir .egregore --format text
 ```
 
 Once you have candidate symbol names from semantic search, use `query symbol` for exact location and `query file` to see their siblings.
@@ -80,7 +80,7 @@ egregore query file src/lib.rs --data-dir .egregore --format text
 egregore query public-api --data-dir .egregore
 
 # Find all error types
-egregore query semantic "error type definition" --data-dir .egregore-semantic --format text --limit 10
+egregore query semantic "error type definition" --data-dir .egregore --format text --limit 10
 ```
 
 ---
@@ -91,10 +91,10 @@ Requires a store with history, which `egregore init` builds. `--at` and `deltas`
 
 ```powershell
 # What did this symbol look like 5 commits ago?
-egregore query symbol daemon::handle_query --data-dir .egregore --at $(git rev-parse HEAD~5)
+egregore query symbol server::handle_query --data-dir .egregore --at $(git rev-parse HEAD~5)
 
 # What does it look like now?
-egregore query symbol daemon::handle_query --data-dir .egregore --at $(git rev-parse HEAD)
+egregore query symbol server::handle_query --data-dir .egregore --at $(git rev-parse HEAD)
 
 # Which symbols and files changed over those 5 commits?
 egregore query deltas $(git rev-parse HEAD~5) $(git rev-parse HEAD) --data-dir .egregore
@@ -121,7 +121,7 @@ This pattern gives an agent precise, bounded context (36 lines) instead of an en
 
 ## Keeping the Index Fresh
 
-Egregore is snapshot-based — refresh the store when code changes. Do not re-run `scan` + `ingest` for this: an ingest only adds, so renamed and deleted code keeps answering as live.
+Egregore is snapshot-based — refresh the store when code changes. `ingest` takes no code, only reports.
 
 Suggested triggers:
 - After a branch merge or large PR
@@ -129,20 +129,17 @@ Suggested triggers:
 - After any change to a module's public API
 
 ```powershell
-# Structural store: changed files, deletions and new commits (~seconds)
+# Changed files, deletions and new commits (~seconds)
 egregore refresh . --data-dir .egregore
-
-# Semantic store: also re-embeds what changed (loads the model from cache)
-egregore refresh . --data-dir .egregore-semantic --embed
 ```
 
-For CI integration, run `egregore init . --data-dir .egregore --no-embed` on every PR and store the result as an artifact. Semantic ingest on merge to trunk.
+For CI integration, run `egregore init . --data-dir .egregore` on every PR and store the result as an artifact.
 
 ---
 
 ## Gitignore
 
-Keep the stores, their runtime directories and the graphs' `.idx` sidecars out of version control:
+Keep the stores and the graphs' `.idx` sidecars out of version control:
 
 ```gitignore
 .egregore*/

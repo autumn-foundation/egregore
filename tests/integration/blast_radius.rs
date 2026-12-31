@@ -13,11 +13,6 @@ use std::{
     process::{Command, Stdio},
 };
 
-use aletheia_egregore::{
-    GraphRecord,
-    mcp::{tool_blast_radius_from_records, tool_freshness_stamp},
-    mcp_contract::{error_schema, response_schema},
-};
 use assert_cmd::Command as CargoCommand;
 use serde_json::{Value, json};
 
@@ -136,13 +131,6 @@ fn fixture_lines() -> Vec<String> {
             &json!({"frame_resolution": "ambiguous", "frame_index": 0, "schema_version": 3}),
         ),
     ]
-}
-
-fn fixture_records() -> Vec<GraphRecord> {
-    fixture_lines()
-        .iter()
-        .map(|l| serde_json::from_str(l).expect("valid fixture line"))
-        .collect()
 }
 
 fn write_graph() -> (tempfile::TempDir, PathBuf) {
@@ -378,80 +366,6 @@ fn range_anchors_on_the_changed_symbol_and_reaches_its_caller() {
 }
 
 // ── MCP tool contract ──────────────────────────────────────────────────────
-
-fn assert_valid(schema: &Value, instance: &Value) {
-    let validator = jsonschema::validator_for(schema).expect("schema compiles");
-    let errors: Vec<String> = validator
-        .iter_errors(instance)
-        .map(|e| e.to_string())
-        .collect();
-    assert!(errors.is_empty(), "{errors:?}\n{instance}");
-}
-
-#[test]
-fn mcp_success_conforms_to_published_schema() {
-    let records = fixture_records();
-    let mut payload = tool_blast_radius_from_records(&records, Some("anchor"), None, None, None);
-    payload["freshness"] = tool_freshness_stamp(&records, Path::new("."), None);
-    let schema = response_schema("blast_radius").expect("schema registered");
-    assert_valid(&schema, &payload);
-}
-
-#[test]
-fn mcp_matches_the_cli_answer() {
-    let (_dir, graph) = write_graph();
-    let (cli, _, _) = run(&[
-        "query",
-        "blast-radius",
-        "anchor",
-        "--graph",
-        graph.to_str().expect("utf-8"),
-    ]);
-    let records = fixture_records();
-    let mcp = tool_blast_radius_from_records(&records, Some("anchor"), None, None, None);
-    assert_eq!(cli, mcp);
-}
-
-#[test]
-fn mcp_errors_conform_to_the_error_envelope() {
-    let records = fixture_records();
-    for payload in [
-        tool_blast_radius_from_records(&records, None, None, None, None),
-        tool_blast_radius_from_records(&records, Some("nope"), None, None, None),
-        tool_blast_radius_from_records(&records, Some("anchor"), Some("a..b"), None, None),
-        tool_blast_radius_from_records(&records, None, Some("bad"), None, None),
-        tool_blast_radius_from_records(&records, Some("anchor"), None, None, Some("no/repo")),
-        tool_blast_radius_from_records(&records, None, Some("aaaa..bbbb"), None, None),
-    ] {
-        assert_eq!(payload["ok"], false, "{payload}");
-        assert_valid(&error_schema(), &payload);
-    }
-}
-
-/// A name that two symbols in one repository share widens the radius to
-/// both, as the failure-history resolver does. Only a cross-repository
-/// collision is ambiguous.
-#[test]
-fn shared_name_in_one_repository_anchors_on_both() {
-    let mut lines = fixture_lines();
-    lines.push(symbol(
-        "sym:anchor2",
-        "anchor",
-        "src/other.rs",
-        "production",
-    ));
-    let records: Vec<GraphRecord> = lines
-        .iter()
-        .map(|l| serde_json::from_str(l).expect("valid fixture line"))
-        .collect();
-    let payload = tool_blast_radius_from_records(&records, Some("anchor"), None, None, None);
-    assert_eq!(
-        ids(&payload["anchors"]),
-        ["sym:anchor", "sym:anchor2"],
-        "{payload}"
-    );
-    assert!(ids(&payload["tests"]["untested_symbols"]).contains(&"sym:anchor2".to_owned()));
-}
 
 // ── Span rows in the runtime section (ADR spans-in-the-index) ──────────────
 

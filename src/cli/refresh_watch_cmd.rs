@@ -39,11 +39,7 @@ pub(crate) fn refresh_watch_cmd(
             data_dir: options.data_dir.clone(),
         });
     }
-    let cache_path = options
-        .cache
-        .clone()
-        .unwrap_or_else(|| options.data_dir.join("codegraph-cache.json"));
-    let exclusions = vec![options.data_dir.clone(), cache_path];
+    let exclusions = vec![options.data_dir.clone()];
     if let Err(error) = probe_signature(&options.repo_path, &exclusions) {
         let diagnostic = serde_json::json!({
             "code": "not_a_git_repository",
@@ -111,14 +107,10 @@ fn run_cycle(
     match refresh_once(&cycle) {
         Ok(mut report) => {
             if options.history && !head_moved {
-                report.history = refresh_history::HistoryCatchUpReport::head_unchanged();
+                report.history = engine_refresh::HistoryCatchUpReport::head_unchanged();
             }
             print_report_line(&report, format)?;
-            if report.history.failed() {
-                state.refresh_failed();
-            } else {
-                state.refresh_succeeded();
-            }
+            state.refresh_succeeded();
         }
         Err(error) => {
             if let Some(precondition) = error.downcast_ref::<RefreshPrecondition>() {

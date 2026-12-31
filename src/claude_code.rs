@@ -564,7 +564,7 @@ fn is_patch_command(cmd: &str) -> bool {
         || cmd.starts_with("git apply ")
 }
 
-/// Determine `tool_kind` for the daemon's `TOOL_KIND_VALUES` set.
+/// Determine `tool_kind` for the write path's `TOOL_KIND_VALUES` set.
 fn tool_kind_for(tool_name: &str, cmd: &str) -> &'static str {
     match tool_name {
         "Bash" => {

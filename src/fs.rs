@@ -171,15 +171,6 @@ pub fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Whether `path` is present and is not a symlink.
-///
-/// A file [`replace_file`] wrote is never a symlink, so a reader of such a
-/// file treats one as absent instead of reading what it points at.
-#[must_use]
-pub fn exists_unlinked(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.is_symlink())
-}
-
 /// Discovers supported source files (Rust, Python, TypeScript, Go) under a repository root.
 ///
 /// # Errors

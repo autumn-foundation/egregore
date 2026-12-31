@@ -2495,10 +2495,8 @@ fn merge_resolution_change_suppresses_stale_artifact_in_embedded_current_view() 
     // End-to-end proof through an embedded store's CURRENT read view: an
     // unresolved→resolved re-import ingested into one AletheiaDB store must leave
     // the fresh MERGED_AS edge E visible and the superseded diagnostic D suppressed
-    // (retracted by the Tombstone(deleted_id) the importer now emits). Records are
-    // written in-process through a single sink instance — mirroring two sequential
-    // imports into one persistent store while staying deterministic under load.
-    use aletheia_egregore::adapters::{EmbeddedAletheiaSink, ingest_records, records_from_jsonl};
+    // (retracted by the Tombstone(deleted_id) the importer now emits).
+    use aletheia_egregore::adapters::records_from_jsonl;
     use aletheia_egregore::ir::GraphRecord;
 
     let merge_sha = "merge30000000000000000000000000000000030";
@@ -2553,29 +2551,15 @@ fn merge_resolution_change_suppresses_stale_artifact_in_embedded_current_view() 
         .unwrap()
         .to_owned();
 
-    // Ingest through ONE sink instance: batch 1 = run 1's handoff (writes D);
-    // batch 2 = run 2's handoff prepended with the seed Commit so edge E's target
-    // resolves in-batch (writes E and the Tombstone(D), which supersedes D by a
-    // higher write sequence).
-    let mut sink = EmbeddedAletheiaSink::open(&data_dir).expect("open embedded store");
+    // Batch 1 is the handoff of run 1 and writes D. Batch 2 is that of run 2
+    // and writes E and the tombstone of D.
     let batch1 = records_from_jsonl(&j1).expect("parse run 1 handoff");
-    let report1 = ingest_records(&batch1, &mut sink);
-    assert_eq!(
-        report1.failed, 0,
-        "run 1 ingest failed: {:?}",
-        report1.failures
-    );
-    let mut batch2 = records_from_jsonl(&commit_seed(&[merge_sha])).expect("parse seed commit");
-    batch2.extend(records_from_jsonl(&j2).expect("parse run 2 handoff"));
-    let report2 = ingest_records(&batch2, &mut sink);
-    assert_eq!(
-        report2.failed, 0,
-        "run 2 ingest failed: {:?}",
-        report2.failures
-    );
+    crate::stored::write(&data_dir, &batch1);
+    let batch2 = records_from_jsonl(&j2).expect("parse run 2 handoff");
+    crate::stored::write(&data_dir, &batch2);
 
     // Current read view of the store: D suppressed, E present.
-    let records = sink.read_all_records().expect("read current view");
+    let records = crate::stored::records(&data_dir);
     let d_present = records
         .iter()
         .any(|r| matches!(r, GraphRecord::Node { id, .. } if *id == d_id));
@@ -2861,101 +2845,6 @@ fn review_anchor_import_is_byte_identical_across_five_reimports() {
     }
     assert!(outputs[0].contains("REVIEWS_COMMIT"));
     assert!(outputs[0].contains(&format!("\"review_commit_sha\":\"{RC_SHA_A}\"")));
-}
-
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn review_anchor_survives_embedded_roundtrip_and_inspect() {
-    use aletheia_egregore::adapters::EmbeddedAletheiaSink;
-    use aletheia_egregore::ir::{EdgeLabel, GraphRecord};
-
-    let tmp = TempDir::new().unwrap();
-    let code_graph = tmp.path().join("code.jsonl");
-    std::fs::write(&code_graph, commit_seed(&[RC_SHA_A, RC_SHA_B])).unwrap();
-    let server = MockServer::start(review_anchor_routes("\"pulls-334-v1\""));
-    let out = tmp.path().join("graph.jsonl");
-    let state = tmp.path().join("state.json");
-    let (_jsonl, _, ok) = run_import(
-        &server.base_url,
-        &out,
-        &state,
-        &["--code-graph", code_graph.to_str().unwrap()],
-    );
-    assert!(ok);
-
-    let data_dir = tmp.path().join("store");
-    // The REVIEWS_COMMIT edge targets a seeded Commit node, so the seed graph
-    // must be ingested into the same store first (it lives only in the seed file,
-    // never re-emitted by the importer).
-    let seed_ingest = egregore()
-        .args([
-            "ingest",
-            code_graph.to_str().unwrap(),
-            "--adapter",
-            "embedded",
-            "--data-dir",
-            data_dir.to_str().unwrap(),
-        ])
-        .output()
-        .expect("ingest seed commits");
-    assert!(
-        seed_ingest.status.success(),
-        "seed commit ingest should succeed: {}",
-        String::from_utf8_lossy(&seed_ingest.stderr)
-    );
-    let ingest = egregore()
-        .args([
-            "ingest",
-            out.to_str().unwrap(),
-            "--adapter",
-            "embedded",
-            "--data-dir",
-            data_dir.to_str().unwrap(),
-        ])
-        .output()
-        .expect("ingest embedded");
-    assert!(
-        ingest.status.success(),
-        "embedded ingest should succeed (REVIEWS_COMMIT edge label must round-trip): {}",
-        String::from_utf8_lossy(&ingest.stderr)
-    );
-
-    // Read back through the embedded sink: the field + edge survive.
-    let sink = EmbeddedAletheiaSink::open(&data_dir).expect("open embedded store");
-    let records = sink.read_all_records().expect("read current view");
-    assert!(
-        records.iter().any(|r| matches!(
-            r,
-            GraphRecord::Edge {
-                label: EdgeLabel::ReviewsCommit,
-                ..
-            }
-        )),
-        "a REVIEWS_COMMIT edge must round-trip through the embedded store"
-    );
-    assert!(
-        records.iter().any(|r| matches!(
-            r,
-            GraphRecord::Node { review_commit_sha: Some(sha), .. } if sha == RC_SHA_A
-        )),
-        "review_commit_sha must round-trip through the embedded store"
-    );
-
-    let inspect = egregore()
-        .args(["inspect", "--data-dir", data_dir.to_str().unwrap()])
-        .output()
-        .expect("inspect data-dir");
-    assert!(inspect.status.success());
-    let stdout = String::from_utf8_lossy(&inspect.stdout);
-    let report: serde_json::Value =
-        serde_json::from_str(stdout.lines().next().unwrap_or("{}")).expect("inspect JSON");
-    assert_eq!(
-        report["unknown_schema_versions"]
-            .as_object()
-            .map_or(0, serde_json::Map::len),
-        0,
-        "no unknown schema versions after review-anchor ingest: {report}"
-    );
 }
 
 /// One open PR (#20) with one `pr_review` (id 700) carrying a resolvable

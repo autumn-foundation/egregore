@@ -37,6 +37,8 @@ pub(crate) fn resolve_frames_cmd(
         std::process::exit(1);
     }
 
+    #[cfg(feature = "embedded-aletheiadb")]
+    engine_read::select_reports(at, as_of);
     // Load the union of code + log records.
     let records = match (log_graph, graph, data_dir) {
         (Some(log_path), Some(code_path), None) => {
@@ -50,13 +52,7 @@ pub(crate) fn resolve_frames_cmd(
             // --graph; accept it and let resolution proceed over the log set.
             load_records_from_jsonl(log_path)?
         }
-        (None, None, Some(dir)) => {
-            if at.is_some() || as_of.is_some() {
-                load_query_records_history(None, Some(dir))?
-            } else {
-                load_query_records(None, Some(dir))?
-            }
-        }
+        (None, None, Some(dir)) => load_query_records(None, Some(dir))?,
         (_, _, Some(_)) => {
             anyhow::bail!("provide either a log graph path with --graph, or --data-dir, not both");
         }

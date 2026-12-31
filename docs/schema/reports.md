@@ -1,15 +1,13 @@
-# Reports in the new store
+# Reports in the store
 
-Step 4 of ADR [the-database-is-the-engine](../adr/the-database-is-the-engine.md).
 A report is what a person, an agent or a running program says: a task, a review,
 a check, a claim, a post, an error or a span. `src/engine/extract` writes
-them to [the new store](store.md). The feeds of `eg serve --engine` do that.
+them to [the store](store.md), for the feeds of `eg serve` and for `eg ingest`.
 
 ## The feeds
 
-`engine::extract::feeds` has one function per feed. Each one keeps the format
-and the rules of the feed that `eg serve` has today, so a bad line fails the
-whole batch and nothing is written.
+`engine::extract::feeds` has one function per feed. A bad line fails the
+whole batch, and nothing is written.
 
 | Feed | Function | Format |
 |---|---|---|
@@ -33,14 +31,14 @@ whole batch and nothing is written.
 
 ## Where each record goes
 
-| `eg` | The new store |
+| Record | The store |
 |---|---|
 | `Task`, `GitHubIssue`, `PR` | `Task`, with its `handle` (`owner/repo#12`) and `url` |
 | `AcceptanceCriterion` | `Criterion`, contained by its `Task` |
 | `Review`, and each change of one | `Review` |
-| `Verification` and the other proofs | `Check`, when the record ID starts with `verification:` |
+| `Verification` and the other proofs | `Check` |
 | `CommandEvidence` | `Check` of that `kind`. An agent gave its exit code, so no claim can cite it as verification |
-| Another proof whose ID starts with `agent_memory:`, such as a command in a transcript | Nothing. Only the agent says that it ran, and a `Check` would not tell |
+| Another proof whose ID starts with `agent_memory:`, such as a command in a transcript | `Note`, with its `kind`. Only the agent says that it ran, so no claim can cite it as verification |
 | `AgentRun` and its tool calls | `Run`, with the calls in `tools` |
 | `Observation`, `Decision`, `Failure` | The same names. They are claims of their `author` |
 | A board post | `Post`. It is not an `Observation`, so it is never read as a claim |
@@ -49,11 +47,13 @@ whole batch and nothing is written.
 | `SpanSignature` | `SpanSignature` |
 | `SpanBucket` | A row in the `spans` of a `SpanHour` |
 | `Agent`, `AgentSession`, `AgentTurn`, `ExternalLink`, `ExternalIdentity`, `LogSource` | Properties of what has them |
-| `LogEvent` | Nothing. It repeats the text of its signature |
+| `LogEvent` | Kept by the `ErrorHour` of its log |
+| Another kind, such as `Artifact`, `Preference`, `Retraction` or `PromoteCandidate` | `Note`, with its `kind` |
 
 - `ABOUT` goes from a report to the code, commit or report that it is about.
-  `relation` has the names of today, such as `FAILED_ON`. It stays when the code
-  is deleted, because the claim was made.
+  `relation` has the names of the edges of a record, such as `FAILED_ON`. It stays when the code
+  is deleted, because the claim was made. A `Note` has none: its links are only in the
+  records that it and the other report keep.
 - A report says all of its links each time. A link that it no longer says ends.
 - A key is the start of the hash in the record ID of `eg`.
 - The time of a report is when it happened, not when it came. An error whose line
@@ -74,6 +74,24 @@ error gets the time when its log came, to the second, as with `eg scan-logs`.
   its hour of 1970 is deleted, and the error gets the hour in which the store
   learned of it. The `since` of its `ErrorSignature` stays in 1970, because the
   versions of a node only go forward.
+
+## The records of a report
+
+The properties of a report are what a query asks for. The lanes of `eg query` show each
+field of a record, and the session, the turns and the calls around it. A node takes about
+4 KB, so those records are not nodes. Each report keeps them in its `record` property,
+packed: its own record first, then its links and the parts that belong to it
+(`src/engine/extract/reports/kept.rs`).
+
+- A part goes with each report that names it, such as the session of ten claims. A part
+  that names a report, such as a call of a run, goes with that report.
+- A part or a link that belongs to no report of its batch is a `Note`.
+- What a log says about a kind of error goes with the hour of that log. The next log does
+  not push it out.
+- A feed that sends a report again, with no change but the time of the import, writes
+  nothing. A signature keeps its first record, because its hours say the rest.
+- `engine::records::reports` reads them all. When several reports have a part, the latest
+  one counts. A row of a `SpanHour` becomes a `SpanBucket` again.
 
 ## Errors and spans find their code late
 

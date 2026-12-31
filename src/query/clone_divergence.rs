@@ -34,6 +34,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use super::held::Held;
 use super::hotspots::HotspotAnchor;
 use super::liveness::Liveness;
 use super::near_clones::{
@@ -261,7 +262,7 @@ struct Snap<'r> {
     span: Option<SourceSpan>,
 }
 
-type Snaps<'r> = BTreeMap<&'r str, Snap<'r>>;
+type Snaps<'r> = super::held::Snaps<'r, Snap<'r>>;
 
 /// The token placeholder for a twin's own name, so two copies that differ
 /// only in what they are called compare as identical.
@@ -462,6 +463,7 @@ struct History<'r> {
 
 fn gather<'r>(
     records: &'r [GraphRecord],
+    stands: &'r Held,
     index: &'r RepositoryIndex,
     repo_scope: Option<&str>,
 ) -> History<'r> {
@@ -507,7 +509,8 @@ fn gather<'r>(
                 if language.as_deref() == Some("rust")
                     && matches!(symbol_kind.as_deref(), Some("function" | "method")) =>
             {
-                history.snaps.entry(id.as_str()).or_default().insert(
+                let snaps = history.snaps.entry(id.as_str());
+                snaps.or_insert_with(|| Snaps::new(stands, id)).insert(
                     t.git_commit.as_str(),
                     Snap {
                         body: stored_body(summary),
@@ -531,13 +534,27 @@ fn gather<'r>(
 /// [`CloneDivergenceError::NoHistory`] when no `Commit` node is in scope, and
 /// [`CloneDivergenceError::NoMatch`] when no live Rust function or method is
 /// in scope at the anchor.
-#[allow(clippy::too_many_lines)]
 pub fn clone_divergence(
     records: &[GraphRecord],
     index: &RepositoryIndex,
     options: &CloneDivergenceOptions<'_>,
 ) -> Result<CloneDivergence, CloneDivergenceError> {
-    let mut history = gather(records, index, options.repo_scope);
+    clone_divergence_held(records, &Held::default(), index, options)
+}
+
+/// [`clone_divergence`] of snapshots that can stand for several commits.
+///
+/// # Errors
+///
+/// As [`clone_divergence`].
+#[expect(clippy::too_many_lines, reason = "one walk over the pairs")]
+pub fn clone_divergence_held(
+    records: &[GraphRecord],
+    stands: &Held,
+    index: &RepositoryIndex,
+    options: &CloneDivergenceOptions<'_>,
+) -> Result<CloneDivergence, CloneDivergenceError> {
+    let mut history = gather(records, stands, index, options.repo_scope);
     if history.parents.is_empty() {
         return Err(CloneDivergenceError::NoHistory);
     }
@@ -552,7 +569,7 @@ pub fn clone_divergence(
     // Only the anchor and its ancestors are the twins' history (issue #795).
     for (id, snaps) in &mut history.snaps {
         if let Some(line) = lines.get(&index.owner_of(id)) {
-            snaps.retain(|sha, _| line.contains(sha));
+            snaps.retain(|sha| line.contains(sha));
         }
     }
 
@@ -741,8 +758,14 @@ fn co_live<'r>(
     sb: &Snaps<'r>,
     by_rank: &impl Fn(&&str, &&str) -> std::cmp::Ordering,
 ) -> Vec<(&'r str, Vec<&'r str>)> {
-    let mut commits: Vec<&'r str> = sa.keys().copied().filter(|c| sb.contains_key(c)).collect();
+    // Where a snapshot stands for several commits, a commit that changed neither
+    // twin is left out.
+    let first_commits = sa.iter().chain(sb.iter()).map(|(c, _)| c);
+    let mut commits: Vec<&'r str> = first_commits
+        .filter(|c| sa.get(c).is_some() && sb.get(c).is_some())
+        .collect();
     commits.sort_by(by_rank);
+    commits.dedup();
     commits
         .into_iter()
         .map(|c| {
@@ -753,7 +776,7 @@ fn co_live<'r>(
                 .unwrap_or_default()
                 .iter()
                 .map(String::as_str)
-                .filter(|p| sa.contains_key(p) && sb.contains_key(p))
+                .filter(|p| sa.get(p).is_some() && sb.get(p).is_some())
                 .collect();
             (c, parents)
         })

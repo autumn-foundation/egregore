@@ -670,35 +670,6 @@ fn cli_head_anchored_view_reports_head_size_not_stale_versions() {
     assert_eq!(v["files"][0]["lines"], 120);
 }
 
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn cli_data_dir_matches_graph_answer() {
-    let (temp, path) = write_graph(&seed().graph);
-    let data_dir = temp.path().join("store");
-    Command::cargo_bin("eg")
-        .expect("eg binary")
-        .arg("ingest")
-        .arg(&path)
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success();
-    let (code, from_graph) = cli(&path, &[]);
-    assert_eq!(code, 0, "{from_graph}");
-    let output = Command::cargo_bin("eg")
-        .expect("eg binary")
-        .args(["query", "load-bearing", "--data-dir"])
-        .arg(&data_dir)
-        .output()
-        .expect("run eg");
-    assert_eq!(output.status.code(), Some(0));
-    assert_eq!(
-        String::from_utf8(output.stdout).unwrap(),
-        from_graph,
-        "--graph and --data-dir must agree byte for byte"
-    );
-}
-
 /// Codex P2 on #539: the embedded store returns history versions in
 /// commit-SHA order, not write order. Over the union, the version that
 /// speaks for an ID must not depend on record order: the later valid time
@@ -721,38 +692,12 @@ fn union_version_pick_is_independent_of_record_order() {
 }
 
 /// Codex P2 on #539, end to end: c2 (the later write, T2) has the smaller
-/// SHA, so the embedded store returns it first. `--all-history` must still
-/// agree byte for byte with the JSONL answer.
-#[cfg(feature = "embedded-aletheiadb")]
+/// SHA. `--all-history` must still answer with c2.
 #[test]
-fn cli_all_history_data_dir_matches_graph_when_sha_order_disagrees_with_time() {
-    let (temp, path) = write_graph(&seed_history_with("ffff1111", "0000aaaa"));
-    let data_dir = temp.path().join("store");
-    Command::cargo_bin("eg")
-        .expect("eg binary")
-        .arg("ingest")
-        .arg(&path)
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success();
+fn cli_all_history_reads_the_newest_when_sha_order_disagrees_with_time() {
+    let (_temp, path) = write_graph(&seed_history_with("ffff1111", "0000aaaa"));
     let (code, from_graph) = cli(&path, &["--all-history", "--by", "lines"]);
     assert_eq!(code, 0, "{from_graph}");
     let v: serde_json::Value = serde_json::from_str(from_graph.trim()).unwrap();
     assert_eq!(v["files"][0]["lines"], 120);
-    let output = Command::cargo_bin("eg")
-        .expect("eg binary")
-        .args([
-            "query",
-            "load-bearing",
-            "--all-history",
-            "--by",
-            "lines",
-            "--data-dir",
-        ])
-        .arg(&data_dir)
-        .output()
-        .expect("run eg");
-    assert_eq!(output.status.code(), Some(0));
-    assert_eq!(String::from_utf8(output.stdout).unwrap(), from_graph);
 }

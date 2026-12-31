@@ -1,8 +1,7 @@
 //! Calibrated confidence verdicts for `eg query semantic` (issues #263, #221).
 //!
-//! Both transports (embedded `query_semantic` and the daemon `semantic_search`
-//! verb) stamp every non-empty semantic answer with a top-level
-//! [`SemanticConfidenceVerdict`]: a deterministic, byte-stable enum derived
+//! `eg query semantic` and the MCP tool stamp every non-empty semantic answer
+//! with a top-level [`SemanticConfidenceVerdict`]: a deterministic, byte-stable enum derived
 //! from the ranked score distribution. Rows below the confident threshold are
 //! still returned — flagged per-row as weak leads — so an empty result stays a
 //! clean "no match" while a below-threshold non-empty answer is an explicit
@@ -27,7 +26,7 @@
 //! The verdict is a pure function of the ranked scores (a cosine similarity is
 //! deterministic for fixed store + query vector + model), so identical
 //! invocations produce byte-identical verdict objects on both transports. The
-//! daemon stamps the verdict itself so MCP consumers see the same contract as
+//! tool stamps the verdict itself so MCP consumers see the same contract as
 //! the CLI.
 
 use serde::{Deserialize, Serialize};
@@ -80,27 +79,12 @@ impl SemanticConfidence {
             Self::Abstain => "abstain",
         }
     }
-
-    /// Deterministic verdict from the best score of the ranked candidate set.
-    ///
-    /// Pure function of score: identical store + query + model yields an
-    /// identical verdict.
-    #[must_use]
-    pub const fn of_best(best_score: f32) -> Self {
-        if best_score >= SEMANTIC_CONFIDENT_THRESHOLD {
-            Self::Confident
-        } else if best_score >= SEMANTIC_WEAK_THRESHOLD {
-            Self::Weak
-        } else {
-            Self::Abstain
-        }
-    }
 }
 
 /// Top-level verdict object stamped on every non-empty semantic answer.
 ///
 /// Serialized as the single `{"confidence": {...}}` line in JSON answers;
-/// the daemon verb stamps the same object so MCP consumers inherit the
+/// the MCP tool stamps the same object so MCP consumers inherit the
 /// contract without CLI help.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SemanticConfidenceVerdict {
@@ -131,6 +115,23 @@ impl SemanticConfidenceVerdict {
             confident_threshold: SEMANTIC_CONFIDENT_THRESHOLD,
             weak_threshold: SEMANTIC_WEAK_THRESHOLD,
             selection_basis: SEMANTIC_SELECTION_BASIS.to_owned(),
+        }
+    }
+
+    /// [`Self::new`] for vectors of a model that has its own thresholds.
+    #[must_use]
+    pub fn judged(best_score: f32, total_candidates: usize, confident: f32, weak: f32) -> Self {
+        let verdict = if best_score >= confident {
+            SemanticConfidence::Confident
+        } else if best_score >= weak {
+            SemanticConfidence::Weak
+        } else {
+            SemanticConfidence::Abstain
+        };
+        Self {
+            confident_threshold: confident,
+            weak_threshold: weak,
+            ..Self::new(verdict, best_score, total_candidates)
         }
     }
 
@@ -205,31 +206,12 @@ mod tests {
     }
 
     #[test]
-    fn verdict_bands_match_documented_thresholds() {
-        assert_eq!(
-            SemanticConfidence::of_best(SEMANTIC_CONFIDENT_THRESHOLD),
-            SemanticConfidence::Confident
-        );
-        assert_eq!(
-            SemanticConfidence::of_best(SEMANTIC_CONFIDENT_THRESHOLD - 0.000_1),
-            SemanticConfidence::Weak
-        );
-        assert_eq!(
-            SemanticConfidence::of_best(SEMANTIC_WEAK_THRESHOLD),
-            SemanticConfidence::Weak
-        );
-        assert_eq!(
-            SemanticConfidence::of_best(SEMANTIC_WEAK_THRESHOLD - 0.000_1),
-            SemanticConfidence::Abstain
-        );
-        assert_eq!(
-            SemanticConfidence::of_best(1.0),
-            SemanticConfidence::Confident
-        );
-        assert_eq!(
-            SemanticConfidence::of_best(0.0),
-            SemanticConfidence::Abstain
-        );
+    fn the_verdict_bands_start_at_their_bars() {
+        let of = |score| SemanticConfidenceVerdict::judged(score, 1, 0.5, 0.25).verdict;
+        assert_eq!(of(0.5), SemanticConfidence::Confident);
+        assert_eq!(of(0.499), SemanticConfidence::Weak);
+        assert_eq!(of(0.25), SemanticConfidence::Weak);
+        assert_eq!(of(0.249), SemanticConfidence::Abstain);
     }
 
     #[test]
@@ -282,7 +264,7 @@ mod tests {
 
     #[test]
     fn verdict_round_trips_through_json_value() {
-        // The daemon CLI path deserializes the verb's verdict Value and
+        // A caller deserializes the verdict Value of the tool and
         // re-serializes it through this struct for canonical field order.
         let verdict = SemanticConfidenceVerdict::new(SemanticConfidence::Abstain, 0.4123, 7);
         let value = serde_json::to_value(&verdict).expect("to value");

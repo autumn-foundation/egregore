@@ -130,7 +130,7 @@ fn every_read_refuses_a_folder_that_is_not_a_store() {
         &[
             &path,
             "is not an embedded store",
-            "run `eg ingest --adapter embedded --data-dir <path>` first",
+            "run `eg init <repository> --data-dir",
         ],
     );
 
@@ -200,7 +200,7 @@ fn a_store_with_one_half_missing_is_left_to_the_engine() {
 /// ingested without `--embed`.
 #[cfg(feature = "embeddings")]
 #[test]
-fn similar_tells_a_missing_store_from_one_without_embeddings() {
+fn similar_tells_a_missing_store_from_an_empty_one() {
     let temp = tempfile::tempdir().expect("temp dir");
     let empty = temp.path().join("empty");
     fs::create_dir_all(&empty).expect("folder should be created");
@@ -220,7 +220,7 @@ fn similar_tells_a_missing_store_from_one_without_embeddings() {
     store_without_records(temp.path(), &store);
     let answer = read(&args, &store);
     assert!(
-        answer.stdout.contains("semantic_index_absent"),
+        answer.stdout.contains("unknown_symbol_handle"),
         "{}",
         answer.stdout
     );

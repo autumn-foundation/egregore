@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, HashMap};
 use super::{
     BlockLocalDefinitionFact, CallResolution, CallSiteFact, DefinitionFact, DefinitionIndex,
     FileFacts, MacroDefinitionFact, Meaning, SourceSpan, apply_crate_root_remap, construct_links,
-    crate_root_id, is_free_function, names_an_outside_function, reassign_aux_helper_crate_roots,
-    route_links, walk_file_calls,
+    crate_root_id, is_free_function, is_method, names_an_outside_function,
+    reassign_aux_helper_crate_roots, route_links, walk_file_calls,
 };
 
 /// Which symbols a set holds, as a rule where there is one.
@@ -211,7 +211,6 @@ fn breadth(index: &DefinitionIndex<'_>, name: &str, candidates: &[&DefinitionFac
         .by_simple_name
         .get(name)
         .map_or(&[][..], Vec::as_slice);
-    let is_method = |d: &DefinitionFact| d.symbol_kind == "method" || d.is_trait_method;
     // The candidates are a part of the pool, so the counts decide.
     let all = |rule: &dyn Fn(&DefinitionFact) -> bool| {
         candidates.iter().all(|d| rule(d))

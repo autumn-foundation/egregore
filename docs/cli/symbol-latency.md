@@ -68,14 +68,14 @@ plus a minimal `Cargo.toml`), scanned with a pinned transaction time
 
 ## Setup is reported separately
 
-Cold scan, history replay, ingest, and embedding setup are timed as their
+Cold scan, history replay, init, and embedding setup are timed as their
 own report rows — never folded into query latency:
 
 | Phase | What it times |
 |---|---|
 | `cold-scan` | deterministic `scan` of the fixture source into the JSONL store |
 | `history-replay` | `scan-history` over the 25-commit synthetic git history |
-| `ingest` | `eg ingest --adapter embedded` of the scan store (skipped with a reason when the feature is off or ingest fails) |
+| `init` | `eg init` of the synthetic git history (skipped with a reason when the feature is off or it fails) |
 | `embedding-setup` | resolving the embedding model (skipped with a reason — no measured query needs embeddings; materializing the model would download it, which is network-dependent and out of this benchmark's local-first contract) |
 
 ## The boring substitutes
@@ -132,7 +132,7 @@ What it does, in order:
 
 1. Builds the fixture in a temp dir: deterministic 25-commit git history
    from the fixture source, cold scan → `store-scan.jsonl` (+ synthetic
-   drift), `scan-history` → `store-history.jsonl`, embedded ingest, and
+   drift), `scan-history` → `store-history.jsonl`, `eg init`, and
    the embedding-setup record (setup, timed separately, not gated).
 2. For each of `symbol` / `file` / `symbol-at-commit` / `drift`, takes
    `warm_samples` warm measurements (fresh `eg query` processes, one
@@ -157,7 +157,7 @@ hosted indexing, crawling, or mandatory remote embeddings:
 ```bash
 eg scan corpus/query_latency_corpus --out graph.jsonl
 eg scan-history /path/to/repo --out history.jsonl
-eg ingest graph.jsonl --adapter embedded --data-dir .egregore
+eg init /path/to/repo --data-dir .egregore
 eg query symbol RepositoryIndex --graph graph.jsonl
 eg query file symbols.rs --graph graph.jsonl
 eg query symbol RepositoryIndex --at <sha> --graph history.jsonl

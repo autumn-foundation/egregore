@@ -23,7 +23,7 @@
 //! - edges are audited against the trust class implied by their **source**
 //!   node's kind, resolved in-batch last-write-wins via
 //!   [`GraphRecord::resolve_node_kind_in_batch`] — the exact semantics of the
-//!   daemon's `lookup_node_kind`;
+//!   write path's `lookup_node_kind`;
 //! - tombstones are audited against the trust class implied by their
 //!   **target** record's kind (same in-batch resolution);
 //! - an edge or tombstone whose endpoint kind cannot be resolved in the batch
@@ -383,7 +383,7 @@ fn node_kinds_by_id(records: &[GraphRecord]) -> HashMap<&str, NodeKind> {
 /// Nodes are audited against their own kind; edges against their source
 /// node's kind and tombstones against their target record's kind, resolved
 /// in-batch last-write-wins (the semantics of
-/// [`GraphRecord::resolve_node_kind_in_batch`] and so of the daemon's
+/// [`GraphRecord::resolve_node_kind_in_batch`] and so of the write path's
 /// `lookup_node_kind`). Legacy records (`producer: None`) are exempt.
 /// Violations are returned in canonical `(record_id, rule)` byte-wise order,
 /// so repeated runs over an unchanged store are byte-identical.
@@ -693,7 +693,7 @@ mod tests {
     #[test]
     fn edge_source_resolution_is_last_write_wins() {
         // Two records share the source id; the trailing one shadows — the
-        // same semantics as the daemon's `lookup_node_kind`.
+        // same semantics as the write path's `lookup_node_kind`.
         let records = [
             node(
                 "w:src",

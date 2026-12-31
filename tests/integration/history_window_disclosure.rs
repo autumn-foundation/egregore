@@ -2,7 +2,7 @@
 //! window's first commit as if it happened there (issue #628, ADR 0016).
 #![allow(missing_docs, clippy::doc_markdown)]
 
-use std::{fs, path::Path};
+use std::fs;
 
 use assert_cmd::Command as CargoCommand;
 use serde_json::Value;
@@ -458,34 +458,4 @@ fn who_does_not_blame_a_merge_whose_other_parent_is_outside_the_window() {
         answers[0]["last_change_basis"], "at_or_before_window_start",
         "{answers:?}"
     );
-}
-
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn a_store_discloses_the_window_as_a_graph_does() {
-    let (repo, ..) = two_commits();
-    let graph = repo.scan("scan-history", &[]);
-    let store = repo.dir.path().join("store");
-    let store: &Path = &store;
-    let store = store.to_str().expect("utf-8");
-    let (code, _) = eg(&[
-        "ingest",
-        &graph,
-        "--adapter",
-        "embedded",
-        "--data-dir",
-        store,
-    ]);
-    assert_eq!(code, Some(0));
-    for lane in [
-        &["recency"][..],
-        &["lifeline", "a::alpha"],
-        &["coupling", "src/a.rs"],
-    ] {
-        let lane = [lane, &["--max-commits", "1"]].concat();
-        let (_, over_store) = eg(&[&["query"], &lane[..], &["--data-dir", store]].concat());
-        let (_, over_graph) = eg(&[&["query"], &lane[..], &["--graph", &graph]].concat());
-        assert!(over_store.contains("\"history_window\""), "{over_store}");
-        assert_eq!(over_store, over_graph, "{lane:?}");
-    }
 }

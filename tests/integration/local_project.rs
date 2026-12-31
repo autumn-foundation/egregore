@@ -671,7 +671,6 @@ fn import_requires_no_network_access() {
 #[cfg(feature = "embedded-aletheiadb")]
 #[test]
 fn embedded_ingest_readback_contains_task_ac_and_source_link() {
-    use aletheia_egregore::adapters::{EmbeddedAletheiaSink, ingest_records};
     use tempfile::TempDir;
 
     let import_dir = TempDir::new().unwrap();
@@ -682,23 +681,8 @@ fn embedded_ingest_readback_contains_task_ac_and_source_link() {
     let records = result.graph.records().to_vec();
 
     let store_dir = TempDir::new().unwrap();
-    let mut sink = EmbeddedAletheiaSink::open(store_dir.path()).expect("embedded store must open");
+    crate::stored::write(store_dir.path(), &records);
 
-    let report = ingest_records(&records, &mut sink);
-    assert!(
-        report.is_success(),
-        "ingest must succeed; failures: {:?}",
-        report.failures
-    );
-    assert_eq!(report.failed, 0, "no records must fail ingest");
-    assert!(
-        report.succeeded >= 8,
-        "must succeed for >= 8 records (2T + 3AC + 3EL + edges)"
-    );
-
-    sink.persist_indexes().expect("index persist must succeed");
-
-    // Collect task IDs before dropping sink (which releases the lease)
     let task_ids: Vec<String> = records
         .iter()
         .filter(|r| {
@@ -713,13 +697,9 @@ fn embedded_ingest_readback_contains_task_ac_and_source_link() {
         .map(|r| r.id().to_owned())
         .collect();
 
-    // Drop sink to release the file lease before reopening
-    drop(sink);
-
-    let sink2 = EmbeddedAletheiaSink::open(store_dir.path()).expect("embedded store must reopen");
-
+    let stored = crate::stored::records(store_dir.path());
     for task_id in &task_ids {
-        let read_back = sink2.read_back(task_id).expect("read_back must not error");
+        let read_back = stored.iter().find(|record| record.id() == task_id);
         assert!(
             read_back.is_some(),
             "Task record '{task_id}' must be readable from embedded store"

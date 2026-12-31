@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::held::Held;
 use super::library_crates::LibraryCrates;
 use super::public_api::{ModuleVisibility, module_label, note_module};
 use super::{
@@ -351,9 +352,37 @@ fn surface_snapshot_view<'a>(
 /// is missing or ambiguous, the endpoints are identical, the range is
 /// reversed, or no ancestor path connects the endpoints — the same taxonomy
 /// as [`range_deltas`].
-#[allow(clippy::too_many_lines, clippy::missing_panics_doc)]
 pub fn public_api_deltas<'a>(
     records: &'a [GraphRecord],
+    base_prefix: &str,
+    head_prefix: &str,
+    repo_scope: Option<&str>,
+    options: PublicApiDeltasOptions,
+) -> Result<PublicApiDeltas<'a>, RangeDeltasError> {
+    let stands = Held::default();
+    public_api_deltas_held(
+        records,
+        &stands,
+        base_prefix,
+        head_prefix,
+        repo_scope,
+        options,
+    )
+}
+
+/// [`public_api_deltas`] of snapshots that can stand for several commits.
+///
+/// # Errors
+///
+/// As [`public_api_deltas`].
+#[expect(
+    clippy::too_many_lines,
+    clippy::missing_panics_doc,
+    reason = "one classification over both endpoints"
+)]
+pub fn public_api_deltas_held<'a>(
+    records: &'a [GraphRecord],
+    stands: &Held,
     base_prefix: &str,
     head_prefix: &str,
     repo_scope: Option<&str>,
@@ -366,8 +395,8 @@ pub fn public_api_deltas<'a>(
     let base_sha = range.base_sha;
     let head_sha = range.head_sha;
 
-    let symbol_snaps = temporal_snapshot_index(records, NodeKind::Symbol, &in_scope);
-    let module_snaps = temporal_snapshot_index(records, NodeKind::Module, &in_scope);
+    let symbol_snaps = temporal_snapshot_index(records, stands, NodeKind::Symbol, &in_scope);
+    let module_snaps = temporal_snapshot_index(records, stands, NodeKind::Module, &in_scope);
 
     let endpoint_at = |sha: &str| -> Endpoint<'a> {
         let mut endpoint = Endpoint::default();

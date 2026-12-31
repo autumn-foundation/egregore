@@ -31,7 +31,7 @@ curates *recall*, not *truth* — the past stays queryable:
   changes recall. Retirement *acts* on those measurements, one record at a
   time, with a cited reason and receipt.
 - **#49 / #72 (store repair)** rewrites or heals the store itself
-  (re-embedding, index rebuilds, corruption repair). Retirement never
+  (index rebuilds, corruption repair). Retirement never
   rewrites history: it appends receipts and leaves every original byte —
   including the retired record — exactly where it was.
 

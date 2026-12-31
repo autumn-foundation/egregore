@@ -849,7 +849,7 @@ pub fn failure_history_context<'a>(
             }
         }
         // Denormalized form: an AC may carry `verification_link_id` without a
-        // synthesized closure edge (project-imported / daemon-written data).
+        // synthesized closure edge (project-imported / stored data).
         if let GraphRecord::Node {
             verification_link_id: Some(vid),
             ..

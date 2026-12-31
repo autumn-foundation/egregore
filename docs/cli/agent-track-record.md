@@ -27,7 +27,7 @@ repository in a multi-repo store; an unknown or ambiguous selector is
 rejected with a machine-readable stderr diagnostic (exit 1), never resolved
 implicitly. JSON is the default; `--format text` renders a skimmable table.
 Strictly read-only: no records, indexes, or runtime files are created,
-modified, or deleted. Requires no network and no `--embed` store.
+modified, or deleted. Requires no network and no embedding model.
 
 | Condition | Exit | Output |
 |-----------|------|--------|

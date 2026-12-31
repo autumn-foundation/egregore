@@ -16,7 +16,13 @@ pub(crate) fn query_deltas_cmd(
 ) -> Result<()> {
     let index = query::RepositoryIndex::build(records);
     let repo_scope = resolve_repo_scope(&index, repo);
-    match query::range_deltas(records, base, head, repo_scope.as_deref()) {
+    match query::range_deltas_held(
+        records,
+        &held_snapshots(),
+        base,
+        head,
+        repo_scope.as_deref(),
+    ) {
         Ok(deltas) => {
             #[derive(Debug, Clone, serde::Serialize)]
             struct DeltasResponse<'a> {

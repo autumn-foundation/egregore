@@ -6,7 +6,7 @@
 
 use crate::engine::extract::{Dangling, find, write_reports};
 use crate::engine::store::read::Entry;
-use crate::engine::store::{NodeLabel, Store, Tally, ValidTime};
+use crate::engine::store::{NodeLabel, Store, Tally};
 use crate::evidence::{
     DecisionRequest, EVIDENCE_DOMAINS, EvidenceProvenance, EvidenceWriteOutcome, FailureRequest,
     ObservationRequest, ProvenanceError, build_decision_records, build_failure_records,
@@ -345,24 +345,7 @@ impl<'s> Targets<'s> {
             )
             .into()));
         }
-        let owner = self.view.owner(code)?;
-        let mut found = Vec::new();
-        // A store without the history of the repository knows its last scan.
-        let head = owner.and_then(|repo| repo.stored.text("head"));
-        if let Some(head) = head.filter(|head| code.live && head.starts_with(sha)) {
-            found.push(head.to_owned());
-        }
-        for commit in at::commits(self.view.store, sha)? {
-            let time = ValidTime::from_micros(commit.stored.integer("time").unwrap_or_default());
-            let then = self.view.store.entry_at(&code.node(), time, None)?;
-            if commit.stored.text("repo") == owner.map(Entry::key)
-                && then.is_some_and(|then| then.live)
-            {
-                found.extend(commit.stored.text("sha").map(str::to_owned));
-            }
-        }
-        found.sort_unstable();
-        found.dedup();
+        let mut found = at::commits_with(&self.view, code, sha)?;
         Ok(match &mut found[..] {
             [sha] => Ok(std::mem::take(sha)),
             [] => Err(Refused::Target(format!(

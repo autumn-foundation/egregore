@@ -5,6 +5,9 @@
 Proposed, 2026-12-15. Follow-up to [ADR 0009](0009-per-commit-history-deltas.md)
 (per-commit deltas), whose readers still rebuilt every commit's full state.
 
+> **Update:** this is about graph files now (`--graph`). A store has the code of now by an index
+> ([The Database Is the Engine](the-database-is-the-engine.md)).
+
 ## Context
 
 ADR 0009 shrank what `scan-history` writes, but every reader rebuilt the full

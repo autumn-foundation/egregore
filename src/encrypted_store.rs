@@ -10,9 +10,9 @@
 //! ## Contract
 //!
 //! * The mode is an explicit operator opt-in at creation:
-//!   `eg ingest --encrypted --key-file <path> [--passphrase-env <VAR>]`.
+//!   `eg init --encrypted --key-file <path> [--passphrase-env <VAR>]`.
 //! * The store's own metadata is the authority afterwards. Every later open
-//!   (`ingest`, `inspect`, `query`, `export`, daemon) resolves the mode from
+//!   (`ingest`, `inspect`, `query`, `export`, `serve`) resolves the mode from
 //!   the [`StoreMarker`] (`{data_dir}/egregore-store.json`, written only for
 //!   encrypted stores; absent means legacy plaintext) cross-checked against
 //!   AletheiaDB's durable `encryption.state` authority. No per-command flags.
@@ -44,6 +44,9 @@ use zeroize::Zeroize;
 /// plaintext — the default workflow is unchanged.
 pub const STORE_MARKER_FILE: &str = "egregore-store.json";
 
+/// The file in which `AletheiaDB` says that a store is encrypted.
+pub const AUTHORITY_FILE: &str = "encryption.state";
+
 /// Schema version of the [`StoreMarker`] JSON document.
 pub const STORE_MARKER_SCHEMA_VERSION: u32 = 1;
 
@@ -69,17 +72,6 @@ pub enum StorageMode {
     Plaintext,
     /// Encrypted at rest. Marker file present; engine authority must agree.
     Encrypted,
-}
-
-impl StorageMode {
-    /// Machine-readable mode name used in metadata and status responses.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Plaintext => "plaintext",
-            Self::Encrypted => "encrypted",
-        }
-    }
 }
 
 /// Non-secret key-source descriptor persisted in the [`StoreMarker`].
@@ -182,6 +174,9 @@ pub struct StoreMarker {
     pub created_at: String,
     /// Egregore version that created the store.
     pub created_by: String,
+    /// What the right key gives ([`key_check`]). It says nothing of the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_check: Option<String>,
 }
 
 impl StoreMarker {
@@ -201,12 +196,13 @@ impl StoreMarker {
             key_source,
             created_at,
             created_by: env!("CARGO_PKG_VERSION").to_owned(),
+            key_check: None,
         }
     }
 }
 
 /// Encrypted-store errors. Every variant carries a stable machine code as its
-/// `Display` prefix so CLI and daemon surfaces can match on it.
+/// `Display` prefix so callers can match on it.
 #[derive(Debug, thiserror::Error)]
 pub enum EncryptedStoreError {
     /// The requested mode disagrees with the store's durable state.
@@ -259,40 +255,6 @@ impl EncryptedStoreError {
             Self::KeyError { .. } => ENCRYPTED_STORE_KEY_ERROR_CODE,
             Self::MarkerUnreadable { .. } => "store_marker_unreadable",
             Self::InvalidOptions { .. } => "invalid_encryption_options",
-        }
-    }
-
-    /// Convert into the adapter-layer error type used by store opens.
-    #[must_use]
-    pub fn to_adapter_error(&self) -> crate::adapters::AdapterError {
-        use crate::adapters::AdapterError;
-        match self {
-            Self::StorageModeMismatch { data_dir, message } => AdapterError::StorageModeMismatch {
-                data_dir: data_dir.clone(),
-                message: message.clone(),
-            },
-            Self::KeyUnavailable {
-                key_source,
-                message,
-            } => AdapterError::EncryptedStoreKeyUnavailable {
-                key_source: key_source.clone(),
-                message: message.clone(),
-            },
-            Self::KeyError {
-                key_source,
-                message,
-            } => AdapterError::EncryptedStoreKeyError {
-                key_source: key_source.clone(),
-                message: message.clone(),
-            },
-            Self::MarkerUnreadable { data_dir, message } => AdapterError::Rejected {
-                record_id: "embedded-store".to_owned(),
-                message: format!("store marker unreadable for {data_dir}: {message}"),
-            },
-            Self::InvalidOptions { message } => AdapterError::Rejected {
-                record_id: "embedded-store".to_owned(),
-                message: message.clone(),
-            },
         }
     }
 }
@@ -379,7 +341,7 @@ pub fn write_marker(data_dir: &Path, marker: &StoreMarker) -> Result<(), Encrypt
 /// file) is the key-source authority, so the full source descriptor is not
 /// needed here. A present-but-unparseable authority fails closed.
 fn read_engine_authority_enabled(data_dir: &Path) -> Result<Option<bool>, EncryptedStoreError> {
-    let path = data_dir.join("encryption.state");
+    let path = data_dir.join(AUTHORITY_FILE);
     let body = match fs::read_to_string(&path) {
         Ok(body) => body,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -410,6 +372,32 @@ fn read_engine_authority_enabled(data_dir: &Path) -> Result<Option<bool>, Encryp
         data_dir: data_dir.display().to_string(),
         message: "encryption.state has no enabled= line; manual intervention required".to_owned(),
     })
+}
+
+/// What a key gives, to tell it from another one later. A key is 32 random
+/// bytes, so nobody finds it from this.
+///
+/// `AletheiaDB` takes a store that another key made for a torn one, and opens it
+/// with nothing in it. The next write would then cut its log. So the key is
+/// checked before the store opens.
+///
+/// # Errors
+///
+/// When the key does not load, such as with a wrong passphrase.
+fn key_check(source: &KeySourceDescriptor) -> Result<String, EncryptedStoreError> {
+    let provider = source.to_provider_config().build_provider();
+    let key = provider.and_then(|provider| provider.get_mek());
+    let key = key.map_err(|error| EncryptedStoreError::KeyError {
+        key_source: source.describe(),
+        message: format!(
+            "{} does not give a key: {error}. Remedy: restore the key file and the passphrase \
+             used at creation, then retry",
+            source.describe()
+        ),
+    })?;
+    let mut hasher = blake3::Hasher::new_derive_key("egregore 2026-12-30 store key check");
+    hasher.update(&*key);
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
 /// Check that the key material a descriptor points at can be loaded, without
@@ -484,16 +472,13 @@ fn check_key_material_available(
 pub struct ResolvedEncryption {
     /// Engine encryption config to install on the open.
     pub config: EncryptionConfig,
-    /// Storage mode the marker/authority resolved to.
-    pub mode: StorageMode,
     /// Pinned non-secret key-source descriptor (`Some` iff encrypted).
     pub key_source: Option<KeySourceDescriptor>,
 }
 
 /// Resolve the [`EncryptionConfig`] for opening `data_dir`, fail-closed.
 ///
-/// This is the single hook every embedded open funnels through
-/// (`EmbeddedAletheiaSink::open_inner`):
+/// Every open of a store asks this first:
 ///
 /// * Marker says encrypted → the engine authority must agree (`enabled=true`);
 ///   the key material must be loadable; returns an enabled config built from
@@ -523,6 +508,15 @@ pub fn resolve_encryption_config(
     match (marker, authority_enabled) {
         (Some(marker), Some(true)) => {
             check_key_material_available(&marker.key_source)?;
+            if let Some(check) = &marker.key_check
+                && *check != key_check(&marker.key_source)?
+            {
+                return Err(classify_encrypted_open_error(
+                    data_dir,
+                    &marker.key_source,
+                    "it is another key than the one at creation",
+                ));
+            }
             let config = EncryptionConfig {
                 enabled: true,
                 algorithm: Algorithm::Auto,
@@ -532,7 +526,6 @@ pub fn resolve_encryption_config(
             };
             Ok(ResolvedEncryption {
                 config,
-                mode: StorageMode::Encrypted,
                 key_source: Some(marker.key_source),
             })
         }
@@ -551,13 +544,12 @@ pub fn resolve_encryption_config(
                 "the engine authority claims {} is encrypted but Egregore has no \
                  storage-mode marker for it (encryption was enabled outside `eg`, or the \
                  marker was deleted); refusing to open rather than guessing the key source. \
-                 Remedy: re-create the store with `eg ingest --encrypted`, or restore the marker.",
+                 Remedy: re-create the store with `eg init --encrypted`, or restore the marker.",
                 data_dir.display()
             ),
         }),
         (None, _) => Ok(ResolvedEncryption {
             config: EncryptionConfig::disabled(),
-            mode: StorageMode::Plaintext,
             key_source: None,
         }),
     }
@@ -589,7 +581,7 @@ pub fn write_fresh_encryption_state(
     data_dir: &Path,
     key_source: &aletheiadb::encryption::KeyProviderConfig,
 ) -> Result<(), EncryptedStoreError> {
-    let state_path = data_dir.join("encryption.state");
+    let state_path = data_dir.join(AUTHORITY_FILE);
     if state_path.exists() {
         return Ok(());
     }
@@ -613,7 +605,7 @@ pub fn write_fresh_encryption_state(
     Ok(())
 }
 
-/// Build the live [`KeyProviderConfig`] from the `eg ingest --encrypted`
+/// Build the live [`KeyProviderConfig`] from the `eg init --encrypted`
 /// flags.
 ///
 /// * `--key-file <path>` alone → raw 32-byte key file.
@@ -718,13 +710,11 @@ fn discard_partial_encrypted_init(data_dir: &Path) -> Result<(), EncryptedStoreE
     Ok(())
 }
 
-/// Decide what `eg ingest --encrypted` should do for `data_dir`.
+/// Decide what `eg init --encrypted` should do for `data_dir`.
 ///
-/// Returns `Ok(Some(key_source))` when the caller must enable encryption after
-/// opening (fresh store), `Ok(None)` when the store is already encrypted (the
-/// `--encrypted` flags are redundant; the pinned marker governs), and
-/// `Err(StorageModeMismatch)` when the store already exists as plaintext —
-/// there is no live migration.
+/// A new directory gets the marker and the key source, so the first open encrypts it. In a
+/// store that is encrypted already, the marker decides and nothing changes. A store
+/// without encryption is refused, because no conversion exists.
 ///
 /// # Errors
 ///
@@ -733,11 +723,11 @@ fn discard_partial_encrypted_init(data_dir: &Path) -> Result<(), EncryptedStoreE
 /// already exists as plaintext, and [`EncryptedStoreError::MarkerUnreadable`]
 /// / [`EncryptedStoreError::KeyUnavailable`] when the marker or authority
 /// cannot be written.
-pub fn prepare_encrypted_ingest(
+pub fn prepare_encrypted_store(
     data_dir: &Path,
     key_file: Option<&Path>,
     passphrase_env: Option<&str>,
-) -> Result<Option<KeyProviderConfig>, EncryptedStoreError> {
+) -> Result<(), EncryptedStoreError> {
     let key_source = key_source_from_flags(key_file, passphrase_env)?;
     // A crash or write failure between the authority file and the marker
     // leaves `encryption.state` alone in the directory. That is a half-
@@ -748,15 +738,19 @@ pub fn prepare_encrypted_ingest(
         // Issue #54: write the authority file and marker before the first
         // open so the engine enables encryption from the start. The marker
         // never leads the authority — the state file is written first.
-        write_fresh_encryption_state(data_dir, &key_source)?;
         if let Some(descriptor) = KeySourceDescriptor::from_provider_config(&key_source) {
-            let marker = StoreMarker::new(descriptor);
+            let check = key_check(&descriptor)?;
+            write_fresh_encryption_state(data_dir, &key_source)?;
+            let marker = StoreMarker {
+                key_check: Some(check),
+                ..StoreMarker::new(descriptor)
+            };
             write_marker(data_dir, &marker)?;
         }
-        return Ok(Some(key_source));
+        return Ok(());
     }
     match read_marker(data_dir)? {
-        Some(_) => Ok(None),
+        Some(_) => Ok(()),
         None => Err(EncryptedStoreError::StorageModeMismatch {
             data_dir: data_dir.display().to_string(),
             message: format!(
@@ -942,9 +936,7 @@ mod tests {
         // The authority file landed but the marker write never did.
         fs::write(data_dir.join("encryption.state"), "version=3\n").expect("stray state");
 
-        let prepared =
-            prepare_encrypted_ingest(&data_dir, Some(&key), None).expect("retry must recover");
-        assert!(prepared.is_some(), "recovered store is initialised fresh");
+        prepare_encrypted_store(&data_dir, Some(&key), None).expect("retry must recover");
         assert!(read_marker(&data_dir).expect("marker").is_some());
     }
 
@@ -958,7 +950,7 @@ mod tests {
         fs::write(data_dir.join("encryption.state"), "x").expect("state");
         fs::write(data_dir.join("wal.log"), "x").expect("real store content");
 
-        let error = prepare_encrypted_ingest(&data_dir, Some(&key), None)
+        let error = prepare_encrypted_store(&data_dir, Some(&key), None)
             .expect_err("a populated store must not be re-initialised");
         assert!(matches!(
             error,

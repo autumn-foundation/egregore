@@ -153,21 +153,6 @@ pub(crate) fn audit_cmd(subcommand: AuditSubcommand) -> Result<()> {
             data_dir,
             format,
         } => audit_evidence_links_cmd(graph.as_deref(), data_dir.as_deref(), format),
-        AuditSubcommand::SchemaConstraints {
-            data_dir,
-            profile,
-            declare,
-            drop,
-            include_foreign,
-            format,
-        } => audit_schema_constraints_cmd(
-            &data_dir,
-            &profile,
-            declare,
-            drop,
-            include_foreign,
-            format,
-        ),
         // Appended (issue #185); kept at the end to minimize cross-lane merge conflicts.
         AuditSubcommand::MemoryEvidenceHealth {
             graph,
@@ -1330,7 +1315,7 @@ fn sample_query_latency(
 #[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_variables))]
 fn measure_data_dir_latency(
     exe: &Path,
-    graph_path: &Path,
+    source_dir: &Path,
     work: &tempfile::TempDir,
     corpus: &crate::query_latency::QueryLatencyCorpus,
     sources: &mut std::collections::BTreeMap<String, crate::query_latency::SourceLatency>,
@@ -1344,22 +1329,22 @@ fn measure_data_dir_latency(
     {
         let data_dir = work.path().join("data-dir");
         let data_dir_str = data_dir.display().to_string();
-        let ingest_status = std::process::Command::new(exe)
-            .args(["ingest"])
-            .arg(graph_path)
-            .args(["--adapter", "embedded", "--data-dir"])
+        let init_status = std::process::Command::new(exe)
+            .arg("init")
+            .arg(source_dir)
+            .arg("--data-dir")
             .arg(&data_dir)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .status()
             .unwrap_or_else(|error| {
-                query_latency_exit("ingest_spawn_error", &data_dir_str, &error.to_string())
+                query_latency_exit("init_spawn_error", &data_dir_str, &error.to_string())
             });
-        if !ingest_status.success() {
+        if !init_status.success() {
             query_latency_exit(
-                "ingest_error",
+                "init_error",
                 &data_dir_str,
-                &format!("`eg ingest` exited with {ingest_status}"),
+                &format!("`eg init` exited with {init_status}"),
             );
         }
         let data_dir_args = vec![
@@ -1440,7 +1425,7 @@ pub(crate) fn audit_query_latency_cmd(
     // embedded feature is enabled; explicitly skipped (never silently
     // dropped) when selected without the feature.
     if measure_data_dir {
-        measure_data_dir_latency(&exe, &graph_path, &work, &corpus, &mut sources);
+        measure_data_dir_latency(&exe, &source_dir, &work, &corpus, &mut sources);
     }
 
     let ok = sources.values().all(|source| source.pass);
@@ -2481,57 +2466,52 @@ fn build_symbol_latency_fixture(
         .filter(|line| !line.trim().is_empty())
         .count() as u64;
 
-    // Ingest into an embedded store (timed separately). The queries
-    // themselves run against the JSONL stores; this phase exists so the
-    // report carries the ingest cost honestly instead of hiding it.
-    let ingest_phase = if cfg!(feature = "embedded-aletheiadb") {
+    // Make a store (timed separately). The queries themselves run against the
+    // JSONL files; this phase exists so the report carries the cost of a store
+    // honestly instead of hiding it.
+    let init_phase = if cfg!(feature = "embedded-aletheiadb") {
         let data_dir = work.path().join("embedded-store");
-        let ingest_start = Instant::now();
+        let init_start = Instant::now();
         let output = std::process::Command::new(exe)
             .args([
-                "ingest",
-                &scan_store.display().to_string(),
-                "--adapter",
-                "embedded",
+                "init",
+                &history_repo.display().to_string(),
                 "--data-dir",
                 &data_dir.display().to_string(),
             ])
             .output();
-        let ingest_ms = ingest_start.elapsed().as_secs_f64() * 1000.0;
+        let init_ms = init_start.elapsed().as_secs_f64() * 1000.0;
         match output {
-            Ok(completed) if completed.status.success() => {
-                summarize_setup_phase("ingest", ingest_ms)
-            }
+            Ok(completed) if completed.status.success() => summarize_setup_phase("init", init_ms),
             Ok(completed) => skipped_setup_phase(
-                "ingest",
+                "init",
                 &format!(
-                    "ingest exited {}: {}",
+                    "init exited {}: {}",
                     completed.status.code().unwrap_or(-1),
                     String::from_utf8_lossy(&completed.stderr).trim()
                 ),
             ),
-            Err(error) => skipped_setup_phase("ingest", &error.to_string()),
+            Err(error) => skipped_setup_phase("init", &error.to_string()),
         }
     } else {
         skipped_setup_phase(
-            "ingest",
+            "init",
             "embedded-aletheiadb feature not enabled in this build",
         )
     };
 
     // Embedding setup: no measured query needs embeddings (all four classes
     // are structural), so setup is recorded, not performed. Resolving the
-    // model is local and timed; materializing it would download the model on
-    // first `eg ingest --embed`, which is network-dependent and explicitly
-    // out of this benchmark's local-first contract.
+    // model is local and timed; the first search by meaning downloads it, which
+    // is explicitly out of this benchmark's local-first contract.
     let embedding_phase = if cfg!(feature = "embeddings") {
         let resolve_start = Instant::now();
-        let (model, _) = resolve_embed_model(None);
+        let model = crate::project_config::default_embedding_model();
         let resolve_ms = resolve_start.elapsed().as_secs_f64() * 1000.0;
         let mut phase = summarize_setup_phase("embedding-setup", resolve_ms);
         phase.skipped = true;
         phase.skip_reason = Some(format!(
-            "no measured query requires embeddings; first `eg ingest --embed` would download the resolved model `{model}` (network)"
+            "no measured query requires embeddings; the first search by meaning would download the resolved model `{model}` (network)"
         ));
         phase
     } else {
@@ -2552,7 +2532,7 @@ fn build_symbol_latency_fixture(
         setup_phases: vec![
             summarize_setup_phase("cold-scan", scan_ms),
             summarize_setup_phase("history-replay", replay_ms),
-            ingest_phase,
+            init_phase,
             embedding_phase,
         ],
     }
@@ -3173,7 +3153,7 @@ pub(crate) fn audit_citations_cmd(
     // embedded store needs the explicit history-inclusive load.
     // Surface a history-load failure rather than silently auditing current-only
     // rows (the public `eg query evidence-freshness --data-dir` uses `?`).
-    let freshness_records = effective_data_dir.map(|dir| match load_records_from_db_history(dir) {
+    let freshness_records = effective_data_dir.map(|dir| match load_records_from_db(dir) {
         Ok(records) => records,
         Err(error) => {
             eprintln!("{error}");
@@ -3259,7 +3239,7 @@ pub(crate) fn audit_memory_health_cmd(
     });
     let effective_data_dir = store_copy.as_ref().map(|(path, _guard)| path.as_path());
 
-    let records = match load_query_records_history(graph, effective_data_dir) {
+    let records = match load_query_records(graph, effective_data_dir) {
         Ok(records) => records,
         Err(error) => {
             eprintln!("{error}");
@@ -3313,7 +3293,7 @@ pub(crate) fn audit_evidence_links_cmd(
     // tombstoned code target's path/span. `--graph` JSONL already carries that
     // history; `--data-dir` reads the superseded-inclusive view of the copy. The
     // loader enforces exactly-one-of `--graph`/`--data-dir` (both/neither exit 2).
-    let records = match load_query_records_history(graph, effective_data_dir) {
+    let records = match load_query_records(graph, effective_data_dir) {
         Ok(records) => records,
         Err(error) => {
             eprintln!("{error}");
@@ -3419,18 +3399,18 @@ pub(crate) fn collect_semantic_input(
     let Some(dir) = data_dir else {
         return SemanticInput::default();
     };
-    let Ok(sink) = EmbeddedAletheiaSink::open_read_snapshot(dir) else {
+    let Ok(vectors) = meaning::Vectors::open(dir, meaning::Topic::Code) else {
         return SemanticInput::Disabled {
             reason: "embedded_store_unavailable",
         };
     };
-    let Ok(query_vector) = embed_query_text("foo") else {
+    let Ok(query_vector) = vectors.embed("foo") else {
         return SemanticInput::Disabled {
             reason: "embedding_unavailable",
         };
     };
     let fetch = records.len().max(10);
-    let Ok(mut matches) = sink.semantic_search(&query_vector, fetch) else {
+    let Ok(mut matches) = vectors.search(records, &query_vector, fetch) else {
         return SemanticInput::Disabled {
             reason: "semantic_index_unavailable",
         };
@@ -3516,7 +3496,7 @@ pub(crate) fn audit_memory_evidence_health_cmd(
     // latest-write-wins liveness rule. `--graph` JSONL already carries that
     // history; `--data-dir` reads the history-inclusive view of the copy. The
     // loader enforces exactly-one-of `--graph`/`--data-dir` (both/neither exit 2).
-    let records = match load_query_records_history(graph, effective_data_dir) {
+    let records = match load_query_records(graph, effective_data_dir) {
         Ok(records) => records,
         Err(error) => {
             eprintln!("{error}");

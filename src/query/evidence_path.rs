@@ -451,10 +451,9 @@ pub fn evidence_path(
     //
     // A `--graph` JSONL from `scan`/`ingest` is an APPEND-ONLY history: a
     // non-temporal node/edge re-ingested AFTER its own tombstone revives the id.
-    // Embedded `EmbeddedAletheiaSink::read_all_records` (src/adapters/aletheiadb.rs)
-    // already collapses to this current state, so the shared [`Liveness`] gate
-    // reports a tombstone ACTIVE only when it is the id's most recent write —
-    // provably equivalent to embedded's per-tombstone staleness check — and keeps
+    // A read of a store gives this current state already, so the shared
+    // [`Liveness`] gate reports a tombstone ACTIVE only when it is the id's most
+    // recent write, and keeps
     // a SEPARATE edge-only latest-version map (issue #391) for the adjacency read
     // below, so the two supported transports agree (Codex #247 finding, issue
     // #421). See `super::liveness` for the full rationale.
@@ -906,10 +905,8 @@ mod tests {
     #[test]
     fn reingested_node_after_tombstone_is_live_endpoint() {
         // `--graph` append order: node X, Tombstone(X), node X again (restoration).
-        // Embedded `read_all_records` drops the stale tombstone and keeps X live
-        // (see `read_all_records_includes_restored_node_when_tombstone_is_stale`
-        // in src/adapters/aletheiadb.rs) because a later node write supersedes the
-        // tombstone; the `--graph` path must AGREE — latest write for an id wins.
+        // A store keeps X live, because the later write counts. The `--graph` path must
+        // agree: the latest write for an id wins.
         let obs = memory_node("agent_memory:v1:obs");
         let sym = code_symbol("codegraph:v5:sym", "src/lib.rs", "foo");
         let tomb = tombstone("codegraph:v5:sym");

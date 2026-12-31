@@ -457,68 +457,6 @@ fn text_gives_the_line_to_fix_and_where_the_code_went() {
     }
 }
 
-/// A store answers as its graph does, and a refresh's deletion counts too.
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn a_store_answers_like_the_graph_and_knows_refresh_deletions() {
-    let fx = fixture();
-    let store = fx.dir.path().join("store");
-    let source = ["--data-dir", text(&store)];
-    eg_ok(&[
-        "ingest",
-        text(&fx.graph),
-        "--adapter",
-        "embedded",
-        "--data-dir",
-        text(&store),
-    ]);
-    assert_eq!(
-        fx.raw(&["--graph", text(&fx.graph)], &[]),
-        fx.raw(&source, &[])
-    );
-
-    // Uncommitted: `util::helper` goes, so `helper` in the guide goes stale.
-    write(&fx.repo, &[("src/util.rs", "pub fn other() {}\n")]);
-    eg_ok(&["refresh", text(&fx.repo), "--data-dir", text(&store)]);
-    let (code, out) = fx.raw(&source, &["--under", "docs"]);
-    assert_eq!(code, Some(0), "{out}");
-    let answer: Value = serde_json::from_str(&out).expect("JSON");
-    let row = answer["result"]["rows"]
-        .as_array()
-        .and_then(|rows| rows.iter().find(|row| row["written"] == "util::helper()"))
-        .unwrap_or_else(|| panic!("no util::helper row: {out}"));
-    // `helper` still stands in a string.
-    assert_eq!(row["verdict"], "name_reused");
-    assert_eq!(row["current_lead_count"], 0);
-    assert_eq!(row["deleted"]["deletion"]["basis"], "refresh");
-}
-
-/// An evicted repository's names are private: they show in no answer.
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn an_evicted_repository_is_not_on_record() {
-    let fx = fixture();
-    let store = fx.dir.path().join("store");
-    let data_dir = ["--data-dir", text(&store)];
-    let ingest = ["ingest", text(&fx.graph), "--adapter", "embedded"];
-    eg_ok(&[&ingest[..], &data_dir].concat());
-    let repo_id = graph_repository_id(&fx.graph);
-    let evict = [
-        "forget-repo",
-        &repo_id,
-        "--reason",
-        "test eviction",
-        "--transaction-time",
-        "2027-01-01T00:00:00Z",
-        "--confirm",
-    ];
-    eg_ok(&[&evict[..], &data_dir].concat());
-    let (code, out) = fx.raw(&data_dir, &[]);
-    assert_eq!(code, Some(2), "{out}");
-    assert!(out.contains("\"no_deletions_on_record\""), "{out}");
-    assert!(!out.contains("legacy_walk"), "{out}");
-}
-
 /// Two functions of one name, deleted at different times: the later deletion
 /// is cited, at its last recorded lines. Commits made in the same second are
 /// told apart by their ancestry, in any order of the records.
@@ -583,35 +521,4 @@ fn the_latest_deletion_is_cited(days: [u32; 4]) {
     };
     assert_eq!(answer, reversed.ask(&[]).1);
     assert_same_in_both_views(&reversed);
-}
-
-/// A tree outside Git has no commits: only a refresh can delete there, and an
-/// exported graph keeps the retired nodes on their own lines.
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn a_refresh_outside_git_is_a_deletion_on_record() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let repo = dir.path().join("repo");
-    let store = dir.path().join("store");
-    let graph = dir.path().join("graph.jsonl");
-    write(
-        &repo,
-        &[
-            ("Cargo.toml", CARGO),
-            ("src/lib.rs", "pub fn old_name() {}\n"),
-            ("README.md", "`old_name`\n"),
-        ],
-    );
-    let data_dir = ["--data-dir", text(&store)];
-    eg_ok(&["scan", text(&repo), "--out", text(&graph), "--no-index"]);
-    let ingest = ["ingest", text(&graph), "--adapter", "embedded"];
-    eg_ok(&[&ingest[..], &data_dir].concat());
-    write(&repo, &[("src/lib.rs", "pub fn new_name() {}\n")]);
-    eg_ok(&[&["refresh", text(&repo)][..], &data_dir].concat());
-    eg_ok(&[&["export", "--out", text(&graph)][..], &data_dir].concat());
-    let fx = Fixture { dir, repo, graph };
-    let (code, answer) = fx.ask(&[]);
-    assert_eq!(code, Some(0), "{answer}");
-    assert_eq!(rows(&answer), ["README.md:1 gone old_name"]);
-    assert_eq!(answer["result"]["corpus_mode"], "single_snapshot");
 }

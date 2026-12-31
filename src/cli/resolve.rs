@@ -82,7 +82,7 @@ pub(crate) fn fail_resolve_dangling(record_id: &str) -> ! {
 /// Prints one dereferenced record with its drift verdict. `current` is the
 /// record's current-view counterpart (for `drifted`); `detail` explains the
 /// verdict; `corpus` is the `(mode, source, disclaimer)` disclosure triple —
-/// `None` on the daemon path, which answers from the live store directly.
+/// `None` on the write path path, which answers from the live store directly.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn print_resolve_answer<'a>(
     fields: ResolvedRecordFields<'a>,
@@ -169,7 +169,6 @@ pub(crate) fn query_resolve_cmd(
     record_id: &str,
     graph: Option<&Path>,
     data_dir: Option<PathBuf>,
-    #[cfg(feature = "embedded-aletheiadb")] daemon: bool,
     at: Option<&str>,
     as_of: Option<&str>,
     format: OutputFormat,
@@ -196,13 +195,6 @@ pub(crate) fn query_resolve_cmd(
         fail_resolve_input(code, Some(record_id), &message);
     }
 
-    #[cfg(feature = "embedded-aletheiadb")]
-    if daemon {
-        // Clap guarantees `--data-dir` whenever `--daemon` is present.
-        let dir = data_dir.expect("clap requires --data-dir with --daemon");
-        return query_resolve_via_daemon(record_id, &dir, at, as_of, format);
-    }
-
     // Transport selection mirrors the `query file` temporal lane: the ById
     // fast path applies only to unscoped --graph reads, where a whole-file
     // scan is pure waste; history reads and --data-dir reads use the
@@ -219,7 +211,7 @@ pub(crate) fn query_resolve_cmd(
             };
             load_records_from_jsonl_selected(graph_path, &selector)?
         }
-        (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+        (None, Some(dir)) => load_records_from_db(dir)?,
         (Some(_), Some(_)) => {
             anyhow::bail!("provide only one of --graph or --data-dir, not both")
         }
@@ -303,103 +295,6 @@ pub(crate) fn query_resolve_cmd(
         current_coords,
         detail,
         Some((mode, source, disclaimer)),
-        format,
-    )?;
-    Ok(())
-}
-
-/// Resolves a handle through the running daemon (issue #160): the daemon's
-/// `get_records` verb reads the current view by id, suppressing actively
-/// tombstoned records (issue #231). Eviction is applied client-side to match
-/// The `resolve_record` verb answer, deserialized. Field-for-field the CLI's
-/// [`ResolveAnswer`]; `verdict` drives the exit code.
-#[cfg(feature = "embedded-aletheiadb")]
-#[derive(serde::Deserialize)]
-struct DaemonResolveAnswer {
-    kind: String,
-    name: Option<String>,
-    repo_relative_path: Option<String>,
-    span: Option<SourceSpan>,
-    git_commit: Option<String>,
-    valid_time: Option<String>,
-    verdict: String,
-    detail: Option<String>,
-    current_repo_relative_path: Option<String>,
-    current_span: Option<SourceSpan>,
-}
-
-/// Resolves through the daemon's `resolve_record` verb (issue #160): the
-/// verdict is computed server-side, so `--at`/`--as-of` work here exactly as
-/// they do on the local transports. Tombstone handling (forget exemption,
-/// eviction suppression) lives in the verb; no client-side store copy.
-#[cfg(feature = "embedded-aletheiadb")]
-fn query_resolve_via_daemon(
-    record_id: &str,
-    data_dir: &Path,
-    at: Option<&str>,
-    as_of: Option<&str>,
-    format: OutputFormat,
-) -> Result<()> {
-    let client = DaemonClient::from_data_dir(data_dir)
-        .with_context(|| format!("failed to connect to daemon at {}", data_dir.display()))?;
-    let params = serde_json::json!({
-        "record_id": record_id,
-        "at": at,
-        "as_of": as_of,
-    });
-    let values = match client.query_verb("resolve_record", &params, None) {
-        Ok(values) => values,
-        Err(error) => {
-            if let Some(rejection) = error.downcast_ref::<crate::daemon::DaemonQueryRejection>() {
-                match rejection.code.as_str() {
-                    "dangling_handle" => fail_resolve_dangling(record_id),
-                    "malformed_handle"
-                    | "unsupported_handle_domain"
-                    | "ambiguous_commit_prefix" => fail_resolve_input(
-                        &rejection.code,
-                        Some(record_id),
-                        rejection.message.as_str(),
-                    ),
-                    _ => {}
-                }
-            }
-            return Err(error);
-        }
-    };
-    let raw = values
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| fail_resolve_dangling(record_id));
-    let answer: DaemonResolveAnswer = serde_json::from_value(raw)
-        .with_context(|| "daemon resolve_record returned a malformed answer")?;
-    let verdict = match answer.verdict.as_str() {
-        "valid" => ResolveVerdict::Valid,
-        "drifted" => ResolveVerdict::Drifted,
-        // The verb answers dangling as an error; a `dangling` verdict string
-        // here would be a protocol violation — treat it as dangling anyway.
-        "dangling" => fail_resolve_dangling(record_id),
-        other => anyhow::bail!("daemon resolve_record returned unknown verdict '{other}'"),
-    };
-    let fields = ResolvedRecordFields {
-        kind: &answer.kind,
-        name: answer.name.as_deref(),
-        repo_relative_path: answer.repo_relative_path.as_deref(),
-        span: answer.span,
-        git_commit: answer.git_commit.as_deref(),
-        valid_time: answer.valid_time.as_deref(),
-    };
-    // The daemon answers from the live store and discloses no corpus mode;
-    // the verb already computed the drift verdict server-side.
-    print_resolve_answer(
-        fields,
-        record_id,
-        verdict,
-        Some((
-            answer.current_repo_relative_path.as_deref(),
-            answer.current_span,
-        )),
-        answer.detail,
-        None,
         format,
     )?;
     Ok(())

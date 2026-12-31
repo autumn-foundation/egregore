@@ -7,6 +7,8 @@ Proposed, 2026-12-14. Follow-up to [ADR 0009](0009-per-commit-history-deltas.md)
 work: every commit still rebuilds, stamps, redacts and fingerprints the whole
 tree.
 
+> **Update:** replaced by [The Database Is the Engine](the-database-is-the-engine.md).
+
 ## Context
 
 Measured on Egregore's own history (4 cores, ~600k records per commit), a

@@ -8,7 +8,7 @@ The current implemented domain is code graph extraction: current and historical 
 
 ## Current Status
 
-The MVP extraction, CLI, embedded ingest, history replay, incremental cache, semantic drift, and query helper surfaces are implemented with tests.
+Extraction, history replay, the store, the server and every query command are implemented with tests.
 
 Primary commands:
 
@@ -17,14 +17,15 @@ cargo run -- scan . --out graph.jsonl
 cargo run -- scan-history . --out history.graph.jsonl
 cargo run -- inspect graph.jsonl
 cargo run -- ingest graph.jsonl --adapter dry-run
-cargo run -- ingest history.graph.jsonl --adapter embedded --data-dir .egregore
+cargo run -- init . --data-dir .egregore
+cargo run -- refresh . --data-dir .egregore
 ```
 
 The primary binary is `egregore`; `eg` is also built as a short CLI alias.
 
 The surface map in CLAUDE.md names every command and its page in `docs/cli/`.
 
-Egregore links `AletheiaDB` 0.6.0. Do not downgrade a store: only 0.6.0 back to 0.5.0 is safe. See `docs/cli/store-upgrade.md`; CLAUDE.md carries the current dependency pins.
+Egregore links `AletheiaDB` 0.7.0. A store never goes back to an older version: the first open is one way. See `docs/cli/store-upgrade.md`; CLAUDE.md carries the current dependency pins.
 
 ## Check your own patch
 
@@ -53,7 +54,7 @@ Then answer questions against `target/egregore/self.graph.jsonl` (`G` below). Ro
 | Why might a test be flaky? | `eg query test-hazards --test <name as CI prints it> --graph G --format text` | ~8 s |
 | Declared dependency versions | `eg query manifest-deps --name <crate> --graph G --format text` | ~6 s |
 
-Limits: prefer this tree graph. A `scan-history` graph works for the lanes above (they read its head view, ADR 0015) but takes about 50 s and 6.6 GB for this repository's full history; history lanes, `--at` and `--all-history` rebuild only the commits and record kinds they need (ADR 0016), and a read past `--history-budget` (default 1M records, about 9 GB) is refused with `history_read_over_budget`: narrow a history lane with `--max-commits N` or `--commits-since <RFC 3339>` (for example `recency --max-commits 20`, 42 s here). An `eg init` store still loads every stored record. `who-imports` sees `use` declarations only, so a module that callers reach by full path (`crate::history_delta::…`) answers `no_match`; use `transitive-callers` on its functions instead. Calls whose receiver type is unproven are `ambiguous` and link every same-named method. `--max-depth 1` keeps caller lists readable.
+Limits: prefer this tree graph. A `scan-history` graph works for the lanes above (they read its head view, ADR 0015) but takes about 50 s and 6.6 GB for this repository's full history; history lanes, `--at` and `--all-history` rebuild only the commits and record kinds they need (ADR 0016), and a read past `--history-budget` (default 1M records, about 9 GB) is refused with `history_read_over_budget`: narrow a history lane with `--max-commits N` or `--commits-since <RFC 3339>` (for example `recency --max-commits 20`, 42 s here). `who-imports` sees `use` declarations only, so a module that callers reach by full path (`crate::history_delta::…`) answers `no_match`; use `transitive-callers` on its functions instead. Calls whose receiver type is unproven are `ambiguous` and link every same-named method. `--max-depth 1` keeps caller lists readable.
 
 ## Working Rules
 
@@ -63,7 +64,7 @@ Limits: prefer this tree graph. A `scan-history` graph works for the lanes above
 - Keep deterministic code facts separate from agent-authored observations through typed nodes, provenance, and evidence links.
 - History replay must read Git objects without mutating the user's active checkout.
 - Prefer Tree-sitter for syntax parsing rather than ad hoc regex parsing.
-- Keep AletheiaDB writes behind an adapter so embedded, daemon, SDK, or CLI transports can swap without changing the extractor.
+- Keep the database behind `src/engine/store`. Nothing else opens it.
 - Use the published `aletheiadb` crate. Do not use a local path dependency.
 - Do not depend on `embed_anything` directly. Use AletheiaDB's `embeddings` feature and re-export boundary.
 - Keep `.cargo/config.toml`'s MSVC C++ CRT flag unless the upstream tokenizers/esaxx-rs link mismatch is fixed.

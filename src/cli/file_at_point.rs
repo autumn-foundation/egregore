@@ -1,56 +1,5 @@
 use super::*;
 
-#[cfg(feature = "embedded-aletheiadb")]
-pub(crate) fn query_file_via_daemon(
-    path: &str,
-    data_dir: &Path,
-    repo: Option<&str>,
-    corpus: DaemonCorpus,
-    format: OutputFormat,
-    role: RoleFilter,
-) -> Result<()> {
-    let client = DaemonClient::from_data_dir(data_dir)
-        .with_context(|| format!("failed to connect to daemon at {}", data_dir.display()))?;
-    let mut params = serde_json::json!({ "repo_relative_path": path });
-    if let Some(repo) = repo {
-        params["repo"] = serde_json::json!(repo);
-    }
-    if corpus == DaemonCorpus::AllHistory {
-        params["all_history"] = serde_json::json!(true);
-    }
-    let mut result = client
-        .query_verb_raw("file_defines", &params, None)
-        .map_err(|e| surface_daemon_selector_rejection(e, repo))?;
-    corpus.check_and_stamp(&mut result, true)?;
-    // Forward the daemon's repository-scope diagnostics (e.g.
-    // `excluded_other_repositories`) to stderr so the daemon-routed CLI keeps
-    // the same machine-readable contract as the local path (issue #67).
-    if let Some(diagnostics) = result.get("diagnostics").and_then(|v| v.as_array()) {
-        for diagnostic in diagnostics {
-            eprintln!("{}", history_window::to_json(diagnostic)?);
-        }
-    }
-    let records = result
-        .get("records")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    // Role scope (issue #238) applies client-side, like the symbol daemon
-    // path: the daemon verb predates the selector.
-    let records: Vec<serde_json::Value> = records
-        .into_iter()
-        .filter(|rec| role.matches(daemon_record_role(rec)))
-        .collect();
-    if records.is_empty() {
-        eprintln!("error: no match found for file `{path}`");
-        std::process::exit(2);
-    }
-    for rec in &records {
-        print_daemon_symbol_record(rec, format)?;
-    }
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // query file
 // ---------------------------------------------------------------------------

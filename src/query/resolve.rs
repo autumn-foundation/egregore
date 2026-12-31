@@ -4,9 +4,9 @@
 //! This module owns the pure semantics — dereferencing a cited
 //! `codegraph:vN:<suffix>` handle to its record and deriving the closed
 //! `valid | drifted | dangling` verdict — shared by the `--graph`/`--data-dir`
-//! CLI path (`crate::cli::resolve`) and the daemon's `resolve_record` query
+//! CLI path (`crate::cli::resolve`) and the write path's `resolve_record` query
 //! verb. CLI rendering (JSON/text answers, error envelopes, exit codes) stays
-//! in `crate::cli::resolve`; the daemon wire format stays in `crate::daemon`.
+//! in `crate::cli::resolve`.
 
 use std::collections::{BTreeSet, HashSet};
 
@@ -34,18 +34,7 @@ pub enum ResolveVerdict {
     Dangling,
 }
 
-impl ResolveVerdict {
-    /// The wire string for this verdict.
-    #[must_use]
-    #[cfg_attr(not(feature = "embedded-aletheiadb"), allow(dead_code))]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Valid => "valid",
-            Self::Drifted => "drifted",
-            Self::Dangling => "dangling",
-        }
-    }
-}
+impl ResolveVerdict {}
 
 /// Why a handle was rejected before any store was touched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,27 +108,6 @@ fn temporal_commit_if_prefix<'a>(record: &'a GraphRecord, prefix: &str) -> Optio
     } else {
         None
     }
-}
-
-/// Ids carrying an ordinary `forget` tombstone (issue #231).
-///
-/// Repository-eviction tombstones (issue #472) are NOT included here; they
-/// are computed separately via `crate::repo_evict::active_eviction_tombstoned_ids`
-/// because they suppress temporal snapshots too, while `forget` tombstones
-/// keep the temporal exemption.
-#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(dead_code))]
-pub fn forget_tombstoned_ids(records: &[GraphRecord]) -> BTreeSet<&str> {
-    records
-        .iter()
-        .filter_map(|record| match record {
-            GraphRecord::Tombstone { deleted_id, .. }
-                if !crate::repo_evict::is_eviction_tombstone(record) =>
-            {
-                Some(deleted_id.as_str())
-            }
-            _ => None,
-        })
-        .collect()
 }
 
 /// Dereferences `id` in the current view: the head version wins by valid
@@ -328,7 +296,7 @@ pub fn drift_verdict_for(
 }
 
 /// The citation fields of a dereferenced record, shared by the CLI answer
-/// body and the daemon `resolve_record` verb so both transports report the
+/// body and the write path `resolve_record` verb so both transports report the
 /// same coordinates for the same record.
 #[derive(Debug, Clone, Copy)]
 pub struct ResolvedRecordFields<'a> {
@@ -416,13 +384,6 @@ mod tests {
 
     const ID: &str =
         "codegraph:v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-
-    #[test]
-    fn verdict_strings_are_snake_case() {
-        assert_eq!(ResolveVerdict::Valid.as_str(), "valid");
-        assert_eq!(ResolveVerdict::Drifted.as_str(), "drifted");
-        assert_eq!(ResolveVerdict::Dangling.as_str(), "dangling");
-    }
 
     #[test]
     fn current_record_picks_the_head_version() {
@@ -575,21 +536,5 @@ mod tests {
         assert_eq!(pinned.id(), current.id());
         let (verdict, _) = drift_verdict_for(&pinned, Some(&current));
         assert_eq!(verdict, ResolveVerdict::Drifted);
-    }
-
-    #[test]
-    fn forget_tombstoned_ids_collects_deleted_ids() {
-        let record = symbol_node(ID, "src/lib.rs", 1, "aaa", "2026-03-01T00:00:00Z");
-        let tombstone = node_fixture(serde_json::json!({
-            "record_type": "tombstone",
-            "id": "codegraph:v1:tombstone0000000000000000000000000000000000000000000000000000",
-            "schema_version": 1,
-            "deleted_id": ID,
-            "summary": "forget",
-        }));
-        let records = vec![record, tombstone];
-        let deleted = forget_tombstoned_ids(&records);
-        assert!(deleted.contains(ID));
-        assert_eq!(deleted.len(), 1);
     }
 }

@@ -3,7 +3,7 @@ use super::*;
 /// Runs `eg repos` (issue #193): catalog a store's repositories with the
 /// selectors that scope #67 repository-scoped queries.
 ///
-/// Reads an embedded `--data-dir` store directly — no daemon, no network, no
+/// Reads an embedded `--data-dir` store directly — no network, no
 /// embeddings — or a `--graph` JSONL file, and lists every live repository
 /// with its stable record ID, its `identity_source`, the human-usable scope
 /// selector the `--repo` query lanes accept verbatim, a node count, and a
@@ -30,13 +30,13 @@ pub(crate) fn repos_cmd(
         // The throwaway-copy read keeps the strict read-only guarantee:
         // opening the embedded engine in place re-persists its on-disk
         // index files, so the original store is never touched.
-        (None, Some(dir)) => load_records_from_data_dir_readonly(dir)
+        (None, Some(dir)) => load_records_from_db(dir)
             .with_context(|| format!("failed to read embedded store {}", dir.display()))?,
         (Some(_), Some(_)) => {
             anyhow::bail!("provide only one of --graph or --data-dir, not both")
         }
         (None, None) => match config_data_dir() {
-            Some(dir) => load_records_from_data_dir_readonly(&dir)
+            Some(dir) => load_records_from_db(&dir)
                 .with_context(|| format!("failed to read embedded store {}", dir.display()))?,
             None => anyhow::bail!("provide --graph <path> or --data-dir <path>"),
         },

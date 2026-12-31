@@ -1,3 +1,5 @@
+#[cfg(feature = "embedded-aletheiadb")]
+use super::engine_write::WriteStore;
 use super::*;
 
 #[allow(
@@ -30,13 +32,9 @@ pub(crate) fn decide_cmd(
     } else if let Some(dir) = &data_dir {
         #[cfg(feature = "embedded-aletheiadb")]
         {
-            validate_existing_embedded_store(dir)?;
-            let sink = EmbeddedAletheiaSink::open(dir)
-                .with_context(|| format!("failed to open embedded store {}", dir.display()))?;
-            let db_recs = sink
-                .read_all_records()
-                .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))?;
-            sink_opt = Some(sink);
+            let mut store = WriteStore::open(dir)?;
+            let db_recs = store.records()?;
+            sink_opt = Some(store);
             db_recs
         }
         #[cfg(not(feature = "embedded-aletheiadb"))]
@@ -53,17 +51,13 @@ pub(crate) fn decide_cmd(
     {
         #[cfg(feature = "embedded-aletheiadb")]
         {
-            let sink = if let Some(s) = sink_opt.take() {
-                s
-            } else {
-                EmbeddedAletheiaSink::open(dir)
-                    .with_context(|| format!("failed to open embedded store {}", dir.display()))?
-            };
-
             let store_exists = fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some());
+            let mut sink = match sink_opt.take() {
+                Some(store) => store,
+                None => WriteStore::open_or_make(dir)?,
+            };
             let db_records = if store_exists {
-                sink.read_all_records()
-                    .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))?
+                sink.records()?
             } else {
                 Vec::new()
             };
@@ -111,10 +105,10 @@ pub(crate) fn decide_cmd(
         })?;
     }
 
-    if let Some(dir) = data_dir {
+    if data_dir.is_some() {
         #[cfg(feature = "embedded-aletheiadb")]
         {
-            let mut sink = sink_opt.take().unwrap();
+            let sink = sink_opt.take().unwrap();
             let edges = crate::decide::synthesize_user_context_edges(&records, &generated);
 
             let mut source_records_to_persist = Vec::new();
@@ -125,7 +119,7 @@ pub(crate) fn decide_cmd(
             let mut validation_edges = Vec::new();
             if let Some(cand) = records.iter().rfind(|r| r.id() == req.candidate_id) {
                 let val_edges =
-                    crate::daemon::validate_promote_candidate_for_cli(cand, &records, &sink)
+                    crate::memory_rules::validate_promote_candidate_for_cli(cand, &records, &sink)
                         .context("Candidate validation failed")?;
                 validation_edges = val_edges;
 
@@ -256,7 +250,7 @@ pub(crate) fn decide_cmd(
                     continue;
                 }
                 if rec.id().starts_with("agent_memory:v1:") {
-                    crate::daemon::validate_agent_memory_record_for_cli(rec, &records, &sink)
+                    crate::memory_rules::validate_agent_memory_record_for_cli(rec, &records, &sink)
                         .context("Copied evidence record validation failed")?;
                     if let GraphRecord::Node {
                         id,
@@ -305,9 +299,10 @@ pub(crate) fn decide_cmd(
                         }
                     }
                 } else if rec.id().starts_with("user_context:v1:") {
-                    let edges =
-                        crate::daemon::validate_user_context_record_for_cli(rec, &records, &sink)
-                            .context("Copied user-context record validation failed")?;
+                    let edges = crate::memory_rules::validate_user_context_record_for_cli(
+                        rec, &records, &sink,
+                    )
+                    .context("Copied user-context record validation failed")?;
                     copied_synthesized_edges.extend(edges);
                 }
 
@@ -473,19 +468,10 @@ pub(crate) fn decide_cmd(
                 .filter(|r| !generated_ids.contains(r.id()))
                 .collect();
             all_records.extend(source_records_filtered);
-            let report = ingest_records(&all_records, &mut sink);
-            if !report.is_success() {
-                for failure in &report.failures {
-                    eprintln!("{}: {}", failure.record_id, failure.message);
-                }
-                anyhow::bail!("failed to write decision records to store");
-            }
-            sink.persist_indexes()
-                .with_context(|| format!("failed to persist embedded store {}", dir.display()))?;
+            sink.write(&all_records, "decision records")?;
         }
         #[cfg(not(feature = "embedded-aletheiadb"))]
         {
-            let _ = dir;
             anyhow::bail!("--data-dir requires the embedded-aletheiadb feature");
         }
     }

@@ -46,8 +46,9 @@ eg link-evidence \
 eg inspect linked.jsonl
 
 # 5. Ingest into a local store for later querying
-cat code_graph.jsonl agent_session.jsonl linked.jsonl > combined.jsonl
-eg ingest combined.jsonl --adapter embedded --data-dir .egregore
+cat agent_session.jsonl linked.jsonl > reports.jsonl
+eg init . --data-dir .egregore
+eg ingest reports.jsonl --adapter embedded --data-dir .egregore
 ```
 
 ## Inspecting resolved vs. unresolved evidence links

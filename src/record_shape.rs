@@ -1,16 +1,12 @@
 //! What a whole-store pass reads of a record.
 //!
-//! Liveness, repository ownership, freshness and the explorer each walk every
-//! record of a store and read a few fields of it. A [`GraphRecord`] is as wide
-//! as its widest node, so a reader that keeps one per record pays for fields
-//! that those passes never touch. They take a [`RecordShape`] instead: a
-//! `GraphRecord` has one, and so does what a pass borrows from the engine. One
-//! rule then answers for both.
+//! Liveness, repository ownership and freshness each walk every record and
+//! read a few fields of it. They take a [`RecordShape`], which names those
+//! fields once.
 
 use crate::ir::{
     EdgeLabel, GraphRecord, NodeKind, RepositoryIdentityPayload, SourceSnapshotPayload,
 };
-use crate::schema_version::node_domain;
 
 /// A record that a whole-store pass can read.
 pub trait RecordShape {
@@ -39,20 +35,10 @@ pub struct NodeShape<'a> {
     pub id: &'a str,
     /// Node kind.
     pub kind: NodeKind,
-    /// The `domain` field of the record, as stored. See [`Self::domain`].
-    pub stored_domain: Option<&'a str>,
     /// Repository-relative path.
     pub path: Option<&'a str>,
     /// Human-readable name.
     pub name: Option<&'a str>,
-    /// Title of an agent or project record.
-    pub title: Option<&'a str>,
-    /// Language-specific symbol category.
-    pub symbol_kind: Option<&'a str>,
-    /// Human-readable summary.
-    pub summary: &'a str,
-    /// The first and last line of the span, one-based.
-    pub lines: Option<(usize, usize)>,
     /// Whether the record is a version of a history.
     pub temporal: bool,
     /// The identity of a `Repository` node.
@@ -65,14 +51,6 @@ pub struct NodeShape<'a> {
     pub drift: Option<(&'a str, &'a str)>,
     /// The repository that a log-domain node names.
     pub log_repository: Option<&'a str>,
-}
-
-impl<'a> NodeShape<'a> {
-    /// The version domain of the node.
-    #[must_use]
-    pub fn domain(&self) -> &'a str {
-        node_domain(self.id, self.kind.as_str(), self.stored_domain)
-    }
 }
 
 /// The fields of one edge.
@@ -97,13 +75,8 @@ impl RecordShape for GraphRecord {
             Self::Node {
                 id,
                 kind,
-                domain,
                 repo_relative_path,
                 name,
-                title,
-                symbol_kind,
-                summary,
-                span,
                 temporal,
                 repository_identity,
                 source_snapshot,
@@ -114,13 +87,8 @@ impl RecordShape for GraphRecord {
             } => Shape::Node(NodeShape {
                 id,
                 kind: *kind,
-                stored_domain: domain.as_deref(),
                 path: repo_relative_path.as_deref(),
                 name: name.as_deref(),
-                title: title.as_deref(),
-                symbol_kind: symbol_kind.as_deref(),
-                summary,
-                lines: span.as_ref().map(|span| (span.start_line, span.end_line)),
                 temporal: temporal.is_some(),
                 repository_identity: repository_identity.as_deref(),
                 source_snapshot: source_snapshot.as_deref(),

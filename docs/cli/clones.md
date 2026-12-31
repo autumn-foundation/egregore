@@ -23,7 +23,6 @@ emitted** — only the shared normalized-content hash plus bounded handles.
 ```text
 eg query clones --graph <PATH>    [--repo <SELECTOR>] [--min-size N] [--limit N] [--format json|text]
 eg query clones --data-dir <DIR>  [--repo <SELECTOR>] [--min-size N] [--limit N] [--format json|text]
-eg query clones --data-dir <DIR> --daemon [--repo <SELECTOR>] [--min-size N] [--limit N] [--format json|text]
 ```
 
 ```sh
@@ -37,8 +36,7 @@ eg query clones --graph graph.jsonl --min-size 3 --limit 10 --format text
 | Argument | Required | Description |
 |----------|----------|-------------|
 | `--graph <PATH>` | one of | Graph JSONL produced by `eg scan`. |
-| `--data-dir <DIR>` | one of | Embedded `AletheiaDB` store populated by `eg ingest --adapter embedded` from a scan graph. Providing both `--graph` and `--data-dir` is an error. |
-| `--daemon` | no | Route the query through the running daemon (requires `--data-dir`, conflicts with `--graph`). The daemon computes the same report via the shared query layer and the CLI prints the same envelope. |
+| `--data-dir <DIR>` | one of | A store of [`eg init`](init.md). Providing both `--graph` and `--data-dir` is an error. |
 | `--repo <SELECTOR>` | no | Restrict classes to one repository (see [Repository scope](query.md#repository-scope---repo-issue-67)). Unknown or ambiguous selectors exit `1` with the standard machine-readable stderr diagnostic. |
 | `--min-size N` | no | Minimum clone-class size: only classes with at least `N` members are reported. **Default `2`.** Values below `2` are rejected with an `invalid_min_size` diagnostic on stderr and exit `1`. |
 | `--limit N` | no | Maximum clone classes returned. **Default `50`, maximum `500`.** Values outside `1..=500` are rejected with an `invalid_limit` diagnostic on stderr and exit `1`. |
@@ -60,7 +58,7 @@ eg query clones --graph graph.jsonl --min-size 3 --limit 10 --format text
   matching the embedded current-state read on both transports.
 - Over a `scan-history` store the classes hold the code at each repository's
   HEAD, one version per symbol: a body that was edited or deleted before HEAD is
-  not a live copy. `--daemon` answers the same (issue #638).
+  not a live copy.
 - In an unscoped multi-repository store, members from different repositories
   can share one class (identical bodies are identical bodies). Members emit
   only the citable handle (`record_id`, `repo_relative_path`, `span`,

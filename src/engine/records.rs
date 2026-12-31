@@ -8,14 +8,22 @@
 //! `docs/schema/lanes.md` lists the differences from a scan.
 
 mod code;
+mod history;
 mod make;
+mod past;
+mod reports;
+
+pub use history::Trees;
+pub use past::Past;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use crate::engine::store::Store;
-use crate::engine::tools::{ToolError, time};
+use crate::engine::store::{Store, ValidTime};
+use crate::engine::tools::view::record_key;
+use crate::engine::tools::{ToolError, questions, time};
 use crate::graph_index::{IndexView, Selector, Table, closure_offsets_in};
 use crate::ir::{GraphRecord, NodeKind, SCHEMA_VERSION, stable_id};
+use crate::query::Held;
 
 use code::Code;
 
@@ -27,7 +35,11 @@ use code::Code;
 /// When the store cannot be read, or its code came from an `eg` that did not
 /// keep what a record ID needs.
 pub fn read(store: &Store, selectors: &[Selector]) -> Result<Vec<GraphRecord>, ToolError> {
-    let code = Code::new(store)?;
+    named(Code::of_head(store)?, selectors)
+}
+
+/// The records of `code` that `selectors` name, and its repositories.
+fn named(code: Code<'_>, selectors: &[Selector]) -> Result<Vec<GraphRecord>, ToolError> {
     let mut offsets: BTreeSet<u64> = code
         .postings(Table::Kind, NodeKind::Repository.as_str())
         .into_iter()
@@ -41,6 +53,109 @@ pub fn read(store: &Store, selectors: &[Selector]) -> Result<Vec<GraphRecord>, T
     code.take(&offsets)
 }
 
+/// The commits of every repository and the files that they changed, with the
+/// commits that merges brought in. The commits of `trees` have their files too.
+///
+/// # Errors
+///
+/// As [`read`], and when an older `eg` wrote a commit.
+pub fn changes(
+    store: &Store,
+    trees: &Trees,
+    window: Window<'_>,
+) -> Result<Vec<GraphRecord>, ToolError> {
+    history::changes(&Code::new(store)?, trees, window)
+}
+
+/// The commits that an answer is about, each with the record ID of its
+/// repository and its SHA. `None` for all: a window makes the history begin
+/// later.
+pub type Window<'w> = Option<&'w HashSet<(String, String)>>;
+
+/// Every commit, also those that a merge brought in, for the choice of a
+/// [`Window`]. Each one has the mark of a commit whose code can be left out.
+///
+/// # Errors
+///
+/// As [`changes`].
+pub fn commits(store: &Store) -> Result<Vec<GraphRecord>, ToolError> {
+    history::every_commit(&Code::new(store)?)
+}
+
+/// The commits of every repository that have code in the store, and the code
+/// that `past` names as it was at them. The second part says for which commits
+/// each record stands.
+///
+/// # Errors
+///
+/// As [`changes`], and when a merge brought in a commit that `past` names.
+pub fn past(
+    store: &Store,
+    past: &Past,
+    window: Window<'_>,
+) -> Result<(Vec<GraphRecord>, Held), ToolError> {
+    past::past(&Code::new(store)?, past, window)
+}
+
+/// The symbols of every repository as the store had them at a time: what it
+/// knew then, whatever it learned later.
+///
+/// # Errors
+///
+/// As [`changes`].
+pub fn known(store: &Store, at: ValidTime) -> Result<Vec<GraphRecord>, ToolError> {
+    past::known(&Code::new(store)?, at)
+}
+
+/// The commits of every repository that have code in the store, and what
+/// `selectors` name in the code as it was at the commit of `trees`.
+///
+/// # Errors
+///
+/// As [`past`].
+pub fn at(
+    store: &Store,
+    trees: &Trees,
+    selectors: &[Selector],
+) -> Result<Vec<GraphRecord>, ToolError> {
+    past::at(&Code::new(store)?, store, trees, selectors)
+}
+
+/// The commits of every repository that have code in the store, and what
+/// `selectors` name at each of them. `None` when that is more than `budget`
+/// records.
+///
+/// # Errors
+///
+/// As [`past`].
+pub fn at_each(
+    store: &Store,
+    selectors: &[Selector],
+    budget: usize,
+    window: Window<'_>,
+) -> Result<Option<Vec<GraphRecord>>, ToolError> {
+    past::at_each(&Code::new(store)?, store, selectors, budget, window)
+}
+
+/// The records of the reports.
+#[derive(Debug, Default)]
+pub struct Reports {
+    /// The records, as their feeds gave them.
+    pub records: Vec<GraphRecord>,
+    /// How many reports an older `eg` wrote, which kept no records.
+    pub unkept: usize,
+}
+
+/// Every report: tasks, reviews, checks, runs, claims, posts, errors and spans,
+/// with the records around them.
+///
+/// # Errors
+///
+/// When the store cannot be read.
+pub fn reports(store: &Store) -> Result<Reports, ToolError> {
+    reports::reports(store)
+}
+
 /// Deleted code, as its last records.
 #[derive(Debug, Default)]
 pub struct Deleted {
@@ -52,6 +167,17 @@ pub struct Deleted {
     pub parents: BTreeMap<String, String>,
     /// What deleted each of them, by record ID.
     pub deletions: BTreeMap<String, crate::query::SymbolDeletion>,
+}
+
+/// The repository with this record ID, also when somebody removed it.
+///
+/// # Errors
+///
+/// As [`read`].
+pub fn repository(store: &Store, id: &str) -> Result<Option<GraphRecord>, ToolError> {
+    let mut repos = questions::REPOS.ask(store, &[])?;
+    repos.retain(|repo| record_key(id) == Some(repo.key()));
+    Ok(repos.first().map(|repo| make::repository(repo, id)))
 }
 
 /// The deleted code that `selectors` name by ID, name or path, or all of it.

@@ -5,6 +5,8 @@
 Accepted, 2026-12-26. Applies to stores with versioned history (ADR 0025).
 Stores of copies are read as before.
 
+> **Update:** replaced by [The Database Is the Engine](the-database-is-the-engine.md).
+
 ## Context
 
 ADR 0025 keeps the history of the code as AletheiaDB versions. Its reads gave

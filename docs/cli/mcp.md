@@ -2,14 +2,13 @@
 
 `eg mcp` is the **primary way a coding agent talks to Egregore**: a stdio
 [Model Context Protocol](https://modelcontextprotocol.io/) server exposing
-ten **read-only**, citation-bearing tools backed by the running local
-daemon. Register it once in your agent host; the agent then calls Egregore's
+**read-only**, citation-bearing tools, and three that record what an agent says.
+Register it once in your agent host; the agent then calls Egregore's
 evidence tools over MCP instead of shelling out to `eg query …` per question —
 which keeps tool discovery, the structured-output contract, and the citation
 envelope intact.
 
-> Shipped (issue #53). Earlier design docs called this a "future" server —
-> see the note at the bottom. The surface below is additive; the contract is
+> Shipped (issue #53). The surface below is additive; the contract is
 > not yet frozen (issue #194).
 
 ## The 5-step path (binary → connected agent → citation handle)
@@ -21,15 +20,13 @@ envelope intact.
    # binaries: target/release/egregore and the short alias target/release/eg
    ```
 
-2. **Start the daemon** for the store you want the agent to read:
+2. **Make the store** that you want the agent to read:
 
    ```sh
-   eg daemon start --data-dir /abs/path/to/.egregore
-   eg daemon status --data-dir /abs/path/to/.egregore   # confirm it is up
+   eg init /abs/path/to/repo --data-dir /abs/path/to/.egregore
    ```
 
-   All ten read tools fail closed when no daemon answers for `--data-dir`
-   (see [Error envelope](#error-envelope) — gate on it, don't retry blindly).
+   See [How it uses the store](#how-it-uses-the-store).
 
 3. **Register the server** in your agent host with one of the copy-paste
    configs below (replace the absolute paths).
@@ -48,7 +45,7 @@ envelope intact.
    third must list exactly `inspect_store`, `symbol_context`, `task_evidence`,
    `store_freshness`, `failure_history`, `search_code`, `symbol_at`,
    `blast_radius`, `browse_nodes`, `node_neighbors`, `hot_paths`,
-   `record_observation`, `record_failure`, `record_decision`.
+   `record_observation`, `record_failure`, `record_decision`, and `query`.
    (This is the same handshake `tests/integration/mcp_stdio.rs` proves on
    every CI run.)
 
@@ -57,14 +54,31 @@ envelope intact.
    ```jsonc
    // tools/call
    { "name": "symbol_context",
-     "arguments": { "symbol_name": "DaemonClient::from_data_dir",
+     "arguments": { "symbol_name": "MyClient::connect",
                     "data_dir": "/abs/path/to/.egregore" } }
    ```
 
    The `content[0].text` payload is JSON with `"ok": true` and items carrying
    `record_id` plus a `repo_relative_path`/`span` citation handle — e.g.
-   `"repo_relative_path": "src/daemon.rs"` with
-   `"span": {"start_line": 1699, …}`.
+   `"repo_relative_path": "src/client.rs"` with
+   `"span": {"start_line": 42, …}`.
+
+## How it uses the store
+
+One process at a time can have a store open, and several agents can each run an `eg mcp`.
+So the server does not keep the store of [`eg init`](init.md) open:
+
+- **A read** opens a private copy, and keeps it for the next calls. When another process
+  changed the store, the next call makes a new copy. Reads work next to a running
+  `eg serve`, `eg refresh` or a second `eg mcp`, and each sees what the others wrote. The copy
+  goes after two minutes without a call.
+- **A write** opens the store itself for as long as the write takes. It waits up to ten seconds
+  for another process that has it open, and then answers `store_contended`. An `eg serve` has
+  its store open all the time, so there an agent writes through its `/mcp`.
+- **`search_code`** makes the vectors of the code at its first call for a copy, and that call
+  waits for them. The first one of all downloads the model.
+- **`query`** takes a question in Cypher or AQL. The pages of an answer come from the copy that
+  gave the first one. They end when a later call read a changed store, or after two minutes.
 
 ## Server registration
 
@@ -140,8 +154,8 @@ contract change — tracked by issue #194).
 
 ### `inspect_store`
 
-Store-inspection summary: record counts, domain breakdown, schema versions,
-repository identities. Requires a running daemon.
+Store-inspection summary: counts by label and domain, schema versions,
+repository identities.
 
 Arguments: `{ "data_dir"?: string, "repo_path"?: string }`
 
@@ -149,11 +163,11 @@ Stable `ok: true` fields:
 
 | Field | Meaning |
 |---|---|
-| `snapshot_timestamp` | RFC 3339 timestamp the daemon reported with the record snapshot |
+| `snapshot_timestamp` | RFC 3339 time of the last write to the store |
 | `records`, `nodes`, `edges`, `tombstones`, `diagnostics` | counts |
 | `domain_counts` | per-domain-kind counts, keyed by display category (`"Deterministic Source Facts"`, `"Derived Measurements"`, `"Agent-Authored Claims"`, `"Project/Work State"`, `"Artifacts"`, `"Verification Evidence"`, `"User Context"`, `"Runtime Observations"`) |
 | `schema_versions` | `"<domain>:<kind>:<version>" → count` |
-| `unknown_schema_versions` | same key shape, for records the daemon flagged |
+| `unknown_schema_versions` | same key shape, for records that this `eg` does not know |
 | `repositories` | `[{ "id", "identity_summary" }]` per repository node |
 | `freshness` | store-freshness object (issue #220) — see [Freshness stamping](#freshness-stamping) |
 
@@ -186,9 +200,9 @@ Citation handles per item:
 
 Stable error codes: `missing_argument` (empty `symbol_name`),
 `no_match` (symbol absent), `ambiguous_symbol` (with `candidates`), plus the
-daemon codes below.
+store codes below.
 
-Over a store that holds Git history the answer is about the code at `HEAD`,
+The answer is about the code at `HEAD`,
 like `eg query context`: a live symbol is listed once, at its current span. A
 deleted one is `no_match`, and `error.deleted` says where it was and which
 commit or refresh removed it (issue #756). Use `symbol_at` for code that is
@@ -210,12 +224,12 @@ plus the `freshness` object (issue #220) — see [Freshness stamping](#freshness
 current code no longer has carries `status: "deleted"` and `deletion` (#767).
 
 Stable error codes: `no_match`, `ambiguous_handle` (with `candidates`),
-`unsupported_handle` (with `message`), plus the daemon codes below.
+`unsupported_handle` (with `message`), plus the store codes below.
 
 ### `store_freshness`
 
 Whole-store freshness verdict: does the store still match the working tree?
-No symbol or task argument required. Requires a running daemon.
+No symbol or task argument required.
 
 Arguments: `{ "data_dir"?: string, "repo_path"?: string }`
 
@@ -226,7 +240,6 @@ Stable `ok: true` fields: `freshness` — the same object the other tools stamp
 
 Prior failed attempts for a symbol, file, or task handle (issue #188) —
 the same answer as `eg query failures`, trust-separated for agents.
-Requires a running daemon.
 
 Arguments: `{ "handle": string (required, non-empty), "data_dir"?: string, "repo_path"?: string }`
 
@@ -263,66 +276,32 @@ Stable error codes: `missing_argument` (empty `handle`), `unsupported_handle`
 (malformed canonical ID), `ambiguous_handle` (cross-repository collision, with
 `candidates`), `no_match` (handle resolved to nothing live, which includes code
 deleted or moved away before `HEAD`; `error.deleted` then names the deletion),
-`stale_handle` (handle named only tombstoned records), plus the daemon codes
+`stale_handle` (handle named only tombstoned records), plus the store codes
 below.
 
 ### `search_code`
 
-Semantic code search over the embedded vector index (issue #182) — the
-natural-language entry point the MCP surface was missing. Embeds the query
-with the default local model and ranks it through the daemon's
-`semantic_search` verb, returning the same ranked matches as
-`eg query semantic`: per-match `record_id`, `score`, `name`,
-`repo_relative_path`, `span`, plus the per-row confidence rendering
-(`confidence_band`, `selection_threshold`, `selection_basis`), the issue #243
-`embedding_provenance` envelope (query/index model identity, metric, index
-fingerprint, model-match verdict), and the issue #221 `confidence` verdict.
-Requires a running daemon, and either a daemon started with `--embed` or a
-store ingested with `--embed`. With the first, the daemon embeds the question
-itself, and the answer covers functions and types, not tests or constants; the
-payload gains `coverage`. With the second, the daemon
-applies the same issue #104 vector-space gate as `eg query semantic` against the
-built-in model's identity (#59/#53): a store indexed by a different model is
-refused, never ranked.
+Search by meaning (issue #182). It ranks functions and types with the small code model of
+[`eg query semantic`](query.md), and gives the same rows: per match `record_id`, `score`,
+`name`, `repo_relative_path`, `span` and the confidence (`confidence_band`,
+`selection_threshold`, `selection_basis`), then the `embedding_provenance` and the
+`confidence` verdict of the answer. Tests and constants are not ranked.
 
 Arguments: `{ "query": string (required, non-empty), "data_dir"?: string, "limit"?: integer, "repo_path"?: string, "tx_as_of"?: string, "repo"?: string }`
 
-`repo` keeps the code of one repository, by name, remote or record ID.
+- `repo` keeps the code of one repository, by name, remote or record ID.
+- `limit` is 10 unless you name one, and at most 100.
+- `tx_as_of` answers `unsupported_combination`. Use `eg query semantic --tx-as-of`.
 
-`tx_as_of` (#59/#53) is an RFC 3339 instant: the answer is the ranking as the
-store knew it then on its own commit clock, exactly like
-`eg query semantic --tx-as-of`, and the payload gains a `tx_as_of` disclosure
-object (`tx_as_of` normalized to UTC microseconds, `clock:
-"store_commit_clock"`, `temporal_snapshots`, `disclaimer`). A malformed instant
-is rejected with `invalid_timestamp` (field `tx_as_of`) before any daemon
-contact or model load.
+Stable `ok: true` fields: `query` (echoed), `limit` (effective), `matches` (best first),
+`embedding_provenance`, `confidence`, `compatibility_note`, `freshness`. `coverage` says how
+much of the code has a vector. No match over the relevance floor is a good answer with
+`matches: []` and a `no_semantic_matches` message, never a made-up record.
 
-`limit` defaults to 10 (the `eg query semantic` default) and is clamped to
-100, the daemon verb's ceiling. An empty query is rejected with the stable
-`missing_argument` envelope before any daemon is contacted.
-
-Stable `ok: true` fields: `query` (echoed), `limit` (effective),
-`matches` (ranked rows, daemon order), `embedding_provenance`,
-`confidence`, `compatibility_note`, `freshness`, and `tx_as_of` when
-requested. An index with no vectors
-clearing the relevance floor is a successful, explicitly-empty answer
-(`matches: []` with a `no_semantic_matches` message) — never a fabricated
-record.
-
-Stable error codes: `missing_semantic_index` (structural-only store, never
-`--embed`ed, and a daemon started without `--embed`),
-`semantic_index_building` and `embedding_model_unavailable` (from a daemon with
-`--embed`), `semantic_index_unreadable`
-(present but damaged index, refused as data loss, never misreported as
-"never embedded"), `embedding_dimension_mismatch` (the issue #104 refusal:
-query embedding width disagrees with the index), `embedding_identity_unrecorded`,
-`embedding_identity_ambiguous`, `embedding_model_mismatch` (the rest of the #104
-gate — each envelope is the CLI's refusal object verbatim, with `remedy` and
-the allow-listed identity fields), `semantic_index_absent_as_of` and
-`temporal_index_coverage_exceeded` (with `tx_as_of`), `invalid_timestamp`,
-`embeddings_unavailable`
-(the build lacks the `embeddings` feature or the model failed to load), plus
-the daemon codes below.
+Stable error codes: `missing_argument` (an empty query), `semantic_index_building` (the vectors
+are not ready, with `retry_after_ms`), `embedding_model_unavailable` (the model cannot be
+loaded), `embeddings_unavailable` (this `eg` has no `embeddings` feature, or `eg serve` runs
+without `--embed`), plus the store codes below.
 
 Rows are redaction-safe: bounded handles only — no raw source text,
 summaries, or payload bytes appear anywhere.
@@ -340,8 +319,7 @@ Arguments: `{ "symbol_name": string (required, non-empty), "commit"?: string,
 "repo_path"?: string }`
 
 Without `tx_as_of`, exactly one of `commit` / `as_of` is required (both, or
-neither, is a `bad_request` parameter error, raised before any daemon is
-contacted).
+neither, is a `bad_request` parameter error).
 `commit` is a full SHA or unique prefix, as with `--at`; an ambiguous prefix
 yields the stable `ambiguous_commit_prefix` code (with `commit_prefix` and
 `matching_commits`). `as_of` is an RFC 3339 instant, as with `--as-of`; a
@@ -361,9 +339,8 @@ that transaction time, mirroring `eg query symbol --tx-as-of`. It works alone,
 or with `as_of` for the bitemporal view (the version valid at `as_of`, as
 known at `tx_as_of`); `commit` + `tx_as_of` is `unsupported_combination`, as
 on the CLI. A malformed `tx_as_of` / `as_of` is `invalid_timestamp` with
-`field` naming the argument, raised before any daemon contact. The view runs
-on the daemon's history-inclusive `symbol_by_name` + `as_of.transaction_time`
-verb (the `--tx-as-of --daemon` lane), so superseded versions count.
+`field` naming the argument. The view reads the versions of the symbol,
+so superseded versions count.
 Tombstones are ignored on this axis: a symbol deleted after the instant is
 still answered, because the store knew it then. The row additionally carries
 `transaction_time` (and `repository_id` when attributed), the payload carries
@@ -451,21 +428,19 @@ See [`docs/cli/freshness.md`](freshness.md) for the full contract.
 ## Error envelope
 
 ```jsonc
-// daemon not reachable for this data dir:
+// no store in this directory:
 { "ok": false,
-  "error": { "code": "daemon_not_running",
-             "message": "<daemon client error text>" } }
+  "error": { "code": "store_not_found",
+             "message": "… run `eg init <repository> --data-dir …` first" } }
 
-// daemon metadata present but stale (crashed/killed daemon, moved data dir):
+// another process keeps the store open, for a write:
 { "ok": false,
-  "error": { "code": "daemon_stale",
-             "message": "<daemon client error text>" } }
+  "error": { "code": "store_contended", "message": "…" } }
 ```
 
 **Agent gating rule:** on `ok: false`, branch on `error.code`. For
-`daemon_not_running` / `daemon_stale`, tell the operator to run
-`eg daemon start --data-dir <dir>` (or `eg doctor --data-dir <dir>` to
-diagnose) — do not retry the tool call in a loop, do not shell out to
+`store_not_found`, tell the operator to run `eg init`. `store_contended` can go away, so try
+the write again later. Do not retry in a loop, do not shell out to
 `eg query …` as a silent fallback, and do not fabricate an answer from
 training data. For `no_match` / `ambiguous_handle`, surface the code and the
 handle to the user; these are answerable states, not infrastructure failures.
@@ -476,19 +451,10 @@ The only write tools are `record_observation`, `record_failure` and
 `record_decision`, and each writes only into the `agent_memory` domain. There
 are no raw-text tools: you cannot ingest arbitrary records or fetch protected
 payloads (transcripts, patch bodies, issue bodies) through MCP. Those
-surfaces exist only in the CLI and daemon HTTP API today. The tool surface is additive by design:
+surfaces exist only in the CLI. The tool surface is additive by design:
 
 - #181 — semantic-search tool
 - #182 — temporal-lookup tool
 - #183 — observation-write tool
 - #220 — (further tool expansion)
 - #194 — freeze/version the MCP tool I/O contract
-
-## Design history note
-
-`docs/adr/0003-egregore-daemon-shared-store.md` and
-`docs/plans/2026-05-17-egregore-daemon-design.md` were written when the MCP
-server was still "future". It shipped in issue #53 as a read-only stdio
-server (`EgregoreMcpServer`, `src/mcp.rs`); both documents are annotated to
-say so. Nothing about the daemon-first decision changed — the server discovers
-the daemon per tool call via the same `DaemonClient::from_data_dir` contract.

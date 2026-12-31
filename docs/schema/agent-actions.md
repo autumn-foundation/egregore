@@ -17,7 +17,6 @@ shapes.
 - Verification-evidence domain: [`docs/schema/verification.md`](verification.md)
 - Redaction policy: [`docs/schema/redaction.md`](redaction.md)
 - Vision PRD: [`docs/prd/0000-egregore-vision.md`](../prd/0000-egregore-vision.md)
-- Daemon API: [`docs/schema/daemon-api.md`](daemon-api.md)
 
 ---
 
@@ -125,8 +124,7 @@ Rules:
 | `ingested_at` | RFC3339 | yes | Transaction-time provenance from agent-memory convention. |
 
 `patch_handle.inline` MUST be `None` when `patch_bytes_size > 16 KiB` or when
-the inline string itself exceeds 16 KiB after redaction. The daemon rejects this
-with `inline_payload_exceeds_ceiling`.
+the inline string itself exceeds 16 KiB after redaction.
 
 ---
 
@@ -279,8 +277,7 @@ This is the issue #13 `SUPERSEDED_BY` relation expressed with the existing
 registry label: the replacement patch `SUPERSEDES` the prior patch, and readers
 may materialize `superseded_by` on the prior record.
 
-The daemon enforces attempted mutation of `PatchArtifact.patch_status` with the
-`patch_status_pinned` error code. This is the operational rule behind the M2
+A writer never changes the `PatchArtifact.patch_status` of a record that is there. This is the operational rule behind the M2
 exit criterion: an invalid or unverified patch remains labeled
 invalid/unverified instead of becoming a false success memory.
 
@@ -331,8 +328,6 @@ Breaking changes requiring `/v2/`:
 
 - **#4 redaction:** The redactable fields named in section 8 are reserved by
   this schema; #4 owns the policy, and this document owns the field-name list.
-- **#5 daemon wire:** `patch_status_pinned` is added to the daemon error-code
-  enum; `inline_payload_exceeds_ceiling` is reused for handle ceilings.
 - **#6 agent memory:** `PRODUCED_PATCH`, the `TOUCHED_FILE` extension, and
   `PRODUCED_EVIDENCE` are added to the registry in
   [`docs/schema/agent-memory.md`](agent-memory.md); the registry stays in #6.

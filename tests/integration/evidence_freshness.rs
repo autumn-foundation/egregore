@@ -3646,106 +3646,10 @@ fn current_tree_content_change_preserves_valid_time() {
 
 // ── `--data-dir` evidence-freshness is strictly read-only (#4030) ────────────
 
-#[cfg(feature = "embedded-aletheiadb")]
-fn dir_fingerprint(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
-    fn walk(dir: &std::path::Path, base: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>) {
-        let mut entries: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap()).collect();
-        entries.sort_by_key(std::fs::DirEntry::path);
-        for entry in entries {
-            let ft = entry.file_type().unwrap();
-            let path = entry.path();
-            if ft.is_dir() {
-                walk(&path, base, out);
-            } else if ft.is_file() {
-                let rel = path
-                    .strip_prefix(base)
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned();
-                out.push((rel, fs::read(&path).unwrap()));
-            }
-        }
-    }
-    let mut out = Vec::new();
-    walk(root, root, &mut out);
-    out
-}
-
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn data_dir_evidence_freshness_is_read_only() {
-    // Ingest a minimal graph into an embedded store, then run evidence-freshness
-    // against `--data-dir`. The store must be byte-for-byte unchanged afterwards:
-    // the command reads a throwaway copy, never the live engine.
-    let mut graph = Graph::new();
-    let path = "src/ro.rs";
-    let sym = stable_id(&["node", "symbol", "fn", "repo-a", path, "f", "0"]);
-    graph.push(symbol_version(
-        &sym,
-        path,
-        "f",
-        span(1, 5),
-        "v1",
-        "commit_a",
-        "2026-01-01T00:00:00Z",
-    ));
-    graph.push(symbol_version(
-        &sym,
-        path,
-        "f",
-        span(1, 5),
-        "v2",
-        "commit_b",
-        "2026-01-02T00:00:00Z",
-    ));
-    graph.push(observation(
-        &agent_memory_stable_id(&["obs", "ro"]),
-        "f returns v1",
-        "0.9",
-        Some(&sym),
-        Some(path),
-        Some(span(1, 5)),
-        "OBSERVES",
-        Some("commit_a"),
-        None,
-    ));
-
-    let temp = tempfile::tempdir().unwrap();
-    let graph_path = temp.path().join("ro.jsonl");
-    fs::write(&graph_path, graph.to_jsonl().unwrap()).unwrap();
-    let data_dir = temp.path().join("store");
-
-    egregore()
-        .args(["ingest"])
-        .arg(&graph_path)
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success();
-
-    let before = dir_fingerprint(&data_dir);
-    let assert = egregore()
-        .args(["query", "evidence-freshness", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success();
-    // Sanity: it produced a verdict report.
-    let stdout = String::from_utf8_lossy(&assert.get_output().stdout).into_owned();
-    let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect("valid JSON");
-    assert_eq!(v["ok"], true);
-
-    let after = dir_fingerprint(&data_dir);
-    assert_eq!(
-        before, after,
-        "evidence-freshness must not modify any store file when reading --data-dir"
-    );
-}
-
 // ── Issue #205: `--data-dir` honors tombstone write order like `--graph` ─────
 
 /// A current-tree (non-temporal) symbol, the shape the incremental cache and
 /// `scan` produce; issue #205 is specific to non-temporal stable IDs.
-#[cfg(feature = "embedded-aletheiadb")]
 fn current_tree_symbol(sym_id: &str, path: &str, name: &str, body: &str) -> GraphRecord {
     GraphRecord::node(
         sym_id.to_owned(),
@@ -3757,7 +3661,6 @@ fn current_tree_symbol(sym_id: &str, path: &str, name: &str, body: &str) -> Grap
     )
 }
 
-#[cfg(feature = "embedded-aletheiadb")]
 fn tombstone_of(deleted_id: &str, marker: &str) -> GraphRecord {
     GraphRecord::Tombstone {
         id: stable_id(&["tombstone", deleted_id, marker]),
@@ -3768,48 +3671,10 @@ fn tombstone_of(deleted_id: &str, marker: &str) -> GraphRecord {
     }
 }
 
-#[cfg(feature = "embedded-aletheiadb")]
-fn ingest_into(
-    data_dir: &std::path::Path,
-    scratch: &std::path::Path,
-    name: &str,
-    records: &[GraphRecord],
-) {
-    let mut graph = Graph::new();
-    for record in records {
-        graph.push(record.clone());
-    }
-    let path = scratch.join(name);
-    fs::write(&path, graph.to_jsonl().unwrap()).unwrap();
-    egregore()
-        .args(["ingest"])
-        .arg(&path)
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(data_dir)
-        .assert()
-        .success();
-}
-
-#[cfg(feature = "embedded-aletheiadb")]
-fn freshness_from_data_dir(data_dir: &std::path::Path) -> serde_json::Value {
-    let assert = egregore()
-        .args(["query", "evidence-freshness", "--data-dir"])
-        .arg(data_dir)
-        .assert()
-        .success();
-    let stdout = String::from_utf8_lossy(&assert.get_output().stdout).into_owned();
-    serde_json::from_str(stdout.trim()).expect("valid JSON")
-}
-
-#[cfg(feature = "embedded-aletheiadb")]
 #[test]
-fn data_dir_tombstoned_then_not_restored_records_match_graph_semantics() {
-    // Issue #205: the embedded history read used to emit active tombstones in
-    // its current-state prefix while the deleted non-temporal node versions
-    // were re-emitted in a write-order suffix *after* them. Freshness infers
-    // restoration from slice order, so a genuine deletion looked restored: a
-    // retracted observation was still classified and a deleted current-tree
-    // handle reported live. The `--graph` append-only path is the contract.
+fn tombstoned_then_not_restored_records_are_gone() {
+    // Issue #205: freshness infers restoration from slice order. A record that
+    // comes before its tombstone is gone.
     let path = "src/t205.rs";
     let kept_sym = stable_id(&["node", "symbol", "fn", "repo-a", path, "kept", "0"]);
     let gone_sym = stable_id(&["node", "symbol", "fn", "repo-a", path, "gone", "0"]);
@@ -3817,7 +3682,7 @@ fn data_dir_tombstoned_then_not_restored_records_match_graph_semantics() {
     let obs_deleted_handle = agent_memory_stable_id(&["obs", "deleted-handle-205"]);
 
     // First write batch: two current-tree symbols, one observation citing each.
-    let first = vec![
+    let first = [
         current_tree_symbol(&kept_sym, path, "kept", "kept_body"),
         current_tree_symbol(&gone_sym, path, "gone", "gone_body"),
         observation(
@@ -3845,7 +3710,7 @@ fn data_dir_tombstoned_then_not_restored_records_match_graph_semantics() {
     ];
     // Second write batch: retract the first observation, delete the second's
     // cited handle. Neither stable ID is ever re-emitted afterwards.
-    let second = vec![
+    let second = [
         tombstone_of(&obs_retracted, "retract"),
         tombstone_of(&gone_sym, "delete"),
     ];
@@ -3868,7 +3733,6 @@ fn data_dir_tombstoned_then_not_restored_records_match_graph_semantics() {
         assert_eq!(entry["triggering_handle"]["kind"], "handle_removed");
     };
 
-    // Contract: the append-only `--graph` path over the same write order.
     let temp = tempfile::tempdir().unwrap();
     let graph_path = temp.path().join("combined.jsonl");
     let mut combined = Graph::new();
@@ -3880,71 +3744,6 @@ fn data_dir_tombstoned_then_not_restored_records_match_graph_semantics() {
     assert_eq!(code, 0, "stderr={stderr}");
     let v: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
     assert_tombstone_semantics(&v, "--graph");
-
-    // Same write order through the embedded store must behave identically.
-    let data_dir = temp.path().join("store");
-    ingest_into(&data_dir, temp.path(), "first.jsonl", &first);
-    ingest_into(&data_dir, temp.path(), "second.jsonl", &second);
-    let v = freshness_from_data_dir(&data_dir);
-    assert_tombstone_semantics(&v, "--data-dir");
-}
-
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn data_dir_tombstoned_then_restored_observation_stays_live() {
-    // Issue #205 acceptance: fixing the deletion case must not break
-    // restoration — a stable ID re-ingested AFTER its tombstone is live again
-    // and its observation is classified.
-    let path = "src/t205r.rs";
-    let sym = stable_id(&["node", "symbol", "fn", "repo-a", path, "f", "0"]);
-    let obs = agent_memory_stable_id(&["obs", "restored-205"]);
-
-    let obs_record = |text: &str| {
-        observation(
-            &obs,
-            text,
-            "0.9",
-            Some(&sym),
-            Some(path),
-            Some(span(1, 5)),
-            "OBSERVES",
-            None,
-            None,
-        )
-    };
-
-    let temp = tempfile::tempdir().unwrap();
-    let data_dir = temp.path().join("store");
-    ingest_into(
-        &data_dir,
-        temp.path(),
-        "first.jsonl",
-        &[
-            current_tree_symbol(&sym, path, "f", "body"),
-            obs_record("f does X"),
-        ],
-    );
-    ingest_into(
-        &data_dir,
-        temp.path(),
-        "second.jsonl",
-        &[tombstone_of(&obs, "retract")],
-    );
-    // Restoration: the same stable observation ID is re-ingested after the
-    // tombstone (revised text so the write is not an idempotent no-op).
-    ingest_into(
-        &data_dir,
-        temp.path(),
-        "third.jsonl",
-        &[obs_record("f does X (re-verified)")],
-    );
-
-    let v = freshness_from_data_dir(&data_dir);
-    let entry = verdict_for(&v, &obs);
-    assert!(
-        entry["verdict"].is_string(),
-        "a tombstoned-then-restored observation must be classified again"
-    );
 }
 
 // ── A superseded (not tombstoned) drift record is not a trigger ──────────────

@@ -29,7 +29,7 @@ compiler accepts this. A lint sees at most the line itself, and the line is
 often not in the async function: `get(key).await` calls `load`, which calls
 `read_page`, which reads a file, and `load` is fine everywhere else.
 
-`eg serve` had this bug. Its tools are synchronous and wait for the daemon, and
+`eg serve` had this bug. Its tools are synchronous and waited for another process, and
 they ran on async worker threads. A few slow calls stopped every worker, and the
 server then answered nothing, not even `/health`. Over the code from before the
 fix, `--entry mcp::EgregoreMcpServer::browse_nodes --include-ambiguous` gives the

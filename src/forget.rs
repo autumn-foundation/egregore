@@ -2,8 +2,7 @@
 //!
 //! `eg forget <handle>` retracts one record — identified by its stable record
 //! ID — from every transaction-time-current read surface, without destroying
-//! the bytes. Retraction writes two records through the ordinary adapter
-//! boundary:
+//! the bytes. Retraction writes two records:
 //!
 //! 1. A domain-scoped [`GraphRecord::Tombstone`] whose `deleted_id` is the
 //!    target. Every current-state read lane (structural queries, semantic /

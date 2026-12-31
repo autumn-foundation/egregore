@@ -369,7 +369,7 @@ fn validate_source_artifact(path: &str, hash: &str) -> Result<(), ProvenanceErro
 }
 
 /// Validates that both `source_artifact_path` and `source_artifact_hash` are
-/// non-empty (required for `PatchArtifact` writes — the embedded daemon calls
+/// non-empty (required for `PatchArtifact` writes — the write path calls
 /// `required_str` on both fields).
 fn validate_source_artifact_both(path: &str, hash: &str) -> Result<(), ProvenanceError> {
     if path.is_empty() {
@@ -717,29 +717,6 @@ fn output_handle(content: &str) -> OutputHandle {
 /// Builds the producer envelope for the evidence writer.
 fn evidence_producer() -> Producer {
     evidence_producer_at(&now_rfc3339())
-}
-
-/// Builds the MCP producer envelope for observation records (issue #183).
-///
-/// Same [`ProducerKind::ObservationWriter`] kind as the CLI writer, but
-/// `producer_components` carries `transport: "mcp"` so MCP-originated records
-/// are distinguishable from CLI-originated ones (which stamp empty
-/// components). The key is additive per `docs/schema/producer-version.md` §4.
-/// The timestamp is the request's deterministic `observed_at`, not the wall
-/// clock, so identical retries re-emit byte-identical records — the same
-/// idempotency contract the failure writer honors with `evidence_producer_at`
-/// (issue #264). A wall-clock `producer_started_at` would make every retry
-/// hash differently from the first write while keeping the same record ID,
-/// turning a harmless retry into an idempotency conflict.
-#[must_use]
-pub fn mcp_observation_producer(observed_at: &str) -> Producer {
-    Producer {
-        egregore_version: env!("CARGO_PKG_VERSION").to_owned(),
-        egregore_git: None,
-        producer_kind: ProducerKind::ObservationWriter,
-        producer_components: BTreeMap::from([("transport".to_owned(), "mcp".to_owned())]),
-        producer_started_at: observed_at.to_owned(),
-    }
 }
 
 /// Builds the producer envelope with an explicit `producer_started_at`.
@@ -1134,7 +1111,7 @@ pub(crate) fn validate_observation_request(
         if link.target_domain.is_empty() {
             return Err(ProvenanceError::missing("evidence_links.target_domain"));
         }
-        // Reject relation/domain mismatches the daemon would reject.
+        // Reject relation/domain mismatches the write path would reject.
         if link.relation == EdgeLabel::Observes.as_str() && link.target_domain != "codegraph" {
             return Err(ProvenanceError::invalid(
                 "evidence_links.relation",
@@ -2704,7 +2681,7 @@ pub fn build_verification_records(
     // If there's a linked command evidence record, validate and emit a HAS_EVIDENCE edge.
     // Empty strings and non-agent_memory IDs are rejected up-front: HAS_EVIDENCE only
     // allows CommandEvidence targets (agent_memory:v1: domain), not CommandRun or other
-    // verification-domain nodes, and the daemon rejects mismatched target kinds.
+    // verification-domain nodes, and the write path rejects mismatched target kinds.
     if let Some(ref cmd_id) = req.linked_command_evidence_id {
         if cmd_id.is_empty() {
             return Err(ProvenanceError::missing("linked_command_evidence_id"));

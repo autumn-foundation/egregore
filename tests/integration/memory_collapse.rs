@@ -36,17 +36,14 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use aletheia_egregore::adapters::{EmbeddedAletheiaSink, GraphSink};
-use aletheia_egregore::embeddings::{EmbeddingVectorKey, EmbeddingVectorMap};
+use crate::stored::Code;
 use aletheia_egregore::ir::AGENT_MEMORY_SCHEMA_VERSION;
 use aletheia_egregore::query::{
     CollapseCandidate, CollapseConfig, CollapseEnvelope, CollapseMode, CollapsedMemoryRow,
     DEFAULT_COLLAPSE_SIMILARITY_THRESHOLD, PrimaryCitedTarget, TrustClass, collapse_envelope,
     collapse_memory_recall, normalize_memory_text, render_collapsed_rows,
 };
-use aletheia_egregore::{
-    EvidenceLink, Graph, GraphRecord, NodeKind, SourceSpan, TemporalMetadata, stable_id,
-};
+use aletheia_egregore::{EvidenceLink, GraphRecord, NodeKind, SourceSpan, stable_id};
 use assert_cmd::Command;
 
 const DIM: usize = 5;
@@ -245,62 +242,46 @@ fn claim_vector(claim: usize, rest: usize) -> Vec<f32> {
     v
 }
 
+/// A store of one source file with reports about it.
 struct Seed {
-    _temp: tempfile::TempDir,
-    data_dir: std::path::PathBuf,
+    code: Code,
 }
 
-/// Seeds the 25-record fixture with injected vectors (no model needed).
-fn seed_store() -> Seed {
-    let temp = tempfile::tempdir().expect("temp dir");
-    let data_dir = temp.path().join("store");
+impl Seed {
+    fn dir(&self) -> std::path::PathBuf {
+        self.code.dir()
+    }
+}
 
+/// The record IDs of the memory fixture, with the vectors of a test.
+struct Fixture {
+    records: Vec<GraphRecord>,
+    vectors: BTreeMap<String, Vec<f32>>,
+}
+
+/// The 25-record fixture with its vectors (no model needed).
+fn seed_records() -> Fixture {
     let target = file_node("src/daemon.rs");
     let target_id = target.id().to_owned();
-    let ver = verification_node();
-
-    let mut vectors = EmbeddingVectorMap::new();
-    vectors.insert(
-        EmbeddingVectorKey::from_record(&target).expect("file embeddable"),
-        vec![0.9, 0.1, 0.0, 0.0, 0.0],
-    );
-
-    let mut records = vec![target, ver];
+    let mut vectors = BTreeMap::new();
+    let mut records = vec![target, verification_node()];
     for claim in 0..5 {
         for rest in 0..5 {
             let verified = claim == 2 && rest < 2;
             let node = memory_node(claim, rest, &target_id, verified);
-            vectors.insert(
-                EmbeddingVectorKey::from_record(&node).expect("memory embeddable"),
-                claim_vector(claim, rest),
-            );
+            vectors.insert(node.id().to_owned(), claim_vector(claim, rest));
             records.push(node);
         }
     }
-
-    let mut sink =
-        EmbeddedAletheiaSink::open_with_embeddings(&data_dir, vectors, DIM).expect("store opens");
-    for record in &records {
-        sink.write_record(record).expect("record writes");
-    }
-    sink.persist_indexes().expect("indexes persist");
-    drop(sink);
-
-    Seed {
-        _temp: temp,
-        data_dir,
-    }
+    Fixture { records, vectors }
 }
 
-/// Builds [`CollapseCandidate`]s for every observation-class record in the
-/// store, mirroring the CLI's candidate construction (same gates, same
-/// provenance, same trust derivation), with vectors read back from the
-/// store's own vector index.
-fn candidates_from_store(seed: &Seed) -> Vec<CollapseCandidate> {
-    let sink = EmbeddedAletheiaSink::open(&seed.data_dir).expect("store opens");
-    let records = sink.read_all_records().expect("records read");
+/// Builds [`CollapseCandidate`]s for every observation-class record of the
+/// fixture, mirroring the CLI's candidate construction (same gates, same
+/// provenance, same trust derivation).
+fn candidates_of(seed: &Fixture) -> Vec<CollapseCandidate> {
     let mut out = Vec::new();
-    for record in &records {
+    for record in &seed.records {
         let GraphRecord::Node {
             text,
             summary,
@@ -376,7 +357,7 @@ fn candidates_from_store(seed: &Seed) -> Vec<CollapseCandidate> {
             confidence_raw: confidence.clone().map(Into::into),
             confidence: confidence.as_deref().and_then(|s| s.parse::<f32>().ok()),
             observed_at: observed_at.clone().map(Into::into),
-            vector: sink.stored_embedding_vector(record),
+            vector: seed.vectors.get(record.id()).cloned(),
             retrieval_score: None,
             source_handle: source_handle.clone().map(Into::into),
             agent_id: agent_id.clone().map(Into::into),
@@ -389,61 +370,9 @@ fn candidates_from_store(seed: &Seed) -> Vec<CollapseCandidate> {
     out
 }
 
-/// Canonical store fingerprint: record IDs, tombstone count, vector-index
-/// state, and the on-disk file inventory (paths + sizes). Any created,
-/// modified, superseded, or deleted record/index/tombstone/receipt changes
-/// this string.
+/// Every record of a store, to show that a question wrote nothing.
 fn store_fingerprint(data_dir: &Path) -> String {
-    fn walk(dir: &Path, out: &mut Vec<(String, String)>, root: &Path) {
-        let entries = std::fs::read_dir(dir).expect("read dir");
-        let mut names: Vec<_> = entries.map(|e| e.expect("dir entry").path()).collect();
-        names.sort();
-        for path in names {
-            if path.is_dir() {
-                walk(&path, out, root);
-            } else {
-                let rel = path
-                    .strip_prefix(root)
-                    .expect("prefix")
-                    .to_string_lossy()
-                    .into_owned();
-                // The engine's private `indexes/` subtree is EXCLUDED from the
-                // byte-identity check: a bare EmbeddedAletheiaSink open/drop
-                // with no query at all rewrites files there (probed:
-                // `indexes/indexes/manifest.idx` changes on every open), so
-                // byte-identity of those files is an engine-housekeeping
-                // concern, not a collapse concern. Semantic index state is
-                // still asserted strictly via `embedding_index_state()` below,
-                // and the WAL (the record of actual mutations) IS hashed.
-                if rel.starts_with("indexes/") || rel.starts_with("indexes\\") {
-                    continue;
-                }
-                // Hash file CONTENTS, not just sizes: a same-size rewrite
-                // (record/tombstone/receipt mutation that preserves length)
-                // must change the fingerprint.
-                let bytes = std::fs::read(&path).expect("file reads");
-                let digest = blake3::hash(&bytes).to_hex().to_string();
-                out.push((rel, digest));
-            }
-        }
-    }
-
-    let sink = EmbeddedAletheiaSink::open(data_dir).expect("store opens");
-    let records = sink.read_all_records().expect("records read");
-    let mut ids: Vec<&str> = records.iter().map(GraphRecord::id).collect();
-    ids.sort_unstable();
-    let tombstones = records
-        .iter()
-        .filter(|r| matches!(r, GraphRecord::Tombstone { .. }))
-        .count();
-    let index_state = format!("{:?}", sink.embedding_index_state());
-    drop(sink);
-    let mut files = Vec::new();
-    walk(data_dir, &mut files, data_dir);
-    format!(
-        "records={} ids={ids:?} tombstones={tombstones} index={index_state} files={files:?}",
-        records.len()
-    )
+    format!("{:?}", crate::stored::records(data_dir))
 }
 
 const fn default_config() -> CollapseConfig {
@@ -459,8 +388,8 @@ const fn default_config() -> CollapseConfig {
 
 #[test]
 fn collapse_groups_five_claims_into_five_representatives() {
-    let seed = seed_store();
-    let candidates = candidates_from_store(&seed);
+    let seed = seed_records();
+    let candidates = candidates_of(&seed);
     assert_eq!(
         candidates.len(),
         25,
@@ -506,8 +435,8 @@ fn collapse_groups_five_claims_into_five_representatives() {
 
 #[test]
 fn highest_confidence_member_is_representative_in_every_cluster() {
-    let seed = seed_store();
-    let candidates = candidates_from_store(&seed);
+    let seed = seed_records();
+    let candidates = candidates_of(&seed);
     let outcome = collapse_memory_recall(&candidates, &default_config());
 
     for cluster in &outcome.clusters {
@@ -531,8 +460,8 @@ fn highest_confidence_member_is_representative_in_every_cluster() {
 
 #[test]
 fn cluster_carries_min_max_observed_at() {
-    let seed = seed_store();
-    let candidates = candidates_from_store(&seed);
+    let seed = seed_records();
+    let candidates = candidates_of(&seed);
     let outcome = collapse_memory_recall(&candidates, &default_config());
 
     for cluster in &outcome.clusters {
@@ -706,8 +635,8 @@ fn targetless_records_never_merge() {
 
 #[test]
 fn mixed_trust_cluster_reports_trust_spread() {
-    let seed = seed_store();
-    let candidates = candidates_from_store(&seed);
+    let seed = seed_records();
+    let candidates = candidates_of(&seed);
     let outcome = collapse_memory_recall(&candidates, &default_config());
 
     let claim2 = outcome
@@ -828,8 +757,8 @@ fn embedding_mode_requires_vectors_on_both_sides() {
 
 #[test]
 fn raising_threshold_monotonically_refines_the_partition() {
-    let seed = seed_store();
-    let candidates = candidates_from_store(&seed);
+    let seed = seed_records();
+    let candidates = candidates_of(&seed);
 
     let coarse = collapse_memory_recall(
         &candidates,
@@ -876,8 +805,8 @@ fn raising_threshold_monotonically_refines_the_partition() {
 
 #[test]
 fn envelope_names_mode_and_threshold() {
-    let seed = seed_store();
-    let candidates = candidates_from_store(&seed);
+    let seed = seed_records();
+    let candidates = candidates_of(&seed);
     let outcome = collapse_memory_recall(&candidates, &default_config());
     let envelope: CollapseEnvelope = collapse_envelope(
         "what did we learn?",
@@ -1045,7 +974,7 @@ fn collapsed_output_adds_no_new_exfiltration_surface() {
 /// Renders the un-collapsed answer the same rows would produce: one JSON
 /// object per source record, mirroring the `MemoryRecallResult` row shape the
 /// real `eg query semantic-memory` emits (same gates as
-/// `candidates_from_store`). Every field the recall answer emits for these
+/// `candidates_of`). Every field the recall answer emits for these
 /// records is present, so the ratio measures the product's actual payload
 /// win. `retrieval_score` is absent only because the unit harness does no
 /// ranking; the CLI end-to-end test covers the scored path (66.7% there).
@@ -1144,13 +1073,11 @@ fn collapsed_payload(outcome: &aletheia_egregore::query::CollapseOutcome) -> Str
 
 #[test]
 fn collapsed_payload_drops_at_least_60_percent() {
-    let seed = seed_store();
-    let candidates = candidates_from_store(&seed);
+    let seed = seed_records();
+    let candidates = candidates_of(&seed);
     let outcome = collapse_memory_recall(&candidates, &default_config());
 
-    let sink = EmbeddedAletheiaSink::open(&seed.data_dir).expect("store opens");
-    let records = sink.read_all_records().expect("records read");
-    let before = uncollapsed_payload(&records);
+    let before = uncollapsed_payload(&seed.records);
     let after = collapsed_payload(&outcome);
     #[allow(clippy::cast_precision_loss)]
     let drop = 1.0 - (after.len() as f64 / before.len() as f64);
@@ -1165,55 +1092,16 @@ fn collapsed_payload_drops_at_least_60_percent() {
 
 #[test]
 fn collapse_is_byte_identical_across_five_runs() {
-    let seed = seed_store();
+    let seed = seed_records();
     let mut payloads = Vec::new();
     for _ in 0..5 {
-        let candidates = candidates_from_store(&seed);
+        let candidates = candidates_of(&seed);
         let outcome = collapse_memory_recall(&candidates, &default_config());
         payloads.push(collapsed_payload(&outcome));
     }
     for (i, p) in payloads.iter().enumerate().skip(1) {
         assert_eq!(p, &payloads[0], "run {i} must be byte-identical to run 0");
     }
-}
-
-// ---------------------------------------------------------------------------
-// AC2: read-only — store fingerprint identical before/after; un-collapsed
-// recall unchanged
-// ---------------------------------------------------------------------------
-
-#[test]
-fn collapse_is_read_only_over_the_store() {
-    let seed = seed_store();
-    let before = store_fingerprint(&seed.data_dir);
-
-    let candidates = candidates_from_store(&seed);
-    let outcome = collapse_memory_recall(&candidates, &default_config());
-    let _rows = render_collapsed_rows(&outcome.clusters);
-
-    let after = store_fingerprint(&seed.data_dir);
-    assert_eq!(before, after, "collapse must not touch the store");
-}
-
-#[test]
-fn uncollapsed_recall_is_unchanged_by_collapse() {
-    let seed = seed_store();
-    let read_records = || {
-        EmbeddedAletheiaSink::open(&seed.data_dir)
-            .expect("store opens")
-            .read_all_records()
-            .expect("records read")
-    };
-    let before = uncollapsed_payload(&read_records());
-
-    // Collapse runs over the same store...
-    let candidates = candidates_from_store(&seed);
-    let outcome = collapse_memory_recall(&candidates, &default_config());
-    let _ = render_collapsed_rows(&outcome.clusters);
-
-    // ...and the un-collapsed answer is byte-identical afterwards.
-    let after = uncollapsed_payload(&read_records());
-    assert_eq!(before, after);
 }
 
 // ---------------------------------------------------------------------------
@@ -1226,15 +1114,9 @@ fn uncollapsed_recall_is_unchanged_by_collapse() {
 /// identical text (post-normalization), so normalized-text equality clusters
 /// them without any vectors.
 fn seed_store_degraded_text() -> Seed {
-    // Rewrite the 25 records with identical text per claim via the JSONL path
-    // is unnecessary: memory_node already varies text per restatement, so
-    // instead rebuild the store with claim-identical bodies here.
-    let temp = tempfile::tempdir().expect("temp dir");
-    let data_dir = temp.path().join("store");
-    let target = file_node("src/daemon.rs");
-    let target_id = target.id().to_owned();
-    let mut sink = EmbeddedAletheiaSink::open(&data_dir).expect("store opens");
-    sink.write_record(&target).expect("target writes");
+    let code = Code::new(&[("src/daemon.rs", "pub fn lease() {}\n")]);
+    let target_id = code.id("src/daemon.rs", "src/daemon.rs");
+    let mut records = vec![verification_node()];
     for (claim, claim_texts) in CLAIMS.iter().enumerate() {
         for rest in 0..5 {
             let mut node = memory_node(claim, rest, &target_id, claim == 2 && rest < 2);
@@ -1251,14 +1133,14 @@ fn seed_store_degraded_text() -> Seed {
                 };
                 *t = Some(raw.into());
             }
-            sink.write_record(&node).expect("record writes");
+            records.push(node);
         }
     }
-    drop(sink);
-    Seed {
-        _temp: temp,
-        data_dir,
-    }
+    crate::stored::write(
+        &code.dir(),
+        &crate::stored::timed(records, "2026-06-01T00:00:00Z"),
+    );
+    Seed { code }
 }
 
 fn run_collapse_cli(data_dir: &Path, extra: &[&str]) -> std::process::Output {
@@ -1280,10 +1162,10 @@ fn run_collapse_cli(data_dir: &Path, extra: &[&str]) -> std::process::Output {
 #[test]
 fn cli_collapse_degrades_to_normalized_text_without_embeddings() {
     let seed = seed_store_degraded_text();
-    let before = store_fingerprint(&seed.data_dir);
+    let before = store_fingerprint(&seed.dir());
 
     let output = run_collapse_cli(
-        &seed.data_dir,
+        &seed.dir(),
         &["--collapse-mode", "normalized-text", "--limit", "25"],
     );
     assert!(
@@ -1337,7 +1219,7 @@ fn cli_collapse_degrades_to_normalized_text_without_embeddings() {
     assert_eq!(member_ids.len(), 25, "100% of record IDs retrievable");
 
     // AC2 at the workflow level: the store is untouched.
-    let after = store_fingerprint(&seed.data_dir);
+    let after = store_fingerprint(&seed.dir());
     assert_eq!(before, after, "collapsed recall must not modify the store");
 }
 
@@ -1348,30 +1230,14 @@ fn cli_collapse_resolves_triple_only_evidence_links() {
     // does not canonicalize triples at write time — must resolve to the same
     // target record ID as a direct-ID citation, so the two collapse together
     // instead of stranding the triple-only record as a singleton.
-    let temp = tempfile::tempdir().expect("temp dir");
-    let data_dir = temp.path().join("store");
-    let commit = "abc123def456";
-    let mut target = file_node("src/triple.rs");
-    if let GraphRecord::Node {
-        temporal: ref mut t,
-        ..
-    } = target
-    {
-        *t = Some(
-            TemporalMetadata {
-                git_commit: commit.to_owned(),
-                git_parent_commits: Vec::new(),
-                valid_time: "2026-06-01T00:00:00Z".to_owned(),
-                author_time: None,
-                observed_at: "2026-06-01T00:00:00Z".to_owned(),
-                valid_time_source: None,
-            }
-            .into(),
-        );
-    }
-    let target_id = target.id().to_owned();
-    let mut sink = EmbeddedAletheiaSink::open(&data_dir).expect("store opens");
-    sink.write_record(&target).expect("target writes");
+    let (code, commit) = Code::in_git(&[("src/triple.rs", "pub fn lease() {}\n")]);
+    let store = code.dir();
+    let target_id = code.id("src/triple.rs", "src/triple.rs");
+    let stored = crate::stored::records(&store);
+    let target_span = stored.iter().find_map(|record| match record {
+        GraphRecord::Node { id, span, .. } if *id == target_id => *span,
+        _ => None,
+    });
 
     // Record A cites the target by direct record ID; record B cites the same
     // target via the triple only. Identical normalized text.
@@ -1387,18 +1253,16 @@ fn cli_collapse_resolves_triple_only_evidence_links() {
         ..
     } = b
     {
-        *el = Some(vec![triple_link("src/triple.rs", span(1, 100), commit)]);
+        *el = Some(vec![triple_link(
+            "src/triple.rs",
+            target_span.expect("the span of the file"),
+            &commit,
+        )]);
     }
-    sink.write_record(&a).expect("record writes");
-    sink.write_record(&b).expect("record writes");
-    drop(sink);
-    let seed = Seed {
-        _temp: temp,
-        data_dir,
-    };
+    crate::stored::write(&store, &[a, b]);
 
     let output = run_collapse_cli(
-        &seed.data_dir,
+        &store,
         &["--collapse-mode", "normalized-text", "--limit", "25"],
     );
     assert!(
@@ -1426,14 +1290,12 @@ fn cli_collapse_resolves_triple_only_evidence_links() {
 }
 
 #[test]
-fn cli_collapse_fail_closed_on_bad_threshold_and_forced_embedding_mode() {
-    // Both run against a store WITHOUT embeddings: an out-of-range threshold
-    // must be rejected up front, and forcing embedding-cosine must be refused
-    // rather than silently falling back to normalized-text.
+fn cli_collapse_fail_closed_on_bad_threshold() {
+    // An out-of-range threshold must be rejected up front.
     let seed = seed_store_degraded_text();
 
     let bad_threshold = run_collapse_cli(
-        &seed.data_dir,
+        &seed.dir(),
         &[
             "--collapse-mode",
             "normalized-text",
@@ -1452,20 +1314,6 @@ fn cli_collapse_fail_closed_on_bad_threshold_and_forced_embedding_mode() {
         stderr.contains("--similarity-threshold must lie in [0.0, 1.0]"),
         "stable rejection message, got: {stderr}"
     );
-
-    let forced = run_collapse_cli(
-        &seed.data_dir,
-        &["--collapse-mode", "embedding-cosine", "--limit", "25"],
-    );
-    assert!(
-        !forced.status.success(),
-        "forced embedding-cosine without an index must be refused"
-    );
-    let stderr = String::from_utf8_lossy(&forced.stderr);
-    assert!(
-        stderr.contains("no vector index"),
-        "refusal must name the missing index, got: {stderr}"
-    );
 }
 
 #[test]
@@ -1474,7 +1322,7 @@ fn cli_collapse_is_byte_identical_across_five_runs() {
     let mut payloads = Vec::new();
     for _ in 0..5 {
         let output = run_collapse_cli(
-            &seed.data_dir,
+            &seed.dir(),
             &["--collapse-mode", "normalized-text", "--limit", "25"],
         );
         assert!(output.status.success());
@@ -1485,84 +1333,25 @@ fn cli_collapse_is_byte_identical_across_five_runs() {
     }
 }
 
-#[test]
-fn cli_without_collapse_still_refuses_store_without_embeddings() {
-    // Degradation is opt-in via --collapse; plain recall keeps its existing
-    // exit-2 contract on a store without embeddings.
-    let seed = seed_store_degraded_text();
-    let output = egregore()
-        .arg("query")
-        .arg("semantic-memory")
-        .arg("what did past sessions learn?")
-        .arg("--data-dir")
-        .arg(&seed.data_dir)
-        .output()
-        .expect("cli runs");
-    assert_eq!(output.status.code(), Some(2));
-}
-
 // ---------------------------------------------------------------------------
 // AC1/AC4-embedding: full `eg` workflow with real embeddings (model-gated).
 // ---------------------------------------------------------------------------
 
-/// Builds the fixture as JSONL and ingests it with the real local embedding
-/// model (`eg ingest --embed`). Skips gracefully when the model cannot load
-/// (e.g. no network for the first download and nothing cached): the
-/// injected-vector tests above already prove the clustering contract without
-/// a model.
-fn seed_store_real_embeddings() -> Option<Seed> {
-    let temp = tempfile::tempdir().expect("temp dir");
-    let graph_path = temp.path().join("collapse.graph.jsonl");
-    let data_dir = temp.path().join("store");
-
-    let target = file_node("src/daemon.rs");
-    let target_id = target.id().to_owned();
-    let mut graph = Graph::new();
-    graph.push(GraphRecord::node(
-        stable_id(&["repository", "operator-override", "collapse-fixture"]),
-        NodeKind::Repository,
-        None,
-        None,
-        Some("collapse-fixture".to_owned()),
-        "Repository collapse-fixture".to_owned(),
-    ));
-    graph.push(target);
-    graph.push(verification_node());
+/// A store with the fixture. The lane makes the vectors itself.
+fn seed_store_real_embeddings() -> Seed {
+    let code = Code::new(&[("src/daemon.rs", "pub fn lease() {}\n")]);
+    let target_id = code.id("src/daemon.rs", "src/daemon.rs");
+    let mut records = vec![verification_node()];
     for claim in 0..5 {
         for rest in 0..5 {
-            graph.push(memory_node(claim, rest, &target_id, claim == 2 && rest < 2));
+            records.push(memory_node(claim, rest, &target_id, claim == 2 && rest < 2));
         }
     }
-    std::fs::write(&graph_path, graph.to_jsonl().expect("jsonl")).expect("write");
-
-    let ingest = egregore()
-        .arg("ingest")
-        .arg(&graph_path)
-        .arg("--adapter")
-        .arg("embedded")
-        .arg("--data-dir")
-        .arg(&data_dir)
-        .arg("--embed")
-        .output()
-        .expect("ingest runs");
-    if !ingest.status.success() {
-        let stderr = String::from_utf8_lossy(&ingest.stderr);
-        if stderr.contains("failed to load embedding model") || stderr.contains("failed to embed") {
-            eprintln!(
-                "SKIP: embedding model unavailable ({})",
-                stderr.lines().next().unwrap_or("")
-            );
-            return None;
-        }
-        panic!(
-            "ingest --embed failed: {}",
-            String::from_utf8_lossy(&ingest.stderr)
-        );
-    }
-    Some(Seed {
-        _temp: temp,
-        data_dir,
-    })
+    crate::stored::write(
+        &code.dir(),
+        &crate::stored::timed(records, "2026-06-01T00:00:00Z"),
+    );
+    Seed { code }
 }
 
 fn run_semantic_memory(data_dir: &Path, collapse: bool) -> std::process::Output {
@@ -1588,13 +1377,11 @@ fn run_semantic_memory(data_dir: &Path, collapse: bool) -> std::process::Output 
 
 #[test]
 fn cli_collapse_embedding_cosine_end_to_end() {
-    let Some(seed) = seed_store_real_embeddings() else {
-        return;
-    };
-    let before = store_fingerprint(&seed.data_dir);
+    let seed = seed_store_real_embeddings();
+    let before = store_fingerprint(&seed.dir());
 
     // Un-collapsed baseline: every original record, unchanged.
-    let plain = run_semantic_memory(&seed.data_dir, false);
+    let plain = run_semantic_memory(&seed.dir(), false);
     assert!(
         plain.status.success(),
         "un-collapsed recall: {}",
@@ -1610,7 +1397,7 @@ fn cli_collapse_embedding_cosine_end_to_end() {
     let plain_bytes: usize = plain_rows.iter().map(|l| l.len() + 1).sum();
 
     // Collapsed answer.
-    let collapsed = run_semantic_memory(&seed.data_dir, true);
+    let collapsed = run_semantic_memory(&seed.dir(), true);
     assert!(
         collapsed.status.success(),
         "collapsed recall: {}",
@@ -1677,13 +1464,13 @@ fn cli_collapse_embedding_cosine_end_to_end() {
     );
 
     // AC2: the workflow is read-only.
-    let after = store_fingerprint(&seed.data_dir);
+    let after = store_fingerprint(&seed.dir());
     assert_eq!(before, after, "collapsed recall must not modify the store");
 
     // AC10: byte-identical across 5 runs.
     let mut payloads = Vec::new();
     for _ in 0..5 {
-        let out = run_semantic_memory(&seed.data_dir, true);
+        let out = run_semantic_memory(&seed.dir(), true);
         assert!(out.status.success());
         payloads.push(out.stdout);
     }
@@ -1700,16 +1487,14 @@ fn cli_explicit_normalized_text_on_embedded_store_never_loads_a_model() {
     // path is the only one that emits `mode: normalized-text` with a null
     // `retrieval_score` (the semantic path always attaches a ranking score),
     // so those two observables prove no model was touched.
-    let Some(seed) = seed_store_real_embeddings() else {
-        return;
-    };
+    let seed = seed_store_real_embeddings();
 
     let mut cmd = egregore();
     cmd.arg("query")
         .arg("semantic-memory")
         .arg("what did past sessions learn?")
         .arg("--data-dir")
-        .arg(&seed.data_dir)
+        .arg(seed.dir())
         .arg("--collapse")
         .arg("--collapse-mode")
         .arg("normalized-text")

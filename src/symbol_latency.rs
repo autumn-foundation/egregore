@@ -595,7 +595,7 @@ pub fn skipped_substitute(
 /// One setup phase timed separately from warm query latency (issue #57 AC6).
 #[derive(Debug, Clone, Serialize)]
 pub struct SetupPhase {
-    /// Phase name: `"cold-scan"`, `"history-replay"`, `"ingest"`, or
+    /// Phase name: `"cold-scan"`, `"history-replay"`, `"init"`, or
     /// `"embedding-setup"`.
     pub phase: String,
     /// Wall-clock duration in milliseconds.
@@ -645,8 +645,7 @@ pub struct Environment {
     pub corpus_name: String,
     /// Records in the store the queries measured against.
     pub record_count: u64,
-    /// Store kind the queries measured against (`"jsonl"`, `"embedded"`,
-    /// `"daemon"`).
+    /// Store kind the queries measured against (`"jsonl"`, `"embedded"`).
     pub store_kind: String,
 }
 

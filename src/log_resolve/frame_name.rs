@@ -12,6 +12,8 @@
 //! | default method of a trait | `app::Job::run`, `<app::Pool as app::Job>::run` |
 //! | closure in any of them | the same with `::{closure#0}` or `::{{closure}}` |
 //!
+//! Rust 1.95 prints `fn(u8) -> u8` as `fn(u8) .> u8`.
+//!
 //! `RUST_BACKTRACE=full` puts the address in front, and a hash behind the crate
 //! (`app[75c470ab173128bd]::load`) or the function (`app::load::h8d27…`).
 
@@ -148,6 +150,7 @@ impl FrameName {
     }
 
     /// Whether it is a method of a trait, which may have its body there.
+    #[cfg(feature = "embedded-aletheiadb")]
     pub const fn has_trait(&self) -> bool {
         matches!(
             self,
@@ -209,7 +212,10 @@ fn clean(text: &str) -> String {
         }
     }
     out.push_str(left);
+    // An older compiler prints `->` as `.>` and `...` as `::.`.
     out.replace("::r#", "::")
+        .replace(".>", "->")
+        .replace("::.", "...")
 }
 
 fn is_hex(text: &str) -> bool {

@@ -94,7 +94,7 @@ fn resolve_supersession_target(
 
 /// The evidence relation an observation-class write uses for a target
 /// domain: `OBSERVES` for `codegraph`, `VALIDATED_BY` for `verification`.
-/// Any other domain is refused, because the daemon rejects it.
+/// Any other domain is refused, because the write path rejects it.
 pub(crate) fn observation_relation(domain: &str) -> Option<&'static str> {
     match domain {
         "codegraph" => Some(EdgeLabel::Observes.as_str()),
@@ -149,7 +149,7 @@ pub(crate) fn write_evidence(kind: WriteKind) -> Result<()> {
             out,
         } => {
             // Only codegraph (OBSERVES) and verification (VALIDATED_BY) are supported.
-            // The daemon rejects OBSERVES on non-codegraph targets and VALIDATED_BY on
+            // The write path rejects OBSERVES on non-codegraph targets and VALIDATED_BY on
             // non-verification targets, so any other domain would produce invalid JSONL.
             if evidence_domain != "codegraph" && evidence_domain != "verification" {
                 write_evidence_error(&crate::evidence::ProvenanceError::invalid(

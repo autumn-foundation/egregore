@@ -27,14 +27,13 @@ cannot mutate the working tree.
 ## Shortest offline workflow
 
 ```sh
-# Replay history into a temporal JSONL graph (reads Git objects only)
-eg scan-history . --out history.graph.jsonl
+# Read the code and its history into a store (reads Git objects only)
+eg init . --data-dir .egregore
 
 # Import GitHub state as a JSONL handoff (the only networked step)
 eg import github acme/widget --out github.graph.jsonl
 
-# Load both into one store (offline from here on)
-eg ingest history.graph.jsonl --adapter embedded --data-dir .egregore
+# Add it to the store (offline from here on)
 eg ingest github.graph.jsonl --adapter embedded --data-dir .egregore
 
 # Which commit introduced this symbol, and which PR merged as that commit?

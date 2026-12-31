@@ -267,7 +267,7 @@ fn a_post_line_that_breaks_a_rule_names_its_field() {
     assert_eq!((twice.line, twice.field.as_str()), (2, "post"));
 }
 
-/// Each record ID appears once in `graph`, as the daemon takes a batch
+/// Each record ID appears once in `graph`, as the write path takes a batch
 /// only when no ID repeats with another payload.
 fn assert_ids_unique(graph: &Graph) {
     let mut seen = BTreeSet::new();

@@ -1,8 +1,6 @@
-# The extractor of the new store
+# The extractor of the store
 
-Step 2 of ADR [the-database-is-the-engine](../adr/the-database-is-the-engine.md),
-in `src/engine/extract`. It reads the code of a repository into
-[the new store](store.md). `eg serve --engine` feeds a store with it.
+It is in `src/engine/extract`, and reads the code of a repository into [the store](store.md).
 
 The parsers and the rules that resolve calls are those of `eg scan`. The
 extractor drops the records of a file before it reads the next one, and keeps
@@ -10,12 +8,12 @@ only what the resolver needs. So no graph of the repository is ever in memory.
 
 ## Where each fact goes
 
-| `eg scan` | The new store |
+| `eg scan` | The store |
 |---|---|
 | The record ID of the repository | `Repo.record`, whole: it is not made from what the store has |
 | `Module` | `Symbol` with `kind: "module"` |
 | The span of a symbol | `File.lines`, packed |
-| `PanicRiskSite`, `UnsafeSite`, `LintSuppression`, `DebtMarker` | `File.marks`, packed |
+| `PanicRiskSite`, `UnsafeSite`, `LintSuppression`, `DebtMarker`, and the `Diagnostic` of a syntax error | `File.marks`, packed |
 | Crate attribution | `File.package` and `manifest`, or `no_package` with the reason |
 | `CALLS`, resolved | `CALLS` with `sites` |
 | `CALLS`, matched by text only | `CALLS` with no `sites`. Python, TypeScript and Go have only these |
@@ -89,6 +87,9 @@ not have, the oldest first.
 - A commit is one `Commit` node, with `PARENT_OF` from the commit before it.
   `changed` lists each file that differs, code or not. The subject and the author
   go through the mask for secrets.
+- `Commit.merged` has the other commits that a merge brought in, with their author,
+  dates, subject and changed files, each against its first parent. They are packed
+  into the merge, because a node costs about 4 KB and the store has no code for them.
 - The code of a commit and its node are true from `Commit.time`. When a clock
   goes back, that is one microsecond after the commit before it, and `committed`
   has the time that Git gives. A commit from the future is true from now.

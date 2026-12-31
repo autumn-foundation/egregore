@@ -64,6 +64,12 @@ fn best_score(case: &FixtureCase) -> f32 {
 // values.
 // ---------------------------------------------------------------------------
 
+/// The verdict that the bars of the default model give a best score.
+fn verdict_of(best: f32) -> SemanticConfidence {
+    let (confident, weak) = (SEMANTIC_CONFIDENT_THRESHOLD, SEMANTIC_WEAK_THRESHOLD);
+    SemanticConfidenceVerdict::judged(best, 1, confident, weak).verdict
+}
+
 #[test]
 fn thresholds_match_documented_fixture_values() {
     let fixture = load_fixture();
@@ -112,7 +118,7 @@ fn confident_case_yields_confident_verdict() {
     assert_eq!(case.expected_verdict, "confident");
     let best = best_score(case);
     assert_eq!(
-        SemanticConfidence::of_best(best),
+        verdict_of(best),
         SemanticConfidence::Confident,
         "confident case best score {best} must reach {SEMANTIC_CONFIDENT_THRESHOLD}"
     );
@@ -139,7 +145,7 @@ fn weak_case_yields_weak_verdict() {
     assert_eq!(case.expected_verdict, "weak");
     let best = best_score(case);
     assert_eq!(
-        SemanticConfidence::of_best(best),
+        verdict_of(best),
         SemanticConfidence::Weak,
         "weak case best score {best} must sit in [{SEMANTIC_WEAK_THRESHOLD}, {SEMANTIC_CONFIDENT_THRESHOLD})"
     );
@@ -152,7 +158,7 @@ fn abstain_case_yields_abstain_verdict() {
     assert_eq!(case.expected_verdict, "abstain");
     let best = best_score(case);
     assert_eq!(
-        SemanticConfidence::of_best(best),
+        verdict_of(best),
         SemanticConfidence::Abstain,
         "abstain case best score {best} must sit below {SEMANTIC_WEAK_THRESHOLD}"
     );
@@ -167,11 +173,7 @@ fn verdict_object_carries_required_fields() {
     let fixture = load_fixture();
     let case = &fixture.abstain_case;
     let best = best_score(case);
-    let verdict = SemanticConfidenceVerdict::new(
-        SemanticConfidence::of_best(best),
-        best,
-        case.ranked_hits.len(),
-    );
+    let verdict = SemanticConfidenceVerdict::new(verdict_of(best), best, case.ranked_hits.len());
     assert_eq!(verdict.verdict, SemanticConfidence::Abstain);
     let json = serde_json::to_value(&verdict).expect("verdict must serialize");
 
@@ -197,7 +199,7 @@ fn verdict_object_is_byte_identical_across_repeats() {
     let best = best_score(case);
     let build = || {
         serde_json::to_string(&SemanticConfidenceVerdict::new(
-            SemanticConfidence::of_best(best),
+            verdict_of(best),
             best,
             case.ranked_hits.len(),
         ))
@@ -234,12 +236,12 @@ fn verdict_text_line_is_stable() {
 #[test]
 fn verdict_boundaries_are_inclusive_at_the_bar() {
     assert_eq!(
-        SemanticConfidence::of_best(SEMANTIC_CONFIDENT_THRESHOLD),
+        verdict_of(SEMANTIC_CONFIDENT_THRESHOLD),
         SemanticConfidence::Confident,
         "a score exactly at the confident bar is confident"
     );
     assert_eq!(
-        SemanticConfidence::of_best(SEMANTIC_WEAK_THRESHOLD),
+        verdict_of(SEMANTIC_WEAK_THRESHOLD),
         SemanticConfidence::Weak,
         "a score exactly at the weak floor is weak"
     );

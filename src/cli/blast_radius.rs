@@ -31,33 +31,6 @@ pub(crate) fn parse_range(range: &str) -> Option<(&str, &str)> {
     (valid(base) && valid(head) && !head.starts_with('.')).then_some((base, head))
 }
 
-/// The record IDs that the radius of `base..head` starts from; none when the
-/// range or `repo` does not resolve.
-#[cfg(feature = "embedded-aletheiadb")]
-pub(crate) fn range_anchors(
-    records: &[GraphRecord],
-    base: &str,
-    head: &str,
-    repo: Option<&str>,
-) -> Vec<String> {
-    let index = query::RepositoryIndex::build(records);
-    let Ok(scope) = repo
-        .map(|selector| index.resolve_selector(selector))
-        .transpose()
-    else {
-        return Vec::new();
-    };
-    query::range_deltas(records, base, head, scope).map_or_else(
-        |_| Vec::new(),
-        |deltas| {
-            query::blast_radius_range_target(&deltas, "")
-                .anchor_ids
-                .into_iter()
-                .collect()
-        },
-    )
-}
-
 /// Options shared by the CLI and the MCP tool.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BlastOptions<'a> {
@@ -199,7 +172,13 @@ fn range_payload(
             1,
         );
     }
-    let deltas = match query::range_deltas(records, base, head, options.repo_scope) {
+    let deltas = match query::range_deltas_held(
+        records,
+        &super::records::held_snapshots(),
+        base,
+        head,
+        options.repo_scope,
+    ) {
         Ok(deltas) => deltas,
         Err(err) => {
             let code = match &err {

@@ -1,10 +1,9 @@
 //! Encrypted local store mode (issue #54).
 //!
 //! End-to-end coverage for the encrypted-store workflow: creation via
-//! `eg ingest --encrypted`, the fail-closed open contract (missing/wrong key,
+//! `eg init --encrypted`, the fail-closed open contract (missing/wrong key,
 //! mode mismatch), inspect/query equivalence with the plaintext workflow, the
-//! redaction-gate parity, the at-rest plaintext scan, the daemon workflow, and
-//! the untouched surfaces (scan, dry-run, JSONL export).
+//! redaction-gate parity, the at-rest plaintext scan, and the untouched surfaces (scan, dry-run, JSONL export).
 //!
 //! The fixture is seeded per test from real CLI surfaces only (`eg scan`,
 //! `eg write observation|artifact|verification`, `eg import-local-tasks`), so
@@ -26,11 +25,12 @@ fn eg() -> Command {
     Command::cargo_bin("egregore").expect("egregore binary should run")
 }
 
-/// Seeded fixture: one JSONL file plus the canary strings planted in it.
+/// Seeded fixture: a source directory, one JSONL file of reports, and the canary strings planted in it.
 ///
 /// Canaries are `(label, unique_string)` pairs; the strings appear nowhere
 /// else, so the AC5 scan can treat any data-dir hit as a leak.
 struct Fixture {
+    code: PathBuf,
     jsonl: PathBuf,
     canaries: Vec<(String, String)>,
 }
@@ -47,6 +47,12 @@ fn build_fixture(dir: &Path, tag: &str) -> Fixture {
         ),
     )
     .expect("fixture source");
+
+    // Two stores of a commit are the same. Without Git they have their own time.
+    let git = |args: &[&str]| crate::stored::git(&src_dir, args, "2026-09-30T00:00:00Z");
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "fixture"]);
 
     let code_jsonl = dir.join("code.jsonl");
     eg().arg("scan")
@@ -211,7 +217,6 @@ fn build_fixture(dir: &Path, tag: &str) -> Fixture {
     let fixture_jsonl = dir.join("fixture.jsonl");
     let mut fixture = String::new();
     for part in [
-        &code_jsonl,
         &obs_jsonl,
         &tasks_jsonl,
         &artifact_jsonl,
@@ -223,8 +228,8 @@ fn build_fixture(dir: &Path, tag: &str) -> Fixture {
         }
     }
     fs::write(&fixture_jsonl, &fixture).expect("fixture jsonl");
-
     Fixture {
+        code: src_dir,
         jsonl: fixture_jsonl,
         canaries: vec![
             ("code fact".to_owned(), code_canary),
@@ -246,16 +251,24 @@ fn keygen_raw(key_file: &Path) {
     assert!(key_file.exists(), "keygen must create the key file");
 }
 
-/// Ingest the fixture into an embedded store, optionally encrypted.
-fn ingest_embedded(fixture: &Path, data_dir: &Path, encrypted: Option<&Path>) {
-    let mut cmd = eg();
-    cmd.arg("ingest").arg(fixture);
-    cmd.args(["--adapter", "embedded", "--data-dir"])
-        .arg(data_dir);
-    if let Some(key_file) = encrypted {
-        cmd.args(["--encrypted", "--key-file"]).arg(key_file);
-    }
-    cmd.assert().success();
+/// `eg init` of the source directory, without a check of the outcome.
+fn init(fixture: &Fixture, data_dir: &Path, more: &[&str]) -> assert_cmd::assert::Assert {
+    let mut eg = eg();
+    eg.arg("init").arg(&fixture.code).arg("--data-dir");
+    eg.arg(data_dir).args(more).assert()
+}
+
+/// A store with the code and the reports of the fixture, optionally encrypted.
+fn make_store(fixture: &Fixture, data_dir: &Path, encrypted: Option<&Path>) {
+    let key_file = encrypted.map(|file| file.to_str().expect("UTF-8"));
+    let flags = key_file.map(|file| ["--encrypted", "--key-file", file]);
+    init(fixture, data_dir, flags.as_ref().map_or(&[], |flags| flags)).success();
+    eg().arg("ingest")
+        .arg(&fixture.jsonl)
+        .args(["--adapter", "embedded", "--data-dir"])
+        .arg(data_dir)
+        .assert()
+        .success();
 }
 
 /// Recursively collect every file under `dir`.
@@ -288,14 +301,14 @@ fn normalize_inspect(raw: &[u8], data_dir: &Path) -> Vec<u8> {
 // ── AC1: encrypted creation ──────────────────────────────────────────────
 
 #[test]
-fn ac1_encrypted_ingest_creates_encrypted_store() {
+fn ac1_encrypted_init_creates_encrypted_store() {
     let temp = tempfile::tempdir().expect("temp dir");
     let fixture = build_fixture(temp.path(), "ac1");
     let key_file = temp.path().join("key.bin");
     keygen_raw(&key_file);
 
     let data_dir = temp.path().join("store");
-    ingest_embedded(&fixture.jsonl, &data_dir, Some(&key_file));
+    make_store(&fixture, &data_dir, Some(&key_file));
 
     // The Egregore storage-mode marker must exist and say encrypted.
     let marker_path = data_dir.join("egregore-store.json");
@@ -317,16 +330,16 @@ fn ac1_encrypted_ingest_creates_encrypted_store() {
 }
 
 #[test]
-fn ac1_plaintext_ingest_leaves_default_workflow_unchanged() {
+fn ac1_plaintext_init_leaves_default_workflow_unchanged() {
     let temp = tempfile::tempdir().expect("temp dir");
     let fixture = build_fixture(temp.path(), "ac1plain");
 
     let data_dir = temp.path().join("store");
-    ingest_embedded(&fixture.jsonl, &data_dir, None);
+    make_store(&fixture, &data_dir, None);
 
     assert!(
         !data_dir.join("egregore-store.json").exists(),
-        "plaintext ingest must not write a mode marker"
+        "plaintext init must not write a mode marker"
     );
     // Plaintext store opens with no key material involved.
     eg().arg("inspect")
@@ -358,7 +371,7 @@ fn ac4_missing_key_refuses_open_naming_key_source() {
     let key_file = temp.path().join("key.bin");
     keygen_raw(&key_file);
     let data_dir = temp.path().join("store");
-    ingest_embedded(&fixture.jsonl, &data_dir, Some(&key_file));
+    make_store(&fixture, &data_dir, Some(&key_file));
 
     // Remove the key file: every open must now fail closed.
     fs::remove_file(&key_file).expect("remove key file");
@@ -380,7 +393,7 @@ fn ac4_wrong_key_refuses_open() {
     let key_file = temp.path().join("key.bin");
     keygen_raw(&key_file);
     let data_dir = temp.path().join("store");
-    ingest_embedded(&fixture.jsonl, &data_dir, Some(&key_file));
+    make_store(&fixture, &data_dir, Some(&key_file));
 
     // Corrupt the key file in place: the open must fail, never decrypt
     // garbage or fall back to plaintext.
@@ -400,18 +413,13 @@ fn ac4_encrypted_flag_on_plaintext_store_is_refused() {
     let temp = tempfile::tempdir().expect("temp dir");
     let fixture = build_fixture(temp.path(), "ac4mismatch");
     let data_dir = temp.path().join("store");
-    ingest_embedded(&fixture.jsonl, &data_dir, None);
+    make_store(&fixture, &data_dir, None);
 
     // No live migration: --encrypted on an existing plaintext store refuses.
     let key_file = temp.path().join("key.bin");
     keygen_raw(&key_file);
-    eg().arg("ingest")
-        .arg(&fixture.jsonl)
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(&data_dir)
-        .args(["--encrypted", "--key-file"])
-        .arg(&key_file)
-        .assert()
+    let key = key_file.to_str().expect("UTF-8");
+    init(&fixture, &data_dir, &["--encrypted", "--key-file", key])
         .failure()
         .stderr(predicate::str::contains("storage_mode_mismatch"));
 }
@@ -423,36 +431,24 @@ fn ac4_flag_validation_is_fail_closed() {
     let data_dir = temp.path().join("store");
 
     // --encrypted requires --key-file.
-    eg().arg("ingest")
-        .arg(&fixture.jsonl)
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(&data_dir)
-        .arg("--encrypted")
-        .assert()
+    init(&fixture, &data_dir, &["--encrypted"])
         .failure()
         .stderr(predicate::str::contains("--key-file"));
 
     // --key-file without --encrypted is meaningless.
     let key_file = temp.path().join("key.bin");
     keygen_raw(&key_file);
-    eg().arg("ingest")
-        .arg(&fixture.jsonl)
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(&data_dir)
-        .arg("--key-file")
-        .arg(&key_file)
-        .assert()
-        .failure();
+    let key = key_file.to_str().expect("UTF-8");
+    init(&fixture, &data_dir, &["--key-file", key]).failure();
 
     // --passphrase-env without --key-file is meaningless.
-    eg().arg("ingest")
-        .arg(&fixture.jsonl)
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(&data_dir)
-        .arg("--passphrase-env")
-        .arg("EG54_PASSPHRASE")
-        .assert()
-        .failure();
+    init(
+        &fixture,
+        &data_dir,
+        &["--passphrase-env", "EG54_PASSPHRASE"],
+    )
+    .failure();
+    assert!(!data_dir.exists(), "a refused init makes no store");
 }
 
 // ── AC3: read-path equivalence ───────────────────────────────────────────
@@ -463,7 +459,7 @@ fn ac3_inspect_and_export_match_plaintext_workflow() {
     let fixture = build_fixture(temp.path(), "ac3");
 
     let plain_dir = temp.path().join("plain");
-    ingest_embedded(&fixture.jsonl, &plain_dir, None);
+    make_store(&fixture, &plain_dir, None);
     let plain_inspect = eg()
         .arg("inspect")
         .arg("--data-dir")
@@ -487,7 +483,7 @@ fn ac3_inspect_and_export_match_plaintext_workflow() {
     let key_file = temp.path().join("key.bin");
     keygen_raw(&key_file);
     let enc_dir = temp.path().join("enc");
-    ingest_embedded(&fixture.jsonl, &enc_dir, Some(&key_file));
+    make_store(&fixture, &enc_dir, Some(&key_file));
     let enc_inspect = eg()
         .arg("inspect")
         .arg("--data-dir")
@@ -539,7 +535,7 @@ fn ac5_encrypted_store_dir_contains_no_plaintext_secrets() {
     let key_hex = hex_of_file(&key_file);
 
     let data_dir = temp.path().join("store");
-    ingest_embedded(&fixture.jsonl, &data_dir, Some(&key_file));
+    make_store(&fixture, &data_dir, Some(&key_file));
 
     // Force every layer to its at-rest form.
     eg().arg("inspect")
@@ -605,58 +601,12 @@ fn ac2_redaction_gate_parity() {
     // The redacted observation passes the gate and ingests into the
     // encrypted store (positive path through both layers).
     let data_dir = temp.path().join("store");
-    ingest_embedded(&fixture.jsonl, &data_dir, Some(&key_file));
+    make_store(&fixture, &data_dir, Some(&key_file));
 
     // The same redacted fixture ingests into a plaintext store too: the
     // gate's verdict does not depend on storage mode.
     let plain_dir = temp.path().join("plain");
-    ingest_embedded(&fixture.jsonl, &plain_dir, None);
-}
-
-// ── AC6: daemon workflow ─────────────────────────────────────────────────
-
-#[test]
-fn ac6_daemon_serves_encrypted_store_and_reports_mode() {
-    let temp = tempfile::tempdir().expect("temp dir");
-    let fixture = build_fixture(temp.path(), "ac6");
-    let key_file = temp.path().join("key.bin");
-    keygen_raw(&key_file);
-    let data_dir = temp.path().join("store");
-    ingest_embedded(&fixture.jsonl, &data_dir, Some(&key_file));
-
-    let mut daemon = start_daemon(&data_dir);
-    let meta = read_metadata(&data_dir);
-    assert_eq!(meta.storage_mode, "encrypted");
-    assert_eq!(meta.key_source.as_deref(), Some("file"));
-
-    let status = daemon_get(&meta, "/v1/status");
-    assert_eq!(status["storage_mode"], "encrypted");
-    assert_eq!(status["key_source"], "file");
-
-    // Daemon-backed ingest works against the encrypted store.
-    let more = temp.path().join("more.jsonl");
-    fs::write(&more, "").expect("more");
-    eg().arg("ingest")
-        .arg(&more)
-        .args(["--adapter", "daemon", "--data-dir"])
-        .arg(&data_dir)
-        .arg("--idempotency-key")
-        .arg("eg54-ac6-daemon-ingest")
-        .assert()
-        .success();
-    daemon.stop();
-
-    // Restarting without the key file must fail closed.
-    fs::remove_file(&key_file).expect("remove key file");
-    eg().arg("daemon")
-        .arg("run")
-        .arg("--data-dir")
-        .arg(&data_dir)
-        .arg("--port")
-        .arg("0")
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("encrypted_store_key_unavailable"));
+    make_store(&fixture, &plain_dir, None);
 }
 
 // ── AC7: backup/restore round-trip ───────────────────────────────────────
@@ -668,7 +618,7 @@ fn ac7_backup_restore_round_trip() {
     let key_file = temp.path().join("key.bin");
     keygen_raw(&key_file);
     let data_dir = temp.path().join("store");
-    ingest_embedded(&fixture.jsonl, &data_dir, Some(&key_file));
+    make_store(&fixture, &data_dir, Some(&key_file));
 
     // Backup = copy the data dir + key file aside (documented procedure).
     let backup = temp.path().join("backup");
@@ -731,8 +681,12 @@ fn ac8_scan_dry_run_and_jsonl_export_need_no_key_material() {
 
     // Dry-run ingest never opens a store and creates no marker.
     let data_dir = temp.path().join("store");
+    // The reports cite the code, and a dry run knows only its file.
+    let both = temp.path().join("both.jsonl");
+    let lines = [&scan_out, &fixture.jsonl].map(|path| fs::read_to_string(path).expect("lines"));
+    fs::write(&both, lines.concat()).expect("both");
     eg().arg("ingest")
-        .arg(&fixture.jsonl)
+        .arg(&both)
         .args(["--adapter", "dry-run", "--data-dir"])
         .arg(&data_dir)
         .assert()
@@ -744,7 +698,7 @@ fn ac8_scan_dry_run_and_jsonl_export_need_no_key_material() {
 
     // JSONL export of a plaintext store needs no key material.
     let plain_dir = temp.path().join("plain");
-    ingest_embedded(&fixture.jsonl, &plain_dir, None);
+    make_store(&fixture, &plain_dir, None);
     let export = temp.path().join("plain.jsonl");
     eg().arg("export")
         .arg("--data-dir")
@@ -759,99 +713,4 @@ fn ac8_scan_dry_run_and_jsonl_export_need_no_key_material() {
                 .expect("export")
                 .contains("eg54canary")
     );
-}
-
-// ── daemon test helpers ──────────────────────────────────────────────────
-
-struct RunningDaemon {
-    child: Option<std::process::Child>,
-}
-
-impl RunningDaemon {
-    fn stop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-impl Drop for RunningDaemon {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-#[derive(serde::Deserialize)]
-struct DaemonMeta {
-    #[serde(default)]
-    storage_mode: String,
-    #[serde(default)]
-    key_source: Option<String>,
-    address: String,
-    token: String,
-}
-
-fn runtime_dir(data_dir: &Path) -> PathBuf {
-    let canonical = data_dir.canonicalize().expect("canonicalize data dir");
-    canonical.with_file_name(format!(
-        "{}.egregore-runtime",
-        canonical.file_name().expect("file name").to_string_lossy()
-    ))
-}
-
-fn start_daemon(data_dir: &Path) -> RunningDaemon {
-    fs::create_dir_all(data_dir).expect("data dir");
-    let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("egregore"));
-    command
-        .arg("daemon")
-        .arg("run")
-        .arg("--data-dir")
-        .arg(data_dir)
-        .arg("--port")
-        .arg("0");
-    let child = command.spawn().expect("daemon should spawn");
-    let daemon = RunningDaemon { child: Some(child) };
-    let _ = read_metadata(data_dir);
-    // Give the listener a beat to bind after metadata appears.
-    std::thread::sleep(std::time::Duration::from_millis(500));
-    daemon
-}
-
-fn read_metadata(data_dir: &Path) -> DaemonMeta {
-    let path = runtime_dir(data_dir).join("egregored.json");
-    let start = std::time::Instant::now();
-    loop {
-        if let Ok(contents) = fs::read_to_string(&path)
-            && let Ok(meta) = serde_json::from_str::<DaemonMeta>(&contents)
-        {
-            return meta;
-        }
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(30),
-            "daemon metadata should appear"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-}
-
-fn daemon_get(meta: &DaemonMeta, path: &str) -> serde_json::Value {
-    let url = format!("http://{}{path}", meta.address);
-    let start = std::time::Instant::now();
-    loop {
-        let response = ureq::get(&url)
-            .set("Authorization", &format!("Bearer {}", meta.token))
-            .call();
-        if let Ok(response) = response
-            && let Ok(body) = response.into_string()
-            && let Ok(json) = serde_json::from_str::<serde_json::Value>(&body)
-        {
-            return json;
-        }
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(30),
-            "daemon status should answer"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
 }

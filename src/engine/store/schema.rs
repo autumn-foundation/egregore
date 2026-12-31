@@ -73,6 +73,8 @@ pub enum NodeLabel {
     SpanSignature,
     /// How one kind of span ran in one hour.
     SpanHour,
+    /// A report of another kind, such as an artifact or a retraction.
+    Note,
 }
 
 /// The label of an edge.
@@ -179,6 +181,10 @@ const fn indexed(name: &'static str, kind: Kind, index: Index) -> Property {
     }
 }
 
+/// The records of a report as its feed gave them, packed. See
+/// `engine::store::pack::pack_records`.
+const KEPT: Property = plain("record", Kind::Bytes);
+
 const REPO: &[Property] = &[
     fixed("name", Kind::Text, Index::None),
     // The whole record ID. The record IDs of the code start from it.
@@ -188,8 +194,12 @@ const REPO: &[Property] = &[
     plain("remote", Kind::Text),
     plain("root_commit", Kind::Text),
     plain("head", Kind::Text),
-    // Whether the files differ from `head`.
+    // Whether the source files differ from `head`, as the freshness of a store
+    // has it.
     plain("dirty", Kind::Flag),
+    // There when the store has anything of the working tree that `head` does
+    // not have, also a manifest.
+    plain("edited", Kind::Flag),
     // The time of the last scan that changed something.
     plain("ingested", Kind::Integer),
 ];
@@ -211,6 +221,8 @@ const FILE: &[Property] = &[
     // Where the last line ends.
     plain("end_column", Kind::Integer),
     plain("size", Kind::Integer),
+    // The versions of the `eg` that read the file, one in each line.
+    plain("reader", Kind::Text),
     // The place of each symbol in the file. A commit that moves every symbol
     // adds one version here, and none to the symbols.
     plain("lines", Kind::Bytes),
@@ -289,6 +301,13 @@ const COMMIT: &[Property] = &[
     // `A path`, `M path` or `D path` for each file that differs from the first
     // parent, code or not.
     plain("changed", Kind::Text),
+    // All parents, with a space between them. The first one leads to the commit
+    // before it.
+    plain("parents", Kind::Text),
+    plain("authored", Kind::Integer),
+    // The other commits that a merge brought in, packed: the store has no code
+    // for them. See `engine::store::pack::MergedCommit`.
+    plain("merged", Kind::Text),
 ];
 
 const INGEST: &[Property] = &[
@@ -342,6 +361,7 @@ const TASK: &[Property] = &[
     plain("draft", Kind::Flag),
     // Who should review it.
     plain("reviewers", Kind::Text),
+    KEPT,
 ];
 
 const CRITERION: &[Property] = &[
@@ -350,6 +370,7 @@ const CRITERION: &[Property] = &[
     plain("status", Kind::Text),
     plain("updated", Kind::Integer),
     plain("links", Kind::Text),
+    KEPT,
 ];
 
 const REVIEW: &[Property] = &[
@@ -369,6 +390,7 @@ const REVIEW: &[Property] = &[
     plain("file", Kind::Text),
     plain("first_line", Kind::Integer),
     plain("last_line", Kind::Integer),
+    KEPT,
 ];
 
 const CHECK: &[Property] = &[
@@ -385,6 +407,7 @@ const CHECK: &[Property] = &[
     indexed("session", Kind::Text, Index::Equal),
     indexed("source", Kind::Text, Index::Equal),
     indexed("source_hash", Kind::Text, Index::Equal),
+    KEPT,
 ];
 
 const RUN: &[Property] = &[
@@ -401,6 +424,7 @@ const RUN: &[Property] = &[
     plain("error_kinds", Kind::Text),
     indexed("source", Kind::Text, Index::Equal),
     indexed("source_hash", Kind::Text, Index::Equal),
+    KEPT,
 ];
 
 // A decision, a failure and an observation are claims of their author.
@@ -416,6 +440,7 @@ const DECISION: &[Property] = &[
     plain("confidence", Kind::Text),
     indexed("source", Kind::Text, Index::Equal),
     indexed("source_hash", Kind::Text, Index::Equal),
+    KEPT,
 ];
 
 const FAILURE: &[Property] = &[
@@ -430,6 +455,7 @@ const FAILURE: &[Property] = &[
     plain("confidence", Kind::Text),
     indexed("source", Kind::Text, Index::Equal),
     indexed("source_hash", Kind::Text, Index::Equal),
+    KEPT,
 ];
 
 const OBSERVATION: &[Property] = &[
@@ -441,6 +467,7 @@ const OBSERVATION: &[Property] = &[
     plain("confidence", Kind::Text),
     indexed("source", Kind::Text, Index::Equal),
     indexed("source_hash", Kind::Text, Index::Equal),
+    KEPT,
 ];
 
 const POST: &[Property] = &[
@@ -450,6 +477,7 @@ const POST: &[Property] = &[
     fixed("thread", Kind::Text, Index::Equal),
     fixed("post", Kind::Text, Index::None),
     plain("text", Kind::Text),
+    KEPT,
 ];
 
 const ERROR_SIGNATURE: &[Property] = &[
@@ -461,6 +489,7 @@ const ERROR_SIGNATURE: &[Property] = &[
     // `line path module` for each frame, outermost last. `-` for what the log
     // does not say. Those in the code are `Frame` nodes too.
     plain("frames", Kind::Text),
+    KEPT,
 ];
 
 // A place that is not in a library. Its code is found when a question asks,
@@ -481,6 +510,7 @@ const ERROR_HOUR: &[Property] = &[
     plain("count", Kind::Integer),
     // When each one came, in microseconds after `time`.
     plain("times", Kind::Bytes),
+    KEPT,
 ];
 
 const SPAN_SIGNATURE: &[Property] = &[
@@ -495,6 +525,7 @@ const SPAN_SIGNATURE: &[Property] = &[
     // The last part of `module`.
     indexed("function", Kind::Text, Index::Equal),
     plain("module", Kind::Text),
+    KEPT,
 ];
 
 // One hour of one revision of a service, with every kind of span in it. A node
@@ -510,6 +541,15 @@ const SPAN_HOUR: &[Property] = &[
     plain("errors", Kind::Integer),
     // By the key of its signature, what each kind of span says.
     plain("spans", Kind::Bytes),
+];
+
+const NOTE: &[Property] = &[
+    // The kind of its record, such as `Artifact`.
+    fixed("kind", Kind::Text, Index::Equal),
+    plain("time", Kind::Integer),
+    plain("author", Kind::Text),
+    plain("text", Kind::Text),
+    KEPT,
 ];
 
 const ABOUT: &[Property] = &[
@@ -541,7 +581,7 @@ const CONSTRUCTS: &[Property] = &[
 
 impl NodeLabel {
     /// Every label.
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 24] = [
         Self::Repo,
         Self::File,
         Self::Symbol,
@@ -565,6 +605,7 @@ impl NodeLabel {
         Self::ErrorHour,
         Self::SpanSignature,
         Self::SpanHour,
+        Self::Note,
     ];
 
     /// The name of the label in a query.
@@ -594,6 +635,7 @@ impl NodeLabel {
             Self::ErrorHour => "ErrorHour",
             Self::SpanSignature => "SpanSignature",
             Self::SpanHour => "SpanHour",
+            Self::Note => "Note",
         }
     }
 
@@ -630,6 +672,7 @@ impl NodeLabel {
             Self::ErrorHour => ERROR_HOUR,
             Self::SpanSignature => SPAN_SIGNATURE,
             Self::SpanHour => SPAN_HOUR,
+            Self::Note => NOTE,
         }
     }
 }

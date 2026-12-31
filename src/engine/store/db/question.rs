@@ -6,12 +6,15 @@
 
 use std::collections::HashMap;
 
-use aletheiadb::cypher::exec::plan_cypher_with_params;
+use aletheiadb::cypher::{CypherConverter, CypherExecution, CypherParser, plan_cypher_with_params};
+use aletheiadb::query::ast::QueryAst;
 use aletheiadb::query::executor::{EntityResult, QueryRow};
 use aletheiadb::query::read_only::detect_mutating_clause;
-use aletheiadb::{Edge, Node, PropertyValue, QueryResults};
+use aletheiadb::query::{AstConverter, Parser};
+use aletheiadb::{Edge, Node, PropertyValue, QueryError, QueryResults};
 
 use super::Store;
+use super::columns::{self, Columns};
 use super::read::{Entry, EntryId, Parameters, Stored, entry, label_of, parameters};
 use crate::engine::store::error::StoreError;
 use crate::engine::store::schema::EdgeLabel;
@@ -85,7 +88,11 @@ pub type Row = Vec<(String, Cell)>;
 /// The rest of the rows of an open question. A write that comes while it is
 /// open can be in the rows or not: [`Store::changes`] tells whether there was
 /// one. A query ends at the time limit of the store.
-pub struct Rows(QueryResults);
+pub struct Rows {
+    results: QueryResults,
+    /// `None` when the database names the columns.
+    columns: Option<Columns>,
+}
 
 impl std::fmt::Debug for Rows {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -110,8 +117,14 @@ impl Store {
         if let Some(clause) = detect_mutating_clause(text) {
             return Err(StoreError::Writes(clause));
         }
-        let rows = match language {
-            Language::Aql => self.db.execute_aql(text)?,
+        match language {
+            Language::Aql => {
+                let mut question = parse_aql(text)?;
+                let columns = columns::of_aql(&mut question)?;
+                let query = AstConverter::new().convert(&question)?;
+                let results = self.db.execute_query(query)?;
+                Ok(Rows { results, columns })
+            }
             Language::Cypher => {
                 let with: HashMap<_, _> = parameters(with);
                 let plan =
@@ -119,18 +132,41 @@ impl Store {
                 if let Some(clause) = plan.write_clause() {
                     return Err(StoreError::Writes(clause));
                 }
-                self.db.execute_cypher_with_params(text, with)?
+                // Rows with several nodes, `UNWIND` and `EXPLAIN` have names.
+                if !matches!(plan, CypherExecution::Query(_)) {
+                    let results = self.db.execute_cypher_with_params(text, with)?;
+                    return Ok(Rows {
+                        results,
+                        columns: None,
+                    });
+                }
+                let mut question = CypherParser::parse(text).map_err(aletheiadb::Error::from)?;
+                let columns = columns::of_cypher(&mut question)?;
+                let query = CypherConverter::with_params(with)
+                    .convert(question)
+                    .map_err(aletheiadb::Error::from)?;
+                let results = self.db.execute_query(query)?;
+                Ok(Rows { results, columns })
             }
-        };
-        Ok(Rows(rows))
+        }
     }
+}
+
+fn parse_aql(text: &str) -> Result<QueryAst, StoreError> {
+    Parser::parse(text).map_err(|error| {
+        let message = error.to_string();
+        aletheiadb::Error::Query(QueryError::SyntaxError { message }).into()
+    })
 }
 
 impl Iterator for Rows {
     type Item = Result<Row, StoreError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        Some(self.0.next()?.map_err(StoreError::from).and_then(row))
+        match &mut self.columns {
+            Some(columns) => columns.next(&mut self.results),
+            None => Some(self.results.next()?.map_err(StoreError::from).and_then(row)),
+        }
     }
 }
 
@@ -156,7 +192,7 @@ fn row(row: QueryRow) -> Result<Row, StoreError> {
     Ok(cells)
 }
 
-fn entity(entity: EntityResult) -> Result<Cell, StoreError> {
+pub(super) fn entity(entity: EntityResult) -> Result<Cell, StoreError> {
     Ok(match entity {
         EntityResult::Node(node) => node_cell(node)?,
         EntityResult::Edge(edge) => link(edge)?,

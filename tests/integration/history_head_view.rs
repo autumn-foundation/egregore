@@ -357,48 +357,6 @@ fn deleted_code_stays_searchable_in_the_head_view() {
     );
 }
 
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn head_view_lanes_answer_exactly_as_the_full_rebuild_over_a_store() {
-    let fx = fixture();
-    let store = fx.root.join("store");
-    CargoCommand::cargo_bin("egregore")
-        .expect("binary builds")
-        .args([
-            "ingest",
-            fx.graph.to_str().expect("utf-8"),
-            "--adapter",
-            "embedded",
-        ])
-        .arg("--data-dir")
-        .arg(&store)
-        .assert()
-        .success();
-    let source = ["--data-dir", store.to_str().expect("utf-8")];
-    let live = run_on(&fx, &["symbol", "user"], &source, false);
-    assert!(
-        live.starts_with("exit: Some(0)"),
-        "the store answers:\n{live}"
-    );
-    let mut mismatches = Vec::new();
-    for lane in LANES {
-        let head = run_on(&fx, lane, &source, false);
-        let every = run_on(&fx, lane, &source, true);
-        if head != every {
-            mismatches.push(format!(
-                "eg query {}\n=== head view\n{head}\n=== full rebuild\n{every}",
-                lane.join(" ")
-            ));
-        }
-    }
-    assert!(
-        mismatches.is_empty(),
-        "{} lane(s) differ between views over a store:\n{}",
-        mismatches.len(),
-        mismatches.join("\n\n")
-    );
-}
-
 /// `blast-radius` names the same rows from the head view as from every
 /// commit. A full rebuild cites the commit and the lines of whichever copy of
 /// a record sorts last; the head view always cites `HEAD`.

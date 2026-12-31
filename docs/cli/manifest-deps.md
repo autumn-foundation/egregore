@@ -371,7 +371,7 @@ cargo run -- scan . --out graph.jsonl
 cargo run -- query manifest-deps --graph graph.jsonl           # full surface
 cargo run -- query manifest-deps --graph graph.jsonl --name serde  # direct lookup
 
-cargo run -- ingest graph.jsonl --adapter embedded --data-dir .egregore
+cargo run -- init . --data-dir .egregore
 cargo run -- query manifest-deps --data-dir .egregore --name serde # store-backed
 ```
 

@@ -58,11 +58,7 @@ const ALLOWED_UNRESOLVED: &[(&str, &str, &str)] = &[(
 
 /// Flag mentions of options that do not exist yet, each with the reason it is
 /// allowed, held to the same staleness rule as [`ALLOWED_UNRESOLVED`].
-const ALLOWED_UNKNOWN_FLAGS: &[(&str, &str, &str)] = &[(
-    "docs/schema/daemon-runtime.md",
-    "daemon stop --purge",
-    "explicitly described as a future flag",
-)];
+const ALLOWED_UNKNOWN_FLAGS: &[(&str, &str, &str)] = &[];
 
 /// Directories and files of the reference corpus, relative to the crate root.
 const CORPUS_ROOTS: &[&str] = &[

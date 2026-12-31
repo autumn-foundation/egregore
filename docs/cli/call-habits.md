@@ -91,8 +91,8 @@ The answer is byte-identical across runs and independent of record order.
 
 5,756 production functions show 139 habits. 77 have no exception, 45 breaks are
 explained and 26 are rows. Running the commands behind them confirmed one defect:
-`eg query similar` opens a store without the check that 12 of 14 callers make,
-and so reports a missing store as one "ingested without --embed". No other row
+`eg query similar` opened a store without the check that 12 of 14 callers made,
+and so gave a missing store the wrong reason. No other row
 was confirmed as a defect. Expect to dismiss most rows, quickly, from the peers
 they cite.
 

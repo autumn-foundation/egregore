@@ -14,7 +14,6 @@ eg query file     <PATH>  --data-dir <DIR>  [--at <COMMIT> | --as-of <RFC3339> |
 eg query who      <NAME>  --graph <PATH>    [--at <COMMIT> | --as-of <RFC3339>] [--repo <SELECTOR>] [--repo-path <DIR>] [--format json|text]
 eg query who      <NAME>  --data-dir <DIR>  [--at <COMMIT> | --as-of <RFC3339>] [--repo <SELECTOR>] [--repo-path <DIR>] [--format json|text]
 eg query drift            --graph <PATH>    [--limit N] [--repo <SELECTOR>] [--format json|text]
-eg query drift            --data-dir <DIR>  [--limit N] [--repo <SELECTOR>] [--format json|text]
 eg query drift-reach      --graph <PATH>    [--repo <SELECTOR>] [--max-depth N] [--limit N] [--callers-per-row N] [--at-head | --all-history] [--format json|text]
 eg query load-bearing     --graph <PATH>    [--repo <SELECTOR>] [--by load|lines|bytes|symbols|fan-in] [--limit N] [--dependents-per-row N] [--at-head | --all-history] [--format json|text]
 eg query stability        --graph <PATH>    [--repo <SELECTOR>] [--by distance|instability|fan-in|fan-out|sdp-violations] [--limit N] [--violations-limit N] [--zone-distance PERMILLE] [--include-tests] [--at-head | --all-history] [--format json|text]
@@ -42,7 +41,7 @@ eg query failures <HANDLE> --graph <PATH>   [--repo <SELECTOR>] [--max-records N
 eg query change-impact <HANDLE> --graph <PATH> [--repo <SELECTOR>] [--depth N] [--max-records N]
 eg query transitive-callers <HANDLE> --graph <PATH> [--repo <SELECTOR>] [--max-depth N] [--at <COMMIT> | --as-of <RFC3339>] [--format json|text]
 eg query transitive-callees <HANDLE> --graph <PATH> [--repo <SELECTOR>] [--max-depth N] [--at <COMMIT> | --as-of <RFC3339>] [--format json|text]
-eg query tests <HANDLE> --graph <PATH> [--repo <SELECTOR>] [--max-depth N] [--at <COMMIT> | --as-of <RFC3339>] [--daemon --data-dir <DIR>] [--format json|text]
+eg query tests <HANDLE> --graph <PATH> [--repo <SELECTOR>] [--max-depth N] [--at <COMMIT> | --as-of <RFC3339>] [--format json|text]
 eg query diagram <HANDLE> --graph <PATH> [--repo <SELECTOR>] [--depth N] [--max-nodes N] [--at <COMMIT> | --as-of <RFC3339>] [--format mermaid|dot|json|text]
 eg query deps     <HANDLE> --graph <PATH>   [--repo <SELECTOR>] [--at <COMMIT> | --as-of <RFC3339>] [--format json|text]
 eg query deltas   <BASE> <HEAD> --graph <PATH> [--repo <SELECTOR>]
@@ -66,11 +65,10 @@ eg query cycles   [SCOPE] --graph <PATH>   [--repo <SELECTOR>] [--format json|te
 
 eg query at       <PATH>:<LINE> --graph <PATH> [--at <COMMIT>] [--repo <SELECTOR>]
 eg query locate   <PATH>:<LINE> --graph <PATH> [--at <COMMIT> | --as-of <INSTANT>] [--repo <SELECTOR>] [--format json|text]
-eg query locate   <PATH>:<LINE> --data-dir <DIR> [--daemon] [--at <COMMIT> | --as-of <INSTANT>] [--repo <SELECTOR>] [--format json|text]
+eg query locate   <PATH>:<LINE> --data-dir <DIR> [--at <COMMIT> | --as-of <INSTANT>] [--repo <SELECTOR>] [--format json|text]
 eg query cost             --graph <PATH> [--task <HANDLE>] [--session <ID>] [--verification verified|failed] [--limit N] [--format json|text]
 eg query resolve  <RECORD_ID> --graph <PATH>    [--at <COMMIT> | --as-of <RFC3339>] [--format json|text]
 eg query resolve  <RECORD_ID> --data-dir <DIR>  [--at <COMMIT> | --as-of <RFC3339>] [--format json|text]
-eg query resolve  <RECORD_ID> --data-dir <DIR>  --daemon [--at <COMMIT> | --as-of <RFC3339>] [--format json|text]
 eg query manifest-deps    --graph <PATH>   [--name <CRATE>] [--repo <SELECTOR>] [--format json|text]
 eg query advisories       --graph <PATH>   --advisory-db <DIR> [--name <CRATE>] [--repo <SELECTOR>] [--format json|text]
 eg query advisory-paths   --graph <PATH>   --lockfile <FILE> --advisory-db <DIR> [--name <CRATE>] [--repo <SELECTOR>] [--format json|text]
@@ -115,9 +113,8 @@ eg query since --tx-after <RFC3339> --graph <PATH> [--domain <DOMAIN>]... [--rep
 eg query since --tx-after <RFC3339> --data-dir <DIR> [--domain <DOMAIN>]... [--repo <SELECTOR>] [--limit N] [--format json|text]
 ```
 
-`--data-dir` can also name the store of `eg serve --engine`. The lanes about the
-structure of the code read it, and the others say that they do not yet:
-[lanes.md](../schema/lanes.md).
+`--data-dir` names a [store](../schema/store.md). [lanes.md](../schema/lanes.md) says how each
+lane reads it, and what differs from a file.
 
 Evidence-backed audit subcommands have their own pages:
 
@@ -433,7 +430,7 @@ Evidence-backed audit subcommands have their own pages:
 Most subcommands accept exactly one input source:
 
 - `--graph <PATH>` — read from a JSONL file produced by `eg scan` or `eg scan-history`.
-- `--data-dir <DIR>` — read from an embedded `AletheiaDB` store populated by `eg ingest --adapter embedded`. Requires the `embedded-aletheiadb` feature (enabled by default). Providing both `--graph` and `--data-dir` is an error.
+- `--data-dir <DIR>` — read from a store that [`eg init`](init.md) made. Requires the `embedded-aletheiadb` feature (enabled by default). Providing both `--graph` and `--data-dir` is an error.
 
 A `--data-dir` that is not a store is refused before any lookup: exit `1`,
 nothing on stdout, and one line on stderr that names the cause and the remedy.
@@ -444,9 +441,9 @@ It is never answered as `no_match` or as an empty result.
 | nothing | `error: embedded store not found at <path> - run ...` |
 | an empty folder | `error: embedded store at <path> is empty - run ...` |
 | a folder with a store in its `.egregore`, such as the repository root | `error: <path> is not an embedded store (...) - the store is inside it: pass ...` |
-| any other folder without a `wal` or `indexes` folder | `error: <path> is not an embedded store (...) - run ...` |
+| any other folder | `error: <path> is not an embedded store (...) - run ...` |
 
-`eg query semantic`, `eg query semantic-context`, `eg query semantic-memory`, and `eg query similar` accept **only** `--data-dir`. The store must additionally have been populated with the `--embed` flag (`eg ingest --adapter embedded --data-dir <DIR> --embed`); a store without embeddings returns no results — except `eg query semantic-memory --collapse`, which degrades to normalized-text equality clustering over every recallable memory record without loading a model (issue #163). `eg query semantic` returns only deterministic **code** hits; `eg query semantic-memory` returns only **agent-authored** memory hits — the two are never blended (issue #91). `eg query similar` returns only **code** hits (symbol/file nodes) ranked against the anchor's stored embedding — it never loads a model and never embeds the handle (issue #154). `eg query semantic-context` follows the `eg query context` no-match convention: on no semantic hit clearing `--min-score` it prints `{"ok":false,"error":{"code":"no_match",...}}` to **stdout** and exits `2`.
+`eg query semantic`, `eg query semantic-context`, `eg query semantic-memory`, and `eg query similar` accept **only** `--data-dir`. The command makes the vectors itself, with one small code model that the first call downloads (18 MB; [vectors-beside-the-store](../adr/vectors-beside-the-store.md)). `eg query semantic-memory --collapse` can also group by equal text, without a model (issue #163). `eg query semantic` returns only deterministic **code** hits; `eg query semantic-memory` returns only **agent-authored** memory hits — the two are never blended (issue #91). `eg query similar` returns only **code** hits (symbol/file nodes) ranked against the vector of the anchor (issue #154). `eg query semantic-context` follows the `eg query context` no-match convention: on no semantic hit clearing `--min-score` it prints `{"ok":false,"error":{"code":"no_match",...}}` to **stdout** and exits `2`.
 
 ### Subsystem scoping — `eg query semantic --under <PREFIX>` (issue #198)
 
@@ -470,9 +467,6 @@ matcher as `eg query subsystem` (issue #83):
 - **Per-record shape is unchanged** — scoping changes *which* records appear, not
   the per-record JSON contract (`record_id`, `score`, `name`,
   `repo_relative_path`, `span`).
-- **Local only** — `--under` is a local-CLI surface for this slice and cannot be
-  combined with `--daemon` (clap rejects the combination); daemon/MCP exposure of
-  scoped retrieval is owned by other issues.
 
 Outcomes:
 
@@ -482,9 +476,7 @@ Outcomes:
   reported as success.
 - A **valid** prefix that matches zero embedded nodes prints a distinct
   `scoped to '<prefix>', no matches …` message to **stderr** and exits `2` — this
-  outcome is worded distinctly from the `no results — store may not have
-  embeddings` message so an agent can tell "nothing under this prefix" apart from
-  "this store has no semantic index".
+  outcome is worded distinctly from the message for a store without code.
 
 ### Recall-time observation collapse — `eg query semantic-memory --collapse` (issue #163)
 
@@ -506,14 +498,9 @@ counts, followed by one compact row per representative.
   singleton; an agent-authored observation never merges with a deterministic
   code fact.
 - **Modes** (`--collapse-mode auto|embedding-cosine|normalized-text`):
-  `embedding-cosine` reuses the **stored** vectors (cosine similarity, no
-  re-embedding; a missing vector fails closed to singleton behavior);
-  `normalized-text` clusters on case-folded, whitespace-collapsed equality of
-  the stored (redacted) body text and never loads a model. `auto` (default)
-  picks `embedding-cosine` when the store has a loaded vector index and
-  degrades to `normalized-text` when the store was never embedded — so
-  `--collapse` works on a store without embeddings while plain recall still
-  exits 2 there. An unreadable (damaged) index is refused, not degraded over.
+  `embedding-cosine`, which is also `auto` (the default), compares the vectors of the
+  records; `normalized-text` clusters on case-folded, whitespace-collapsed equality of
+  the stored (redacted) body text and never loads a model.
 - **Threshold** (`--similarity-threshold <F>`, `[0.0, 1.0]`, pinned default
   `0.85`, echoed in the envelope; ignored by normalized-text equality).
   Raising it monotonically refines the partition — clusters only split, never
@@ -552,17 +539,15 @@ adjacent dedupe surfaces on purpose:
 
 `eg query similar` answers "which code does the same thing as this symbol?"
 — the reuse lookup. It ranks the symbol/file nodes most similar to an
-existing symbol by cosine similarity of **stored** embeddings and returns the
+existing symbol by cosine similarity of their vectors and returns the
 top `--limit` (default 10) as `SemanticResult` rows.
 
 - **Handle**: a qualified symbol name (`nested::Widget::new`) or a
   `record_id` (`codegraph:v1:…`). An exact `record_id` wins over a name; a
   name shared by several live nodes is an error listing every candidate
   `record_id` (`ambiguous_symbol_handle`) — never a guess.
-- **No model, no re-scan**: the anchor's already-stored embedding is the
-  query vector. The lane never loads an embedding model, never touches the
-  network, and never re-embeds the corpus — so there is no model-identity
-  gate (unlike `eg query semantic`, issue #104).
+- **The handle is no question**: the vector of the anchor is the query. Its text is never
+  compared as a question.
 - **Never self**: the anchor is always excluded from its own answer.
 - **Floor**: only candidates scoring strictly above `0.0` cosine count as
   similar; orthogonal or opposed vectors are not reuse candidates.
@@ -572,9 +557,8 @@ top `--limit` (default 10) as `SemanticResult` rows.
   `name`, `repo_relative_path`, `span`, `score` (plus repository
   attribution and the confidence band).
 - **Exit codes**: `0` — at least one similar node; `1` — malformed,
-  unresolvable, or ambiguous handle, anchor without a stored embedding
-  (`anchor_not_embedded`), or a store ingested without `--embed`
-  (`semantic_index_absent`); `2` — the anchor resolved and is embedded, but
+  unresolvable, or ambiguous handle, or an anchor that gets no vector, such as a test
+  (`anchor_not_embedded`); `2` — the anchor has a vector, but
   no other node scored above the floor (`no_similar_matches`, stderr only,
   stdout empty).
 
@@ -682,10 +666,6 @@ recomputed id would always agree with itself and could never report drift.
   repository-wide (never a guess), and `--as-of` picks the greatest valid
   time at or before the instant, skipping records without a parseable valid
   time.
-- `--daemon` resolves through the daemon's `resolve_record` query verb, which
-  computes the verdict server-side with the same selection and tombstone
-  rules as the local lanes — including `--at`/`--as-of`. No client-side
-  store copy is needed.
 - Forget tombstones suppress the current view unless the record carries a
   temporal block (issue #231); repository-eviction tombstones suppress
   everywhere, including temporal snapshots (issue #472).
@@ -739,10 +719,6 @@ Lane semantics:
 The exit-2 no-match path prints no JSON answer at all (a single-line message
 goes to stderr), so it cannot contradict the signal: a no-match outcome is
 definitionally complete with zero total matches.
-
-Over `--daemon`, the signal is stamped client-side from the pre-truncate pool
-the daemon reports in the verb `page` envelope. A daemon predating this
-signal reports no pool — then the rows carry no stamp rather than a guess.
 
 Field names are stable across releases. Machine consumers should depend only
 on the fields documented here; additional fields may be added later.
@@ -849,8 +825,8 @@ Interpretation rules:
 - Five consecutive queries over an unchanged store render byte-identical
   `store_coverage` within each lane. The CLI (`--graph` / `--data-dir`)
   serializes the map in the fixed declaration order (`code_graph`,
-  `agent_memory`, `project`, `artifact`, `verification`); the MCP and daemon
-  lanes serialize the same five values with alphabetical key order. The
+  `agent_memory`, `project`, `artifact`, `verification`); the MCP
+  tools serialize the same five values with alphabetical key order. The
   boolean values are identical across all lanes for the same store.
 
 ---
@@ -954,15 +930,13 @@ The lanes that carry the derived `trust` class described here:
 | `eg query task` | `tasks`, `acceptance_criteria` (incl. the nested `verification_record`), `source_facts`, `observations`, `artifacts`, `verification_evidence`, `reviews`, `external_links` |
 | `eg query changes` | every record-shaped section: `changed_files`, `changed_symbols`, `commits`, `tombstones`, `drift_records`, `unexplained`, `observations`, `project_state`, `artifacts`, `verification_evidence` |
 | `eg query error-context` | every `Row` and `SignatureBlock`, their nested `SourceHandle` / `BucketRow` projections, and the `excluded` diagnostics — alongside the pre-existing domain-lookup `trust_class` (see below) |
-| daemon `observations_for_symbol`, `criteria_for_task` | the same sections as their CLI counterparts |
 | MCP `symbol_context`, `task_evidence` | the same sections; MCP is the primary agentic consumption path |
 
-The CLI, daemon, and MCP transports all call the same derivation over the same
-kind of slice, so the *rule* cannot drift between them. One caveat: the CLI
-lanes derive over their corpus-filtered slice (`--at-head` / `--all-history`,
-see [Corpus scope](#corpus-scope-issue-427)) while the daemon's cross-domain
-verbs have no corpus selector: `observations_for_symbol` answers from the
-HEAD-anchored corpus, the CLI default (ADR 0020).
+The CLI and MCP call the same derivation over the same kind of slice, so the
+*rule* cannot drift between them. The CLI lanes derive over their
+corpus-filtered slice (`--at-head` / `--all-history`,
+see [Corpus scope](#corpus-scope-issue-427)); an MCP tool answers at `HEAD`, the
+CLI default.
 
 ### Domain is not trust
 
@@ -1170,7 +1144,7 @@ stable:
 
 | Lane | Canonical order (total — no two distinct rows ever swap) |
 |---|---|
-| `eg query semantic`, `semantic-memory`, `semantic-context` (embedded and `--daemon`) | score **descending**, then `record_id` **ascending** |
+| `eg query semantic`, `semantic-memory`, `semantic-context` | score **descending**, then `record_id` **ascending** |
 | `eg query symbol` (pattern) | `repo_relative_path`, then span start line, then `record_id` |
 | `eg query symbol --at` | `record_id` |
 | `eg query file` | span start line, then `record_id` |
@@ -1187,9 +1161,8 @@ to "equal".
 
 - Re-running the identical invocation against an **unchanged store** yields
   byte-identical ordered `record_id` lists — 20/20 on the fixture corpus.
-  This covers the semantic path too: the vector index is approximate (HNSW),
-  and equal-score hits arrive in an unstable raw order, so the canonical
-  sort is applied to the full candidate pool *before* the top-N cut.
+  This covers search by meaning too: the canonical sort is applied to the full candidate
+  pool *before* the top-N cut.
 - The contract governs **order stability, not ranking quality**: whether the
   ranking is *good* is calibrated separately (issues #58/#106). A model
   change is expected to change scores (issues #167/#104).
@@ -1224,9 +1197,6 @@ eg query symbols "*" --graph graph.jsonl --package alpha
 - A package name owned by two or more repositories in a shared store exits **1**
   with `ambiguous_package_selector`; add `--repo` to disambiguate. `--package`
   and `--repo` compose as an intersection.
-- `--package` with `--daemon` exits **1** (`unsupported_combination`): the
-  daemon's symbol projection carries no attribution, so the flag is refused
-  rather than silently ignored.
 - Spelled `--package`, **not** `--crate` — `eg query who-imports --crate` means
   something unrelated (module-path unification).
 
@@ -1263,8 +1233,7 @@ field prints nothing.
 
 A scoped query that matches nothing exits **2** (`no match found`); the filter
 is order-preserving, so a scoped answer is always a subsequence of the
-unscoped one. On `--daemon` the filter applies client-side, to the `role` that
-the daemon returns on each row. Full contract,
+unscoped one. Full contract,
 including the closed signal set and the out-of-line propagation rule, in
 [`test-production-roles.md`](test-production-roles.md).
 
@@ -1303,7 +1272,7 @@ gate. In `--format text` an absent field prints nothing; a present chain
 renders as `cfg: <gate> && <gate>` (the JSON array is authoritative).
 
 `eg query symbol` and `eg query file` expose `cfg` on every row in JSON and
-text, including the `--at` / `--as-of` temporal lanes and daemon records.
+text, including the `--at` / `--as-of` temporal lanes.
 Only the AST is read: comments, string literals, and doc text never mint
 gates. Out of scope: evaluating feature sets or target semantics, Cargo
 feature graphs, temporal cfg diffs, and cfg linting.
@@ -1331,9 +1300,7 @@ eg query symbol widget --graph store.jsonl --repo widget-a
 eg query file src/lib.rs --graph store.jsonl --repo widget-a
 ```
 
-The same `--repo` flag works against an embedded store (`--data-dir`) and
-through the daemon (`--daemon`), where it maps to the `repo` query-verb param
-(see [`docs/schema/daemon-query.md` §5.1](../schema/daemon-query.md)).
+The same `--repo` flag works against a store (`--data-dir`).
 
 ### Selector forms
 
@@ -1351,8 +1318,7 @@ from the repository identity payload
 | Root commit SHA (`local_root_commit` identities) | `83fa99…` |
 | Canonical path (`local_path` identities) | `/home/me/src/widget` |
 
-Tombstoned `Repository` records (e.g. after an identity change in an
-incremental scan) are not selectable and never make a live repository's
+Tombstoned `Repository` records (e.g. after an identity change) are not selectable and never make a live repository's
 selector ambiguous.
 
 Failures are stable, machine-readable JSON on stderr with exit code `1`:
@@ -1776,8 +1742,7 @@ live symbol at every commit, so a symbol removed (or moved to a new file)
 before the instant is not in view and does not make the answer ambiguous — but
 it is never hidden: `--candidate <its record_id>` still returns its last
 version. `--tx-as-of` and the plain lookup are list lanes and print every
-symbol, so they are unaffected. The same rule backs the MCP `symbol_at` tool
-and the `--daemon` route.
+symbol, so they are unaffected. The same rule backs the MCP `symbol_at` tool.
 
 ### Example
 
@@ -1795,8 +1760,7 @@ eg query symbol scan_repository --graph g.jsonl
 ## eg query symbols
 
 Find `Symbol` nodes by **partial name** — a literal substring or an anchored
-`*` glob — against the structural store, with no embedding model or `--embed`
-store required (issue #102).
+`*` glob — against the structural store, with no embedding model (issue #102).
 
 ```text
 eg query symbols <PATTERN> --graph <PATH> [--case-insensitive] [--at-head | --all-history] [--repo <SELECTOR>] [--package <NAME>] [--format json|text]
@@ -1857,7 +1821,7 @@ owner of a `--package`; it names its own repository instead.
 |----------|----------|-------------|
 | `<PATTERN>` | yes | Substring or anchored `*`-glob name pattern (must be non-empty). |
 | `--graph <PATH>` | one of | Graph JSONL produced by `eg scan` or `eg scan-history`. |
-| `--data-dir <DIR>` | one of | Embedded `AletheiaDB` store. Structural records only — the store does **not** need `--embed`. |
+| `--data-dir <DIR>` | one of | A store. |
 | `--case-insensitive` | no | Lowercase both pattern and names before matching. |
 | `--at-head` | no | Force the HEAD-anchored corpus (the default over a `scan-history` store). |
 | `--all-history` | no | List the union of every commit snapshot, one row per version. |
@@ -1900,12 +1864,9 @@ eg query symbols 'handle_*' --graph g.jsonl
 {"record_id":"codegraph:v1:def...","schema_version":1,"name":"handle_request","kind":"Symbol","repo_relative_path":"src/beta.rs","span":{"start_byte":0,"end_byte":100,"start_line":30,"end_line":40},"extraction_completeness":"complete"}
 ```
 
-This subcommand is **CLI-only** in this slice: the daemon exposes no
-partial-name verb (see
-[`docs/schema/daemon-query.md`](../schema/daemon-query.md)), and it does not
-accept `--at`/`--as-of`/`--tx-as-of` temporal selectors or `--daemon`
-routing; use `eg query file --at` or `eg query symbol --at` for a
-commit-pinned view.
+This subcommand is **CLI-only**, and it does not
+accept `--at`/`--as-of`/`--tx-as-of` temporal selectors; use `eg query file --at`
+or `eg query symbol --at` for a commit-pinned view.
 
 ---
 
@@ -2116,6 +2077,7 @@ to the HEAD lineage — the same valid-time semantics as `eg query symbol`
 | `valid_time` | string | yes | Committer timestamp of that commit (valid-time axis). |
 | `repo_relative_path` | string or null | yes | Repository-relative file path of the symbol — the citable file handle. |
 | `freshness` | string | with `--repo-path` | Non-fatal store-freshness code (`fresh` / `stale_head` / `stale_dirty` / `unknown`). |
+| `last_change_basis` | string | when not known | `at_or_before_window_start`: the parent of the commit is outside the indexed history. `last_in_merge`: several commits of one merge changed the file, and this is the last of them (a store of [the new engine](../schema/lanes.md) only). In both cases an earlier commit can be the last change. |
 
 ### Example
 
@@ -2136,11 +2098,11 @@ eg query who scan_repository --graph history.graph.jsonl --as-of 2026-01-02T00:0
 Find `SemanticDrift` nodes ranked by cosine-distance score descending.
 
 > **No `eg` command writes `SemanticDrift` records** (issue #675). `eg
-> scan-history`, `eg init` and `eg ingest --embed` do not compute drift, and
+> scan-history` and `eg init` do not compute drift, and
 > `eg eval-drift` scores its calibration corpus without storing records. This
 > lane answers only over records an external producer wrote in the
-> [semantic drift schema](../schema/semantic-drift.md). On any other graph or
-> store it exits 2 and says so. For structural changes between two commits, use
+> [semantic drift schema](../schema/semantic-drift.md). On any other graph
+> it exits 2 and says so. It reads a file only (`--graph`). For structural changes between two commits, use
 > [`eg query deltas`](deltas.md).
 
 ```text
@@ -2261,61 +2223,28 @@ Find code nodes by natural-language similarity using dense vector embeddings.
 eg query semantic <QUERY> --data-dir <DIR> [--limit N] [--format json|text]
 ```
 
-The query string is embedded with the same model used during ingest and compared against stored vectors using cosine similarity. Results are returned in the canonical total order — score descending, then `record_id` ascending — applied to the full candidate pool before the `--limit` cut, so tied rows never swap positions across runs. See [Result ordering contract (issue #199)](#result-ordering-contract-issue-199).
+The command makes a vector for each function and type of the store, and one for the
+question, with one model, and ranks by cosine similarity
+([vectors-beside-the-store](../adr/vectors-beside-the-store.md)). Tests and modules are not
+ranked. Results are returned in the canonical total order — score descending, then
+`record_id` ascending — applied to the full candidate pool before the `--limit` cut, so tied
+rows never swap positions across runs. See
+[Result ordering contract (issue #199)](#result-ordering-contract-issue-199).
 
-The embedded store **must** have been populated with `eg ingest --embed`. A store created without `--embed` contains no embedding vectors and returns no results.
-
-### Vector-space compatibility gate (issue #104)
-
-**BREAKING CHANGE (issue #104):** every `--embed` store created before this
-change carries no recorded embedding-model identity, so semantic queries against
-it now refuse with `embedding_identity_unrecorded` (exit `7`) instead of
-returning results whose vector-space compatibility was never verified. Re-ingest
-with `--embed` to record the identity. See
-[`semantic-index-identity.md`](semantic-index-identity.md).
-
-Before the query is embedded, `eg query semantic` verifies that the query
-embedder's model identity matches the identity recorded for the store's vector
-index. Two different models can share a dimension, so a dimension check alone
-would let a model swap, cache change, or version bump produce a cosine ranking
-computed **across incompatible vector spaces** and return it as a confident
-answer.
-
-When the identities match, ranking, scores, ordering, and the `SemanticResult`
-row fields are unchanged by the check — but every answer now starts with the
-[embedding-provenance envelope](#embedding-provenance-envelope-issue-243)
-(issue #243), which is additive and appears once per answer, not per row. When
-they do not match, the query is refused with a stable machine-readable envelope
-on stdout and a distinct nonzero exit code — never a ranked result list:
-
-| Exit | `code` | Condition |
-|------|--------|-----------|
-| `7` | `embedding_identity_unrecorded` | Index exists but records no model identity (legacy store); compatibility is unverifiable. |
-| `8` | `embedding_identity_ambiguous` | Index records more than one distinct producing model. |
-| `9` | `embedding_dimension_mismatch` | Index and query embedder produce different dimensionalities. |
-| `10` | `embedding_model_mismatch` | Same dimension, different model. |
-
-`eg query semantic-memory` and `eg query semantic-context` read the same shared
-vector index and apply the same gate. So does the daemon path (#59/#53):
-`--daemon` sends the query embedder's identity with the vector, the daemon's
-`semantic_search` verb runs the same verdict, and the CLI prints the same
-refusal envelope with the same exit code. The MCP `search_code` tool returns
-the same refusal object.
-
-Read the indexed identity with `eg inspect --data-dir <DIR>`. The full contract,
-envelope shape, and the re-ingest workflow are documented in
-[`docs/cli/semantic-index-identity.md`](semantic-index-identity.md).
+The model is `minishlab/blink-code-16M-int8` (256 dimensions, 18 MB). The first call downloads
+it into the Hugging Face cache; later calls use no network. [`eg doctor`](doctor.md) says if it
+is there. The store holds no vectors, so no answer can compare vectors of two models.
 
 ### Arguments
 
 | Argument | Required | Description |
 |----------|----------|-------------|
 | `<QUERY>` | yes | Natural-language search text, symbol name, or code snippet. |
-| `--data-dir <DIR>` | yes | Embedded `AletheiaDB` store created by `eg ingest --adapter embedded --embed`. `--graph` is not accepted by this subcommand. |
+| `--data-dir <DIR>` | yes | A store. `--graph` is not accepted by this subcommand. |
 | `--limit N` | no | Maximum number of results (default `10`). Bounds the scoped result set when `--repo` is supplied. |
 | `--repo <SELECTOR>` | no | Restrict retrieval leads to one repository. |
-| `--embed-model <MODEL>` | no | Model used to vectorize the query text: a local model directory, or a Hugging Face id from the local cache only (never downloaded; issue #167). Defaults to the built-in model. The store's #104 identity must match the resolved model — e.g. after `eg re-embed --model <m>`, query with `--embed-model <m>`. With `--daemon` the model runs locally and its identity travels with the vector, so the daemon gates on it. |
-| `--tx-as-of <INSTANT>` | no | Answer as the store knew it at an RFC 3339 instant on its own commit clock (see `docs/feature-contracts.md`, "`eg query semantic --tx-as-of`"). Works with `--daemon`: the daemon answers from a private copy of the store it serves, with the same outcomes and exit codes. |
+| `--embed-model <MODEL>` | no | `minishlab/blink-code-16M-int8`, which is also the default. Any other name ends with `embedding_model_not_supported` and exit `1`. |
+| `--tx-as-of <INSTANT>` | no | Answer as the store knew it at an RFC 3339 instant on its own commit clock (see [feature-contracts.md](../feature-contracts.md)). |
 | `--format` | no | `json` (default) or `text`. |
 
 ### JSON output fields
@@ -2331,8 +2260,8 @@ One JSON object per line (JSONL). The default output format is `json`. Field nam
 | `span` | object | when available | Source span: `start_byte`, `end_byte`, `start_line`, `end_line` (all integers). Absent when the record has no span. |
 | `repository_id` | string | when attributable | Stable `Repository` record ID owning the row. |
 | `repository` | string | when attributable | Human-usable repository identity handle. |
-| `confidence_band` | string | yes | Per-row confidence band (issue #263): `\"strong\"` when `score >= 0.39`, else `\"weak\"`. A pure deterministic function of `score`. |
-| `selection_threshold` | number | yes | The calibrated confident threshold (`0.39`) this row was judged against. |
+| `confidence_band` | string | yes | Per-row confidence band (issue #263): `\"strong\"` when `score >= 0.50`, else `\"weak\"`. A pure deterministic function of `score`. |
+| `selection_threshold` | number | yes | The calibrated confident threshold (`0.50`) this row was judged against. |
 | `selection_basis` | string | yes | How the threshold was set: `\"corpus_calibrated_confidence_floor\"`; mirrors drift's `selection_basis`. |
 | `result_complete` | boolean | yes | Completeness signal (issue #121): `false` when the `--limit` top-k cut narrowed the candidate pool. |
 | `total_matches` | number | only when narrowed | Candidate count before the `--limit` cut (after repository scoping). |
@@ -2347,35 +2276,34 @@ Machine consumers must depend only on the fields listed above. Additional fields
 Every `eg query semantic` answer starts with one embedding-provenance envelope,
 printed exactly once ahead of the confidence verdict line and result rows (or
 ahead of nothing on a no-result answer). The envelope names the
-model that embedded the query and the model identity recorded when the vector
-index was built, so a score is never silently incomparable across embedding
-spaces. `SemanticResult` row fields are unchanged; the envelope is additive.
+model that embedded the query and the one that embedded the code. They are the same
+one, and `eg` checks it. `SemanticResult` row fields are unchanged; the envelope is additive.
 
 JSON answers keep their JSONL contract: the first line is a single-key object,
 followed by one `SemanticResult` object per line:
 
 ```json
-{"embedding_provenance":{"query_model":{"provider":"aletheiadb_re_export","name":"sentence-transformers/all-MiniLM-L6-v2","version":"0.1.0","dim":384,"content_hash":"unknown"},"index_model":{"provider":"aletheiadb_re_export","name":"sentence-transformers/all-MiniLM-L6-v2","version":"0.1.0","dim":384,"content_hash":"unknown"},"metric":"cosine","index_fingerprint":"9f2c…","model_match":true,"mismatch_fields":[]}}
+{"embedding_provenance":{"query_model":{"provider":"huggingface","name":"minishlab/blink-code-16M-int8","version":"0.1.0","dim":256,"content_hash":"9615…"},"index_model":{"provider":"huggingface","name":"minishlab/blink-code-16M-int8","version":"0.1.0","dim":256,"content_hash":"9615…"},"metric":"cosine","index_fingerprint":"248a…","model_match":true,"mismatch_fields":[]}}
 {"record_id":"codegraph:v1:abc123","name":"…","score":0.9231,…}
 ```
 
 Text answers start with one header line instead:
 
 ```text
-embedding_provenance: provider=aletheiadb_re_export name=sentence-transformers/all-MiniLM-L6-v2 version=0.1.0 dim=384 metric=cosine index_fingerprint=9f2c… model_match=true mismatch_fields=none index_model=[name=sentence-transformers/all-MiniLM-L6-v2 version=0.1.0 dim=384]
+embedding_provenance: provider=huggingface name=minishlab/blink-code-16M-int8 version=0.1.0 dim=256 metric=cosine index_fingerprint=248a… model_match=true mismatch_fields=none index_model=[name=minishlab/blink-code-16M-int8 version=0.1.0 dim=256]
 ```
 
 | Field | Type | Meaning |
 |---|---|---|
 | `query_model` | object | Identity of the model that produced the query vector: `provider`, `name`, `version`, `dim`, `content_hash`. Derived from the actual embedded query, not from configuration. |
-| `index_model` | object or `null` | Identity recorded when the vector index was built. `null` when the store carries no vector index (never `--embed`ed). |
+| `index_model` | object or `null` | Identity of the model that embedded the code. `null` when the store has no code to rank. |
 | `metric` | string | Similarity metric the ranking used: always `"cosine"`. The `score` on every row is a cosine similarity. |
-| `index_fingerprint` | string | BLAKE3 fingerprint (64 lowercase hex chars) of the index-producing model identity, or of the literal marker `absent` when the store has no vector index. |
-| `model_match` | boolean | Whether the query model identity matches the index identity exactly. A mismatch is reported here explicitly — never as silently incomparable scores. (When the mismatch is one the compatibility gate refuses, the query is still refused with exits `7`–`11` before any answer is produced; see below.) |
+| `index_fingerprint` | string | BLAKE3 fingerprint (64 lowercase hex chars) of that identity, or of the literal marker `absent` when it is `null`. |
+| `model_match` | boolean | Whether the two identities are equal. |
 | `mismatch_fields` | string[] | Fields where the query and index identities differ (`provider`, `name`, `version`, `dim`, `content_hash`), in declaration order. Empty on match, and empty when there is no index identity to compare against. |
 
 The envelope is emitted on **every** answer shape, including the no-result
-(exit `2`) and never-embedded-store (exit `2`) answers, where `index_model`
+(exit `2`) answer of a store without code, where `index_model`
 is `null` and `model_match` is `false`. Re-running an identical query against
 an unchanged store with the same model reproduces the envelope byte-for-byte:
 field order is fixed and no timestamps or paths are included.
@@ -2386,33 +2314,17 @@ No new CLI verb is needed to detect model drift; compare the envelope fields
 across runs:
 
 1. Capture the envelope line: `eg query semantic "…" --data-dir <DIR> | head -n 1`.
-2. Compare `index_fingerprint` between runs. A changed fingerprint means the
-   index was rebuilt under a different model identity — that is the drift
-   signal. Two stores embedded with the same model share a fingerprint; it is
-   an index-*identity* fingerprint, not a store-content fingerprint, and it
-   deliberately contains no filesystem paths, so it stays comparable across
-   machines and data-dir renames.
-3. For the details behind a changed fingerprint, compare `index_model`
-   field-by-field (`name`, `version`, `dim`, …) and read `model_match` /
-   `mismatch_fields` for the query-vs-index verdict on the latest run.
-
-The `--daemon` lane prints the same envelope: the daemon's `semantic_search`
-verb result carries `embedding_provenance`, built from the same store/index
-that produced the ranking, and the CLI re-serializes it through the identical
-printer, so the bytes match the embedded lane field-for-field. (The daemon
-assumes the query vector came from the default local embedder — the CLI is
-currently the only producer of these vectors.) There is not yet a
-semantic-search MCP tool (that is issue #181); when it lands on the daemon
-verb it will inherit this envelope unchanged.
+2. Compare `index_fingerprint` between runs. A changed fingerprint means that a newer `eg`
+   uses another model, so the scores of the two runs do not compare. It names a model and
+   not the content of a store, and holds no filesystem path.
 
 ### No-result and missing-embedding behavior
 
 | Condition | Exit code | Stderr message | Operator action |
 |-----------|-----------|----------------|-----------------|
-| Store directory does not exist | `1` | `embedded store not found … run ingest` | Create the store: `eg ingest --adapter embedded --data-dir <DIR> [--embed]`. |
-| Store has no vector index at all (never `--embed`ed) | `2` | `no results — store may not have embeddings (re-run ingest with --embed)` | Re-run ingest: `eg ingest --adapter embedded --data-dir <DIR> --embed`. Reported by the issue #104 gate before the model is loaded. |
-| `semantic_search` returns no matches | `2` | `no results — store may not have embeddings (re-run ingest with --embed)` | Re-run ingest: `eg ingest --adapter embedded --data-dir <DIR> --embed`. |
-| Query embedder does not match the indexed model | `7` / `8` / `9` / `10` | `semantic query refused: …` plus a machine-readable envelope on stdout | See [`docs/cli/semantic-index-identity.md`](semantic-index-identity.md); the remedy is always re-ingest, never editing the store. |
+| Store directory does not exist | `1` | `embedded store not found at …` | Make the store: `eg init <repository> --data-dir <DIR>`. |
+| The store has no code that matches | `2` | `no_semantic_matches: no results — the store has no code that matches` | Look at the scope (`--repo`, `--under`). |
+| The model cannot be loaded | `1` | names the model and the cause | Run [`eg doctor`](doctor.md). |
 
 Exit code `2` is also returned when the query produced no cosine-similar results above the search threshold. This is semantically equivalent to "no match" in other query subcommands.
 
@@ -2426,8 +2338,8 @@ scan_repository score=0.9500 @ src/lib.rs:51
 
 A non-empty text answer opens with the embedding-provenance header line and
 then prints the confidence verdict on its own line —
-`confidence: confident (best score 0.6191; confident threshold 0.39; weak
-threshold 0.34; 42 candidates; basis corpus_calibrated_confidence_floor)` —
+`confidence: confident (best score 0.6191; confident threshold 0.5; weak
+threshold 0.37; 42 candidates; basis corpus_calibrated_confidence_floor)` —
 before the result rows (see "Confidence verdicts").
 
 The exact format of `--format text` output is **not stable** and must not be parsed by scripts or agents. Use `--format json` for machine-readable output with stable field names.
@@ -2435,8 +2347,8 @@ The exact format of `--format text` output is **not stable** and must not be par
 ### Example
 
 ```sh
-eg ingest graph.jsonl --adapter embedded --data-dir .egregore-semantic --embed
-eg query semantic "write nodes to database storage" --data-dir .egregore-semantic
+eg init . --data-dir .egregore
+eg query semantic "write nodes to database storage" --data-dir .egregore
 ```
 
 ```json
@@ -2451,39 +2363,38 @@ Every non-empty `eg query semantic` answer is stamped with a top-level
 confidence verdict — a calibrated, deterministic judgment of whether the
 ranked rows are trustworthy. The verdict is a pure function of the best
 row's score, so identical store + query + model yields a byte-identical
-verdict on every run and on both transports (embedded CLI and
-`--daemon`).
+verdict on every run.
 
 JSON answers print the verdict as the first line after the
 `embedding_provenance` line:
 
 ```json
-{"confidence":{"verdict":"confident","best_score":0.6191,"total_candidates":42,"confident_threshold":0.39,"weak_threshold":0.34,"selection_basis":"corpus_calibrated_confidence_floor"}}
+{"confidence":{"verdict":"confident","best_score":0.6191,"total_candidates":42,"confident_threshold":0.5,"weak_threshold":0.37,"selection_basis":"corpus_calibrated_confidence_floor"}}
 ```
 
 Text answers print one leading line: `confidence: confident (best score
-0.6191; confident threshold 0.39; weak threshold 0.34; 42 candidates; basis
+0.6191; confident threshold 0.5; weak threshold 0.37; 42 candidates; basis
 corpus_calibrated_confidence_floor)`.
 
 | Verdict | Meaning |
 |---------|---------|
-| `confident` | Best score `>= 0.39`. The answer is trusted. |
-| `weak` | Best score in `[0.34, 0.39)`. A candidate lead the caller must treat as unverified. |
-| `abstain` | Best score `< 0.34`. No trustworthy signal; the rows are low-confidence leads only. |
+| `confident` | Best score `>= 0.50`. The answer is trusted. |
+| `weak` | Best score in `[0.37, 0.50)`. A candidate lead the caller must treat as unverified. |
+| `abstain` | Best score `< 0.37`. No trustworthy signal; the rows are low-confidence leads only. |
 
 | Field | Meaning |
 |-------|---------|
 | `verdict` | One of `confident` / `weak` / `abstain`. |
 | `best_score` | Highest score among the ranked candidates — the verdict's input. |
 | `total_candidates` | Full scoped candidate count **before** `--limit` truncation. |
-| `confident_threshold` | The bar for `confident` (`0.39`). |
-| `weak_threshold` | The floor for `weak` (`0.34`); below is `abstain`. |
+| `confident_threshold` | The bar for `confident` (`0.50`). |
+| `weak_threshold` | The floor for `weak` (`0.37`); below is `abstain`. |
 | `selection_basis` | `"corpus_calibrated_confidence_floor"` — how the thresholds were set. |
 
 **Rows are never dropped for low confidence.** A below-threshold non-empty
 answer returns its rows — each flagged per-row as `weak` — under an explicit
 `weak`/`abstain` verdict, instead of the old behavior of suppressing them.
-An empty result (no semantic index, or the scope matched zero records) is
+An empty result (the scope matched zero records) is
 still a clean no-match exiting `2`; that is distinct from `abstain`, which
 means "candidates exist but none is trustworthy".
 
@@ -2492,33 +2403,15 @@ Every JSON row also carries three per-row confidence fields:
 | Field | Meaning |
 |-------|---------|
 | `score` | Raw cosine similarity (0.0–1.0). |
-| `confidence_band` | `"strong"` if `score >= 0.39`, else `"weak"`. A pure deterministic function of `score`. |
-| `selection_threshold` | The calibrated threshold (`0.39`) this row was judged against. |
+| `confidence_band` | `"strong"` if `score >= 0.50`, else `"weak"`. A pure deterministic function of `score`. |
+| `selection_threshold` | The calibrated threshold (`0.50`) this row was judged against. |
 | `selection_basis` | `"corpus_calibrated_confidence_floor"` — how the threshold was set; mirrors drift's `selection_basis`. |
 
-**Derivation.** The `0.39` bar is the issue #263 selection floor, retained by
-the issue #221 recalibration: it sits `0.05` above the `eg eval-semantic`
-`--fp-threshold` default (`0.34`) — the cosine score at which the offline eval
-starts counting an ambiguous-query retrieval as a false positive — giving a
-conservative margin over `corpus/semantic_relevance_corpus.json`'s 5 ambiguous
-queries (`q026`, `q027`, `q029`, `q031`, `q032`), which define the "no confident
-match" case. The `0.34` weak floor is that same eval default: below it there is
-not even a candidate signal; between the two bars is a candidate the answer
-refuses to trust. The issue #221 acceptance gate measures both bars against
-the corpus — ≥90% of the 20 unanswerable queries (the 5 ambiguous plus the 15
-held-out queries in `corpus/semantic_confidence_unanswerable.json`) must land
-in `abstain`|`weak`, and ≥85% of the 27 answerable corpus queries must land in
-`confident`. The fixed-methodology re-run (2026-09-23, full-repo graph, 15,098
-File/Symbol candidates) confirms the bars: 24/27 answerable (88.9%)
-`confident`, 19/20 unanswerable (95.0%) `weak`|`abstain` — superseding the
-flawed 2026-09-22 run, which embedded every node with non-empty text (4,501
-nodes, including `Diagnostics`/`PanicRiskSites` nodes that are never retrieval
-candidates) and omitted `src/cli/mod.rs`. The procedure and the measured run
-live in `calibration/README.md`, `calibration/calibrate.py`, and
-`calibration/py_calibrate_fixed.py` (the fixed-population script). The values
-are pinned by `corpus/semantic_confidence_fixture.json` (see its
-`derivation` note) and verified by integration tests; they cannot drift
-silently.
+**Derivation.** The bars are those of the small code model
+(`src/code_search.rs`, [vectors-beside-the-store](../adr/vectors-beside-the-store.md)):
+below `0.37` there is not even a candidate signal, and between the two bars is a candidate
+that the answer refuses to trust. `calibration/README.md` has the method, and the
+unanswerable questions are in `corpus/semantic_confidence_unanswerable.json`.
 
 The verdict is deterministic: repeated identical queries produce
 byte-identical verdict objects after canonical ordering (score descending,
@@ -2528,11 +2421,11 @@ record ID ascending).
 
 ## eg query at
 
-Resolve a `file:line` location — a compiler diagnostic (`src/daemon.rs:412`),
+Resolve a `file:line` location — a compiler diagnostic (`src/store.rs:412`),
 a panic backtrace frame, a PR diff hunk, or `git blame -L` output — to the
 **smallest enclosing `Symbol` node** whose recorded span contains that line
 (issue #151). Purely a span-containment lookup over already-stored
-`SourceSpan` data: no daemon, no embeddings, no `--embed` store required.
+`SourceSpan` data, without a model.
 Strictly read-only: a `--data-dir` embedded store is read through a throwaway
 temporary copy (opening the live engine re-persists its index files), so the
 original store stays byte-for-byte untouched.
@@ -2548,7 +2441,7 @@ eg query at <PATH>:<LINE> --data-dir <DIR> [--at <COMMIT>] [--repo <SELECTOR>]
 |----------|----------|-------------|
 | `<PATH>:<LINE>` | yes | Repo-relative path and 1-based line, e.g. `src/lib.rs:42`. The line is taken after the **last** `:`. |
 | `--graph <PATH>` | one of | Graph JSONL produced by `eg scan` or `eg scan-history`. |
-| `--data-dir <DIR>` | one of | Embedded `AletheiaDB` store. Structural records only — the store does **not** need `--embed`. |
+| `--data-dir <DIR>` | one of | A store. |
 | `--at <COMMIT>` | no | Temporal pin: resolve the location against symbol spans **as they existed at this commit** (full SHA or unique prefix). Requires a history-bearing store. |
 | `--repo <SELECTOR>` | no | Restrict resolution to one repository (see [Repository scope](#repository-scope---repo-issue-67)). |
 | `--format` | no | Accepted for CLI-surface consistency; the envelope is JSON. |
@@ -2674,7 +2567,7 @@ original store stays byte-for-byte untouched. Rust extraction only.
 
 ```text
 eg query locate <PATH>:<LINE> --graph <PATH>   [--at <COMMIT> | --as-of <INSTANT>] [--repo <SELECTOR>] [--supersession <MODE>] [--format json|text]
-eg query locate <PATH>:<LINE> --data-dir <DIR> [--at <COMMIT> | --as-of <INSTANT>] [--repo <SELECTOR>] [--supersession <MODE>] [--format json|text] [--daemon]
+eg query locate <PATH>:<LINE> --data-dir <DIR> [--at <COMMIT> | --as-of <INSTANT>] [--repo <SELECTOR>] [--supersession <MODE>] [--format json|text]
 ```
 
 ### Arguments
@@ -2683,8 +2576,7 @@ eg query locate <PATH>:<LINE> --data-dir <DIR> [--at <COMMIT> | --as-of <INSTANT
 |----------|----------|-------------|
 | `<PATH>:<LINE>` | yes | Repo-relative path and 1-based line, e.g. `src/lib.rs:42`. The line is taken after the **last** `:`. |
 | `--graph <PATH>` | one of | Graph JSONL produced by `eg scan` or `eg scan-history`. |
-| `--data-dir <DIR>` | one of | Embedded `AletheiaDB` store. Structural records only — no `--embed` required. |
-| `--daemon` | no | Route the query through the running daemon for `--data-dir` (requires `--data-dir`, conflicts with `--graph`). The daemon `locate` verb returns the same full envelope; typed positional errors keep their codes and the cold path's exit codes. |
+| `--data-dir <DIR>` | one of | A store. |
 | `--at <COMMIT>` | no | Temporal pin: resolve the position against symbol spans **as they existed at this commit** (full SHA or unique prefix). Requires a history-bearing store. Mutually exclusive with `--as-of`. |
 | `--as-of <INSTANT>` | no | Temporal pin: resolve against the most recent commit **at or before** this RFC 3339 instant. Mutually exclusive with `--at`. |
 | `--repo <SELECTOR>` | no | Restrict resolution to one repository (see [Repository scope](#repository-scope---repo-issue-67)). |
@@ -2824,7 +2716,7 @@ to `parsed_only` instead.
 |----------|----------|-------------|
 | `<TRAIT>` | yes | Exact trait symbol name (qualified when module-nested, e.g. `mymod::Renderable`) or the trait's canonical Symbol record ID. |
 | `--graph <PATH>` | one of | Graph JSONL produced by `eg scan` or `eg scan-history`. |
-| `--data-dir <DIR>` | one of | Embedded `AletheiaDB` store populated by `eg ingest --adapter embedded`. |
+| `--data-dir <DIR>` | one of | A store of [`eg init`](init.md). |
 | `--at <COMMIT>` | no | Return the implementor set at this commit SHA or unique prefix (valid-time axis keyed by commit). Exit `1` on an ambiguous prefix. Requires a history graph. Mutually exclusive with `--as-of`. |
 | `--as-of <INSTANT>` | no | Return the implementor set at the most recent record at or before this RFC 3339 instant. Mutually exclusive with `--at`. Same temporal-selector contract as `eg query symbol`. |
 | `--repo <SELECTOR>` | no | Restrict resolution to one repository (see [Repository scope](#repository-scope---repo-issue-67)). |
@@ -2843,7 +2735,7 @@ could not resolve locally is retried against it with the same
 resolution (an unqualified `impl Draw for Button` in `m.rs` walks outward to a
 crate-root `Draw`; an absolute `impl crate::T for Foo` resolves from the crate
 root). Local resolution still wins, so an edge is never emitted twice, and the
-pass recomputes from cached per-file facts each scan, so editing either side
+pass runs again in each scan, so editing either side
 re-derives (or retires) the edge.
 
 `impl Display for Foo` (an external/std trait) still produces **no** edge: an
@@ -2978,13 +2870,7 @@ does **not** scope-walk (Codex round-4 finding E and round-5 finding P2, PR #399
 Collapsing the two to the in-repo path would have minted a local edge even in the
 configuration where the name is the external std trait; vetoing both is the
 conservative shadow-veto outcome. One name resolving to one distinct path (the same
-path repeated is not ambiguity) still resolves. The
-incremental-cache schema version is **13** for the serde-default
-`use_trait_imports` per-file facts this capture records (alongside the crate-root
-partitioning below); the finding-E fix keeps the same fact *shape* (it changes only
-how many facts a colliding name emits), and the round-5 tri-state veto is a pure
-in-memory resolution change that records **no** new fact, so the schema version
-stays **13** — no further bump is required and older caches rebuild.
+path repeated is not ambiguity) still resolves.
 
 **Multi-crate-root packages are partitioned by crate root (issue #394).**
 The repo-wide index keys on `(crate_root, crate-root-relative qualified name)`, so
@@ -3073,7 +2959,7 @@ every snapshot version; `transitive-callers` walks deduplicated history
 edges), an **unpinned** query over such a store answers with the union
 across recorded history — every row labeled with its provenance
 `git_commit`, never silently frontier-trimmed. Pin `--at <tip>` for the
-frontier/current answer; current-tree stores (`eg scan` / incremental)
+frontier/current answer; current-tree graphs (`eg scan`)
 carry real tombstones and are frontier-accurate unpinned. `--as-of` is
 timestamp-based at parity with `eg query symbol --as-of`: a trait that
 stopped appearing without a tombstone resolves at its newest snapshot at or

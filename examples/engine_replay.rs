@@ -53,6 +53,9 @@ fn run(root: &Path, newest: Option<usize>) -> Result<(), Box<dyn std::error::Err
     println!("open: {:?}, {:?}", start.elapsed(), store.totals());
     std::thread::sleep(SETTLE);
     println!("memory after the open: {:?} MB", memory_mb("VmRSS"));
+    let start = Instant::now();
+    store.save()?;
+    println!("save with nothing new: {:?}", start.elapsed());
     Ok(())
 }
 

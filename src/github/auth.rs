@@ -2,7 +2,7 @@
 //!
 //! The auth surface is a closed enumeration: `GH_TOKEN`, then `GITHUB_TOKEN`,
 //! then an operator `--token-file`, then `gh auth token` via the local CLI
-//! keychain. No config-file storage and no daemon-runtime storage. Token bytes
+//! keychain. No config-file storage. Token bytes
 //! are used in-process only and never logged.
 
 use std::{path::Path, process::Command};

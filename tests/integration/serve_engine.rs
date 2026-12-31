@@ -169,12 +169,16 @@ impl Index {
     }
 
     fn restart_with(&mut self, extra: &[&str]) {
+        self.stop();
+        (self.serve, self.base) = serve(&self.data_dir, extra);
+    }
+
+    fn stop(&mut self) {
         // SIGTERM, as a Sprite stops a service.
         let id = self.serve.id().to_string();
         let killed = Command::new("kill").arg(&id).status().unwrap();
         assert!(killed.success());
         assert!(self.serve.wait().unwrap().success());
-        (self.serve, self.base) = serve(&self.data_dir, extra);
     }
 }
 
@@ -431,82 +435,6 @@ fn record_with(file: &Path, text: &str) -> Value {
     serde_json::from_str(line).unwrap()
 }
 
-#[test]
-fn what_agents_said_comes_along_from_an_old_store() {
-    let mut index = start(&[]);
-    commit(&index.repo, "pub fn greet() {}\n");
-    let dir = index.data_dir.parent().unwrap().to_owned();
-    let path = |name: &str| dir.join(name).to_str().unwrap().to_owned();
-    let (old, code, claim) = (path("old"), path("code.jsonl"), path("claim.jsonl"));
-    let repo = index.repo.to_str().unwrap().to_owned();
-    eg(&[
-        "scan",
-        &repo,
-        "--repo-id-override",
-        "acme/demo",
-        "--out",
-        &code,
-    ]);
-    let greet = record_with(Path::new(&code), "\"name\":\"greet\"");
-    let greet = greet["id"].as_str().unwrap();
-    eg(&[
-        "write",
-        "observation",
-        "--agent-id",
-        "scout",
-        "--session-id",
-        "s1",
-        "--observed-at",
-        "2026-01-02T03:04:05Z",
-        "--source-handle",
-        "chat:1",
-        "--text",
-        "It greets nobody",
-        "--evidence-target",
-        greet,
-        "--out",
-        &claim,
-    ]);
-    let id = record_with(Path::new(&claim), "\"kind\":\"Observation\"")["id"].clone();
-    for file in [&code, &claim] {
-        eg(&["ingest", file, "--adapter", "embedded", "--data-dir", &old]);
-    }
-
-    index.restart_with(&["--copy-from", &old]);
-    let copied = index.wait("old-store");
-    assert_eq!(copied["state"], "done", "{copied}");
-    assert!(copied["records_sent"].as_u64().unwrap() > 0, "{copied}");
-    // The code of the old store stays there.
-    let query = json!({ "text": "MATCH (n:Symbol) RETURN n.name" });
-    assert_eq!(index.call("query", &query)["rows"], json!([]));
-
-    // The links fail once, after the code is in the store. The next feed has no
-    // new code, and gives the claim its link all the same.
-    let reports = index
-        .repo
-        .with_file_name("store.feeds/old-store/reports.jsonl");
-    let aside = reports.with_extension("aside");
-    std::fs::rename(&reports, &aside).unwrap();
-    assert_eq!(index.feed_code()["state"], "done");
-    std::fs::rename(&aside, &reports).unwrap();
-    assert_eq!(index.feed_code()["state"], "done");
-    let seen = |index: &Index| {
-        let context = index.call("symbol_context", &json!({ "symbol_name": "greet" }));
-        let claims = context["observations"].as_array().unwrap().clone();
-        assert_eq!(claims.len(), 1, "{context}");
-        assert!(claims[0].to_string().contains("It greets nobody"));
-        // An ID that somebody kept from the old store still finds it.
-        let answer = index.call("node_neighbors", &json!({ "id": id }));
-        assert_eq!(answer["node"]["kind"], "Observation", "{answer}");
-        assert_eq!(answer["node"]["versions"], 1, "{answer}");
-    };
-    seen(&index);
-    // The next start has nothing to copy, also when the old store is gone.
-    index.restart_with(&["--copy-from", &old]);
-    assert_eq!(index.wait("old-store")["records_sent"], 0);
-    seen(&index);
-}
-
 /// A transcript in which `echo hello` and then `cargo test` exit with 0.
 fn transcript() -> String {
     let mut lines = Vec::new();
@@ -526,15 +454,14 @@ fn transcript() -> String {
 }
 
 /// Warden: an agent whose transcript was imported can run `echo hello`, and
-/// cite that run as the check of its own claim. The daemon refuses it (#591),
-/// and so must a store that got the transcript through `--copy-from`.
+/// cite that run as the check of its own claim (#591).
 #[test]
 fn a_command_that_an_agent_ran_is_no_check_of_its_claim() {
     let mut index = start(&[]);
     commit(&index.repo, "pub fn greet() {}\n");
     let dir = index.data_dir.parent().unwrap().to_owned();
     let path = |name: &str| dir.join(name).to_str().unwrap().to_owned();
-    let (old, said, memory) = (path("old"), path("said.jsonl"), path("memory.jsonl"));
+    let (said, memory) = (path("said.jsonl"), path("memory.jsonl"));
     std::fs::write(&said, transcript()).unwrap();
     eg(&["import-claude-code", &said, "--out", &memory]);
     // `eg write command-evidence` takes the exit code from the agent.
@@ -564,9 +491,20 @@ fn a_command_that_an_agent_ran_is_no_check_of_its_claim() {
         "--out",
         &wrote,
     ]);
+    // While the server runs, no other command can write to its store.
+    index.stop();
+    let store = index.data_dir.to_str().unwrap().to_owned();
     for file in [&memory, &wrote] {
-        eg(&["ingest", file, "--adapter", "embedded", "--data-dir", &old]);
+        eg(&[
+            "ingest",
+            file,
+            "--adapter",
+            "embedded",
+            "--data-dir",
+            &store,
+        ]);
     }
+    (index.serve, index.base) = serve(&index.data_dir, &[]);
     let id = |file: &str, kind: &str| {
         let record = record_with(Path::new(file), &format!("\"kind\":\"{kind}\""));
         record["id"].as_str().unwrap().to_owned()
@@ -575,9 +513,6 @@ fn a_command_that_an_agent_ran_is_no_check_of_its_claim() {
     let wrote = id(&wrote, "CommandEvidence");
     let tested = id(&memory, "Verification");
 
-    index.restart_with(&["--copy-from", &old]);
-    let copied = index.wait("old-store");
-    assert_eq!(copied["state"], "done", "{copied}");
     assert_eq!(index.feed_code()["state"], "done");
     let greet = json!({ "symbol_name": "greet" });
     let context = index.call("symbol_context", &greet);
@@ -595,18 +530,22 @@ fn a_command_that_an_agent_ran_is_no_check_of_its_claim() {
         index.call("record_observation", &claim)
     };
 
-    for (check, code) in [(&ran, "write_rejected"), (&wrote, "invalid_field")] {
+    for check in [&ran, &wrote] {
         let forged = claim("greet is correct", check);
         let context = index.call("symbol_context", &greet);
         assert_eq!(
             (&forged["error"]["code"], &context["observations"]),
-            (&json!(code), &json!([])),
+            (&json!("invalid_field"), &json!([])),
             "the agent verified its own claim with {check}: {context}"
         );
     }
     let query = json!({ "text": "MATCH (n:Check) RETURN n.kind" });
     let checks = index.call("query", &query)["rows"].to_string();
     assert!(!checks.contains("CommandRun"), "{checks}");
+    // The command stays in the store, as what the agent said.
+    let query = json!({ "text": "MATCH (n:Note) RETURN n.kind" });
+    let notes = index.call("query", &query)["rows"].to_string();
+    assert!(notes.contains("CommandRun"), "{notes}");
 
     // The importer vouches for the run of the tests, so that is a check.
     let good = claim("greet is tested", &tested);

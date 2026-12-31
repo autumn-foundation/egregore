@@ -405,7 +405,7 @@ fn a_task_has_its_evidence() {
 }
 
 /// Warden: `eg write command-evidence` takes the exit code from the agent, so a
-/// claim that cites one stays unverified, also when it comes from an old store.
+/// claim that cites one stays unverified.
 #[test]
 fn a_check_that_an_agent_wrote_verifies_no_claim() {
     let at = "2026-12-07T11:00:00Z";

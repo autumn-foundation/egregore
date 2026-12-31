@@ -366,7 +366,6 @@ The text form is a human view and is not a stable contract; parse the JSON.
 | Package unknown to the corpus | 1 | `{"code":"unknown_package_selector","selector":…,"known_packages":[…]}` |
 | No record in the corpus carries attribution at all | 1 | `{"code":"crate_attribution_unavailable","selector":…,"remedy":…}` |
 | Package name owned by two or more repositories, no `--repo` | 1 | `{"code":"ambiguous_package_selector","selector":…,"candidates":[…]}` |
-| `--package` with `--daemon` | 1 | `{"code":"unsupported_combination","flags":["--package","--daemon"]}` |
 
 A typo is never a silent empty answer: exit 1 with the known packages is
 distinguishable from exit 2 "this package owns no matching symbol". An
@@ -582,9 +581,7 @@ Concretely:
   `SCHEMA_VERSION` 8 → 9 for the new field, and `stable_id` embeds the version in
   every `codegraph:v<N>:` ID — so every code-graph record does get a new ID in
   this release, for that reason rather than this one. See
-  [`store-upgrade.md`](store-upgrade.md#upgrading-a-store-across-a-codegraph-schema_version-bump):
-  re-ingesting into an existing v8 store adds a second generation rather than
-  superseding it, and the remedy is a fresh `--data-dir`.
+  [`schema-versioning.md`](../schema/schema-versioning.md).
 - **The inter-crate dependency graph**, crates.io resolution, and
   version/feature resolution. `eg query manifest-deps` (#180) already carries
   declared and lockfile-resolved dependency facts.
@@ -602,9 +599,6 @@ Concretely:
 - **`--package` on lanes beyond `query symbol` / `query symbols`.** The field
   exists on every path-bearing node, so every other lane's `--package` is now a
   single-join follow-up.
-- **`--daemon` and MCP.** The daemon's symbol projection is an independent
-  hand-built JSON map that already omits `visibility`, `signature`, and `doc`;
-  rather than silently ignore the flag there, it is refused.
 - **`eg watch`.** It is the agent-transcript watcher: no code-graph scan, no
   incremental cache, no Git access. There is no hook to add.
 
@@ -616,5 +610,5 @@ Concretely:
   `--crate` flag
 - [`../schema/schema-versioning.md`](../schema/schema-versioning.md) — the
   codegraph `8 → 9` bump
-- [`store-upgrade.md`](store-upgrade.md) — what a schema-version bump means for
-  an existing store
+- [`store-upgrade.md`](store-upgrade.md) — what a store does after an update of
+  `eg`

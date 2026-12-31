@@ -6,11 +6,6 @@ record-level `schema_version` semantics.
 **Applies to:** persisted `GraphRecord` JSONL records and the same record shapes
 stored in embedded AletheiaDB.
 
-**Does not apply to:** the daemon HTTP envelope `api_version`. The daemon wire
-contract is versioned separately in [`daemon-api.md`](daemon-api.md). A daemon
-response may be `"api_version": "v1"` while the records inside its `payload` or
-`records` array contain several record `schema_version` values.
-
 ## 1 - Version Tuple
 
 Readers interpret `schema_version` as scoped to:
@@ -225,7 +220,7 @@ as a current `GraphRecord`. The centralized Rust entry points are:
 
 - `src/schema_version.rs::read_record_line` for JSONL line parsing.
 - `src/schema_version.rs::validate_record_version` for already-deserialized
-  records entering adapters, daemon writes, or read-back paths.
+  records that enter a store.
 - `src/schema_version.rs::record_version` for inspect and operator summaries.
 
 Current callsites that must stay wired through those helpers:
@@ -235,13 +230,9 @@ Current callsites that must stay wired through those helpers:
 | `src/adapters/mod.rs::records_from_jsonl` | `read_record_line` rejects unknown versions before returning records |
 | `src/adapters/mod.rs::records_from_jsonl_report` | `read_record_line` records unknown-version counts for inspect |
 | `src/adapters/mod.rs::ingest_records` | `validate_record_version` gates all adapter writes |
-| `src/adapters/aletheiadb.rs::write_record` | `validate_record_version` gates embedded writes |
-| `src/adapters/aletheiadb.rs::{read_node_record,read_edge_record,read_tombstone_record}` | reconstructed records are validated before read-back returns |
-| `src/daemon.rs::apply_write` | daemon ingest rejects unknown versions before domain-specific validation |
 | `src/cli.rs::inspect` | report mode surfaces recognized and unknown tuples |
 | `src/cli.rs::load_records_from_jsonl` | default query/ingest JSONL loading rejects unknown versions |
 | `src/cli/audit.rs::evidence_pack_assemble_cmd` | evidence-pack (#338) reads records via `load_query_records`, which routes JSONL through `read_record_line` |
-| `src/incremental.rs::scan_repository_incremental_at` | cache records are validated before reuse; incompatible cache schema falls back to rebuild |
 
 The list is intentionally grep-able. New reader surfaces must update this table
 and route through the same helper.
@@ -267,7 +258,7 @@ The rejection must surface the full tuple:
 }
 ```
 
-The daemon uses the same code in its v1 HTTP error taxonomy. Future tolerant read
+Future tolerant read
 mode may skip-and-log unknown records, but it is reserved and disabled by
 default. Silent skipping on a graph substrate creates phantom missing-data bugs
 that look like model failures.
@@ -343,7 +334,6 @@ See [`docs/schema/producer-version.md`](producer-version.md) for the full `Produ
 
 - #3: the `domain` field bump from `SCHEMA_VERSION` 1 to 2 must classify itself
   under `additive`, `breaking`, or `migrating` and update this document.
-- #5: the daemon HTTP error-code taxonomy reserves `unknown_schema_version`.
 - #6, #11, #13, #14, #15: each new record-kind spec must declare its initial
   `(domain, kind)` `schema_version` and compatibility class up front; future
   bumps inherit this policy.
@@ -376,59 +366,9 @@ Executable fixtures live in `tests/integration/schema_versioning.rs`.
   optional field to a current record. The reader accepts it, inspect succeeds,
   and stderr stays empty.
 
-## 10 - Declared Store Constraints and the Bump Rule
+## 10 - Unused
 
-`AletheiaDB` 0.2.0 ships opt-in, per-label schema constraints enforced at the
-pre-apply commit hook. `eg audit schema-constraints --declare` (issue #486) can
-declare them on an embedded store as a commit-time backstop for this contract.
-Doing so imposes one — and only one — additional obligation on a schema bump.
-
-**The rule.** A `schema_version` bump is unaffected by a declared store, but a
-change to the adapter's universal `base_properties` keys is not. Concretely:
-
-| change | effect on a declared store | required action |
-|---|---|---|
-| bump a per-domain `SCHEMA_VERSION` | **none** — the bump changes the `schema_version` VALUE, and the constraint declares its TYPE (`Integer`) | none |
-| add a `NodeKind` (and therefore a new store-side node label) | **none** — the new label carries no declaration and is fully schemaless upstream | none for correctness, but the backstop silently NARROWS: the new label is unconstrained until `--declare` is re-run |
-| add an `EdgeLabel` | **none**, same reason | none |
-| add a new optional per-kind payload field | **none** — no profile declares a per-kind payload field, by construction and by test | none |
-| **rename or remove a `base_properties` key** (`codegraph_id`, `record_type`, `schema_version`, `summary`) | **breaking** — every write of every label aborts at the commit hook | `eg audit schema-constraints --drop` on every declared store **before** shipping the change; re-declare after |
-| **change a `base_properties` key's stored type** (e.g. writing `schema_version` as a string) | **breaking**, same reason | as above |
-| rename or remove an edge routing key (`label`, `source_codegraph_id`, `target_codegraph_id`, `egregore_seq`) | **breaking** for edge writes | as above |
-
-The first four rows are why the declared profiles constrain **only** the
-universal identity/routing spine and never a per-kind payload field: a
-constraint that fires on a legitimate future write is worse than no constraint,
-because the whole transaction aborts with zero partial application. A unit test
-(`schema_constraints::tests::no_profile_declares_a_per_kind_payload_field`)
-prevents a profile from growing a payload-field constraint by accident, and
-`schema_version_is_declared_integer_in_every_profile` pins the type that makes
-row 1 safe.
-
-Declaration is **opt-in and reversible**: the default `eg audit
-schema-constraints` action is a read-only report that declares nothing, and
-`--drop` retracts. Nothing in Egregore's write path declares constraints
-automatically, so an undeclared store — the default — is entirely unaffected by
-this section.
-
-Two upstream properties bound how much a declared constraint can be relied on,
-and neither is a defect to be fixed here:
-
-* **Durability rides on index persistence.** The `schema_constraints.dat`
-  sidecar is written only when `persistence.enabled` (which
-  `durable_config_for_data_dir` sets, so it holds for every Egregore store) — but
-  a store opened without it keeps declarations in memory only.
-* **A corrupt sidecar is quarantined, not fatal.** Upstream renames it aside and
-  starts with **no** constraints rather than bricking startup, so enforcement can
-  silently disappear.
-
-Together these make a declared constraint a **backstop that catches mistakes**,
-never a proof obligation the rest of the system may lean on. `eg validate`, the
-adapter's read-back verification, and the citation audits remain the primary
-enforcement of this contract.
-
-See [`docs/cli/schema-constraints.md`](../cli/schema-constraints.md) for the
-full Phase 1 findings, the profile definitions, and the output contract.
+This section was about the constraints of a store layout that is gone.
 
 ## 11 - Codegraph Identity Epoch (ADR 0014)
 

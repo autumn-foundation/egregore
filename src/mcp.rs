@@ -1,9 +1,8 @@
 //! MCP server for Egregore tools — issue #53.
 //!
 //! Implements the Model Context Protocol using the [`rmcp`] crate and exposes
-//! ten read-only tools backed by the existing daemon query, symbol-context,
-//! task-evidence, failure-history, and semantic-search contracts, plus one
-//! write tool:
+//! the tools that `crate::engine::tools` answers, eleven that read and three
+//! that write:
 //!
 //! - **`inspect_store`** — store-inspection summary (record counts, domain breakdown).
 //! - **`symbol_context`** — evidence-backed symbol context, trust-separated by domain.
@@ -15,14 +14,14 @@
 //!   handle, trust-separated into runtime failures, agent failures, and
 //!   superseding successes (issue #188).
 //! - **`search_code`** — natural-language semantic code search over the embedded
-//!   vector index (issue #182). Reuses the daemon's `semantic_search` verb and
-//!   the issue #104 embedding-compatibility gate, so per-match fields and the
-//!   ranked order are identical to `eg query semantic`.
+//!   vector index (issue #182). The vectors are made of the code of now, by the
+//!   model that also embeds the question.
 //! - **`hot_paths`** — the span signatures by p95, error rate or count,
 //!   for the Runtime tab of zerg.
 //! - **`browse_nodes`** and **`node_neighbors`** — browse the nodes of the
 //!   store and the edges of one node, for the index explorer of zerg
 //!   (`crate::explore`).
+//! - **`query`** — a question that the agent writes itself, in Cypher or AQL.
 //! - **`record_observation`** — records an evidence-backed agent observation
 //!   into the `agent_memory` domain (issue #183). The first write tool on this
 //!   transport: it enforces the same provenance contract as
@@ -44,13 +43,12 @@
 //! disconnects. All JSON-RPC 2.0 framing (initialize, ping, tools/list,
 //! tools/call) is handled by rmcp.
 //!
-//! ## Daemon discovery
+//! ## The store
 //!
-//! Each tool call discovers the running daemon from the `data_dir` argument
-//! (default `.egregore`) using the existing `DaemonClient::from_data_dir`
-//! contract. When the daemon is missing or stale the tool returns a stable
-//! machine-readable error rather than falling back to shell commands or
-//! embedded direct reads.
+//! `eg serve` has its store open. Over stdio the store belongs to other
+//! processes too: a read opens a private copy of `data_dir` (default
+//! `.egregore`), and a write opens the store for as long as it takes
+//! ([`crate::engine::local`]).
 //!
 //! ## Redaction
 //!
@@ -60,7 +58,6 @@
 //! commands.
 
 use std::{
-    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -81,35 +78,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
-use crate::engine::service::Engine;
+use crate::engine::local::{Local, is_taken};
+use crate::engine::service::{Engine, EngineError, Loader, said as said_by_the_store};
+use crate::engine::store::{Store, StoreError};
 use crate::engine::tools::{self, Asked, AtQuestion, Evidence, RadiusQuestion, RangeQuestion};
-pub use crate::evidence_answers::{
-    HotPathsArgs, domain_category, tool_failure_history_from_records, tool_hot_paths_from_records,
-    tool_symbol_context_from_records, tool_symbol_context_from_records_with_candidate,
-    tool_task_evidence_from_records,
-};
-use crate::{
-    GraphRecord, NodeKind,
-    adapters::DanglingCitationPolicy,
-    cli::semantic,
-    current_view::{current_view, range_view, symbol_view},
-    daemon::{DaemonClient, DaemonQueryRejection},
-    evidence::{
-        EvidenceProvenance, ObservationRequest, ProvenanceError,
-        build_observation_records_with_producer, mcp_observation_producer, now_rfc3339,
-        validate_observation_request,
-    },
-    explore::Explorer,
-    history_delta::CommitFilter,
-    idle_release::{IdleRecords, KEEP_IDLE, release_when_idle},
-    ir::{EdgeLabel, EvidenceLink},
-    mcp_contract::MCP_CONTRACT_VERSION,
-    query,
-    record_shape::RecordShape,
-    records_cache::RecordsCache,
-    schema_version::{UnknownSchemaVersion, record_version, validate_record_version},
-    semantic_confidence::{ConfidenceBand, SEMANTIC_CONFIDENT_THRESHOLD, SEMANTIC_SELECTION_BASIS},
-};
+pub use crate::evidence_answers::HotPathsArgs;
+use crate::{adapters::STORE_CONTENDED_CODE, mcp_contract::MCP_CONTRACT_VERSION};
 
 // ── Tool parameter types ──────────────────────────────────────────────────────
 
@@ -186,8 +160,7 @@ pub struct FailureHistoryArgs {
 /// Mirrors the CLI's `--evidence-target` / `--evidence-domain` pair
 /// (`eg write observation`): only `codegraph` (cited via `OBSERVES`) and
 /// `verification` (cited via `VALIDATED_BY`) targets are accepted — the same
-/// restriction the CLI enforces, because the daemon rejects any other
-/// relation/domain combination.
+/// restriction the CLI enforces.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct RecordObservationEvidenceTarget {
     /// Stable record ID of the cited graph record (must be non-empty).
@@ -239,8 +212,7 @@ pub struct RecordObservationArgs {
 ///
 /// The natural-language entry point for agents: a query string is embedded
 /// with the default local model and ranked against the embedded vector index
-/// through the daemon's `semantic_search` verb, so the returned matches carry
-/// the same per-match fields and ranked order as `eg query semantic`.
+/// (`crate::engine::tools`).
 ///
 /// Every field is `Option`-typed so the rmcp `Parameters` wrapper can carry a
 /// partially-filled argument object: an absent or whitespace-only `query` is
@@ -254,8 +226,7 @@ pub struct SearchCodeArgs {
     /// `AletheiaDB` data directory (default: the server's configured store).
     pub data_dir: Option<String>,
     /// Maximum number of matches to return; defaults to 10 (the
-    /// `eg query semantic` default) and is clamped to 100, the daemon verb's
-    /// ceiling.
+    /// `eg query semantic` default) and is clamped to 100.
     pub limit: Option<u64>,
     /// Working-tree path the store freshness verdict is computed against
     /// (default: the MCP server's current directory, mirroring
@@ -420,7 +391,7 @@ pub struct RecordDecisionArgs {
     pub data_dir: Option<String>,
 }
 
-/// Parameters for the `query` tool of `eg serve --engine`.
+/// Parameters for the `query` tool, which the new store answers.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct QueryArgs {
     /// The query. Without it and `cursor`, the answer lists the labels, their
@@ -435,6 +406,8 @@ pub struct QueryArgs {
     pub cursor: Option<String>,
     /// Rows of a page: 100, at most 1,000.
     pub limit: Option<u64>,
+    /// Path to the store, over stdio (default: the server's own).
+    pub data_dir: Option<String>,
 }
 
 // ── MCP server ────────────────────────────────────────────────────────────────
@@ -456,13 +429,16 @@ pub struct EgregoreMcpServer {
     /// The tool calls that may run at once. Every clone shares it, so the
     /// bound holds across the requests of one `eg serve` process.
     tool_slots: Arc<Semaphore>,
-    /// The records of the last read, shared by every clone.
-    records: Arc<RecordsCache>,
-    /// Drops `records` once no call has run for a while.
-    idle: Option<Arc<IdleRecords>>,
-    /// The store, when this process has it open. Every tool then asks it, and
-    /// no daemon is called.
-    engine: Option<Arc<Engine>>,
+    stores: Stores,
+}
+
+/// Where a server finds its store.
+#[derive(Clone)]
+enum Stores {
+    /// Under `eg serve`: this process has the store open.
+    Open(Arc<Engine>),
+    /// Over stdio: other processes use the store too.
+    Local(Arc<Local>),
 }
 
 /// How many tool calls run at once in one server.
@@ -476,7 +452,7 @@ pub const MAX_CONCURRENT_TOOL_CALLS: usize = 4;
 /// Runs the blocking `work` of one tool call on the blocking thread pool,
 /// once a slot of `slots` is free.
 ///
-/// Every tool is sync code that waits on the daemon, and a call can take
+/// Every tool is sync code, and a call can take
 /// minutes. Run on an async worker thread, it stopped that worker. A few
 /// such calls stopped every worker, and `eg serve` then answered nothing,
 /// not even `/health`. On the blocking pool a call stops only its own
@@ -531,170 +507,45 @@ impl EgregoreMcpServer {
         opt_data_dir(requested, &self.default_data_dir)
     }
 
-    /// Every current record of the store at `data_dir`, through its daemon.
+    /// The store that a tool reads.
     ///
     /// # Errors
     ///
-    /// Returns the `daemon_not_running` or `daemon_stale` envelope.
-    fn read_records(&self, data_dir: &Path) -> Result<Arc<Vec<GraphRecord>>, Value> {
-        let client = DaemonClient::from_data_dir(data_dir)
-            .map_err(|error| daemon_error(&error.to_string()))?;
-        self.current_records(&client)
-            .map_err(|error| daemon_error(&error.to_string()))
-    }
-
-    /// Every current record of the store that `client` serves: over a
-    /// history store, the state at `HEAD` ([`current_view`]). Reuses the
-    /// records of the last read while the store takes no write
-    /// ([`RecordsCache`]).
-    ///
-    /// # Errors
-    ///
-    /// Returns the error of the daemon read.
-    fn current_records(&self, client: &DaemonClient) -> anyhow::Result<Arc<Vec<GraphRecord>>> {
-        // A daemon that does not answer its status gets a fresh read, which
-        // reports the real failure.
-        let generation = client.store_generation().ok().flatten();
-        self.records.get_or_read(generation, || {
-            client
-                .get_all_records()
-                .map(|(stored, _unknown, _ts)| current_view(stored))
-        })
-    }
-
-    /// The payload of a tool, with its freshness stamp.
-    ///
-    /// The daemon answers `verb` from the part of the store that the question
-    /// reaches, so nothing is copied here (ADR 0024). A daemon from before the
-    /// verb still sends the records, and `over_records` answers from those.
-    fn answer(
-        &self,
-        data_dir: &Path,
-        repo_path: &Path,
-        verb: &str,
-        params: &Value,
-        over_records: impl FnOnce(&[GraphRecord]) -> Value,
-    ) -> String {
-        Self::answer_or(data_dir, repo_path, verb, params, || {
-            match self.read_records(data_dir) {
-                Ok(records) => {
-                    let mut payload = over_records(&records);
-                    stamp_freshness_on_payload(&mut payload, &records, repo_path, Some(data_dir));
-                    payload
-                }
-                Err(error) => error,
-            }
-        })
-    }
-
-    /// [`Self::answer`], with the whole answer of an older daemon from
-    /// `without_verb`, its freshness stamp included.
-    fn answer_or(
-        data_dir: &Path,
-        repo_path: &Path,
-        verb: &str,
-        params: &Value,
-        without_verb: impl FnOnce() -> Value,
-    ) -> String {
-        let answered = DaemonClient::from_data_dir(data_dir)
-            .and_then(|client| client.tool_answer(verb, params));
-        let payload = match answered {
-            Ok(answer) => {
-                let mut payload = answer.payload;
-                stamp_freshness_of_files(
-                    &mut payload,
-                    &answer.repositories,
-                    &answer.cited_files,
-                    repo_path,
-                    data_dir,
-                );
-                payload
-            }
-            Err(error) if lacks_verb(&error) => without_verb(),
-            Err(error) => daemon_query_error(&error),
+    /// The answer of the tool, when there is no store or it does not open.
+    fn reads(&self, data_dir: Option<&str>) -> Result<Arc<Engine>, String> {
+        let local = match &self.stores {
+            Stores::Open(engine) => return Ok(Arc::clone(engine)),
+            Stores::Local(local) => local,
         };
-        serde_json::to_string(&payload).unwrap_or_default()
-    }
-
-    /// `payload` with the freshness stamp of the store.
-    fn stamped(&self, data_dir: &Path, repo_path: &Path, mut payload: Value) -> String {
-        let basis = DaemonClient::from_data_dir(data_dir)
-            .and_then(|client| client.tool_answer("freshness_basis", &json!({})));
-        match basis {
-            Ok(basis) => stamp_freshness_of_files(
-                &mut payload,
-                &basis.repositories,
-                &basis.cited_files,
-                repo_path,
-                data_dir,
-            ),
-            Err(error) if lacks_verb(&error) => match self.read_records(data_dir) {
-                Ok(records) => {
-                    stamp_freshness_on_payload(&mut payload, &records, repo_path, Some(data_dir));
-                }
-                Err(error) => payload = error,
-            },
-            Err(error) => payload = daemon_query_error(&error),
-        }
-        serde_json::to_string(&payload).unwrap_or_default()
-    }
-
-    /// [`Self::answer`] for the explorer, which counts the stored versions of a
-    /// node and marks deleted code. So over a daemon from before the verb, each
-    /// call reads the store as it is, and no copy is kept.
-    fn explore(
-        data_dir: &Path,
-        repo_path: &Path,
-        verb: &str,
-        params: &Value,
-        over: impl FnOnce(&Explorer) -> Value,
-    ) -> String {
-        Self::answer_or(data_dir, repo_path, verb, params, || {
-            let read =
-                DaemonClient::from_data_dir(data_dir).and_then(|client| client.get_all_records());
-            match read {
-                Ok((stored, _unknown, _ts)) => {
-                    let explorer = Explorer::new(stored);
-                    let mut payload = over(&explorer);
-                    let records = explorer.into_records();
-                    stamp_freshness_on_payload(&mut payload, &records, repo_path, Some(data_dir));
-                    payload
-                }
-                Err(error) => daemon_error(&error.to_string()),
-            }
+        let dir = self.data_dir_for(data_dir);
+        check_store(&dir)?;
+        local.read(&dir).map_err(|error| match &error {
+            EngineError::Store(store) => store_failed(store),
+            _ => store_error("store_failed", &error.to_string()),
         })
     }
 
-    /// Keeps the records of the last read in `records`, which the feeds of
-    /// `eg serve` share, so that a feed can free them.
-    #[must_use]
-    pub(crate) fn with_records_cache(mut self, records: Arc<RecordsCache>) -> Self {
-        self.records = records;
-        self
-    }
-
-    /// The tools that this server can answer.
-    fn tools(&self) -> Vec<rmcp::model::Tool> {
-        let mut tools = Self::tool_router().list_all();
-        tools.retain(|tool| tool.name != "query" || self.engine.is_some());
-        tools
-    }
-
-    /// Answers every tool from `engine`, when there is one.
-    #[must_use]
-    pub(crate) fn with_engine(mut self, engine: Option<Arc<Engine>>) -> Self {
-        self.engine = engine;
-        self
-    }
-
-    /// Drops the kept records once no tool call has run for [`KEEP_IDLE`].
-    /// Call it last: it watches the records that the server holds now.
-    #[must_use]
-    pub(crate) fn release_records_when_idle(mut self) -> Self {
-        let idle = Arc::new(IdleRecords::new(Arc::clone(&self.records)));
-        release_when_idle(&idle, KEEP_IDLE);
-        self.idle = Some(idle);
-        self
+    /// Writes what an agent says.
+    fn records(
+        &self,
+        data_dir: Option<&str>,
+        write: impl FnOnce(&Store) -> Result<Value, tools::ToolError>,
+    ) -> String {
+        if let Stores::Open(engine) = &self.stores {
+            return engine.record(write);
+        }
+        let dir = self.data_dir_for(data_dir);
+        if let Err(answer) = check_store(&dir) {
+            return answer;
+        }
+        match Local::write(&dir, write) {
+            Ok(answer) => said_by_the_store(answer),
+            Err(error) if is_taken(&error) => store_error(
+                STORE_CONTENDED_CODE,
+                &format!("{error}. Try again, or write through the `eg serve` that has it"),
+            ),
+            Err(error) => store_failed(&error),
+        }
     }
 
     /// Sets the working tree freshness verdicts read when a call names no
@@ -757,61 +608,52 @@ impl EgregoreMcpServer {
     }
 }
 
-impl EgregoreMcpServer {
-    /// Sends a built agent-memory batch to the daemon and renders the
-    /// stable write envelope. Shared by every write tool.
-    fn ingest_outcome(
-        &self,
-        data_dir: Option<&str>,
-        outcome: &crate::evidence::EvidenceWriteOutcome,
-        agent_id: &str,
-        session_id: &str,
-    ) -> String {
-        let data_dir = self.data_dir_for(data_dir);
-        let client = match DaemonClient::from_data_dir(&data_dir) {
-            Ok(c) => c,
-            Err(e) => {
-                return serde_json::to_string(&daemon_error(&e.to_string())).unwrap_or_default();
-            }
-        };
-        match client.ingest_agent_memory_records(
-            &outcome.records,
-            agent_id,
-            session_id,
-            &outcome.record_id,
-            DanglingCitationPolicy::RejectBatch,
-        ) {
-            Ok(response) if response.failed == 0 => serde_json::to_string(&json!({
-                "ok": true,
-                "record_id": outcome.record_id,
-                "records_written": response.succeeded,
-            }))
-            .unwrap_or_default(),
-            Ok(response) => {
-                let detail = response
-                    .failures
-                    .first()
-                    .map(|failure| failure.message.clone())
-                    .unwrap_or_default();
-                serde_json::to_string(&write_rejected_error(&detail)).unwrap_or_default()
-            }
-            Err(error) => serde_json::to_string(&ingest_error_payload(&error)).unwrap_or_default(),
-        }
+/// Refuses a directory that has no store of this eg.
+///
+/// # Errors
+///
+/// The answer of the tool.
+fn check_store(dir: &Path) -> Result<(), String> {
+    if Store::is_in(dir) {
+        return Ok(());
     }
+    let (code, message) = crate::cli::no_store(dir);
+    Err(store_error(code, &message))
 }
 
-/// Stamps the MCP producer envelope on every record of a batch, so a write
-/// over MCP is told apart from the same write from the CLI. The envelope is
-/// never an identity input, so the record IDs do not move.
-fn stamp_mcp_producer(outcome: &mut crate::evidence::EvidenceWriteOutcome, observed_at: &str) {
-    let producer = mcp_observation_producer(observed_at);
-    for record in &mut outcome.records {
-        match record {
-            GraphRecord::Node { producer: p, .. }
-            | GraphRecord::Edge { producer: p, .. }
-            | GraphRecord::Tombstone { producer: p, .. } => *p = Some(producer.clone().into()),
+/// The error of a store, as the text of an answer.
+fn store_error(code: &str, message: &str) -> String {
+    json!({ "ok": false, "error": { "code": code, "message": message } }).to_string()
+}
+
+/// The answer when a store does not open.
+fn store_failed(error: &StoreError) -> String {
+    let code = match error {
+        StoreError::Encryption(why) => why.code(),
+        _ => "store_failed",
+    };
+    store_error(code, &error.to_string())
+}
+
+/// The model of `search_code` over stdio.
+#[allow(clippy::unnecessary_wraps)]
+fn code_model() -> Option<Loader> {
+    #[cfg(feature = "embeddings")]
+    return Some(Box::new(|| {
+        Ok(Arc::new(crate::code_search::CodeModel::load()?))
+    }));
+    #[cfg(not(feature = "embeddings"))]
+    None
+}
+
+/// The store that a tool reads. It ends the tool when that does not open.
+macro_rules! store_to_read {
+    ($server:ident, $args:ident) => {
+        match $server.reads($args.data_dir.as_deref()) {
+            Ok(engine) => engine,
+            Err(answer) => return answer,
         }
-    }
+    };
 }
 
 /// An argument, or nothing. The tool then says which one is missing.
@@ -841,91 +683,6 @@ fn engine_evidence(targets: Option<&[RecordObservationEvidenceTarget]>) -> Vec<E
             commit: target.as_of_commit.as_deref(),
         })
         .collect()
-}
-
-fn required_arg(field: &str, value: Option<&str>) -> Result<String, ProvenanceError> {
-    match value {
-        Some(text) if !text.trim().is_empty() => Ok(text.to_owned()),
-        _ => Err(ProvenanceError::missing(field)),
-    }
-}
-
-/// Builds the `record_failure` batch from tool arguments.
-///
-/// # Errors
-///
-/// Returns a [`ProvenanceError`] naming the first missing or invalid field.
-pub fn record_failure_outcome_from_args(
-    args: &RecordFailureArgs,
-) -> Result<crate::evidence::EvidenceWriteOutcome, ProvenanceError> {
-    let observed_at = args.observed_at.clone().unwrap_or_else(now_rfc3339);
-    let req = crate::evidence::FailureRequest {
-        provenance: EvidenceProvenance {
-            agent_id: required_arg("agent_id", args.agent_id.as_deref())?,
-            agent_kind: args
-                .agent_kind
-                .clone()
-                .filter(|k| !k.is_empty())
-                .unwrap_or_else(|| "other".to_owned()),
-            session_id: required_arg("session_id", args.session_id.as_deref())?,
-            observed_at: observed_at.clone(),
-            source_handle: Some(required_arg(
-                "source_handle",
-                args.source_handle.as_deref(),
-            )?),
-        },
-        failure_kind: required_arg("failure_kind", args.failure_kind.as_deref())?,
-        text: required_arg("text", args.text.as_deref())?,
-        exit_code: args.exit_code,
-        failed_on: args.failed_on.clone().unwrap_or_default(),
-        references_task: args.references_task.clone().unwrap_or_default(),
-    };
-    let mut outcome = crate::evidence::build_failure_records(&req)?;
-    stamp_mcp_producer(&mut outcome, &observed_at);
-    Ok(outcome)
-}
-
-/// Builds the `record_decision` batch from tool arguments.
-///
-/// # Errors
-///
-/// Returns a [`ProvenanceError`] naming the first missing or invalid field.
-pub fn record_decision_outcome_from_args(
-    args: &RecordDecisionArgs,
-) -> Result<crate::evidence::EvidenceWriteOutcome, ProvenanceError> {
-    let confidence = args
-        .confidence
-        .ok_or_else(|| ProvenanceError::missing("confidence"))?;
-    let targets = args.evidence.as_deref().unwrap_or_default();
-    if targets.is_empty() {
-        return Err(ProvenanceError::missing("evidence"));
-    }
-    let evidence_links = targets
-        .iter()
-        .map(|target| record_observation_evidence_link(target, confidence))
-        .collect::<Result<Vec<_>, _>>()?;
-    let observed_at = args.observed_at.clone().unwrap_or_else(now_rfc3339);
-    let req = crate::evidence::DecisionRequest {
-        provenance: EvidenceProvenance {
-            agent_id: required_arg("agent_id", args.agent_id.as_deref())?,
-            agent_kind: args.agent_kind.clone().unwrap_or_default(),
-            session_id: required_arg("session_id", args.session_id.as_deref())?,
-            observed_at: observed_at.clone(),
-            source_handle: Some(required_arg(
-                "source_handle",
-                args.source_handle.as_deref(),
-            )?),
-        },
-        decision_text: required_arg("decision_text", args.decision_text.as_deref())?,
-        rationale_summary: required_arg("rationale_summary", args.rationale_summary.as_deref())?,
-        scope: required_arg("scope", args.scope.as_deref())?,
-        confidence,
-        evidence_links,
-    };
-    crate::evidence::build_decision_records_with_producer(
-        &req,
-        &mcp_observation_producer(&observed_at),
-    )
 }
 
 /// The header that names the author of a write under `eg serve`.
@@ -1014,9 +771,7 @@ impl EgregoreMcpServer {
             default_repo_path: None,
             served: None,
             tool_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_TOOL_CALLS)),
-            records: Arc::new(RecordsCache::new()),
-            idle: None,
-            engine: None,
+            stores: Stores::Local(Local::new(code_model)),
         }
     }
 
@@ -1024,37 +779,29 @@ impl EgregoreMcpServer {
     /// working tree are pinned, and writes need the author header.
     #[must_use]
     #[allow(clippy::missing_const_for_fn)]
-    pub fn served(data_dir: PathBuf, pins: ServedPins) -> Self {
+    pub fn served(data_dir: PathBuf, engine: Arc<Engine>, pins: ServedPins) -> Self {
         Self {
             default_data_dir: data_dir,
             default_repo_path: None,
             served: Some(pins),
             tool_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_TOOL_CALLS)),
-            records: Arc::new(RecordsCache::new()),
-            idle: None,
-            engine: None,
+            stores: Stores::Open(engine),
         }
     }
 
     /// Returns a structured summary of the Egregore store: record counts by
     /// domain, schema versions, and repository identities.
-    /// Requires a running local daemon.
+    ///
     #[tool(description = "Returns a structured summary of the Egregore store: \
             record counts by domain, schema versions, and repository identities. \
             Successful responses carry a `freshness` object (verdict, stored \
             source-snapshot identity, working-tree state) so agents can gate \
-            trust in the cited handles. Requires a running local daemon.")]
+            trust in the cited handles.")]
     #[must_use]
     pub fn inspect_store(&self, Parameters(args): Parameters<InspectStoreArgs>) -> String {
-        if let Some(engine) = &self.engine {
-            let repo_path = self.repo_path_for(args.repo_path.as_deref());
-            return engine.answer(&repo_path, tools::inspect_store);
-        }
-        let data_dir = self.data_dir_for(args.data_dir.as_deref());
+        let engine = store_to_read!(self, args);
         let repo_path = self.repo_path_for(args.repo_path.as_deref());
-        Self::answer_or(&data_dir, &repo_path, "inspect_store", &json!({}), || {
-            run_inspect_store(&data_dir, &repo_path)
-        })
+        engine.answer(&repo_path, tools::inspect_store)
     }
 
     /// Returns evidence-backed context for a named code symbol, trust-separated
@@ -1094,23 +841,11 @@ impl EgregoreMcpServer {
             let err = missing_argument_error("symbol_name");
             return serde_json::to_string(&err).unwrap_or_default();
         }
-        if let Some(engine) = &self.engine {
-            let repo_path = self.repo_path_for(args.repo_path.as_deref());
-            return engine.answer(&repo_path, |store| {
-                tools::symbol_context(store, &args.symbol_name, args.candidate.as_deref())
-            });
-        }
-        let data_dir = self.data_dir_for(args.data_dir.as_deref());
+        let engine = store_to_read!(self, args);
         let repo_path = self.repo_path_for(args.repo_path.as_deref());
-        let (name, candidate) = (args.symbol_name.as_str(), args.candidate.as_deref());
-        let params = json!({ "name": name, "candidate": candidate });
-        self.answer(
-            &data_dir,
-            &repo_path,
-            "symbol_context",
-            &params,
-            |records| tool_symbol_context_from_records_with_candidate(records, name, candidate),
-        )
+        engine.answer(&repo_path, |store| {
+            tools::symbol_context(store, &args.symbol_name, args.candidate.as_deref())
+        })
     }
 
     /// Returns evidence-backed context for a task, accepting a canonical
@@ -1126,45 +861,27 @@ impl EgregoreMcpServer {
             working-tree state) so agents can gate trust in the cited handles.")]
     #[must_use]
     pub fn task_evidence(&self, Parameters(args): Parameters<TaskEvidenceArgs>) -> String {
-        if let Some(engine) = &self.engine {
-            let repo_path = self.repo_path_for(args.repo_path.as_deref());
-            return engine.answer(&repo_path, |store| {
-                tools::task_evidence(store, &args.id_or_handle)
-            });
-        }
-        let data_dir = self.data_dir_for(args.data_dir.as_deref());
+        let engine = store_to_read!(self, args);
         let repo_path = self.repo_path_for(args.repo_path.as_deref());
-        let params = json!({ "handle": args.id_or_handle });
-        self.answer(&data_dir, &repo_path, "task_evidence", &params, |records| {
-            tool_task_evidence_from_records(records, &args.id_or_handle)
+        engine.answer(&repo_path, |store| {
+            tools::task_evidence(store, &args.id_or_handle)
         })
     }
 
     /// Returns the store-freshness verdict for the whole store — the same
     /// verdict the per-tool `freshness` objects carry — without requiring a
-    /// symbol or task argument. Requires a running local daemon.
+    /// symbol or task argument.
     #[tool(description = "Returns the store-freshness verdict for the whole \
             store: verdict (fresh / stale_head / stale_dirty / unknown), the \
             stored source-snapshot identity, and the working-tree state it was \
             compared against. Same verdict the inspect_store / symbol_context / \
-            task_evidence `freshness` objects carry. Requires a running local \
-            daemon.")]
+            task_evidence `freshness` objects carry.")]
     #[must_use]
     pub fn store_freshness(&self, Parameters(args): Parameters<StoreFreshnessArgs>) -> String {
-        if let Some(engine) = &self.engine {
-            let repo_path = self.repo_path_for(args.repo_path.as_deref());
-            // The verdict that every answer carries is the whole answer.
-            return engine.answer(&repo_path, |_| Ok(json!({ "ok": true })));
-        }
-        let data_dir = self.data_dir_for(args.data_dir.as_deref());
+        let engine = store_to_read!(self, args);
         let repo_path = self.repo_path_for(args.repo_path.as_deref());
-        self.answer(
-            &data_dir,
-            &repo_path,
-            "freshness_basis",
-            &json!({}),
-            |_| json!({ "ok": true }),
-        )
+        // The verdict that every answer carries is the whole answer.
+        engine.answer(&repo_path, |_| Ok(json!({ "ok": true })))
     }
 
     /// Returns prior failed attempts for a symbol, file, or task handle —
@@ -1208,22 +925,11 @@ impl EgregoreMcpServer {
             let err = missing_argument_error("handle");
             return serde_json::to_string(&err).unwrap_or_default();
         }
-        if let Some(engine) = &self.engine {
-            let repo_path = self.repo_path_for(args.repo_path.as_deref());
-            return engine.answer(&repo_path, |store| {
-                tools::failure_history(store, &args.handle)
-            });
-        }
-        let data_dir = self.data_dir_for(args.data_dir.as_deref());
+        let engine = store_to_read!(self, args);
         let repo_path = self.repo_path_for(args.repo_path.as_deref());
-        let params = json!({ "handle": args.handle });
-        self.answer(
-            &data_dir,
-            &repo_path,
-            "failure_history",
-            &params,
-            |records| tool_failure_history_from_records(records, &args.handle),
-        )
+        engine.answer(&repo_path, |store| {
+            tools::failure_history(store, &args.handle)
+        })
     }
 
     /// Records an evidence-backed agent observation into the `agent_memory`
@@ -1241,12 +947,10 @@ impl EgregoreMcpServer {
     /// The persisted records carry an MCP-origin producer envelope
     /// (`producer_kind: observation_writer`, `producer_components.transport:
     /// "mcp"`), distinct from CLI-originated writes. The write is ingested
-    /// under the `agent_memory` domain only — the tool has no domain parameter
-    /// and the daemon validates record IDs against the ingest domain, so
+    /// under the `agent_memory` domain only — the tool has no domain parameter, so
     /// agent-authored observations can never land in the deterministic
     /// `codegraph` domain. A dangling evidence target rejects the whole batch
-    /// atomically (`RejectBatch`): no partial record is ever persisted.
-    /// Requires a running local daemon.
+    /// atomically: no partial record is ever persisted.
     #[tool(description = "Records an evidence-backed agent observation into \
             the agent_memory domain of the Egregore store. Required: \
             agent_id, session_id, text (observation body), confidence in \
@@ -1260,8 +964,7 @@ impl EgregoreMcpServer {
             The write can never target the deterministic codegraph domain, \
             and a dangling evidence target rejects the whole batch \
             atomically. On success the response carries the new record_id — \
-            the citable handle for the observation. Requires a running local \
-            daemon.")]
+            the citable handle for the observation.")]
     #[must_use]
     #[expect(
         clippy::needless_pass_by_value,
@@ -1282,77 +985,16 @@ impl EgregoreMcpServer {
             Ok(None) => {}
             Err(payload) => return serde_json::to_string(&payload).unwrap_or_default(),
         }
-        if let Some(engine) = &self.engine {
-            let evidence = engine_evidence(args.evidence.as_deref());
-            return engine.record(|store| {
-                let claim = tools::Observation {
-                    author: engine_author!(args),
-                    text: said(args.text.as_ref()),
-                    confidence: args.confidence,
-                    evidence: &evidence,
-                };
-                tools::record_observation(store, &claim)
-            });
-        }
-        let req = match record_observation_request_from_args(&args) {
-            Ok(req) => req,
-            Err(error) => {
-                return serde_json::to_string(&provenance_error_payload(&error))
-                    .unwrap_or_default();
-            }
-        };
-        let data_dir = self.data_dir_for(args.data_dir.as_deref());
-        let client = match DaemonClient::from_data_dir(&data_dir) {
-            Ok(c) => c,
-            Err(e) => {
-                return serde_json::to_string(&daemon_error(&e.to_string())).unwrap_or_default();
-            }
-        };
-        // The builder re-validates every provenance field: the CLI and the
-        // MCP tool share one enforcement point, so the contract cannot drift.
-        let outcome = match build_observation_records_with_producer(
-            &req,
-            &mcp_observation_producer(&req.provenance.observed_at),
-        ) {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                return serde_json::to_string(&provenance_error_payload(&error))
-                    .unwrap_or_default();
-            }
-        };
-        // The observation's content-addressed record ID is the idempotency
-        // key: an identical retry replays the daemon's cached response
-        // instead of duplicating records.
-        let idempotency_key = outcome.record_id.clone();
-        // The ingest domain is hardcoded to `agent_memory` inside
-        // `ingest_agent_memory_records` — the tool has no domain parameter,
-        // so observations can never land in the deterministic `codegraph`
-        // domain.
-        match client.ingest_agent_memory_records(
-            &outcome.records,
-            &req.provenance.agent_id,
-            &req.provenance.session_id,
-            &idempotency_key,
-            DanglingCitationPolicy::RejectBatch,
-        ) {
-            Ok(response) if response.failed == 0 => {
-                let payload = json!({
-                    "ok": true,
-                    "record_id": outcome.record_id,
-                    "records_written": response.succeeded,
-                });
-                serde_json::to_string(&payload).unwrap_or_default()
-            }
-            Ok(response) => {
-                let detail = response
-                    .failures
-                    .first()
-                    .map(|failure| failure.message.clone())
-                    .unwrap_or_default();
-                serde_json::to_string(&write_rejected_error(&detail)).unwrap_or_default()
-            }
-            Err(error) => serde_json::to_string(&ingest_error_payload(&error)).unwrap_or_default(),
-        }
+        let evidence = engine_evidence(args.evidence.as_deref());
+        self.records(args.data_dir.as_deref(), |store| {
+            let claim = tools::Observation {
+                author: engine_author!(args),
+                text: said(args.text.as_ref()),
+                confidence: args.confidence,
+                evidence: &evidence,
+            };
+            tools::record_observation(store, &claim)
+        })
     }
 
     /// Semantic code search over the embedded vector index (issue #182).
@@ -1361,17 +1003,12 @@ impl EgregoreMcpServer {
             embedded vector index, returning the same ranked matches as \
             `eg query semantic` (record_id, score, name, repo_relative_path, \
             span, plus the embedding-provenance envelope and the confidence \
-            verdict). The daemon applies the same embedding-model \
-            compatibility gate as the CLI: a store indexed by a different \
-            model is refused with the CLI's refusal code, never ranked. \
+            verdict). It answers for functions and types (no tests or constants) \
+            of the code of now; ask `symbol_at` with tx_as_of about the past. \
             Arguments: query (required, non-empty), data_dir (optional store \
-            path), limit (optional, default 10, max 100), tx_as_of (optional \
-            RFC 3339 instant: answer as the store knew it then, mirroring \
-            `eg query semantic --tx-as-of`), repo (optional: one repository \
-            by name, remote or record ID). Requires a running daemon started \
-            with --embed, which embeds the query itself and answers for \
-            functions and types (no tests or constants), or a store ingested \
-            with --embed. Read-only and deterministic.")]
+            path), limit (optional, default 10, max 100), repo (optional: one \
+            repository by name, remote or record ID). Under `eg serve` it \
+            needs `--embed`. Read-only and deterministic.")]
     #[must_use]
     pub fn search_code(&self, Parameters(args): Parameters<SearchCodeArgs>) -> String {
         let trimmed = args.query.as_deref().map(str::trim).unwrap_or_default();
@@ -1379,114 +1016,23 @@ impl EgregoreMcpServer {
             let err = missing_argument_error("query");
             return serde_json::to_string(&err).unwrap_or_default();
         }
-        if let Some(engine) = &self.engine {
-            let given = |text: Option<&String>| text.is_some_and(|text| !text.trim().is_empty());
-            if given(args.tx_as_of.as_ref()) {
-                // The vectors are those of the code of now.
-                return json!({
-                    "ok": false,
-                    "error": {
-                        "code": "unsupported_combination",
-                        "message": "search_code answers about the code of now; \
-                                    ask symbol_at with tx_as_of for one symbol",
-                    },
-                })
-                .to_string();
-            }
-            let repo_path = self.repo_path_for(args.repo_path.as_deref());
-            let repo = args.repo.as_deref().filter(|repo| !repo.trim().is_empty());
-            return engine.search_code(&repo_path, trimmed, args.limit, repo);
-        }
-        // A malformed instant fails before any daemon or model I/O.
-        let tx_as_of = match search_code_tx_as_of(args.tx_as_of.as_deref()) {
-            Ok(tx_as_of) => tx_as_of,
-            Err(err) => return serde_json::to_string(&err).unwrap_or_default(),
-        };
-        #[cfg(feature = "embeddings")]
-        {
-            let data_dir = self.data_dir_for(args.data_dir.as_deref());
-            let repo_path = self.repo_path_for(args.repo_path.as_deref());
-            let limit = search_code_effective_limit(args.limit);
-            // Discover the daemon BEFORE loading the embedding model, so a
-            // missing or stale daemon surfaces `daemon_not_running` /
-            // `daemon_stale` exactly like the other read tools (issue #182).
-            // The helper below re-discovers for the verb call; this probe
-            // only orders the failure modes.
-            let client = match DaemonClient::from_data_dir(&data_dir) {
-                Ok(client) => client,
-                Err(error) => {
-                    let err = daemon_error(&error.to_string());
-                    return serde_json::to_string(&err).unwrap_or_default();
-                }
-            };
-            // A store with no vector index refuses every query vector. Answer
-            // that refusal before the model loads: a load costs seconds, and
-            // on a host with an empty model cache it downloads the model. A
-            // store that `eg serve` feeds has no vectors. With `tx_as_of` the
-            // daemon checks other things first (an encrypted store), so the
-            // verb decides.
-            // Such a daemon can keep vectors of its own (`--embed`), and then
-            // it embeds the query too.
-            let target = SearchCodeTarget {
-                data_dir: &data_dir,
-                repo_path: &repo_path,
-                tx_as_of: tx_as_of.as_deref(),
-                repo: args.repo.as_deref().filter(|repo| !repo.trim().is_empty()),
-            };
-            let probe = if tx_as_of.is_none() {
-                client.semantic_index_probe()
-            } else {
-                Ok(crate::daemon::SemanticIndexProbe::Unknown)
-            };
-            match probe {
-                Ok(crate::daemon::SemanticIndexProbe::Absent(rejection)) => {
-                    let payload = tool_code_search(&client, &target, trimmed, limit, &rejection);
-                    return serde_json::to_string(&payload).unwrap_or_default();
-                }
-                Ok(crate::daemon::SemanticIndexProbe::Unknown) => {}
-                Err(error) => {
-                    let err = daemon_error(&error.to_string());
-                    return serde_json::to_string(&err).unwrap_or_default();
-                }
-            }
-            let query_vector = match semantic::embed_query_text(trimmed) {
-                Ok(vector) => vector,
-                Err(error) => {
-                    return serde_json::to_string(&json!({
-                        "ok": false,
-                        "error": {
-                            "code": "embeddings_unavailable",
-                            "message": format!("failed to embed query: {error:#}"),
-                        }
-                    }))
-                    .unwrap_or_default();
-                }
-            };
-            // The identity of the embedder that produced the vector (the
-            // built-in model, at the measured width): the daemon gates on it.
-            let query_identity =
-                crate::embeddings::default_embedding_model_identity(query_vector.len());
-            let payload = tool_search_code_with_vector_at(
-                &target,
-                trimmed,
-                limit,
-                &query_vector,
-                &query_identity,
-            );
-            serde_json::to_string(&payload).unwrap_or_default()
-        }
-        #[cfg(not(feature = "embeddings"))]
-        {
-            let _ = tx_as_of;
-            serde_json::to_string(&json!({
+        let engine = store_to_read!(self, args);
+        let given = |text: Option<&String>| text.is_some_and(|text| !text.trim().is_empty());
+        if given(args.tx_as_of.as_ref()) {
+            // The vectors are those of the code of now.
+            return json!({
                 "ok": false,
                 "error": {
-                    "code": "embeddings_unavailable",
-                    "message": "semantic search requires the `embeddings` build feature",
-                }
-            }))
-            .unwrap_or_default()
+                    "code": "unsupported_combination",
+                    "message": "search_code answers about the code of now; \
+                                ask symbol_at with tx_as_of for one symbol",
+                },
+            })
+            .to_string();
         }
+        let repo_path = self.repo_path_for(args.repo_path.as_deref());
+        let repo = args.repo.as_deref().filter(|repo| !repo.trim().is_empty());
+        engine.search_code(&repo_path, trimmed, args.limit, repo)
     }
 
     /// Looks up a symbol's state at a Git commit or as of a valid-time
@@ -1527,87 +1073,25 @@ impl EgregoreMcpServer {
     )]
     #[must_use]
     pub fn symbol_at(&self, Parameters(args): Parameters<SymbolAtArgs>) -> String {
-        if let Some(engine) = &self.engine {
-            let repo_path = self.repo_path_for(args.repo_path.as_deref());
-            return engine.answer(&repo_path, |store| {
-                let question = AtQuestion {
-                    name: &args.symbol_name,
-                    commit: args.commit.as_deref(),
-                    as_of: args.as_of.as_deref(),
-                    tx_as_of: args.tx_as_of.as_deref(),
-                    candidate: args.candidate.as_deref(),
-                };
-                tools::symbol_at(store, &question)
-            });
-        }
-        if args.symbol_name.is_empty() {
-            return serde_json::to_string(&missing_argument_error("symbol_name"))
-                .unwrap_or_default();
-        }
-        let selector = match resolve_symbol_at_selector(
-            args.commit.as_deref(),
-            args.as_of.as_deref(),
-            args.tx_as_of.as_deref(),
-        ) {
-            Ok(selector) => selector,
-            Err(payload) => return serde_json::to_string(&payload).unwrap_or_default(),
-        };
-        let data_dir = self.data_dir_for(args.data_dir.as_deref());
+        let engine = store_to_read!(self, args);
         let repo_path = self.repo_path_for(args.repo_path.as_deref());
-        let name = args.symbol_name.as_str();
-        let candidate = args.candidate.as_deref();
-        // The daemon gets the selector as resolved: a blank one is absent.
-        let (tx_as_of, valid_time) = match selector {
-            SymbolAtSelector::TxAsOf {
-                tx_as_of,
-                valid_time,
-            } => (tx_as_of, valid_time),
-            SymbolAtSelector::Commit(at) | SymbolAtSelector::AsOf(at) => {
-                let mut params = json!({ "name": name, "candidate": candidate });
-                let key = match selector {
-                    SymbolAtSelector::Commit(_) => "commit",
-                    _ => "instant",
-                };
-                params[key] = json!(at);
-                return Self::answer_or(&data_dir, &repo_path, "symbol_at", &params, || {
-                    match DaemonClient::from_data_dir(&data_dir)
-                        .and_then(|client| client.get_all_records())
-                    {
-                        Ok((stored, _unknown, _ts)) => {
-                            let (mut payload, records) =
-                                tool_symbol_at_from_stored(stored, name, selector, candidate);
-                            stamp_freshness_on_payload(
-                                &mut payload,
-                                &records,
-                                &repo_path,
-                                Some(&data_dir),
-                            );
-                            payload
-                        }
-                        Err(error) => daemon_error(&error.to_string()),
-                    }
-                });
-            }
-        };
-        // The transaction-time view needs superseded versions the daemon's
-        // `get_records` collapses away, so it runs on the daemon's own
-        // `symbol_by_name` + `as_of.transaction_time` verb (the lane behind
-        // `eg query symbol --tx-as-of --daemon`).
-        let payload = match DaemonClient::from_data_dir(&data_dir) {
-            Ok(client) => symbol_at_tx_via_daemon(&client, name, tx_as_of, valid_time, candidate),
-            Err(error) => daemon_error(&error.to_string()),
-        };
-        if payload.get("ok") != Some(&Value::Bool(true)) {
-            return serde_json::to_string(&payload).unwrap_or_default();
-        }
-        self.stamped(&data_dir, &repo_path, payload)
+        engine.answer(&repo_path, |store| {
+            let question = AtQuestion {
+                name: &args.symbol_name,
+                commit: args.commit.as_deref(),
+                as_of: args.as_of.as_deref(),
+                tx_as_of: args.tx_as_of.as_deref(),
+                candidate: args.candidate.as_deref(),
+            };
+            tools::symbol_at(store, &question)
+        })
     }
 
     /// Returns the blast radius of a change to a code handle or commit range
     /// (ADR 0008): code leads, covering tests, untested symbols, in-flight
     /// tasks whose footprint meets the radius, prior failures and resolved
     /// runtime errors. Every row is a lead, never proof of breakage.
-    /// Requires a running local daemon.
+    ///
     #[tool(description = "Blast radius of a change: give `handle` (symbol \
             record ID, exact symbol name, or repo-relative file path) or \
             `range` (BASE..HEAD over a scan-history store). Returns code \
@@ -1622,71 +1106,33 @@ impl EgregoreMcpServer {
             unsupported_handle, missing_argument, malformed_range).")]
     #[must_use]
     pub fn blast_radius(&self, Parameters(args): Parameters<BlastRadiusArgs>) -> String {
-        let data_dir = self.data_dir_for(args.data_dir.as_deref());
         let repo_path = self.repo_path_for(args.repo_path.as_deref());
         let handle = args.handle.as_deref().filter(|handle| !handle.is_empty());
         let range = args.range.as_deref().filter(|range| !range.is_empty());
-        // Both or neither is an error that the code below answers without a
-        // read.
-        if let (Some(engine), true) = (&self.engine, handle.is_some() != range.is_some()) {
-            let depth = args
-                .depth
-                .map(|depth| usize::try_from(depth).unwrap_or(usize::MAX));
-            let repo = args.repo.as_deref();
-            return engine.answer(&repo_path, |store| match (handle, range) {
-                (_, Some(range)) => {
-                    tools::range_radius(store, &RangeQuestion { range, depth, repo })
-                }
-                (handle, None) => {
-                    let handle = handle.unwrap_or_default();
-                    tools::blast_radius(
-                        store,
-                        &RadiusQuestion {
-                            handle,
-                            depth,
-                            repo,
-                        },
-                    )
-                }
-            });
+        if handle.is_some() && range.is_some() {
+            return store_error(
+                "unsupported_combination",
+                "give exactly one of handle or range",
+            );
         }
-        if let (Some(handle), None) = (handle, range) {
-            let params = json!({ "handle": handle, "depth": args.depth, "repo": args.repo });
-            return self.answer(&data_dir, &repo_path, "blast_radius", &params, |records| {
-                tool_blast_radius_from_records(
-                    records,
-                    Some(handle),
-                    None,
-                    args.depth,
-                    args.repo.as_deref(),
-                )
-            });
+        if handle.is_none() && range.is_none() {
+            return missing_argument_error("handle").to_string();
         }
-        let over = |records: &[GraphRecord]| {
-            let repo = args.repo.as_deref();
-            tool_blast_radius_from_records(records, handle, range, args.depth, repo)
-        };
-        // A call with both arguments or neither, or a malformed range,
-        // is answered without a read.
-        let Some((base, head)) = range
-            .filter(|_| handle.is_none())
-            .and_then(crate::cli::blast_radius::parse_range)
-        else {
-            return serde_json::to_string(&over(&[])).unwrap_or_default();
-        };
-        let params = json!({ "range": range, "depth": args.depth, "repo": args.repo });
-        Self::answer_or(&data_dir, &repo_path, "blast_radius", &params, || {
-            let records = DaemonClient::from_data_dir(&data_dir)
-                .and_then(|client| client.get_all_records())
-                .map_err(|error| daemon_error(&error.to_string()))
-                .and_then(|(stored, _unknown, _ts)| range_records(stored, base, head));
-            match records {
-                Ok(records) => {
-                    let mut payload = over(&records);
-                    stamp_freshness_on_payload(&mut payload, &records, &repo_path, Some(&data_dir));
-                    payload
-                }
-                Err(error) => error,
+        let depth = args
+            .depth
+            .map(|depth| usize::try_from(depth).unwrap_or(usize::MAX));
+        let repo = args.repo.as_deref();
+        let engine = store_to_read!(self, args);
+        engine.answer(&repo_path, |store| match (handle, range) {
+            (_, Some(range)) => tools::range_radius(store, &RangeQuestion { range, depth, repo }),
+            (handle, None) => {
+                let handle = handle.unwrap_or_default();
+                let question = RadiusQuestion {
+                    handle,
+                    depth,
+                    repo,
+                };
+                tools::blast_radius(store, &question)
             }
         })
     }
@@ -1708,7 +1154,6 @@ impl EgregoreMcpServer {
             leads; the domain says how far to trust each one.")]
     #[must_use]
     pub fn browse_nodes(&self, Parameters(args): Parameters<BrowseNodesArgs>) -> String {
-        let data_dir = self.data_dir_for(args.data_dir.as_deref());
         let repo_path = self.repo_path_for(args.repo_path.as_deref());
         let query = crate::explore::BrowseQuery {
             text: args.text.as_deref(),
@@ -1718,23 +1163,8 @@ impl EgregoreMcpServer {
             after: args.after.as_deref(),
             limit: args.limit,
         };
-        if let Some(engine) = &self.engine {
-            return engine.answer(&repo_path, |store| tools::browse_nodes(store, &query));
-        }
-        Self::explore(
-            &data_dir,
-            &repo_path,
-            "browse_nodes",
-            &json!({
-                "text": args.text,
-                "kind": args.kind,
-                "domain": args.domain,
-                "repo": args.repo,
-                "after": args.after,
-                "limit": args.limit,
-            }),
-            |explorer| explorer.browse(&query),
-        )
+        let engine = store_to_read!(self, args);
+        engine.answer(&repo_path, |store| tools::browse_nodes(store, &query))
     }
 
     /// Returns one node, its fields, and the edges in and out of it with a
@@ -1752,24 +1182,11 @@ impl EgregoreMcpServer {
             the stable envelope (no_match, missing_argument).")]
     #[must_use]
     pub fn node_neighbors(&self, Parameters(args): Parameters<NodeNeighborsArgs>) -> String {
-        if let Some(engine) = &self.engine {
-            let repo_path = self.repo_path_for(args.repo_path.as_deref());
-            return engine.answer(&repo_path, |store| {
-                tools::node_neighbors(store, &args.id, args.limit)
-            });
-        }
-        if args.id.trim().is_empty() {
-            return serde_json::to_string(&missing_argument_error("id")).unwrap_or_default();
-        }
-        let data_dir = self.data_dir_for(args.data_dir.as_deref());
+        let engine = store_to_read!(self, args);
         let repo_path = self.repo_path_for(args.repo_path.as_deref());
-        Self::explore(
-            &data_dir,
-            &repo_path,
-            "node_neighbors",
-            &json!({ "id": args.id, "limit": args.limit }),
-            |explorer| explorer.neighbors(&args.id, args.limit),
-        )
+        engine.answer(&repo_path, |store| {
+            tools::node_neighbors(store, &args.id, args.limit)
+        })
     }
 
     /// The span signatures of the store by p95, error rate or count, over a
@@ -1790,19 +1207,9 @@ impl EgregoreMcpServer {
             observations are leads, never verification.")]
     #[must_use]
     pub fn hot_paths(&self, Parameters(args): Parameters<HotPathsArgs>) -> String {
-        if let Some(engine) = &self.engine {
-            let repo_path = self.repo_path_for(args.repo_path.as_deref());
-            return engine.answer(&repo_path, |store| tools::hot_paths(store, &args));
-        }
-        let data_dir = self.data_dir_for(args.data_dir.as_deref());
+        let engine = store_to_read!(self, args);
         let repo_path = self.repo_path_for(args.repo_path.as_deref());
-        self.answer(
-            &data_dir,
-            &repo_path,
-            "hot_paths",
-            &hot_paths_params(&args),
-            |records| tool_hot_paths_from_records(records, &args),
-        )
+        engine.answer(&repo_path, |store| tools::hot_paths(store, &args))
     }
 
     /// Answers a question that an agent writes itself (`docs/schema/tools.md`).
@@ -1816,10 +1223,16 @@ impl EgregoreMcpServer {
             for `live = true` to leave them out. Rows are leads, never proof.")]
     #[must_use]
     pub fn query(&self, Parameters(args): Parameters<QueryArgs>) -> String {
-        let Some(engine) = &self.engine else {
-            let message = "the query tool needs eg serve --engine";
-            let error = json!({ "code": "query_unavailable", "message": message });
-            return json!({ "ok": false, "error": error }).to_string();
+        // A page belongs to the copy in which its query is open.
+        let open = match (&self.stores, &args.cursor) {
+            (Stores::Local(local), Some(_)) => {
+                local.last(&self.data_dir_for(args.data_dir.as_deref()))
+            }
+            _ => None,
+        };
+        let engine = match open {
+            Some(engine) => engine,
+            None => store_to_read!(self, args),
         };
         let parameters = args.parameters.map(Value::Object);
         engine.query(&Asked {
@@ -1839,8 +1252,7 @@ impl EgregoreMcpServer {
             (redacted, bounded), source_handle, optional exit_code, and at \
             least one of failed_on (code or artifact record IDs) or \
             references_task (task record IDs). Under `eg serve` the author \
-            comes from the Egregore-Author header. Returns the new record_id. \
-            Requires a running local daemon.")]
+            comes from the Egregore-Author header. Returns the new record_id.")]
     #[must_use]
     #[expect(
         clippy::needless_pass_by_value,
@@ -1859,34 +1271,19 @@ impl EgregoreMcpServer {
             Ok(None) => {}
             Err(payload) => return serde_json::to_string(&payload).unwrap_or_default(),
         }
-        if let Some(engine) = &self.engine {
-            return engine.record(|store| {
-                let ids = |ids: &Option<Vec<String>>| ids.clone().unwrap_or_default();
-                let (failed_on, tasks) = (ids(&args.failed_on), ids(&args.references_task));
-                let claim = tools::Failure {
-                    author: engine_author!(args),
-                    kind: said(args.failure_kind.as_ref()),
-                    text: said(args.text.as_ref()),
-                    exit_code: args.exit_code,
-                    failed_on: &failed_on.iter().map(String::as_str).collect::<Vec<_>>(),
-                    tasks: &tasks.iter().map(String::as_str).collect::<Vec<_>>(),
-                };
-                tools::record_failure(store, &claim)
-            });
-        }
-        let outcome = match record_failure_outcome_from_args(&args) {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                return serde_json::to_string(&provenance_error_payload(&error))
-                    .unwrap_or_default();
-            }
-        };
-        self.ingest_outcome(
-            args.data_dir.as_deref(),
-            &outcome,
-            args.agent_id.as_deref().unwrap_or_default(),
-            args.session_id.as_deref().unwrap_or_default(),
-        )
+        self.records(args.data_dir.as_deref(), |store| {
+            let ids = |ids: &Option<Vec<String>>| ids.clone().unwrap_or_default();
+            let (failed_on, tasks) = (ids(&args.failed_on), ids(&args.references_task));
+            let claim = tools::Failure {
+                author: engine_author!(args),
+                kind: said(args.failure_kind.as_ref()),
+                text: said(args.text.as_ref()),
+                exit_code: args.exit_code,
+                failed_on: &failed_on.iter().map(String::as_str).collect::<Vec<_>>(),
+                tasks: &tasks.iter().map(String::as_str).collect::<Vec<_>>(),
+            };
+            tools::record_failure(store, &claim)
+        })
     }
 
     /// Records a live-authored decision into the `agent_memory` domain
@@ -1897,7 +1294,7 @@ impl EgregoreMcpServer {
             evidence target (codegraph or verification). A decision is an \
             agent claim, never evidence for itself. Under `eg serve` the \
             author comes from the Egregore-Author header. Returns the new \
-            record_id. Requires a running local daemon.")]
+            record_id.")]
     #[must_use]
     #[expect(
         clippy::needless_pass_by_value,
@@ -1916,33 +1313,18 @@ impl EgregoreMcpServer {
             Ok(None) => {}
             Err(payload) => return serde_json::to_string(&payload).unwrap_or_default(),
         }
-        if let Some(engine) = &self.engine {
-            let evidence = engine_evidence(args.evidence.as_deref());
-            return engine.record(|store| {
-                let claim = tools::Decision {
-                    author: engine_author!(args),
-                    text: said(args.decision_text.as_ref()),
-                    rationale: said(args.rationale_summary.as_ref()),
-                    scope: said(args.scope.as_ref()),
-                    confidence: args.confidence,
-                    evidence: &evidence,
-                };
-                tools::record_decision(store, &claim)
-            });
-        }
-        let outcome = match record_decision_outcome_from_args(&args) {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                return serde_json::to_string(&provenance_error_payload(&error))
-                    .unwrap_or_default();
-            }
-        };
-        self.ingest_outcome(
-            args.data_dir.as_deref(),
-            &outcome,
-            args.agent_id.as_deref().unwrap_or_default(),
-            args.session_id.as_deref().unwrap_or_default(),
-        )
+        let evidence = engine_evidence(args.evidence.as_deref());
+        self.records(args.data_dir.as_deref(), |store| {
+            let claim = tools::Decision {
+                author: engine_author!(args),
+                text: said(args.decision_text.as_ref()),
+                rationale: said(args.rationale_summary.as_ref()),
+                scope: said(args.scope.as_ref()),
+                confidence: args.confidence,
+                evidence: &evidence,
+            };
+            tools::record_decision(store, &claim)
+        })
     }
 }
 
@@ -1959,7 +1341,6 @@ impl ServerHandler for EgregoreMcpServer {
         let server = self.clone();
         let runtime = tokio::runtime::Handle::current();
         run_tool_off_the_workers(&self.tool_slots, move || {
-            let _running = server.idle.as_ref().map(|idle| idle.call());
             let call = ToolCallContext::new(&server, request, context);
             runtime.block_on(Self::tool_router().call(call))
         })
@@ -1972,18 +1353,12 @@ impl ServerHandler for EgregoreMcpServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult::with_all_items(self.tools()))
+        Ok(ListToolsResult::with_all_items(
+            Self::tool_router().list_all(),
+        ))
     }
 
     fn get_info(&self) -> ServerInfo {
-        let access = if self.engine.is_some() {
-            "The server has the store open itself, so no daemon is needed. When \
-             no other tool answers a question, `query` takes one that you write \
-             in Cypher or AQL; call it without arguments first. "
-        } else {
-            "Connect to a running local daemon (`eg daemon`) to query the \
-             code-graph, agent observations, and task evidence. "
-        };
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("egregore", env!("CARGO_PKG_VERSION")))
             .with_instructions(format!(
@@ -1994,7 +1369,8 @@ impl ServerHandler for EgregoreMcpServer {
                 into the `agent_memory` domain (they enforce the same \
                 provenance contract as `eg write observation|failure|decision` \
                 and can never write into the deterministic codegraph domain). \
-                {access}\
+                When no other tool answers a question, `query` takes one that \
+                you write in Cypher or AQL; call it without arguments first. \
                 `search_code` answers natural-language code questions against \
                 the embedded vector index and returns the same ranked \
                 matches as `eg query semantic`, including the \
@@ -2012,104 +1388,6 @@ impl ServerHandler for EgregoreMcpServer {
 }
 
 // ── Public API ────────────────────────────────────────────────────────────────
-
-/// The records that a `blast_radius` call over `base..head` reads: also the
-/// files and symbols of its commits, so it is a full read of its own.
-///
-/// # Errors
-///
-/// Returns the `daemon_not_running`, `daemon_stale` or
-/// `history_read_over_budget` envelope.
-pub(crate) fn range_records(
-    stored: Vec<GraphRecord>,
-    base: &str,
-    head: &str,
-) -> Result<Vec<GraphRecord>, Value> {
-    let budget = crate::cli::history_window::DEFAULT_HISTORY_BUDGET;
-    range_view(stored, base, head, budget).map_err(|emitted| {
-        json!({
-            "ok": false,
-            "error": {
-                "code": "history_read_over_budget",
-                "emitted": emitted,
-                "budget": budget,
-                "message": "the range rebuilds more records than one read may hold; \
-                            give a shorter range",
-            },
-        })
-    })
-}
-
-/// Builds the `blast_radius` tool payload from an in-memory record set.
-///
-/// The same renderer serves `eg query blast-radius`, so the CLI and MCP
-/// answers agree byte for byte. Exactly one of `handle` / `range` must be
-/// given; otherwise the answer is a `missing_argument` or
-/// `unsupported_combination` error envelope.
-#[must_use]
-pub fn tool_blast_radius_from_records(
-    records: &[GraphRecord],
-    handle: Option<&str>,
-    range: Option<&str>,
-    depth: Option<u64>,
-    repo: Option<&str>,
-) -> Value {
-    use crate::cli::blast_radius::{
-        BlastOptions, BlastSelector, blast_radius_payload, parse_range,
-    };
-    let handle = handle.filter(|h| !h.is_empty());
-    let range = range.filter(|r| !r.is_empty());
-    let selector = match (handle, range) {
-        (Some(handle), None) => BlastSelector::Handle(handle),
-        (None, Some(range)) => match parse_range(range) {
-            Some((base, head)) => BlastSelector::Range { base, head },
-            None => {
-                return json!({
-                    "ok": false,
-                    "error": { "code": "malformed_range", "message": "range takes BASE..HEAD" },
-                });
-            }
-        },
-        (None, None) => return missing_argument_error("handle"),
-        (Some(_), Some(_)) => {
-            return json!({
-                "ok": false,
-                "error": {
-                    "code": "unsupported_combination",
-                    "message": "give exactly one of handle or range",
-                },
-            });
-        }
-    };
-    let index = query::RepositoryIndex::build(records);
-    let scope = match repo {
-        None => None,
-        Some(selector) => match index.resolve_selector(selector) {
-            Ok(id) => Some(id.to_owned()),
-            Err(err) => {
-                return json!({
-                    "ok": false,
-                    "error": { "code": err.code(), "selector": selector },
-                });
-            }
-        },
-    };
-    let depth = depth.map_or(query::BLAST_RADIUS_DEFAULT_DEPTH, |d| {
-        usize::try_from(d).unwrap_or(query::BLAST_RADIUS_MAX_DEPTH)
-    });
-    let (payload, _code) = blast_radius_payload(
-        records,
-        &index,
-        selector,
-        BlastOptions {
-            depth,
-            repo_scope: scope.as_deref(),
-            at_head: false,
-            all_history: false,
-        },
-    );
-    payload
-}
 
 /// Starts the MCP stdio server using the rmcp transport layer.
 ///
@@ -2136,7 +1414,7 @@ pub fn run_stdio_with_repo_path(
     default_data_dir: &Path,
     default_repo_path: Option<&Path>,
 ) -> anyhow::Result<()> {
-    let server = EgregoreMcpServer::new(default_data_dir.to_path_buf()).release_records_when_idle();
+    let server = EgregoreMcpServer::new(default_data_dir.to_path_buf());
     let server = match default_repo_path {
         Some(repo_path) => server.with_repo_path(repo_path.to_path_buf()),
         None => server,
@@ -2154,1121 +1432,6 @@ pub fn run_stdio_with_repo_path(
     })
 }
 
-/// Builds a structured store-inspection summary from a record slice.
-///
-/// Used by the `inspect_store` tool after fetching records from the daemon, and
-/// directly by tests that supply a fixture slice.
-///
-/// The `snapshot_timestamp` field is forwarded verbatim; pass an RFC 3339 string.
-///
-/// The returned payload does NOT include the `freshness` object — the tool
-/// method stamps it via [`stamp_freshness_on_payload`] once the working-tree
-/// comparison path (`repo_path`) is known.
-#[must_use]
-pub fn tool_inspect_store_from_records(
-    records: &[GraphRecord],
-    unknown_versions: &[UnknownSchemaVersion],
-    snapshot_timestamp: &str,
-) -> Value {
-    let mut summary = StoreSummary::default();
-    for record in records {
-        summary.add(record);
-    }
-    summary.finish(unknown_versions, snapshot_timestamp)
-}
-
-/// The counts of [`tool_inspect_store_from_records`], taken one record at a
-/// time, so the reader of a large store holds none of them.
-#[derive(Debug, Default)]
-pub(crate) struct StoreSummary {
-    total: usize,
-    nodes: usize,
-    edges: usize,
-    tombstones: usize,
-    diagnostics: usize,
-    schema_versions: BTreeMap<String, usize>,
-    unknown_schema_versions: BTreeMap<String, usize>,
-    domain_counts: BTreeMap<&'static str, BTreeMap<String, usize>>,
-    repositories: Vec<Value>,
-}
-
-impl StoreSummary {
-    fn add_unknown(&mut self, unknown: &UnknownSchemaVersion) {
-        self.total += 1;
-        let version = &unknown.version;
-        let key = format!("{}:{}:{}", version.domain, version.kind, version.version);
-        *self.unknown_schema_versions.entry(key).or_default() += 1;
-    }
-
-    pub(crate) fn add(&mut self, record: &GraphRecord) {
-        if let Err(unknown) = validate_record_version(record) {
-            self.add_unknown(&unknown);
-            return;
-        }
-        self.total += 1;
-
-        let rv = record_version(record);
-        let sv_key = format!("{}:{}:{}", rv.domain, rv.kind, rv.version);
-        *self.schema_versions.entry(sv_key).or_default() += 1;
-
-        let category = domain_category(&rv.domain);
-        let kind_key = format!("{} v{}", rv.kind, rv.version);
-        *self
-            .domain_counts
-            .entry(category)
-            .or_default()
-            .entry(kind_key)
-            .or_default() += 1;
-
-        match record {
-            GraphRecord::Node {
-                kind,
-                id,
-                repository_identity,
-                ..
-            } => {
-                self.nodes += 1;
-                if *kind == NodeKind::Diagnostic {
-                    self.diagnostics += 1;
-                }
-                if *kind == NodeKind::Repository {
-                    let identity_summary = repository_identity.as_deref().map_or_else(
-                        || "unknown".to_owned(),
-                        |p| {
-                            use crate::ir::IdentitySource;
-                            let source_str = match p.identity_source {
-                                IdentitySource::Remote => "remote",
-                                IdentitySource::LocalRootCommit => "local_root_commit",
-                                IdentitySource::LocalPath => "local_path",
-                                IdentitySource::OperatorOverride => "operator_override",
-                            };
-                            let canonical = p
-                                .remote_url
-                                .as_deref()
-                                .or(p.root_commit_sha.as_deref())
-                                .or(p.canonical_path.as_deref())
-                                .unwrap_or(p.basename.as_str());
-                            format!("{source_str}: {canonical}")
-                        },
-                    );
-                    self.repositories
-                        .push(json!({ "id": id, "identity_summary": identity_summary }));
-                }
-            }
-            GraphRecord::Edge { .. } => self.edges += 1,
-            GraphRecord::Tombstone { .. } => self.tombstones += 1,
-        }
-    }
-
-    /// The payload, with the records of `unknown_versions` counted too.
-    pub(crate) fn finish(
-        mut self,
-        unknown_versions: &[UnknownSchemaVersion],
-        snapshot_timestamp: &str,
-    ) -> Value {
-        for unknown in unknown_versions {
-            self.add_unknown(unknown);
-        }
-        // The store gives its nodes in no fixed order.
-        self.repositories
-            .sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
-        json!({
-            "ok": true,
-            "snapshot_timestamp": snapshot_timestamp,
-            "records": self.total,
-            "nodes": self.nodes,
-            "edges": self.edges,
-            "tombstones": self.tombstones,
-            "diagnostics": self.diagnostics,
-            "domain_counts": self.domain_counts,
-            "schema_versions": self.schema_versions,
-            "unknown_schema_versions": self.unknown_schema_versions,
-            "repositories": self.repositories,
-        })
-    }
-}
-
-// ── Temporal symbol lookup (issue #181) ──────────────────────────────────────
-
-/// The validated temporal selector for [`tool_symbol_at_from_records`].
-///
-/// Built by [`resolve_symbol_at_selector`], which enforces the
-/// exactly-one-selector rule before any daemon contact.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SymbolAtSelector<'a> {
-    /// A Git commit: full SHA or unique prefix, as supplied by the caller.
-    Commit(&'a str),
-    /// An RFC 3339 valid-time instant, as supplied by the caller.
-    AsOf(&'a str),
-    /// An RFC 3339 transaction-time instant (`tx_as_of`), optionally paired
-    /// with an RFC 3339 valid-time instant (`as_of`) for the bitemporal view,
-    /// both as supplied by the caller (trimmed).
-    TxAsOf {
-        /// The transaction-time instant: what the store knew then.
-        tx_as_of: &'a str,
-        /// The optional valid-time instant: what was true then.
-        valid_time: Option<&'a str>,
-    },
-}
-
-/// Validates the temporal selector triple for `symbol_at`.
-///
-/// Without `tx_as_of`, exactly one of `commit` / `as_of` must be present
-/// (blank strings count as absent); supplying both — or neither — is a
-/// `bad_request` parameter error.
-///
-/// With `tx_as_of`, the rules mirror `eg query symbol --tx-as-of`: `commit`
-/// is refused as `unsupported_combination` (a commit keys the valid-time axis
-/// to Git, which the transaction-time view does not take), `as_of` is the
-/// optional valid-time axis of the bitemporal view, and neither selector is
-/// needed. A malformed instant is rejected with `invalid_timestamp`, naming
-/// the offending `field`, using the same message text as the CLI diagnostic.
-///
-/// Pure: performs no I/O, so the tool method validates arguments before
-/// discovering the daemon.
-///
-/// # Errors
-///
-/// Returns the `unsupported_combination` envelope for `commit` +
-/// `tx_as_of`, the `bad_request` envelope when both or neither of `commit` /
-/// `as_of` is supplied without `tx_as_of`, and the `invalid_timestamp`
-/// envelope when `tx_as_of` or `as_of` is not valid RFC 3339.
-pub fn resolve_symbol_at_selector<'a>(
-    commit: Option<&'a str>,
-    as_of: Option<&'a str>,
-    tx_as_of: Option<&'a str>,
-) -> Result<SymbolAtSelector<'a>, Value> {
-    let commit = commit.map(str::trim).filter(|s| !s.is_empty());
-    let as_of = as_of.map(str::trim).filter(|s| !s.is_empty());
-    if let Some(tx) = tx_as_of.map(str::trim).filter(|s| !s.is_empty()) {
-        if commit.is_some() {
-            return Err(symbol_at_error(
-                "unsupported_combination",
-                "`commit` cannot be combined with `tx_as_of`; use `as_of` for the valid-time \
-                 axis alongside `tx_as_of`",
-            ));
-        }
-        if let Err(e) = chrono::DateTime::parse_from_rfc3339(tx) {
-            return Err(symbol_at_timestamp_error(
-                "tx_as_of",
-                &format!(
-                    "invalid --tx-as-of timestamp '{}': {e}",
-                    crate::embeddings::bounded_identity_field(tx)
-                ),
-            ));
-        }
-        if let Some(vt) = as_of
-            && let Err(e) = chrono::DateTime::parse_from_rfc3339(vt)
-        {
-            return Err(symbol_at_timestamp_error(
-                "as_of",
-                &format!(
-                    "invalid --as-of timestamp '{}': {e}",
-                    crate::embeddings::bounded_identity_field(vt)
-                ),
-            ));
-        }
-        return Ok(SymbolAtSelector::TxAsOf {
-            tx_as_of: tx,
-            valid_time: as_of,
-        });
-    }
-    match (commit, as_of) {
-        (Some(prefix), None) => Ok(SymbolAtSelector::Commit(prefix)),
-        (None, Some(instant)) => match chrono::DateTime::parse_from_rfc3339(instant) {
-            Ok(_) => Ok(SymbolAtSelector::AsOf(instant)),
-            Err(e) => Err(symbol_at_error(
-                "invalid_timestamp",
-                &format!("invalid --as-of timestamp '{instant}': {e}"),
-            )),
-        },
-        (Some(_), Some(_)) => Err(symbol_at_error(
-            "bad_request",
-            "exactly one temporal selector is required: pass `commit` or `as_of`, not both",
-        )),
-        (None, None) => Err(symbol_at_error(
-            "bad_request",
-            "exactly one temporal selector is required: pass `commit` (full SHA or unique \
-             prefix), `as_of` (RFC 3339 instant), or `tx_as_of` (RFC 3339 instant)",
-        )),
-    }
-}
-
-/// The `invalid_timestamp` envelope for a transaction-time call, naming the
-/// offending argument in `field`.
-#[must_use]
-fn symbol_at_timestamp_error(field: &str, message: &str) -> Value {
-    json!({
-        "ok": false,
-        "error": { "code": "invalid_timestamp", "field": field, "message": message }
-    })
-}
-
-/// Builds a `symbol_at` error envelope sharing the frozen error shape.
-#[must_use]
-fn symbol_at_error(code: &str, message: &str) -> Value {
-    json!({
-        "ok": false,
-        "error": { "code": code, "message": message }
-    })
-}
-
-/// Runs the `symbol_at` temporal lookup over a record slice.
-///
-/// Mirrors the `eg query symbol --at/--as-of` lanes: the commit path reuses
-/// the CLI's distinct-prefix ambiguity scan
-/// ([`crate::cli::temporal_commit_if_prefix`]) plus
-/// [`query::symbols_at_commit`]; the as-of path reuses
-/// [`query::symbols_as_of_valid_time_per_symbol`]; the transaction-time path
-/// reuses [`query::symbol_as_of_transaction_time`] (pass the
-/// history-inclusive record set, superseded versions kept, as
-/// `eg query symbol --tx-as-of` reads it). A same-name collision across
-/// repositories yields `ambiguous_repository` instead of an implicit pick
-/// (issue #67); an ambiguous commit prefix yields `ambiguous_commit_prefix`;
-/// a miss yields `no_match`.
-///
-/// Within one repository, a name shared by two or more distinct symbol
-/// identities in view is `ambiguous_symbol` listing the candidates (ADR 0007,
-/// via [`query::select_single_identity`]) — never the first one. `candidate`
-/// (a record ID or `path:start_line-end_line` handle) selects one identity;
-/// a selector naming none is `no_match`.
-///
-/// The success payload carries the citable row — `record_id`, `name`,
-/// `kind`, `repo_relative_path`, `span`, `git_commit`, `valid_time` — whose
-/// CLI-emitted fields are byte-equal to `eg query symbol --at/--as-of` for
-/// the same store and inputs. Only bounded citation handles are returned;
-/// no raw source text (redaction-safe).
-///
-/// Pure: performs no I/O.
-#[must_use]
-pub fn tool_symbol_at_from_records(
-    records: &[GraphRecord],
-    symbol_name: &str,
-    selector: SymbolAtSelector<'_>,
-    candidate: Option<&str>,
-) -> Value {
-    let index = query::RepositoryIndex::build(records);
-    let candidate = candidate.map(str::trim).filter(|s| !s.is_empty());
-    let versions = match selector {
-        SymbolAtSelector::Commit(prefix) => {
-            match commit_versions_at(records, &index, symbol_name, prefix) {
-                Ok(versions) => versions,
-                Err(payload) => return payload,
-            }
-        }
-        SymbolAtSelector::AsOf(instant) => {
-            match as_of_versions_at(records, &index, symbol_name, instant) {
-                Ok(versions) => versions,
-                Err(payload) => return payload,
-            }
-        }
-        SymbolAtSelector::TxAsOf {
-            tx_as_of,
-            valid_time,
-        } => {
-            return symbol_at_tx_from_records(
-                records,
-                &index,
-                symbol_name,
-                tx_as_of,
-                valid_time,
-                candidate,
-            );
-        }
-    };
-    let record = match query::select_single_identity(versions, candidate) {
-        query::SingleIdentity::One(record) => record,
-        query::SingleIdentity::Ambiguous(rows) => {
-            return ambiguous_symbol_error(symbol_name, &rows);
-        }
-        query::SingleIdentity::NoCandidate => {
-            return candidate_no_match(symbol_name, candidate);
-        }
-    };
-    let Some(row) = symbol_at_row(record) else {
-        return symbol_at_no_match(
-            symbol_name,
-            &format!("no match found for symbol `{symbol_name}`"),
-        );
-    };
-    let (kind, value) = match selector {
-        SymbolAtSelector::Commit(prefix) => ("commit", prefix),
-        SymbolAtSelector::AsOf(instant) => ("as_of", instant),
-        SymbolAtSelector::TxAsOf { tx_as_of, .. } => ("tx_as_of", tx_as_of),
-    };
-    json!({
-        "ok": true,
-        "symbol_name": symbol_name,
-        "selector": { "kind": kind, "value": value },
-        "symbol": row,
-    })
-}
-
-/// [`tool_symbol_at_from_records`] over a store as it is stored, for a commit
-/// or an instant: the versions of the symbol at those commits are rebuilt
-/// first. Also returns the records of the view.
-pub(crate) fn tool_symbol_at_from_stored(
-    stored: Vec<GraphRecord>,
-    symbol_name: &str,
-    selector: SymbolAtSelector<'_>,
-    candidate: Option<&str>,
-) -> (Value, Vec<GraphRecord>) {
-    let commits = match selector {
-        SymbolAtSelector::Commit(prefix) => {
-            Some(CommitFilter::Pinned(vec![prefix.to_ascii_lowercase()]))
-        }
-        // The tool itself reports an instant that does not parse.
-        SymbolAtSelector::AsOf(instant) => {
-            crate::history_delta::unix_seconds(instant).map(CommitFilter::AsOf)
-        }
-        SymbolAtSelector::TxAsOf { .. } => None,
-    };
-    let records = match commits {
-        Some(commits) => symbol_view(stored, symbol_name, commits),
-        None => current_view(stored),
-    };
-    let payload = tool_symbol_at_from_records(&records, symbol_name, selector, candidate);
-    (payload, records)
-}
-
-/// The `symbol_at` transaction-time view over a record slice: the store as
-/// it knew `symbol_name` at `tx_as_of`, optionally narrowed to the version
-/// valid at `valid_time` (the bitemporal view).
-///
-/// `records` must be the history-inclusive set (superseded versions kept),
-/// as `eg query symbol --tx-as-of` reads it. Reuses
-/// [`query::symbol_as_of_transaction_time`], so the selected versions and
-/// diagnostics are the CLI's. Tombstones are ignored on this axis: a symbol
-/// deleted after `tx_as_of` is still answered, because the store knew it
-/// then.
-///
-/// Pure: performs no I/O.
-fn symbol_at_tx_from_records(
-    records: &[GraphRecord],
-    index: &query::RepositoryIndex,
-    symbol_name: &str,
-    tx_as_of: &str,
-    valid_time: Option<&str>,
-    candidate: Option<&str>,
-) -> Value {
-    let result = match query::symbol_as_of_transaction_time(
-        records,
-        symbol_name,
-        tx_as_of,
-        valid_time,
-        None,
-    ) {
-        Ok(result) => result,
-        Err(err) => {
-            return symbol_at_timestamp_error("tx_as_of", &err.message);
-        }
-    };
-    let rows: Vec<Value> = result
-        .records
-        .iter()
-        .filter_map(|record| {
-            let mut row = symbol_at_row(record)?;
-            row["transaction_time"] = json!(query::record_transaction_time(record));
-            if let Some(repo) = index.owner_of(record.id()) {
-                row["repository_id"] = json!(repo);
-            }
-            Some(row)
-        })
-        .collect();
-    let diagnostics: Vec<Value> = result
-        .diagnostics
-        .iter()
-        .map(|d| json!({ "code": d.code, "message": d.message }))
-        .collect();
-    shape_symbol_at_tx(
-        symbol_name,
-        tx_as_of,
-        valid_time,
-        candidate,
-        rows,
-        diagnostics,
-    )
-}
-
-/// Runs the `symbol_at` transaction-time view through the daemon's
-/// `symbol_by_name` verb with `as_of.transaction_time` (and
-/// `as_of.valid_time` for the bitemporal view): the same lane as
-/// `eg query symbol --tx-as-of --daemon`, which reads the history-inclusive
-/// store under the daemon's read lock.
-///
-/// A daemon rejection keeps its stable code; any other failure is the
-/// `daemon_not_running` / `daemon_stale` envelope. Performs daemon I/O.
-fn symbol_at_tx_via_daemon(
-    client: &DaemonClient,
-    symbol_name: &str,
-    tx_as_of: &str,
-    valid_time: Option<&str>,
-    candidate: Option<&str>,
-) -> Value {
-    let mut as_of = json!({ "transaction_time": tx_as_of });
-    if let Some(vt) = valid_time {
-        as_of["valid_time"] = json!(vt);
-    }
-    let result = match client.query_verb_raw_with_as_of(
-        "symbol_by_name",
-        &json!({ "name": symbol_name }),
-        Some(&as_of),
-    ) {
-        Ok(result) => result,
-        Err(e) => {
-            if let Some(rejection) = e.downcast_ref::<DaemonQueryRejection>() {
-                return symbol_at_error(&rejection.code, &rejection.message);
-            }
-            return daemon_error(&e.to_string());
-        }
-    };
-    tool_symbol_at_from_tx_verb_result(symbol_name, tx_as_of, valid_time, candidate, &result)
-}
-
-/// Shapes a daemon `symbol_by_name` transaction-time verb result into the
-/// `symbol_at` payload.
-///
-/// Each daemon row is projected to the same citable fields
-/// [`tool_symbol_at_from_records`] emits for the transaction-time selector,
-/// and the resolver diagnostics are forwarded.
-///
-/// Pure: performs no I/O.
-#[must_use]
-pub fn tool_symbol_at_from_tx_verb_result(
-    symbol_name: &str,
-    tx_as_of: &str,
-    valid_time: Option<&str>,
-    candidate: Option<&str>,
-    result: &Value,
-) -> Value {
-    const ROW_FIELDS: [&str; 8] = [
-        "record_id",
-        "name",
-        "kind",
-        "repo_relative_path",
-        "span",
-        "git_commit",
-        "valid_time",
-        "transaction_time",
-    ];
-    let rows: Vec<Value> = result
-        .get("records")
-        .and_then(Value::as_array)
-        .map(|rows| {
-            rows.iter()
-                .map(|daemon_row| {
-                    let mut row = serde_json::Map::new();
-                    for field in ROW_FIELDS {
-                        row.insert(
-                            field.to_owned(),
-                            daemon_row.get(field).cloned().unwrap_or(Value::Null),
-                        );
-                    }
-                    if let Some(repo) = daemon_row.get("repository_id").filter(|v| v.is_string()) {
-                        row.insert("repository_id".to_owned(), repo.clone());
-                    }
-                    Value::Object(row)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let diagnostics: Vec<Value> = result
-        .get("diagnostics")
-        .and_then(Value::as_array)
-        .map(|diags| {
-            diags
-                .iter()
-                .map(|d| {
-                    json!({
-                        "code": d.get("code").and_then(Value::as_str).unwrap_or(""),
-                        "message": d.get("message").and_then(Value::as_str).unwrap_or(""),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    shape_symbol_at_tx(
-        symbol_name,
-        tx_as_of,
-        valid_time,
-        candidate,
-        rows,
-        diagnostics,
-    )
-}
-
-/// The shared tail of both transaction-time paths: fails closed on a
-/// cross-repository collision (issue #67), answers `no_match` (carrying the
-/// resolver diagnostics, so "before the first transaction" stays distinct
-/// from "not yet known") on an empty view, and otherwise applies the same
-/// single-identity rule the `commit` / `as_of` selectors apply
-/// ([`query::select_single_identity`]): one identity answers, two or more
-/// are `ambiguous_symbol`, and `candidate` selects one.
-fn shape_symbol_at_tx(
-    symbol_name: &str,
-    tx_as_of: &str,
-    valid_time: Option<&str>,
-    candidate: Option<&str>,
-    rows: Vec<Value>,
-    diagnostics: Vec<Value>,
-) -> Value {
-    let candidate = candidate.map(str::trim).filter(|s| !s.is_empty());
-    let groups: std::collections::BTreeSet<Option<&str>> = rows
-        .iter()
-        .map(|row| row.get("repository_id").and_then(Value::as_str))
-        .collect();
-    if groups.len() > 1 {
-        let repositories: Vec<&str> = groups.iter().filter_map(|group| *group).collect();
-        let mut error = json!({
-            "ok": false,
-            "error": {
-                "code": "ambiguous_repository",
-                "message": "multiple repositories match; the tool cannot pick one implicitly — \
-                            query a single-repository store",
-                "repositories": repositories,
-            }
-        });
-        if groups.contains(&None) {
-            error["error"]["includes_unattributed_rows"] = Value::Bool(true);
-        }
-        return error;
-    }
-    if rows.is_empty() {
-        let mut error = symbol_at_no_match(
-            symbol_name,
-            &format!(
-                "no version of symbol `{symbol_name}` was known at or before transaction time \
-                 `{tx_as_of}`"
-            ),
-        );
-        error["error"]["diagnostics"] = Value::Array(diagnostics);
-        return error;
-    }
-    let row = match query::select_single_identity(rows, candidate) {
-        query::SingleIdentity::One(row) => row,
-        query::SingleIdentity::Ambiguous(rows) => {
-            return ambiguous_symbol_error(symbol_name, &rows);
-        }
-        query::SingleIdentity::NoCandidate => {
-            return candidate_no_match(symbol_name, candidate);
-        }
-    };
-    json!({
-        "ok": true,
-        "symbol_name": symbol_name,
-        "selector": { "kind": "tx_as_of", "value": tx_as_of, "valid_time": valid_time },
-        "symbol": row,
-        "diagnostics": diagnostics,
-    })
-}
-
-/// Resolves the candidate symbol versions the CLI `--at` lane chooses from.
-///
-/// Scans the distinct commits matching the prefix exactly like
-/// `query_symbol_at` does: zero → `no_match`, two or more →
-/// `ambiguous_commit_prefix`, exactly one → every same-named version at that
-/// commit, with a cross-repository collision reported as
-/// `ambiguous_repository` (never an implicit pick). The caller applies the
-/// single-identity rule.
-fn commit_versions_at<'records>(
-    records: &'records [GraphRecord],
-    index: &query::RepositoryIndex,
-    symbol_name: &str,
-    prefix: &str,
-) -> Result<Vec<&'records GraphRecord>, Value> {
-    let matching_commits: std::collections::BTreeSet<&str> = records
-        .iter()
-        .filter_map(|record| crate::cli::temporal_commit_if_prefix(record, prefix))
-        .collect();
-    if matching_commits.len() > 1 {
-        return Err(json!({
-            "ok": false,
-            "error": {
-                "code": "ambiguous_commit_prefix",
-                "commit_prefix": prefix,
-                "matching_commits": matching_commits.len(),
-                "message": format!(
-                    "ambiguous commit prefix `{prefix}` matches {} commits",
-                    matching_commits.len()
-                ),
-            }
-        }));
-    }
-    let matches = query::symbols_at_commit(records, symbol_name, prefix);
-    check_repository_collision(index, &matches)?;
-    if matches.is_empty() {
-        return Err(symbol_at_no_match(
-            symbol_name,
-            &format!("no match found for symbol `{symbol_name}` at commit `{prefix}`"),
-        ));
-    }
-    Ok(matches)
-}
-
-/// Resolves the candidate symbol versions the CLI `--as-of` lane chooses
-/// from: the newest version of every same-named identity at or before the
-/// instant, failing closed on a cross-repository collision (issue #67). The
-/// caller applies the single-identity rule.
-fn as_of_versions_at<'records>(
-    records: &'records [GraphRecord],
-    index: &query::RepositoryIndex,
-    symbol_name: &str,
-    instant: &str,
-) -> Result<Vec<&'records GraphRecord>, Value> {
-    let results = match query::symbols_as_of_valid_time_per_symbol(records, symbol_name, instant) {
-        Ok(results) => results,
-        Err(message) => return Err(symbol_at_error("invalid_timestamp", &message)),
-    };
-    check_repository_collision(index, &results)?;
-    if results.is_empty() {
-        return Err(symbol_at_no_match(
-            symbol_name,
-            &format!("no match found for symbol `{symbol_name}` at or before `{instant}`"),
-        ));
-    }
-    Ok(results)
-}
-
-/// Fails closed when candidate records span more than one repository group
-/// (issue #67): `Ok` when every candidate is owned by one group (or there
-/// are none), and the `ambiguous_repository` envelope on a collision.
-/// Mirrors the CLI's `exit_ambiguous_repository` diagnostic, including the
-/// unattributed legacy-rows flag.
-fn check_repository_collision(
-    index: &query::RepositoryIndex,
-    matches: &[&GraphRecord],
-) -> Result<(), Value> {
-    let groups: std::collections::BTreeSet<Option<&str>> = matches
-        .iter()
-        .map(|record| index.owner_of(record.id()))
-        .collect();
-    if groups.len() > 1 {
-        let repositories: Vec<&str> = groups.iter().filter_map(|group| *group).collect();
-        let mut error = json!({
-            "ok": false,
-            "error": {
-                "code": "ambiguous_repository",
-                "message": "multiple repositories match; the tool cannot pick one implicitly — \
-                            query a single-repository store",
-                "repositories": repositories,
-            }
-        });
-        if groups.contains(&None) {
-            error["error"]["includes_unattributed_rows"] = Value::Bool(true);
-        }
-        return Err(error);
-    }
-    Ok(())
-}
-
-/// The `ambiguous_symbol` envelope (ADR 0007): the name matches two or more
-/// distinct symbol identities in view, so the tool refuses to pick one and
-/// lists every candidate with the handles a `candidate` re-query takes.
-#[must_use]
-fn ambiguous_symbol_error(symbol_name: &str, rows: &[impl query::IdentityRow]) -> Value {
-    let candidates: Vec<Value> = rows
-        .iter()
-        .map(|row| {
-            let mut entry = query::ambiguous_candidate_json(row);
-            entry["symbol_name"] = json!(symbol_name);
-            entry
-        })
-        .collect();
-    json!({
-        "ok": false,
-        "error": {
-            "code": "ambiguous_symbol",
-            "symbol_name": symbol_name,
-            "message": "the name matches more than one distinct symbol; re-run with \
-                        `candidate` set to a candidate's `record_id` or `file_span_handle`",
-            "candidates": candidates,
-        }
-    })
-}
-
-/// The `no_match` envelope for a `candidate` selector that names no symbol
-/// identity in view (never a guess).
-#[must_use]
-fn candidate_no_match(symbol_name: &str, candidate: Option<&str>) -> Value {
-    let mut error = symbol_at_no_match(
-        symbol_name,
-        &format!(
-            "no symbol `{symbol_name}` in view matches candidate `{}`",
-            crate::embeddings::bounded_identity_field(candidate.unwrap_or(""))
-        ),
-    );
-    error["error"]["candidate"] = json!(candidate.map(crate::embeddings::bounded_identity_field));
-    error
-}
-
-/// The `no_match` envelope for `symbol_at`, sharing the frozen error shape.
-#[must_use]
-fn symbol_at_no_match(symbol_name: &str, message: &str) -> Value {
-    json!({
-        "ok": false,
-        "error": {
-            "code": "no_match",
-            "symbol_name": symbol_name,
-            "message": message,
-        }
-    })
-}
-
-/// Projects a temporal symbol version to the citable row.
-///
-/// The CLI-emitted fields (`record_id`, `name`, `kind`,
-/// `repo_relative_path`, `span`, `git_commit`) are byte-equal to
-/// `eg query symbol --at/--as-of` for the same record; `valid_time` is the
-/// temporal field the CLI temporal row carries (issue #181). Only bounded
-/// handles — never raw source text.
-#[must_use]
-fn symbol_at_row(record: &GraphRecord) -> Option<Value> {
-    let GraphRecord::Node {
-        id,
-        name,
-        repo_relative_path,
-        span,
-        temporal,
-        valid_time,
-        ..
-    } = record
-    else {
-        return None;
-    };
-    Some(json!({
-        "record_id": id,
-        "name": name.as_deref().unwrap_or(""),
-        "kind": "Symbol",
-        "repo_relative_path": repo_relative_path,
-        "span": span,
-        "git_commit": temporal.as_ref().map(|temporal| temporal.git_commit.as_str()),
-        "valid_time": temporal.as_ref().map(|temporal| temporal.valid_time.as_str())
-            .or(valid_time.as_deref()),
-    }))
-}
-
-// ── Tool runners (daemon I/O) ─────────────────────────────────────────────────
-
-/// Builds the machine-readable `freshness` object stamped onto MCP tool
-/// responses (issue #220).
-///
-/// Reuses the store-freshness contract from #186 — no new vocabulary:
-/// - `verdict` / `fresh`: the stable code from
-///   [`freshness::Freshness::code`](crate::freshness::Freshness) (`fresh` /
-///   `stale_head` / `stale_dirty` / `unknown`), computed by the exact code path
-///   `eg freshness` uses, so the verdict always agrees with the CLI for the
-///   same store and working-tree state.
-/// - `stored_snapshot`: the source-snapshot identity the answer was derived
-///   from, reusing the on-disk [`SourceSnapshotPayload`](crate::ir::SourceSnapshotPayload)
-///   serialization (`head.state`: `commit` + `sha`, `no_git`, or `unborn_head`);
-///   a store that predates snapshot stamping carries the explicit
-///   `{"state": "pre_stamping"}` marker instead of a silent absence — never a
-///   false `fresh`.
-/// - `current_head` / `current_dirty`: the working-tree state the stored
-///   snapshot was compared against, probed read-only at `repo_path`.
-/// - `repository_id` / `repo_path` / `message`: which repository the verdict
-///   was computed for, which tree it was compared against, and the
-///   human-readable explanation from the #186 contract.
-///
-/// The probe is strictly read-only and offline: `git rev-parse` / `git status`
-/// with `GIT_OPTIONAL_LOCKS=0` (the index is never refreshed), no network, and
-/// no store writes. For a fixed store + working-tree state the object is
-/// byte-identical across calls (the stored `scanned_at` is record data, fixed
-/// for a fixed store).
-#[must_use]
-pub fn tool_freshness_stamp<R: RecordShape>(
-    records: &[R],
-    repo_path: &Path,
-    data_dir: Option<&Path>,
-) -> Value {
-    freshness_stamp(
-        &crate::cli::assess_freshness(repo_path, records, None, data_dir, None),
-        repo_path,
-    )
-}
-
-fn freshness_stamp(report: &crate::cli::FreshnessReport, repo_path: &Path) -> Value {
-    // Explicit marker — a pre-stamping store must never read as a silent
-    // absence, and must never classify `fresh`.
-    let stored_snapshot = report.stored_snapshot.as_ref().map_or_else(
-        || json!({"state": "pre_stamping"}),
-        |snapshot| serde_json::to_value(snapshot).unwrap_or(Value::Null),
-    );
-    json!({
-        "verdict": report.freshness,
-        "fresh": report.fresh,
-        "repository_id": report.repository_id,
-        "repo_path": repo_path.display().to_string(),
-        "stored_snapshot": stored_snapshot,
-        "current_head": report.current_head,
-        "current_dirty": report.current_dirty,
-        "message": report.message,
-    })
-}
-
-/// Stamps the [`tool_freshness_stamp`] object onto a successful tool payload
-/// (issue #220).
-///
-/// Freshness is a trust signal, never suppression: the stamp is purely additive
-/// and the full answer payload is preserved. Error payloads (`ok: false`) are
-/// left untouched — freshness annotates answers, not failures.
-pub fn stamp_freshness_on_payload<R: RecordShape>(
-    payload: &mut Value,
-    records: &[R],
-    repo_path: &Path,
-    data_dir: Option<&Path>,
-) {
-    if payload.get("ok").and_then(Value::as_bool) != Some(true) {
-        return;
-    }
-    payload["freshness"] = tool_freshness_stamp(records, repo_path, data_dir);
-}
-
-/// [`stamp_freshness_on_payload`] for a caller that has the `Repository` nodes
-/// and the cited files, and not the other records.
-fn stamp_freshness_of_files(
-    payload: &mut Value,
-    repositories: &[GraphRecord],
-    files: &crate::cli::CitedFiles,
-    repo_path: &Path,
-    data_dir: &Path,
-) {
-    if payload.get("ok").and_then(Value::as_bool) != Some(true) {
-        return;
-    }
-    let report =
-        crate::cli::assess_freshness_of_files(repo_path, repositories, files, Some(data_dir));
-    payload["freshness"] = freshness_stamp(&report, repo_path);
-}
-
-fn run_inspect_store(data_dir: &Path, repo_path: &Path) -> Value {
-    let client = match DaemonClient::from_data_dir(data_dir) {
-        Ok(c) => c,
-        Err(e) => return daemon_error(&e.to_string()),
-    };
-    let (records, unknown_versions, snapshot_timestamp) = match client.get_all_records() {
-        Ok(r) => r,
-        Err(e) => return daemon_error(&e.to_string()),
-    };
-    let mut payload =
-        tool_inspect_store_from_records(&records, &unknown_versions, &snapshot_timestamp);
-    stamp_freshness_on_payload(&mut payload, &records, repo_path, Some(data_dir));
-    payload
-}
-
-/// Runs the `search_code` semantic query against a live daemon with a
-/// caller-supplied query vector (issue #182).
-///
-/// The test seam behind the rmcp method: production callers embed the
-/// natural-language query first (the rmcp method does this via
-/// [`semantic::embed_query_text`]); tests inject deterministic synthetic
-/// vectors so no embedding model is needed. `limit` is the already-resolved
-/// effective limit (see [`search_code_effective_limit`]).
-///
-/// Flow:
-/// 1. Connect to the daemon for `data_dir` — a missing or stale daemon
-///    surfaces the existing `daemon_not_running` / `daemon_stale` envelope
-///    before any model loads.
-/// 2. Ask the daemon's `semantic_search` verb for `limit` matches with the
-///    given vector.
-/// 3. A [`DaemonQueryRejection`] maps through [`search_code_rejection_error`]
-///    (missing index, unreadable index, dimension mismatch); any other daemon
-///    failure keeps the existing `daemon_not_running` envelope.
-/// 4. A verb result shapes through [`tool_search_code_from_verb_result`] and,
-///    like every read tool, is stamped with the store-freshness verdict.
-///
-/// Performs daemon I/O.
-#[must_use]
-pub fn tool_search_code_with_vector(
-    data_dir: &Path,
-    repo_path: &Path,
-    query: &str,
-    limit: usize,
-    query_vector: &[f32],
-) -> Value {
-    tool_search_code_with_vector_at(
-        &SearchCodeTarget {
-            data_dir,
-            repo_path,
-            tx_as_of: None,
-            repo: None,
-        },
-        query,
-        limit,
-        query_vector,
-        &crate::embeddings::default_embedding_model_identity(query_vector.len()),
-    )
-}
-
-/// Where a `search_code` query runs.
-///
-/// The store, the working tree the freshness verdict is computed against, and
-/// an optional transaction-time pin (already validated and normalized by
-/// [`search_code_tx_as_of`]).
-#[derive(Debug, Clone, Copy)]
-pub struct SearchCodeTarget<'a> {
-    /// The store the daemon serves.
-    pub data_dir: &'a Path,
-    /// Working tree for the freshness verdict.
-    pub repo_path: &'a Path,
-    /// RFC 3339 transaction-time pin, or `None` for the current store.
-    pub tx_as_of: Option<&'a str>,
-    /// The repository to keep, or `None` for all of them.
-    pub repo: Option<&'a str>,
-}
-
-/// The answer of a daemon that keeps the vectors itself (`--embed`).
-///
-/// `absent` is what the daemon said about a vector index in the store. It is
-/// the answer when the daemon is an older build without the verb.
-#[cfg(feature = "embeddings")]
-fn tool_code_search(
-    client: &DaemonClient,
-    target: &SearchCodeTarget<'_>,
-    query: &str,
-    limit: usize,
-    absent: &DaemonQueryRejection,
-) -> Value {
-    match client.code_search(query, limit, target.repo) {
-        Ok(result) => {
-            let payload = tool_search_code_from_verb_result(query, limit, &result);
-            with_search_freshness(client, target, payload)
-        }
-        Err(error) if lacks_verb(&error) => search_code_rejection_error(absent),
-        Err(error) => error.downcast_ref::<DaemonQueryRejection>().map_or_else(
-            || daemon_error(&error.to_string()),
-            search_code_rejection_error,
-        ),
-    }
-}
-
-/// `payload` with the freshness stamp of the store, or the error of the read
-/// that the stamp needs.
-fn with_search_freshness(
-    client: &DaemonClient,
-    target: &SearchCodeTarget<'_>,
-    mut payload: Value,
-) -> Value {
-    match client.tool_answer("freshness_basis", &json!({})) {
-        Ok(basis) => stamp_freshness_of_files(
-            &mut payload,
-            &basis.repositories,
-            &basis.cited_files,
-            target.repo_path,
-            target.data_dir,
-        ),
-        Err(error) if lacks_verb(&error) => match client.get_all_records() {
-            Ok((stored, _unknown, _ts)) => stamp_freshness_on_payload(
-                &mut payload,
-                &current_view(stored),
-                target.repo_path,
-                Some(target.data_dir),
-            ),
-            Err(error) => return daemon_error(&error.to_string()),
-        },
-        Err(error) => return daemon_query_error(&error),
-    }
-    payload
-}
-
-/// [`tool_search_code_with_vector`] with an explicit query-embedder identity
-/// and an optional transaction-time pin (#59/#53).
-///
-/// The identity is sent as `params.query_identity`, so the daemon applies the
-/// full #104 vector-space gate (not just a dimension check); a refusal comes
-/// back as the CLI's own refusal object (see [`search_code_rejection_error`]).
-/// With a pin, the daemon answers as the store knew it at that instant and
-/// the payload carries the `tx_as_of` disclosure.
-///
-/// Performs daemon I/O.
-#[must_use]
-pub fn tool_search_code_with_vector_at(
-    target: &SearchCodeTarget<'_>,
-    query: &str,
-    limit: usize,
-    query_vector: &[f32],
-    query_identity: &crate::ir::EmbeddingModel,
-) -> Value {
-    let client = match DaemonClient::from_data_dir(target.data_dir) {
-        Ok(c) => c,
-        Err(e) => return daemon_error(&e.to_string()),
-    };
-    let params = json!({
-        "query_vector": query_vector,
-        "limit": limit,
-        "query_identity": query_identity,
-        "repo": target.repo,
-    });
-    let as_of = target
-        .tx_as_of
-        .map(|instant| json!({ "transaction_time": instant }));
-    let result = match client.query_verb_raw_with_budget(
-        "semantic_search",
-        &params,
-        as_of.as_ref(),
-        target
-            .tx_as_of
-            .map(|_| crate::daemon::SEMANTIC_AS_OF_BUDGET_MS),
-    ) {
-        Ok(result) => result,
-        Err(e) => {
-            if let Some(rejection) = e.downcast_ref::<DaemonQueryRejection>() {
-                return search_code_rejection_error(rejection);
-            }
-            return daemon_error(&e.to_string());
-        }
-    };
-    let payload = tool_search_code_from_verb_result(query, limit, &result);
-    with_search_freshness(&client, target, payload)
-}
-
-/// Validates `search_code`'s optional `tx_as_of` (#59/#53).
-///
-/// Blank or absent → `Ok(None)` (the current store). A valid RFC 3339 instant
-/// → `Ok(Some(..))`, normalized to UTC with microsecond precision exactly as
-/// `eg query semantic --tx-as-of` echoes it. Anything else → the stable
-/// `invalid_timestamp` envelope, with the offending value control-sanitized
-/// and length-capped.
-///
-/// Pure: performs no I/O, so the tool validates before any daemon contact or
-/// model load.
-///
-/// # Errors
-///
-/// Returns the `invalid_timestamp` envelope for a malformed instant.
-pub fn search_code_tx_as_of(tx_as_of: Option<&str>) -> Result<Option<String>, Value> {
-    let Some(raw) = tx_as_of.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
-    crate::embeddings::parse_tx_as_of_instant(raw)
-        .map(|instant| Some(crate::embeddings::format_tx_as_of(instant)))
-        .ok_or_else(|| {
-            json!({
-                "ok": false,
-                "error": {
-                    "code": "invalid_timestamp",
-                    "field": "tx_as_of",
-                    "message": format!(
-                        "tx_as_of must be an RFC 3339 instant, e.g. 2026-12-01T00:00:00Z (got `{}`)",
-                        crate::embeddings::bounded_identity_field(raw)
-                    ),
-                }
-            })
-        })
-}
-
-/// The parameters of the `hot_paths` verb of the daemon.
-fn hot_paths_params(args: &HotPathsArgs) -> Value {
-    json!({
-        "repo": args.repo,
-        "under": args.under,
-        "hours": args.hours,
-        "sort": args.sort,
-        "range": args.range,
-        "limit": args.limit,
-    })
-}
-
 // ── Error helpers ─────────────────────────────────────────────────────────────
 
 /// Builds the stable `missing_argument` error payload for an empty required
@@ -3282,405 +1445,6 @@ pub fn missing_argument_error(field: &str) -> Value {
             "field": field,
             "message": format!("{field} is required and must be non-empty")
         }
-    })
-}
-
-fn daemon_error(msg: &str) -> Value {
-    let code = if msg.to_lowercase().contains("stale") || msg.to_lowercase().contains("metadata") {
-        "daemon_stale"
-    } else {
-        "daemon_not_running"
-    };
-    json!({
-        "ok": false,
-        "error": { "code": code, "message": msg }
-    })
-}
-
-/// Whether a daemon refused a query because it is an older build, without the
-/// verb or with fewer parameters.
-///
-/// A tool sends each parameter that its verb needs. So a daemon that misses
-/// one does not know what it got: the first build with the `blast_radius` verb
-/// took no `range`, and asks for the `handle`.
-fn lacks_verb(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<DaemonQueryRejection>()
-        .is_some_and(|refusal| refusal.is_unknown_verb() || refusal.code == "missing_field")
-}
-
-/// The error envelope of a daemon query that failed: the daemon's own code
-/// when it answered with a refusal, else [`daemon_error`].
-fn daemon_query_error(error: &anyhow::Error) -> Value {
-    error.downcast_ref::<DaemonQueryRejection>().map_or_else(
-        || daemon_error(&error.to_string()),
-        |refusal| {
-            json!({
-                "ok": false,
-                "error": { "code": refusal.code, "message": refusal.message }
-            })
-        },
-    )
-}
-
-/// The documented safe default for `search_code`'s `limit`: the same default
-/// `eg query semantic` uses.
-pub const SEARCH_CODE_DEFAULT_LIMIT: usize = 10;
-
-/// The ceiling for `search_code`'s `limit`: the daemon `semantic_search`
-/// verb's maximum.
-pub const SEARCH_CODE_MAX_LIMIT: usize = 100;
-
-/// Resolves the effective match limit for `search_code`.
-///
-/// Absent → the documented default (10); an over-ceiling value → clamped to
-/// 100. The clamp is computed in `u64` and narrowed with a checked
-/// conversion, so extreme `u64` inputs can never truncate or panic.
-///
-/// Pure: performs no I/O.
-#[must_use]
-pub fn search_code_effective_limit(limit: Option<u64>) -> usize {
-    limit.map_or(SEARCH_CODE_DEFAULT_LIMIT, |l| {
-        usize::try_from(l.min(SEARCH_CODE_MAX_LIMIT as u64)).unwrap_or(SEARCH_CODE_MAX_LIMIT)
-    })
-}
-
-/// Maps a daemon `semantic_search` rejection to the tool's stable error
-/// envelope (issue #182).
-///
-/// - A rejection whose `details` carry a recognized semantic refusal code
-///   (#59/#53: the daemon's #104 gate — `embedding_identity_unrecorded`,
-///   `embedding_identity_ambiguous`, `embedding_dimension_mismatch`,
-///   `embedding_model_mismatch`, `semantic_index_unreadable` — or
-///   `temporal_index_coverage_exceeded`) forwards that object verbatim: it is
-///   the exact refusal `eg query semantic` prints for the same store.
-/// - `missing_semantic_index` (structural-only store, never `--embed`ed) and
-///   `semantic_index_unreadable` (damaged index, issue #489) keep the
-///   daemon's stable codes; the former carries the re-ingest remedy.
-/// - `incompatible_embedding_dimension` (a vector width the index cannot
-///   share) is refused under the issue #104 refusal-contract code
-///   `embedding_dimension_mismatch` — the same stable code the embedded CLI
-///   path emits — so agents see one vocabulary for one condition.
-/// - Any other rejection keeps the daemon's code and message verbatim; the
-///   tool invents no new vocabulary for conditions it does not classify.
-///
-/// Pure: performs no I/O.
-#[must_use]
-pub fn search_code_rejection_error(rejection: &DaemonQueryRejection) -> Value {
-    // The daemon's #104 gate (and the transaction-time coverage refusal)
-    // carries the CLI's own refusal object in `error.details`: forward it
-    // verbatim so the tool and `eg query semantic` speak one vocabulary with
-    // one set of fields. Only a recognized refusal code is forwarded.
-    if let Some(details) = rejection.details.as_ref()
-        && details
-            .get("code")
-            .and_then(Value::as_str)
-            .and_then(crate::embeddings::semantic_refusal_exit_code)
-            .is_some()
-    {
-        return json!({ "ok": false, "error": details });
-    }
-    match rejection.code.as_str() {
-        "missing_semantic_index" => json!({
-            "ok": false,
-            "error": {
-                "code": "missing_semantic_index",
-                "message": "the store has no semantic vector index; re-ingest with --embed to enable semantic search",
-            }
-        }),
-        "semantic_index_unreadable" => json!({
-            "ok": false,
-            "error": {
-                "code": "semantic_index_unreadable",
-                "message": "the semantic vector index is present but unreadable; it must be rebuilt before semantic search can run",
-            }
-        }),
-        "incompatible_embedding_dimension" => json!({
-            "ok": false,
-            "error": {
-                "code": "embedding_dimension_mismatch",
-                "message": "the query embedding's dimension does not match the index; re-ingest with the current embedding model",
-            }
-        }),
-        code => json!({
-            "ok": false,
-            "error": { "code": code, "message": rejection.message }
-        }),
-    }
-}
-
-/// Shapes a daemon `semantic_search` verb result into the `search_code`
-/// success payload (issue #182).
-///
-/// The verb's `records` array is forwarded row-for-row in the daemon's ranked
-/// order — the rows already carry the stable per-match fields
-/// (`record_id`, `score`, `name`, `repo_relative_path`, `span`, plus the
-/// optional repository handles), so no score is recomputed and the ranking
-/// is byte-identical to `eg query semantic`. Each row is enriched with the
-/// per-row confidence rendering the CLI's `--daemon` path emits
-/// (`confidence_band`, `selection_threshold`, `selection_basis`). The issue
-/// #243 `embedding_provenance` envelope and the issue #221 `confidence`
-/// verdict ride along verbatim, so agents can audit model/index identity and
-/// the relevance-floor decision.
-///
-/// An empty `records` array is a successful, explicitly-empty answer with the
-/// stable `no_semantic_matches` marker — never a fabricated or back-filled
-/// record, never an error.
-///
-/// Pure: performs no I/O and contacts no daemon.
-#[must_use]
-pub fn tool_search_code_from_verb_result(query: &str, limit: usize, result: &Value) -> Value {
-    let empty = result
-        .get("records")
-        .and_then(Value::as_array)
-        .is_none_or(Vec::is_empty);
-    let records: &[Value] = result
-        .get("records")
-        .and_then(Value::as_array)
-        .map_or(&[], Vec::as_slice);
-    // The bar depends on the model, so the verdict names it. A result without
-    // a verdict is of the default model.
-    #[allow(clippy::cast_possible_truncation)]
-    let threshold = result
-        .pointer("/confidence/confident_threshold")
-        .and_then(Value::as_f64)
-        .map_or(SEMANTIC_CONFIDENT_THRESHOLD, |bar| bar as f32);
-    let matches: Vec<Value> = records
-        .iter()
-        .map(|row| {
-            let mut enriched = row.clone();
-            if let Some(obj) = enriched.as_object_mut() {
-                // The CLI's `--daemon` row rendering (src/cli/semantic.rs);
-                // the precision loss is negligible for a threshold comparison.
-                #[allow(clippy::cast_possible_truncation)]
-                let score = row.get("score").and_then(Value::as_f64).unwrap_or(0.0) as f32;
-                let band = if score >= threshold {
-                    ConfidenceBand::Strong
-                } else {
-                    ConfidenceBand::Weak
-                };
-                obj.insert("confidence_band".to_owned(), Value::from(band.as_str()));
-                obj.insert("selection_threshold".to_owned(), json!(threshold));
-                obj.insert(
-                    "selection_basis".to_owned(),
-                    Value::from(SEMANTIC_SELECTION_BASIS),
-                );
-            }
-            enriched
-        })
-        .collect();
-    let mut payload = json!({
-        "ok": true,
-        "query": query,
-        "limit": limit,
-        "matches": matches,
-        "embedding_provenance": result.get("embedding_provenance").unwrap_or(&Value::Null),
-        "confidence": result.get("confidence").unwrap_or(&Value::Null),
-        "compatibility_note": "the daemon applied the issue #104 vector-space compatibility gate (complete model identity + dimension) to this answer, exactly as `eg query semantic` does; an incompatible store is refused, never ranked",
-    });
-    // A transaction-time answer leads with its disclosure (#59/#53) so it can
-    // never be mistaken for a current-state one.
-    if let Some(disclosure) = result.get("tx_as_of") {
-        payload["tx_as_of"] = disclosure.clone();
-    }
-    // The daemon that keeps the vectors says how many symbols have one.
-    if let Some(coverage) = result.get("coverage") {
-        payload["coverage"] = coverage.clone();
-        payload["compatibility_note"] = Value::from(
-            "the daemon embedded the query with the model that made its vectors, so the two always match",
-        );
-    }
-    if empty {
-        payload["message"] = Value::from(
-            "no_semantic_matches: no records in the semantic index cleared the relevance floor",
-        );
-    }
-    payload
-}
-
-/// Builds the [`ObservationRequest`] for the `record_observation` tool.
-///
-/// Pure: performs no I/O and contacts no daemon. An absent or empty required
-/// field is a [`ProvenanceError::missing`]; a target domain outside
-/// `codegraph`/`verification` is [`ProvenanceError::invalid`] (mirroring the
-/// CLI's `--evidence-domain` pre-check in `eg write observation`). The built
-/// request then validates through [`validate_observation_request`] — the same
-/// function the record builder uses — so malformed timestamps, unknown agent
-/// kinds, out-of-range confidence, and inconsistent evidence links are
-/// rejected here, before any daemon contact. The CLI and the MCP tool share
-/// one provenance contract, enforced by one function, so the two transports
-/// cannot drift apart.
-///
-/// The evidence relation is derived from the target domain exactly as the CLI
-/// derives it: `codegraph` → `OBSERVES`, `verification` → `VALIDATED_BY`.
-/// Each link carries the observation's confidence, also matching the CLI.
-///
-/// # Errors
-///
-/// Returns a [`ProvenanceError`] naming the first missing or invalid field:
-/// an absent or empty required field is `missing`, a target domain outside
-/// `codegraph`/`verification` is `invalid`, and anything the shared
-/// [`validate_observation_request`] contract rejects (malformed
-/// `observed_at`, unknown `agent_kind`, out-of-range confidence, inconsistent
-/// evidence links) is returned unchanged.
-pub fn record_observation_request_from_args(
-    args: &RecordObservationArgs,
-) -> Result<ObservationRequest, ProvenanceError> {
-    fn required(field: &str, value: Option<&str>) -> Result<String, ProvenanceError> {
-        match value {
-            Some(text) if !text.is_empty() => Ok(text.to_owned()),
-            _ => Err(ProvenanceError::missing(field)),
-        }
-    }
-    let confidence = args
-        .confidence
-        .ok_or_else(|| ProvenanceError::missing("confidence"))?;
-    let targets = args.evidence.as_deref().unwrap_or_default();
-    if targets.is_empty() {
-        return Err(ProvenanceError::missing("evidence"));
-    }
-    let evidence_links = targets
-        .iter()
-        .map(|target| record_observation_evidence_link(target, confidence))
-        .collect::<Result<Vec<_>, _>>()?;
-    let req = ObservationRequest {
-        provenance: EvidenceProvenance {
-            agent_id: required("agent_id", args.agent_id.as_deref())?,
-            agent_kind: args.agent_kind.clone().unwrap_or_default(),
-            session_id: required("session_id", args.session_id.as_deref())?,
-            observed_at: args.observed_at.clone().unwrap_or_else(now_rfc3339),
-            source_handle: Some(required("source_handle", args.source_handle.as_deref())?),
-        },
-        text: required("text", args.text.as_deref())?,
-        confidence,
-        evidence_links,
-        supersession: None,
-    };
-    // One shared provenance contract: the CLI's record builder validates
-    // through this same function.
-    validate_observation_request(&req)?;
-    Ok(req)
-}
-
-/// Builds one [`EvidenceLink`] for a `record_observation` evidence target.
-///
-/// Only `codegraph` and `verification` domains are accepted — the CLI rejects
-/// anything else before building, because the daemon rejects `OBSERVES` on
-/// non-codegraph targets and `VALIDATED_BY` on non-verification targets.
-fn record_observation_evidence_link(
-    target: &RecordObservationEvidenceTarget,
-    confidence: f64,
-) -> Result<EvidenceLink, ProvenanceError> {
-    let target_record_id = match target.target_record_id.as_deref() {
-        Some(id) if !id.is_empty() => id.to_owned(),
-        _ => return Err(ProvenanceError::missing("evidence.target_record_id")),
-    };
-    let target_domain = match target.target_domain.as_deref() {
-        Some(domain) if !domain.is_empty() => domain,
-        _ => return Err(ProvenanceError::missing("evidence.target_domain")),
-    };
-    let relation = match target_domain {
-        "codegraph" => EdgeLabel::Observes.as_str(),
-        "verification" => EdgeLabel::ValidatedBy.as_str(),
-        _ => {
-            return Err(ProvenanceError::invalid(
-                "evidence.target_domain",
-                crate::evidence::one_of(crate::evidence::EVIDENCE_DOMAINS),
-            ));
-        }
-    };
-    Ok(EvidenceLink {
-        target_record_id: Some(target_record_id),
-        target_domain: target_domain.to_owned(),
-        relation: relation.to_owned(),
-        confidence: confidence.to_string(),
-        as_of_commit: match target.as_of_commit.as_deref() {
-            None => None,
-            Some(commit) if !commit.is_empty() => Some(commit.to_owned()),
-            Some(_) => {
-                return Err(ProvenanceError::invalid(
-                    "evidence.as_of_commit",
-                    "a non-empty commit SHA, or omit the field",
-                ));
-            }
-        },
-        target_repo_relative_path: None,
-        target_span: None,
-        target_git_commit: None,
-    })
-}
-
-/// Maps a [`ProvenanceError`] to the frozen structured error envelope.
-///
-/// The envelope names the offending field but never echoes payload text: the
-/// message carries only the stable code, the field path and, for
-/// `invalid_field`, the static `expected` shape (also its own field).
-#[must_use]
-pub fn provenance_error_payload(error: &ProvenanceError) -> Value {
-    error.expected.as_ref().map_or_else(
-        || {
-            json!({
-                "ok": false,
-                "error": {
-                    "code": error.code,
-                    "field": error.field,
-                    "message": format!("{} is required", error.field),
-                }
-            })
-        },
-        |expected| {
-            json!({
-                "ok": false,
-                "error": {
-                    "code": error.code,
-                    "field": error.field,
-                    "message": format!("{} is invalid: expected {expected}", error.field),
-                    "expected": expected,
-                }
-            })
-        },
-    )
-}
-
-/// Structured error for a write the daemon refused after accepting the
-/// request (e.g. a dangling evidence target under `RejectBatch`).
-///
-/// The batch is atomic: when this error fires, nothing was persisted. `detail`
-/// carries the daemon's first per-record diagnostic (stable handles only —
-/// never payload text).
-fn write_rejected_error(detail: &str) -> Value {
-    json!({
-        "ok": false,
-        "error": {
-            "code": "write_rejected",
-            "message": "the store rejected the write; nothing was persisted",
-            "detail": detail,
-        }
-    })
-}
-
-/// Maps an ingest error to the write envelope: a batch the daemon refused on
-/// its merits is `write_rejected` (issue #560; nothing was persisted and a
-/// retry gets the same answer), anything else is a `write_failed` transport
-/// failure.
-fn ingest_error_payload(error: &anyhow::Error) -> Value {
-    error
-        .downcast_ref::<crate::daemon::DaemonIngestRefused>()
-        .map_or_else(
-            || write_failed_error(&error.to_string()),
-            |refused| write_rejected_error(&refused.detail()),
-        )
-}
-
-/// Structured error for a write that failed in transport (daemon unreachable
-/// mid-call, ingest HTTP failure, unparseable response).
-///
-/// `message` is the daemon client's own error text, which never contains
-/// payload values.
-fn write_failed_error(message: &str) -> Value {
-    json!({
-        "ok": false,
-        "error": { "code": "write_failed", "message": message }
     })
 }
 
@@ -3703,61 +1467,9 @@ fn opt_repo_path(repo_path: Option<&str>) -> PathBuf {
     )
 }
 
-// ── Domain category mapping (matches the existing CLI inspect output) ─────────
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn an_older_daemon_is_told_from_one_that_refuses() {
-        let lacks = |code: &str, message: &str| {
-            let body = json!({ "error": { "code": code, "message": message } });
-            lacks_verb(&DaemonQueryRejection::from_body(&body.to_string()).into())
-        };
-        assert!(lacks("bad_request", "unknown verb 'symbol_at'"));
-        // A build that takes no `range` misses the `handle`.
-        assert!(lacks("missing_field", "missing field params.handle"));
-        assert!(!lacks("bad_request", "params.range must be BASE..HEAD"));
-        assert!(!lacks("query_timeout", "over the budget"));
-    }
-
-    #[test]
-    fn a_server_without_an_open_store_has_no_query_tool() {
-        let server = EgregoreMcpServer::new(PathBuf::from("/nonexistent"));
-        let names: Vec<_> = server.tools().into_iter().map(|tool| tool.name).collect();
-        assert_eq!(names.len(), 14, "{names:?}");
-        assert!(!names.iter().any(|name| name == "query"));
-        // A client can still name it.
-        let answer = server.query(Parameters(QueryArgs::default()));
-        let answer: Value = serde_json::from_str(&answer).unwrap();
-        assert_eq!(answer["error"]["code"], "query_unavailable");
-        let told = server.get_info().instructions.unwrap();
-        assert!(told.contains("eg daemon") && !told.contains("Cypher"));
-    }
-
-    #[test]
-    fn a_refusal_of_the_daemon_is_not_a_daemon_that_is_down() {
-        let refused = |code: &str, message: &str| {
-            let body = json!({"ok": false, "error": {"code": code, "message": message}});
-            anyhow::Error::new(DaemonQueryRejection::from_body(&body.to_string()))
-        };
-        let slow = refused("query_timeout", "the query ran out of time");
-        assert_eq!(daemon_query_error(&slow)["error"]["code"], "query_timeout");
-        assert!(!lacks_verb(&slow));
-        assert!(lacks_verb(&refused(
-            "bad_request",
-            "unknown verb 'blast_radius'"
-        )));
-        assert!(!lacks_verb(&refused("bad_request", "params.depth")));
-
-        let down = anyhow::anyhow!("connection refused");
-        assert_eq!(
-            daemon_query_error(&down)["error"]["code"],
-            "daemon_not_running"
-        );
-        assert!(!lacks_verb(&down));
-    }
 
     #[test]
     fn repo_path_for_prefers_call_argument_then_server_flag_then_cwd() {
@@ -3778,8 +1490,10 @@ mod tests {
             "a call's own repo_path still wins over --repo-path"
         );
 
+        let dir = tempfile::tempdir().expect("tempdir");
         let served = EgregoreMcpServer::served(
             PathBuf::from(".egregore"),
+            Engine::open(dir.path(), None).expect("a new store"),
             ServedPins {
                 repo_path: PathBuf::from("/served"),
             },
@@ -3790,49 +1504,6 @@ mod tests {
             PathBuf::from("/served"),
             "eg serve's pinned tree wins over both"
         );
-    }
-
-    #[test]
-    fn daemon_refusal_maps_to_write_rejected_with_the_daemon_message() {
-        let refused = crate::daemon::DaemonIngestRefused {
-            status: 400,
-            body: r#"{"error":{"code":"bad_request","message":"evidence link target 'codegraph:v1:x' is not a node record"}}"#.to_owned(),
-        };
-        let payload = ingest_error_payload(&anyhow::Error::new(refused));
-        assert_eq!(payload["error"]["code"], "write_rejected");
-        assert_eq!(
-            payload["error"]["detail"],
-            "evidence link target 'codegraph:v1:x' is not a node record"
-        );
-    }
-
-    #[test]
-    fn daemon_refusal_survives_added_context() {
-        let refused = crate::daemon::DaemonIngestRefused {
-            status: 409,
-            body: "not json".to_owned(),
-        };
-        let error = anyhow::Error::new(refused).context("while recording");
-        let payload = ingest_error_payload(&error);
-        assert_eq!(payload["error"]["code"], "write_rejected");
-        assert_eq!(payload["error"]["detail"], "not json");
-    }
-
-    #[test]
-    fn transport_failure_stays_write_failed() {
-        let payload = ingest_error_payload(&anyhow::anyhow!("daemon ingest failed with HTTP 503"));
-        assert_eq!(payload["error"]["code"], "write_failed");
-    }
-
-    #[test]
-    fn refusal_statuses_exclude_auth_and_server_failures() {
-        use crate::daemon::DaemonIngestRefused;
-        for status in [400, 409, 422] {
-            assert!(DaemonIngestRefused::is_refusal_status(status), "{status}");
-        }
-        for status in [401, 403, 404, 408, 429, 500, 503] {
-            assert!(!DaemonIngestRefused::is_refusal_status(status), "{status}");
-        }
     }
 
     /// A slow tool leaves the async worker free. One worker thread runs both

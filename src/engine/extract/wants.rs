@@ -5,10 +5,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash as _, Hasher};
 
 use crate::crate_attribution::CrateAttributionIndex;
+use crate::engine::reader;
 use crate::engine::store::pack::{Mark, Span, pack_lines, pack_marks, pack_sites};
 use crate::engine::store::{EdgeLabel, EdgeRef, NodeLabel, NodeRef, Properties, Value};
 use crate::extract::language_of;
 use crate::ir::{GraphRecord, ImportScope, SymbolRole};
+use crate::languages::Language;
 use crate::languages::cross_file::meanings::{
     Breadth, CandidateSet, FileMeanings, OutsideKind, OutsideName, TreeMeanings, tree_meanings,
 };
@@ -251,10 +253,12 @@ impl Tree {
         };
         let full_path = repository.path(path);
 
-        let lines = parsed
+        let lines: Vec<_> = parsed
             .symbols
             .iter()
-            .map(|symbol| (key::of_record(&symbol.id), symbol.span));
+            .map(|symbol| (key::of_record(&symbol.id), symbol.span))
+            .collect();
+        let lines = lines.iter().map(|(key, span)| (&**key, *span));
         let lines = pack_lines(lines).map_err(|source| ExtractError::Pack {
             path: path.to_owned(),
             source,
@@ -281,6 +285,8 @@ impl Tree {
             ("line_count", whole(parsed.span.end_line)),
             ("lines", Value::from(lines)),
         ]);
+        let reader = reader::stamp(language_of(path).and_then(Language::from_tag));
+        properties.insert("reader", Value::from(reader));
         properties.extend(language_of(path).map(|language| ("language", Value::from(language))));
         let end = parsed.span.columns.map(|(_, end)| whole(end));
         properties.extend(end.map(|end| ("end_column", end)));
