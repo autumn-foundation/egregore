@@ -86,6 +86,14 @@ whole. The 8-byte floor applies to the whole value.
 | `<header>: <value>` (also `"<header>": "<value>"`) | `x-api-key`, `api-key`, `x-auth-token`, `x-access-token`, `private-token`, `x-goog-api-key` |
 | `<header>: <scheme> <value>` | `authorization`, `proxy-authorization`, with scheme `basic`, `bearer` or `token` |
 | `?<key>=<value>` or `&<key>=<value>` | `api_key`, `apikey`, `api-key`, `access_token`, `refresh_token`, `id_token`, `client_secret`, `password`, `token` |
+| `<scheme>://<user>:<password>@<host>` | any scheme, such as `https`, `amqps` or `postgresql+psycopg2` |
+
+A login in a URL is masked with its user name, because some hosts take the token
+as the user (`https://<token>:x-oauth-basic@host`). It has no 8-byte floor, and
+it ends at the last `@` before the host ends. The scheme and the host stay. A
+user name alone (`ssh://git@host`) is no secret, so a token that stands there
+without a `:` is found only by its prefix. A raw `/`, `?`, `#`, `\`, quote or
+brace is not legal in a login, and one that holds it is not found.
 
 Lower-case `key=value` pairs outside a URL query (`password=…` in a logfmt
 line) are not matched: the same shape is an ordinary keyword argument in

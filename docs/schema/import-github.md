@@ -51,6 +51,12 @@ NO webhooks, and NO repository enumeration — the timeline of the same explicit
 named `<owner>/<repo>` PRs only. See section 3 for the endpoint row and section 6
 for the `ReviewStateTransition` mapping.
 
+A **changed PR** is a PR whose change hash differs from the one in the state
+file. The hash covers `updated_at`, which GitHub moves for a new review and a
+dismissal. The `/pulls` list answers 200 with every PR when one PR changed, so a
+place in that list does not make a PR changed. When the seed graph changed, each
+PR counts as changed, because its review anchors can resolve differently.
+
 ---
 
 ## 2 - Auth Surface
@@ -127,7 +133,7 @@ GitHub's default is 30 items; omitting `per_page=100` breaks the single-page bud
 | `GET /repos/{owner}/{repo}/issues?state=all&per_page=100` | All issues. **Note:** GitHub's issues API includes pull-request objects; the importer MUST discard any response item where `pull_request` key is present. |
 | `GET /repos/{owner}/{repo}/pulls?state=all&per_page=100` | All pull requests |
 | `GET /repos/{owner}/{repo}/labels?per_page=100` | Label list (flattened into Task records) |
-| `GET /repos/{owner}/{repo}/issues/{n}/timeline?per_page=100` | (Issue #336) Per-PR event timeline, fetched per changed PR under the same `pulls_changed` trigger as `/pulls/{n}/reviews`. Filtered to the closed review-state-transition kinds `{review_dismissed, review_requested, review_request_removed}` → `ReviewStateTransition` records. Every other timeline event kind is skipped. |
+| `GET /repos/{owner}/{repo}/issues/{n}/timeline?per_page=100` | (Issue #336) Per-PR event timeline, fetched for the same changed PRs as `/pulls/{n}/reviews`. Filtered to the closed review-state-transition kinds `{review_dismissed, review_requested, review_request_removed}` → `ReviewStateTransition` records. Every other timeline event kind is skipped. |
 
 **Endpoints deferred with `Review` kind promotion:**
 These are the intended full v1 surface once `Review` is promoted from reserved.
@@ -397,8 +403,8 @@ idempotency or prior-artifact tracking (resource hashes, watermarks, the
 `code_graph_fingerprint`, and `pr_merge_artifacts`; the additive
 `review_commit_artifacts` map is `#[serde(default)]`) and **clearing every ETag**.
 Clearing all ETags — including the `/pulls` list ETag — is required, not just the
-review-endpoint ones: the per-PR `/pulls/{n}/reviews` fetch is gated behind
-`if pulls_changed`, which is true only when the `/pulls` list returns 200, so a
+review-endpoint ones: the per-PR `/pulls/{n}/reviews` fetch fires only for a changed
+PR of a `/pulls` list that returns 200, so a
 preserved `/pulls` list ETag would let an unchanged PR list 304 and the per-PR
 reviews would never be fetched, silently dropping the review-anchor contract for
 existing reviews on upgrade. The forced full refetch stays idempotent for every

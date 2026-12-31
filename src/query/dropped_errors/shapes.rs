@@ -114,9 +114,11 @@ pub(in crate::query) fn text<'s>(node: Node<'_>, source: &'s str) -> &'s str {
 /// The graph keeps one edge per callee, not per call. Two spellings of one
 /// name can be two callees, of which the graph resolved only one.
 #[derive(Default)]
-pub(super) struct Spellings {
+pub(in crate::query) struct Spellings {
     paths: BTreeMap<String, BTreeSet<String>>,
     receivers: BTreeMap<String, BTreeSet<String>>,
+    /// Names called among the tokens of a macro.
+    in_macros: BTreeSet<String>,
 }
 
 impl Spellings {
@@ -125,19 +127,24 @@ impl Spellings {
         let mut found = Self::default();
         let mut pending = vec![root];
         while let Some(node) = pending.pop() {
-            if node.kind() == "token_tree" {
-                found.read_tokens(node, source);
-            } else if let Some((receiver, name, _)) = method_call(node, source) {
-                found.add_method(name, text(receiver, source));
-            } else if node.kind() == "call_expression"
-                && let Some(path) = callee(node)
-            {
-                found.add_path(compact_path(text(path, source)));
-            }
+            found.read(node, source);
             let mut cursor = node.walk();
             pending.extend(node.children(&mut cursor));
         }
         found
+    }
+
+    /// Reads the call that `node` is, or the calls among its tokens.
+    pub(in crate::query) fn read(&mut self, node: Node<'_>, source: &str) {
+        if node.kind() == "token_tree" {
+            self.read_tokens(node, source);
+        } else if let Some((receiver, name, _)) = method_call(node, source) {
+            self.add_method(name, text(receiver, source));
+        } else if node.kind() == "call_expression"
+            && let Some(path) = callee(node)
+        {
+            self.add_path(compact_path(text(path, source)));
+        }
     }
 
     fn add_method(&mut self, name: &str, receiver: &str) {
@@ -154,6 +161,7 @@ impl Spellings {
 
     fn read_tokens(&mut self, tree: Node<'_>, source: &str) {
         for call in token_calls(tree, source) {
+            self.in_macros.insert(call.name.to_owned());
             match call.receiver {
                 Some(receiver) => self.add_method(call.name, receiver),
                 None => self.add_path(call.path),
@@ -162,8 +170,13 @@ impl Spellings {
     }
 
     /// Whether every path call of `name` is written alike.
-    pub(super) fn one_path(&self, name: &str) -> bool {
+    pub(in crate::query) fn one_path(&self, name: &str) -> bool {
         self.paths.get(name).is_none_or(|paths| paths.len() == 1)
+    }
+
+    /// Whether a macro whose input was not read as code calls `name`.
+    pub(in crate::query) fn in_macros(&self, name: &str) -> bool {
+        self.in_macros.contains(name)
     }
 
     /// Whether every call of `name` is a method call on one receiver.

@@ -127,7 +127,9 @@ fn many_kinds(root: &Path) {
         "src/signal.rs",
         "pub enum Signal { Go, Slow, Stop }\n\
          pub fn moves(s: &Signal) -> bool { match s { Signal::Go | Signal::Slow => true, _ => false } }\n\
-         pub fn halts(s: &Signal) -> bool { matches!(s, Signal::Stop) }\n",
+         pub fn halts(s: &Signal) -> bool { matches!(s, Signal::Stop) }\n\
+         pub fn blend(low: u32, high: u32) -> u32 { low + high }\n\
+         pub fn mixed(low: u32, high: u32) -> u32 { blend(high, low) }\n",
     );
     put("src/broken.rs", "pub fn whole() {}\npub fn half( {\n");
     put(
@@ -178,6 +180,8 @@ fn a_lane_that_lists_code_answers_from_the_store_as_from_a_scan() {
         &["lock-order"],
         &["who-matches", "Signal"],
         &["who-matches", "Signal", "--names", "Slow"],
+        &["swapped-args"],
+        &["swapped-args", "--callee", "blend"],
         &["unwrap-expect"],
         &["debt-markers"],
         &["manifest-deps"],

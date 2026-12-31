@@ -274,6 +274,7 @@ fn plan_now(subcommand: &QuerySubcommand) -> Option<EngineRead> {
         | Q::DroppedErrors(_)
         | Q::LockOrder(_)
         | Q::WhoMatches(_)
+        | Q::SwappedArgs(_)
         | Q::TestHazards { .. }
         | Q::HashOrder { .. }
         | Q::CallHabits { .. }

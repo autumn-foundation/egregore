@@ -652,6 +652,11 @@ fn a_name_that_the_source_does_not_prove_is_counted() {
         "pub async fn f() { fs::read(\"a\"); }",
         "use std::thread::sleep;\npub async fn f(sleep: fn(u8)) { sleep(1); }",
         "use std::fs::File;\npub async fn f<File: Make>() { File::open(\"a\"); }",
+        // Stored without its spaces, the parameter has the type `:::krate::Id`.
+        "use std::fs::File;\npub async fn f<File: Make>(_: ::krate::Id) { File::open(\"a\"); }",
+        "use std::fs::File;\npub async fn f() { struct File; File::open(\"a\"); }",
+        "use std::fs::File;\npub struct S<T>(T);\n\
+         impl<File: Make> S<File> { pub async fn f() { File::open(\"a\"); } }",
     ] {
         assert_eq!(unproven(source), 1, "{source}");
     }

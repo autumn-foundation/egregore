@@ -99,7 +99,11 @@ not read the index that it names.
 **`record_observation`, `record_decision`, `record_failure`**: the rules and the
 redaction are those of [write-decision](../cli/write-decision.md) and `eg write`.
 A claim names nodes that the store has. When one is not there, nothing is
-written.
+written. A `Check` can be a command in the transcript of an agent, or a
+`CommandEvidence`, whose exit code the agent gave. Its record ID starts with
+`agent_memory:`, so it is no `verification` for a claim: the answer is
+`invalid_field`. `browse_nodes` and `inspect_store` count by label, so they list
+it with the other checks.
 
 **`inspect_store`**: the counts are by the labels of the store. A deleted
 node counts as a tombstone.

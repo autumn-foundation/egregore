@@ -207,6 +207,8 @@
 /// the edge to the last one only. The same version covers a bare call behind a
 /// glob import: a function under a `cfg` leaves other candidates, and a struct,
 /// `const` or `static` is the callee itself (issue #867). Caches must rebuild.
+/// 54 -> 55: redaction masks the login in `https://user:password@host`. A cache
+/// written before would replay the password; caches must rebuild.
 /// 55 -> 56: redaction leaves a name such as `task_priority_queue_store` alone.
 /// A cache written before would replay the `<REDACTED:api_token:...>` that hides
 /// a doc comment with such a name; caches must rebuild.

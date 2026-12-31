@@ -2337,6 +2337,25 @@ HEAD-anchored over history (head-view eligible, ADR 0015). Exit 0 answer; 1 `inv
 `scope_not_found` / `no_match_sites`. Leads, never proof (`disclaimer`): most catch-all arms are
 meant, and only rustc proves that a `match` stops compiling. See `docs/cli/who-matches.md`.
 
+### `eg query swapped-args`
+
+`eg query swapped-args` lists the calls in Rust code that pass two arguments of one type in each
+other's place. Names decide: an argument goes by its identifier, field or getter, a name is a set of
+`snake_case` words, and a pair is `swapped` only when each argument shares a larger part of its words
+with the other's parameter than with its own. `strength` is `exact`, `partial` or `letters` (only
+single letters match). Types are compared as written, without lifetimes. A call is bound to a function
+by its `resolved` `CALLS` edge: when `call_site_spans` has as many places for a name as the body has
+calls, they pair up in source order and the row has a `call_span`; otherwise the written path must
+name the function, or the call is counted in `unproven_call_count`. Swaps that the code explains
+(`both_orders`, `reversing_closure`, `named_reversal`) are counted in `explained_swap_count` unless
+`--include-explained`. `--callee <FUNCTION>` lists every bound call of one function as `swapped`,
+`unclear` or `in_order`. `--include-ambiguous` reads calls whose candidates all take the same
+parameters. HEAD-anchored over history (head-view eligible, ADR 0015). Exit 0 answer; 1
+`invalid_limit` / `ambiguous_symbol` / bad `--repo`; 2 `no_swapped_arguments` / `no_calls` /
+`no_swappable_parameters` / `no_match` / `scope_not_found` / `no_rust_functions`. Leads, never proof
+(`disclaimer`): some calls swap on purpose, and a call without telling names is only counted. See
+`docs/cli/swapped-args.md`.
+
 ### `eg query dropped-errors`
 
 `eg query dropped-errors` lists the places where a Rust function throws away the error of a file,
@@ -2965,8 +2984,8 @@ import keeps the old verification-domain record until that session is forgotten
 
 `eg import github <owner>/<repo>` preserves review-state HISTORY so a dismissal
 never erases an approval (issue #336). For each PR whose `/pulls` list entry
-changed — the SAME `pulls_changed` trigger that drives the per-PR review
-summaries — the importer also fetches `GET /repos/{o}/{r}/issues/{n}/timeline`,
+changed since the last run — the same PRs whose review summaries it
+fetches, never every PR of the list — the importer also fetches `GET /repos/{o}/{r}/issues/{n}/timeline`,
 filtered to the closed transition kinds `{review_dismissed, review_requested,
 review_request_removed}` (every other timeline kind skipped), and mints one
 append-only `ReviewStateTransition` node per event. A `review_dismissed` event

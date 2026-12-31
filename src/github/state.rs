@@ -50,13 +50,13 @@ use crate::github::{model, records::CommitIndex};
 ///
 /// Clearing ALL `ETags` (not just the review-endpoint ones) is required, not
 /// merely convenient (Codex #352 P1). The per-PR `/pulls/{n}/reviews` fetch in
-/// [`crate::github::import::run_import`] is gated behind `if pulls_changed`, which
-/// is true only when the `/pulls` LIST endpoint returns 200. Preserving the
+/// [`crate::github::import::run_import`] fires only for a changed PR, which the
+/// run sees only when the `/pulls` LIST endpoint returns 200. Preserving the
 /// `/pulls` list `ETag` lets an unchanged PR list return 304 →
-/// `pulls_changed == false` → the per-PR review `ETags` (however they were
+/// no changed PR → the per-PR review `ETags` (however they were
 /// cleared) are never even requested, so existing reviews never re-emit with the
-/// #334 anchor. Dropping the `/pulls` list `ETag` too forces the 200 that flips
-/// `pulls_changed` true and drives the review refresh. Clearing every other
+/// #334 anchor. Dropping the `/pulls` list `ETag` too forces the 200 that
+/// shows the changed PRs and drives the review refresh. Clearing every other
 /// endpoint's `ETag` is safe because record emission is universally gated by the
 /// preserved resource hashes: an unchanged issue/PR/label/comment re-fetches (200)
 /// but its unchanged hash suppresses re-emission (idempotency, AC8), so a changed
@@ -91,7 +91,7 @@ use crate::github::{model, records::CommitIndex};
 /// edge). Per-event change detection uses new `timeline_event:<id>` resource-hash
 /// keys, and the timeline endpoint contributes its own per-page `ETag` entries.
 /// A pre-#336 (v2/v3/v4) store never fetched the timeline, so its cached `/pulls`
-/// list `ETag` (304 → `pulls_changed == false`) would keep the per-PR timeline
+/// list `ETag` (304 → no changed PR) would keep the per-PR timeline
 /// fetch from ever firing, and its cached resource hashes would suppress review
 /// re-emission. So the v2/v3/v4 → v5 migration ([`State::load_or_fresh`]) clears
 /// EVERY `ETag` AND EVERY per-resource hash — the same full-refresh discipline as
@@ -266,7 +266,7 @@ impl State {
     ///   EVERY per-resource hash, forcing a full refresh that re-fetches (200),
     ///   re-emits every issue/PR/review, and — new in #336 — walks each changed
     ///   PR's timeline to record its review-state transition history. (A preserved
-    ///   `/pulls` list `ETag` would 304 → `pulls_changed == false` → the per-PR
+    ///   `/pulls` list `ETag` would 304 → no changed PR → the per-PR
     ///   timeline fetch never fires; a preserved resource hash would suppress the
     ///   review re-emission the transition history rides alongside — hence both
     ///   must be cleared.) Everything providing prior-artifact tracking survives:
@@ -1088,7 +1088,7 @@ mod tests {
     #[test]
     fn migrate_v4_to_v5_clears_etags_hashes_and_records_timeline_key_freshly() {
         // Issue #336: a v4 store predates the timeline fetch, so its cached
-        // `/pulls` list ETag (304 → pulls_changed == false) would keep the per-PR
+        // `/pulls` list ETag (304 → no changed PR) would keep the per-PR
         // timeline fetch from ever firing, and its cached resource hashes would
         // suppress the review re-emission the transition history rides alongside.
         // The v4 → v5 migration clears both, so a full re-fetch converges: every

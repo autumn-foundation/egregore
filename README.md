@@ -8,11 +8,27 @@ The current implemented slice is the code graph domain: it parses Rust, Python, 
 
 This section walks you from a fresh clone to a fully queryable semantic search index of your codebase.
 
+On Linux x86_64 you can take the binary of the
+[newest release](https://github.com/autumn-foundation/egregore/releases/latest) and go to
+[step 3](#3-bootstrap-your-repository-with-eg-init-recommended). It needs Git and a system as
+new as Ubuntu 22.04 or Debian 12 (glibc 2.34):
+
+```sh
+curl -LO https://github.com/autumn-foundation/egregore/releases/latest/download/eg-x86_64-unknown-linux-gnu
+curl -LO https://github.com/autumn-foundation/egregore/releases/latest/download/eg-x86_64-unknown-linux-gnu.sha256
+sha256sum -c eg-x86_64-unknown-linux-gnu.sha256
+install -m 755 eg-x86_64-unknown-linux-gnu ~/.local/bin/eg
+ln -s eg ~/.local/bin/egregore
+```
+
+`eg` is the short name of `egregore`; both work the same. [CHANGELOG.md](CHANGELOG.md) says what each
+release has. On other systems, build it:
+
 ### 1. Prerequisites
 
-- **Rust** (stable, edition 2024) — install via [rustup](https://rustup.rs)
+- **Rust** — install [rustup](https://rustup.rs); it takes the pinned toolchain by itself
+- **A C and C++ compiler** — on Linux GCC 13 or newer
 - **Git** — for history replay
-- **Python 3.8+** with **pip** — required once to download the embedding model
 
 On MSVC (Windows), `.cargo/config.toml` sets `CXXFLAGS_x86_64_pc_windows_msvc=/MT` to align the C++ runtime used by the `embed_anything` / tokenizers native stack. This is already committed; no manual action needed.
 
@@ -315,7 +331,7 @@ Implemented surfaces:
 - Search by meaning through the `embeddings` feature (enabled by default)
 - `bundle` — export, verify, and inspect redaction-safe evidence bundles (Issue #68)
 
-`embedded-aletheiadb` is enabled by default and uses the published `aletheiadb` crate with `semantic-search`, `semantic-temporal`, and `semantic-diagnostics`.
+`embedded-aletheiadb` (the store) and `embeddings` (search by meaning) are enabled by default and use the published `aletheiadb` crate.
 
 On MSVC, this repo sets `CXXFLAGS_x86_64_pc_windows_msvc=/MT` in `.cargo/config.toml` so AletheiaDB's optional `embeddings` feature can link the transitive `embed_anything`/tokenizers native C++ stack consistently.
 
@@ -356,6 +372,7 @@ Query output is newline-delimited JSON by default (`--format json`). Pass `--for
 
 ## Primary Documents
 
+- Releases: [CHANGELOG.md](CHANGELOG.md), and [docs/ci/releasing.md](docs/ci/releasing.md) for how to make one
 - Product vision: [docs/prd/0000-egregore-vision.md](docs/prd/0000-egregore-vision.md)
 - Code graph requirements: [docs/prd/0001-codebase-knowledge-graph.md](docs/prd/0001-codebase-knowledge-graph.md)
 - **Agent-memory domain schema (v1):** [docs/schema/agent-memory.md](docs/schema/agent-memory.md)
@@ -387,3 +404,7 @@ cargo xtask test --config nova   # one config: default | no-default-features | n
 ```
 
 Every CI job is a `cargo xtask` task (ADR 0010), so these are exactly the commands CI runs. `cargo xtask --help` lists them all, including `query-latency`, `query-budget`, `ci` (every PR job in sequence), `dist` and `publish`.
+
+## License
+
+MIT or Apache-2.0, as you choose: [LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE).

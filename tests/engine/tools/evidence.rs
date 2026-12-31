@@ -5,7 +5,9 @@ use std::fs;
 
 use aletheia_egregore::engine::extract::{Dangling, Extractor, Repository, write_reports};
 use aletheia_egregore::engine::store::{Store, ValidTime};
-use aletheia_egregore::engine::tools::{failure_history, task_evidence};
+use aletheia_egregore::engine::tools::{
+    Author, Evidence, Observation, failure_history, record_observation, task_evidence,
+};
 use aletheia_egregore::evidence::{
     CommandEvidenceRequest, DecisionRequest, EvidenceProvenance, EvidenceWriteOutcome,
     FailureRequest, ObservationRequest, VerificationRequest, build_command_evidence_records,
@@ -15,7 +17,10 @@ use aletheia_egregore::evidence::{
 use aletheia_egregore::evidence_answers::{
     tool_failure_history_from_records, tool_task_evidence_from_records,
 };
-use aletheia_egregore::ir::{EdgeLabel as Relation, EvidenceLink, GraphRecord, NodeKind};
+use aletheia_egregore::ir::{
+    EdgeLabel as Relation, EvidenceLink, GraphRecord, NodeKind, agent_memory_stable_id,
+    verification_stable_id,
+};
 use aletheia_egregore::local_project::{ImportOptions, import_local_tasks};
 use aletheia_egregore::redaction::redact_code_graph_nodes;
 use serde_json::{Value, json};
@@ -402,4 +407,111 @@ fn a_task_has_its_evidence() {
     }
     let unknown = task_evidence(&demo.store, "Task:0123").unwrap();
     assert_eq!(code(&unknown), "no_match");
+}
+
+/// Warden: `eg write command-evidence` takes the exit code from the agent, so a
+/// claim that cites one stays unverified.
+#[test]
+fn a_check_that_an_agent_wrote_verifies_no_claim() {
+    let at = "2026-12-07T11:00:00Z";
+    for (own, trust) in [(true, "agent_unverified"), (false, "agent_verified")] {
+        let mut demo = Demo::new();
+        let hello = demo.id(NodeKind::Symbol, "hello");
+        let task = demo.id(NodeKind::Task, "Fix the loop");
+        let check = if own {
+            demo.check(at, 0, &[])
+        } else {
+            demo.verify(at, &task)
+        };
+        let request = ObservationRequest {
+            provenance: by(at),
+            text: "hello is correct".to_owned(),
+            confidence: 1.0,
+            evidence_links: vec![link("OBSERVES", &hello)],
+            supersession: None,
+        };
+        let mut made = build_observation_records(&request).unwrap();
+        let cited = [
+            ("OBSERVES", &*hello),
+            ("VALIDATED_BY", &*check),
+            ("REFERENCES_TASK", &*task),
+        ];
+        cite(&mut made, &cited);
+        demo.add(made.records);
+        let new = task_evidence(&demo.store, TASK).unwrap();
+        let old = tool_task_evidence_from_records(&demo.records, TASK);
+        for answer in [new, old] {
+            assert_eq!(count(&answer, "observations"), 1, "{answer}");
+            assert_eq!(answer["observations"][0]["trust"], trust, "{answer}");
+        }
+    }
+}
+
+/// Warden: an importer gives what a transcript says an ID of agent memory, also
+/// when it has the kind of a check. `failure_history` still shows a command
+/// that failed, and no claim can cite it as verification.
+#[test]
+fn what_an_agent_ran_fails_but_verifies_nothing() {
+    let kinds = [
+        NodeKind::Verification,
+        NodeKind::TestRun,
+        NodeKind::CommandRun,
+        NodeKind::CIStatus,
+        NodeKind::BenchmarkRun,
+        NodeKind::CoverageReport,
+        NodeKind::ProofResult,
+    ];
+    for kind in kinds {
+        let mut demo = Demo::new();
+        let hello = demo.id(NodeKind::Symbol, "hello");
+        let ran = |id: String, code: i64| {
+            let summary = format!("{} exit={code}", kind.as_str());
+            let mut record = GraphRecord::node(id, kind, None, None, None, summary);
+            if let GraphRecord::Node {
+                observed_at,
+                executed_at,
+                exit_code,
+                evidence_links,
+                ..
+            } = &mut record
+            {
+                *observed_at = Some("2026-12-07T10:00:00Z".into());
+                *executed_at = Some("2026-12-07T10:00:00Z".into());
+                *exit_code = Some(code);
+                *evidence_links = Some(vec![link("FAILED_ON", &hello)]);
+            }
+            record
+        };
+        let said = agent_memory_stable_id(&["node", "ran"]);
+        let checked = verification_stable_id(&["node", "checked"]);
+        demo.add(vec![ran(said.clone(), 101)]);
+        let answer = demo.same(Tool::Failures, "hello");
+        assert_eq!(count(&answer, "runtime_failures"), 1, "{kind:?}: {answer}");
+        assert_eq!(answer["runtime_failures"][0]["exit_code"], 101, "{answer}");
+
+        demo.add(vec![ran(checked.clone(), 0)]);
+        for (check, ok) in [(&said, false), (&checked, true)] {
+            let evidence = [(&*hello, "codegraph"), (&**check, "verification")];
+            let evidence = evidence.map(|(id, domain)| Evidence {
+                id,
+                domain,
+                commit: None,
+            });
+            let claim = Observation {
+                author: Author {
+                    agent: "vesper",
+                    session: "chat-42",
+                    source: "run:4bf9",
+                    ..Author::default()
+                },
+                text: "hello is correct",
+                confidence: Some(1.0),
+                evidence: &evidence,
+            };
+            let answer = record_observation(&demo.store, &claim).unwrap();
+            assert_eq!(answer["ok"] == true, ok, "{kind:?}: {answer}");
+            let refused = if ok { "" } else { "invalid_field" };
+            assert_eq!(code(&answer), refused, "{kind:?}");
+        }
+    }
 }
