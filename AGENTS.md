@@ -140,7 +140,7 @@ Limits: prefer this tree graph. A `scan-history` graph works for the lanes above
 - History replay must read Git objects without mutating the user's active checkout.
 - Spawn every `git` process through `crate::git_command::git()`, never `Command::new("git")`: it pins repository-configured programs (`core.fsmonitor`, signature checks) off and never fetches, and a unit test enforces it. Only the served code feed may use `network_git()`.
 - Prefer Tree-sitter for syntax parsing rather than ad hoc regex parsing.
-- Keep AletheiaDB writes in `src/engine/store`. Nothing else writes to the database.
+- Keep the database behind `src/engine/store`. Nothing else opens it or writes to it.
 - Use the published `aletheiadb` crate. Do not use a local path dependency.
 - Do not depend on `embed_anything` directly. Use AletheiaDB's `embeddings` feature and re-export boundary.
 - Keep `.cargo/config.toml`'s MSVC C++ CRT flag unless the upstream tokenizers/esaxx-rs link mismatch is fixed.
