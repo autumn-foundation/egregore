@@ -21,3 +21,4 @@
 
 # `cargo xtask dist` output
 /dist
+__pycache__/
