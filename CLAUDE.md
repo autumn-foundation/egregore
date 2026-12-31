@@ -89,7 +89,7 @@ These hold across every surface; the per-command docs say how each lane honors t
 
 ## Dependency pins to respect
 
-- Egregore links **`AletheiaDB` 0.6.0**. Do not downgrade a store: only 0.6.0 back to 0.5.0 is safe. See `docs/cli/store-upgrade.md`.
+- Egregore links **`AletheiaDB` 0.7.0**. A store never goes back to an older version: the first open is one way. See `docs/cli/store-upgrade.md`.
 - Every `EmbedderBuilder` load must pass `.revision(model_cache::cached_hub_revision(id))` so cached and staged local models load with zero network traffic. Any new model-load site must do the same.
 - Set no `max_interned_strings`: a store that reaches a string cap stops saving its indexes.
 

@@ -93,6 +93,23 @@ fn an_encrypted_store_answers_and_shows_nothing_on_disk() {
     assert!(holds(&fixture.at("plain"), SECRET));
 }
 
+/// The old version of a function goes to the cold tier, under the same key.
+#[test]
+fn an_encrypted_store_answers_about_the_past_and_shows_none_of_it() {
+    let fixture = Fixture::new();
+    assert!(fixture.encrypted("store").status.success());
+    let (repo, store) = (fixture.at("repo"), fixture.at("store"));
+    let code = format!("/// It was not here before.\npub fn {SECRET}() {{}}\n");
+    std::fs::write(repo.join("lib.rs"), code).unwrap();
+    let done = eg(&["refresh", text(&repo), "--data-dir", text(&store)]);
+    assert!(done.status.success(), "{done:?}");
+    let cold = store.join("cold.redb.sorted");
+    assert!(std::fs::read_dir(&cold).unwrap().next().is_some());
+    assert!(!holds(&store, SECRET));
+    assert!(!holds(&store, "It was not here before"));
+    assert!(fixture.finds("store").status.success());
+}
+
 #[test]
 fn a_store_does_not_open_without_its_key() {
     let fixture = Fixture::new();

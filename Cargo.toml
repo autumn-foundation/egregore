@@ -84,7 +84,7 @@ pedantic = "warn"
 nursery = "warn"
 
 [dependencies]
-aletheiadb = { version = "0.6.0", default-features = false, optional = true }
+aletheiadb = { version = "0.7.0", default-features = false, optional = true }
 anyhow = "1.0.102"
 blake3 = "1.8.3"
 chrono = { version = "0.4.42", default-features = false, features = ["std", "clock"] }
@@ -163,7 +163,7 @@ predicates = "3.1.4"
 proptest = { version = "1", default-features = false, features = ["std"] }
 tempfile = "3.27.0"
 # The tests of the store read the database without it.
-aletheiadb = { version = "0.6.0", default-features = false }
+aletheiadb = { version = "0.7.0", default-features = false }
 # JSON Schema validation for the MCP tool I/O contract conformance tests
 # (issue #194). Draft 2020-12; pure Rust.
 jsonschema = "0.33"

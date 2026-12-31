@@ -170,7 +170,7 @@ drain took longer than the host allowed.
 The record is `eg-serve.run.json` in `--feeds-dir`. It is a
 diagnostic: a record that cannot be written never stops the service.
 
-The indexes are saved after a code feed, after 20,000 new versions and at
+The indexes are saved after a code feed, after 2,000 new versions and at
 the stop. A process that is killed loses no write: the next start reads the
 log after the last save, which takes longer.
 

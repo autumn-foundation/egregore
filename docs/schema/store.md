@@ -79,6 +79,19 @@ This table is `rule::choose`, and Verus proves what follows from it
   columns and applies `DISTINCT` where AletheiaDB 0.6.0 does not.
 - Every query stops at 300 s or 256 MB of its own memory.
 
+## Old versions are on disk
+
+Memory holds the current version of each node and link. The versions before it are in the
+cold tier of AletheiaDB, sorted files under `cold.redb.sorted/` in the store directory. A
+read of the past finds a version in memory or on disk and answers the same.
+
+- While the store is open, a background flush moves old versions to disk. It runs often
+  enough for a long history: a feed of many commits does not keep them all in memory.
+- `Store::save` moves the rest, then saves the indexes. So the next open does not load them.
+- A save writes what changed since the last one, not the whole store.
+- With encryption, the cold tier is encrypted too.
+- A private copy for a read has the cold tier, and moves nothing.
+
 ## The directory
 
 The file `egregore-store` in the directory names the layout (`layout 1`). The
@@ -90,12 +103,24 @@ of an older layout.
 `cargo xtask store` [scans](extractor.md) this repository
 and opens the store in a new process. CI fails past these limits:
 
-| | Limit | Measured 2026-12-27, 4 cores |
+| | Limit | Measured 2026-12-31, 4 cores |
 |---|---:|---:|
-| Memory at rest | 520 MB | 369 MB |
-| Open | 5 s | 1.6 s |
-| Most memory of a scan | 1,300 MB | 982 MB |
+| Memory at rest | 520 MB | 362 MB |
+| Open | 5 s | 1.5 s |
+| Most memory of a scan | 1,300 MB | 859 MB |
 
-The scan had 882 files, 31,768 nodes and 180,290 edges. The repository grows, so
-look at these counts first when a limit is passed. On 2026-12-30 it had 34,643 nodes
-and 204,980 edges, and took 449 MB at rest. The first limit was 450 MB.
+The scan had 926 files, 30,682 nodes and 168,095 edges. The repository grows, so
+look at these counts first when a limit is passed.
+
+A whole history, first commit to last, with `cargo run --release --example engine_replay -- <repo>`
+on 2026-12-31. The first number is AletheiaDB 0.6.0, which kept old versions in memory:
+
+| | zerg, 235 commits | egregore, 160 commits |
+|---|---:|---:|
+| Memory at rest | 358 → 313 MB | 586 → 536 MB |
+| Most memory of the replay | 572 → 588 MB | 1,197 → 1,035 MB |
+| Open | 1.4 → 1.2 s | 2.7 → 2.2 s |
+| Save with nothing new | 987 → 4 ms | 1,761 → 3 ms |
+
+Most of the memory at rest is the current code, so it follows the size of the code and not the
+length of the history.

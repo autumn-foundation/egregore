@@ -25,7 +25,7 @@ use crate::idle_release::{KEEP_IDLE, ReleaseIdle, release_when_idle};
 /// After this many new versions the indexes are saved. An open reads the log
 /// after the last save again, so this limits how long an open takes after a
 /// process was killed.
-const SAVE_AFTER: usize = 20_000;
+const SAVE_AFTER: usize = 2_000;
 
 /// How long the vectors wait after the model or the store failed, at first and
 /// at most. The wait doubles in between.
