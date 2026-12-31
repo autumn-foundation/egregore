@@ -192,6 +192,16 @@ A new tool. An agent asks its own question in Cypher or AQL.
 - The rows of a page have at most 200,000 characters. A row that does not fit
   starts the next page. A row that is larger than a page is the error
   `row_too_large`, and the query ends.
+- A row has the columns that `RETURN` names, and no others: `s.path`, or `p` for
+  `s.path AS p`. A whole node or link is one column, such as `s`, with its
+  properties and its `id`. A property that a node does not have is null.
+- `DISTINCT` compares the columns, and `SKIP` and `LIMIT` count the rows that it
+  leaves.
+- `RETURN` holds variables, properties and aggregates. Another function, two
+  columns with one name, or a variable that the row does not hold is
+  `query_refused`. After `OPTIONAL MATCH` or `WITH`, a row holds only the last
+  node.
+- An AQL query without `RETURN` gives each node as the column `result`.
 - Rows hold deleted nodes too. Ask for `live = true` to leave them out.
 - AletheiaDB 0.6.0 does not aggregate over a pattern with two nodes, and
   compares text with its case. It says so in `query_refused`.

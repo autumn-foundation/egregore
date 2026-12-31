@@ -101,6 +101,9 @@ pub enum StoreError {
     /// A question would write. It has this clause.
     #[error("the question must only read, but it has the clause {0}")]
     Writes(&'static str),
+    /// A question asks for something that its rows do not have.
+    #[error("{0}")]
+    Question(String),
     /// The store breaks its own rules. Something else wrote to it.
     #[error("the store is damaged at {place}: {reason}")]
     Damaged {
