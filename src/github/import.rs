@@ -167,8 +167,8 @@ pub fn run_import(opts: &ImportOptions<'_>, prior_state: State) -> GithubResult<
 
     // ── Pull requests (Task + ExternalLink) ─────────────────────────────────────
     let pulls_path = format!("/repos/{}/pulls?state=all&per_page=100", opts.source_repo);
+    // The PRs whose reviews and timeline this run reads.
     let mut changed_pr_numbers: Vec<u64> = Vec::new();
-    let mut pulls_changed = false;
     // A changed seed graph suppresses the `/pulls` conditional `ETag` so GitHub
     // returns a full 200 and merge links are recomputed even when the PR payload
     // is byte-identical. An unchanged seed keeps every stored page `ETag` (304
@@ -182,7 +182,6 @@ pub fn run_import(opts: &ImportOptions<'_>, prior_state: State) -> GithubResult<
     if let FetchOutcome::Modified { items, etags } =
         client.fetch_paginated("pulls", &pulls_path, &pulls_prior_etags)?
     {
-        pulls_changed = true;
         state.etags.extend(etags);
         let mut watermark = state.last_seen_updated_at.pulls.clone();
         for item in &items {
@@ -190,7 +189,6 @@ pub fn run_import(opts: &ImportOptions<'_>, prior_state: State) -> GithubResult<
                 continue;
             };
             advance_watermark(&mut watermark, &pr.updated_at);
-            changed_pr_numbers.push(pr.number);
             let key = format!("pr:{}", pr.number);
             // The MERGED_AS resolution outcome against the seeded code graph
             // participates in the change hash (#333, Codex round-4): a changed
@@ -215,7 +213,15 @@ pub fn run_import(opts: &ImportOptions<'_>, prior_state: State) -> GithubResult<
             // guarantees an unchanged set.
             let current_team_diagnostics =
                 records::team_review_diagnostic_ids(opts.source_repo, &pr);
-            if state.is_unchanged(&key, &hash) {
+            let unchanged = state.is_unchanged(&key, &hash);
+            // The list answers 200 when any one PR changed, so a PR in it is
+            // not a changed PR. A new review or a dismissal moves
+            // `updated_at`, which `hash` covers. A changed seed graph can
+            // anchor the reviews of a PR that did not change (#334).
+            if seed_graph_changed || !unchanged {
+                changed_pr_numbers.push(pr.number);
+            }
+            if unchanged {
                 // Backfill the tracked artifact id without emitting anything: a
                 // no-op on a store this build already wrote, but it populates a
                 // pre-round-6 (or legacy) store so a LATER outcome change can
@@ -428,8 +434,8 @@ pub fn run_import(opts: &ImportOptions<'_>, prior_state: State) -> GithubResult<
     }
 
     // ── PR review summaries → project.Review (pr_review), per changed PR ─────────
-    // Per §5, per-PR review fetches fire only when the pulls list changed.
-    if pulls_changed {
+    // Per §5, per-PR review fetches fire only for a changed PR.
+    if !changed_pr_numbers.is_empty() {
         changed_pr_numbers.sort_unstable();
         changed_pr_numbers.dedup();
         for number in changed_pr_numbers {
@@ -512,10 +518,10 @@ pub fn run_import(opts: &ImportOptions<'_>, prior_state: State) -> GithubResult<
             }
 
             // ── PR review-state transitions → ReviewStateTransition (issue #336) ─
-            // Gated on the SAME `if pulls_changed` trigger as the per-PR review
-            // summaries above. The timeline records the append-only history a
-            // dismissal would otherwise erase: `review_state` stays last-write-
-            // wins, while each transition event is preserved. The stream is
+            // Fetched for the same changed PRs as the review summaries above.
+            // The timeline records the append-only history a dismissal would
+            // otherwise erase: `review_state` stays last-write-wins, while
+            // each transition event is preserved. The stream is
             // filtered to the closed review-state-transition kinds; every other
             // timeline event kind is skipped. Timeline events depend on no seed
             // graph, so — unlike the reviews endpoint — this fetch always uses the
