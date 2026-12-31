@@ -9,6 +9,11 @@ The section of a version is also the text of its GitHub release.
 
 ## [Unreleased]
 
+### Changed
+
+- `blast_radius` of a file with many possible callers takes 20 to 45% fewer instructions. The
+  answer is the same.
+
 ## [0.1.0] - 2026-12-31
 
 The first release with a version. Until now the only build was `edge`, which changes with each

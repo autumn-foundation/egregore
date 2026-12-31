@@ -49,6 +49,39 @@ impl Evidence {
 /// The owners that some code names.
 type Named = BTreeSet<Rc<str>>;
 
+/// The owners of all targets. Nearly all words of a source name none of them,
+/// so a look at the first byte and the length comes before the search.
+struct Owners {
+    names: Named,
+    /// By the first byte of a name, a bit for each length.
+    lengths: [u64; 256],
+}
+
+impl Owners {
+    fn new(names: Named) -> Self {
+        let mut lengths = [0; 256];
+        for name in &names {
+            if let Some(first) = name.bytes().next() {
+                lengths[usize::from(first)] |= length_bit(name);
+            }
+        }
+        Self { names, lengths }
+    }
+
+    fn get(&self, word: &str) -> Option<&Rc<str>> {
+        let first = word.bytes().next()?;
+        if self.lengths[usize::from(first)] & length_bit(word) == 0 {
+            return None;
+        }
+        self.names.get(word)
+    }
+}
+
+/// All long names share one bit.
+fn length_bit(name: &str) -> u64 {
+    1 << name.len().min(63)
+}
+
 /// Where a target is, and what owns it.
 struct Place {
     file: Option<EntryId>,
@@ -65,7 +98,7 @@ struct Caller {
 pub struct Judge<'v, 's> {
     view: &'v View<'s>,
     targets: HashMap<EntryId, Place>,
-    owners: Named,
+    owners: Owners,
     callers: HashMap<EntryId, Caller>,
     files: HashMap<EntryId, Named>,
 }
@@ -90,7 +123,7 @@ impl<'v, 's> Judge<'v, 's> {
         Ok(Self {
             view,
             targets: places,
-            owners,
+            owners: Owners::new(owners),
             callers: HashMap::new(),
             files: HashMap::new(),
         })
@@ -174,9 +207,46 @@ fn is_word(c: char) -> bool {
     c == '_' || c.is_alphanumeric()
 }
 
+/// Whether each ASCII character is part of a word.
+const ASCII_WORDS: [bool; 128] = {
+    let mut words = [false; 128];
+    let mut byte = 0_u8;
+    while byte < 128 {
+        words[byte as usize] = byte == b'_' || byte.is_ascii_alphanumeric();
+        byte += 1;
+    }
+    words
+};
+
 /// The identifiers and numbers in a text.
 fn words(text: &str) -> impl Iterator<Item = &str> {
-    text.split(|c| !is_word(c)).filter(|word| !word.is_empty())
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        let from = &rest[run(rest, false)..];
+        let (word, after) = from.split_at(run(from, true));
+        rest = after;
+        (!word.is_empty()).then_some(word)
+    })
+}
+
+/// How many bytes at the start of a text are characters of words, or are not.
+/// It reads megabytes of source, so it decodes only what is not ASCII.
+fn run(text: &str, of_words: bool) -> usize {
+    let mut end = 0;
+    while let Some(&byte) = text.as_bytes().get(end) {
+        let (is_word, size) = match ASCII_WORDS.get(usize::from(byte)) {
+            Some(&is_word) => (is_word, 1),
+            None => match text[end..].chars().next() {
+                Some(c) => (is_word(c), c.len_utf8()),
+                None => break,
+            },
+        };
+        if is_word != of_words {
+            break;
+        }
+        end += size;
+    }
+    end
 }
 
 /// The file that holds a node.
@@ -323,6 +393,8 @@ fn outside_brackets<'a>(text: &'a str, part: &'a str) -> impl Iterator<Item = us
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     #[test]
@@ -375,5 +447,26 @@ mod tests {
     fn words_are_whole() {
         let found: Vec<&str> = words("CatFood::new(&Cat(1),r#Cat)").collect();
         assert_eq!(found, ["CatFood", "new", "Cat", "1", "r", "Cat"]);
+    }
+
+    proptest! {
+        #[test]
+        fn words_are_what_a_split_by_character_gives(
+            text in "([a-zA-Z0-9_]|[ -~]|[é٣中ⅷ\u{301}…🦀\u{a0}]|\\PC){0,40}",
+        ) {
+            let split = text.split(|c: char| c != '_' && !c.is_alphanumeric());
+            let split: Vec<&str> = split.filter(|word| !word.is_empty()).collect();
+            prop_assert_eq!(words(&text).collect::<Vec<_>>(), split);
+        }
+
+        #[test]
+        fn an_owner_is_found_as_in_the_set(
+            names in proptest::collection::btree_set("[abéß]{0,3}|a{60,70}", 0..8),
+            word in "[abéß]{0,3}|a{60,70}",
+        ) {
+            let names: Named = names.iter().map(|name| Rc::from(name.as_str())).collect();
+            let of_set = names.get(word.as_str()).filter(|name| !name.is_empty()).cloned();
+            prop_assert_eq!(Owners::new(names).get(&word).cloned(), of_set);
+        }
     }
 }
