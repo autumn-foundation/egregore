@@ -78,8 +78,43 @@ pub fn edge_create_args(sha: &str, assets: &[PathBuf]) -> Vec<String> {
     args
 }
 
+/// The notes of `version` in the changelog: the lines below `## [<version>]`,
+/// up to the next section.
+pub fn version_notes(changelog: &str, version: &str) -> Option<String> {
+    let title = format!("## [{version}]");
+    let notes = changelog
+        .lines()
+        .skip_while(|line| !line.starts_with(&title))
+        .skip(1)
+        .take_while(|line| !line.starts_with("## "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let notes = notes.trim();
+    (!notes.is_empty()).then(|| notes.to_owned())
+}
+
+/// The release notes for `tag`. It refuses a tag that is not `v` and the
+/// version of the crate: `eg --version` would then not agree with the release.
+pub fn notes_for_tag(tag: &str, crate_version: &str, changelog: &str) -> Result<String> {
+    if tag.strip_prefix('v') != Some(crate_version) {
+        bail!("the tag is {tag}, but the version in Cargo.toml is {crate_version}");
+    }
+    let Some(notes) = version_notes(changelog, crate_version) else {
+        bail!("CHANGELOG.md has no notes under `## [{crate_version}]`");
+    };
+    Ok(notes)
+}
+
+/// The version of the `egregore` crate, from the text of its `Cargo.toml`.
+pub fn crate_version(manifest: &str) -> Option<&str> {
+    manifest
+        .lines()
+        .skip_while(|line| line.trim() != "[package]")
+        .find_map(|line| line.strip_prefix("version = \"")?.strip_suffix('"'))
+}
+
 /// `gh` arguments that publish the release for an existing `v*` tag.
-pub fn version_create_args(tag: &str, assets: &[PathBuf]) -> Vec<String> {
+pub fn version_create_args(tag: &str, notes: &str, assets: &[PathBuf]) -> Vec<String> {
     let head = vec!["release".to_owned(), "create".to_owned(), tag.to_owned()];
     let mut args = with_assets(head, assets);
     args.extend([
@@ -87,7 +122,7 @@ pub fn version_create_args(tag: &str, assets: &[PathBuf]) -> Vec<String> {
         "--title".to_owned(),
         tag.to_owned(),
         "--notes".to_owned(),
-        format!("eg {tag} for Linux x86_64."),
+        notes.to_owned(),
     ]);
     args
 }
@@ -174,7 +209,7 @@ mod tests {
     fn version_release_verifies_the_tag() {
         let assets = [PathBuf::from("dist/eg-x")];
         assert_eq!(
-            version_create_args("v1.2.3", &assets),
+            version_create_args("v1.2.3", "What changed.", &assets),
             [
                 "release",
                 "create",
@@ -184,8 +219,41 @@ mod tests {
                 "--title",
                 "v1.2.3",
                 "--notes",
-                "eg v1.2.3 for Linux x86_64.",
+                "What changed.",
             ]
         );
+    }
+
+    const CHANGELOG: &str = "# Changelog\n\n## [Unreleased]\n\n## [1.2.0] - 2027-01-02\n\n\
+        Text.\n\n### Added\n\n- A thing.\n\n## [1.1.0] - 2027-01-01\n\nOld.\n";
+
+    #[test]
+    fn the_notes_are_the_section_of_the_version() {
+        assert_eq!(
+            version_notes(CHANGELOG, "1.2.0").as_deref(),
+            Some("Text.\n\n### Added\n\n- A thing.")
+        );
+        assert_eq!(version_notes(CHANGELOG, "1.1.0").as_deref(), Some("Old."));
+        assert_eq!(version_notes(CHANGELOG, "1.2"), None);
+        assert_eq!(version_notes(CHANGELOG, "Unreleased"), None);
+    }
+
+    #[test]
+    fn a_tag_that_is_not_the_crate_version_is_refused() {
+        assert!(notes_for_tag("v1.2.0", "1.2.0", CHANGELOG).is_ok());
+        for (tag, version) in [("v1.1.0", "1.2.0"), ("1.2.0", "1.2.0"), ("v1.3.0", "1.3.0")] {
+            assert!(notes_for_tag(tag, version, CHANGELOG).is_err(), "{tag}");
+        }
+    }
+
+    /// So the tag of this version can be pushed at any time.
+    #[test]
+    fn this_version_has_release_notes() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let manifest = fs::read_string(root.join("Cargo.toml"))?;
+        let version = crate_version(&manifest).unwrap_or_default();
+        let changelog = fs::read_string(root.join("CHANGELOG.md"))?;
+        notes_for_tag(&format!("v{version}"), version, &changelog)?;
+        Ok(())
     }
 }

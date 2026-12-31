@@ -123,6 +123,13 @@ enum Task {
         #[arg(long)]
         asset: Option<String>,
     },
+    /// Check that a `v*` tag is the version in `Cargo.toml` and has notes in
+    /// `CHANGELOG.md`, and print the notes.
+    ReleaseNotes {
+        /// The tag. Defaults to `$GITHUB_REF_NAME`.
+        #[arg(long)]
+        tag: Option<String>,
+    },
     /// Publish `dist/` as a GitHub release with `gh` (needs `GH_TOKEN`).
     Publish {
         #[command(subcommand)]
@@ -187,6 +194,11 @@ fn run(task: Task, root: &Path) -> Result<()> {
         Task::Orient { eg } => orient(root, eg),
         Task::MergeTrial(args) => merge_trial::run(&args),
         Task::Dist { asset } => dist(root, asset),
+        Task::ReleaseNotes { tag } => {
+            let tag = arg_or_env(tag, "GITHUB_REF_NAME")?;
+            println!("{}", release_notes(root, &tag)?);
+            Ok(())
+        }
         Task::Publish { target } => publish(root, target),
     }
 }
@@ -387,6 +399,14 @@ fn dist(root: &Path, asset: Option<String>) -> Result<()> {
     sh::cmd(&shipped).arg("--version").dir(root).echo().run()
 }
 
+fn release_notes(root: &Path, tag: &str) -> Result<String> {
+    let manifest = fs::read_string(root.join("Cargo.toml"))?;
+    let version =
+        release::crate_version(&manifest).context("Cargo.toml has no `[package]` version")?;
+    let changelog = fs::read_string(root.join("CHANGELOG.md"))?;
+    release::notes_for_tag(tag, version, &changelog)
+}
+
 fn publish(root: &Path, target: PublishTarget) -> Result<()> {
     let assets = release::dist_assets(&root.join(release::DIST_DIR))?;
     match target {
@@ -409,8 +429,9 @@ fn publish(root: &Path, target: PublishTarget) -> Result<()> {
         }
         PublishTarget::Version { tag } => {
             let tag = arg_or_env(tag, "GITHUB_REF_NAME")?;
+            let notes = release_notes(root, &tag)?;
             sh::cmd("gh")
-                .args(release::version_create_args(&tag, &assets))
+                .args(release::version_create_args(&tag, &notes, &assets))
                 .dir(root)
                 .echo()
                 .run()
