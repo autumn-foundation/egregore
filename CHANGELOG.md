@@ -19,6 +19,9 @@ The section of a version is also the text of its GitHub release.
 
 - `eg query context` and `eg query subsystem` say in `unjoined_claims` how many claims cite only code that
   is not there, such as a symbol that was renamed.
+- The `freshness` of each MCP answer has `repositories`: the commit of each repository that the
+  answer is about, and the time of its last scan. A served index has no working tree to compare
+  with, so its verdict is always `unknown`.
 
 ## [0.1.0] - 2026-12-31
 

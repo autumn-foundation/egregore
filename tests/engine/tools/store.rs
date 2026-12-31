@@ -5,7 +5,9 @@ use std::path::Path;
 
 use aletheia_egregore::engine::extract::{Extractor, Repository};
 use aletheia_egregore::engine::store::{Store, ValidTime};
-use aletheia_egregore::engine::tools::{inspect_store, stamp_freshness, store_freshness};
+use aletheia_egregore::engine::tools::{
+    RadiusQuestion, blast_radius, inspect_store, stamp_freshness, store_freshness,
+};
 use serde_json::{Value, json};
 
 struct Demo {
@@ -55,6 +57,15 @@ impl Demo {
     fn commit(&self) {
         self.git(&["add", "."]);
         self.git(&["commit", "-q", "-m", "x"]);
+    }
+
+    fn head(&self) -> String {
+        let output = aletheia_egregore::git_command::git()
+            .current_dir(self.dir.path())
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
     }
 
     fn scan(&self, name: Option<&str>, seconds: i64) {
@@ -187,4 +198,54 @@ fn it_counts_what_the_store_holds() {
     let less = inspect_store(&demo.store).unwrap();
     assert_eq!(less["schema_versions"]["codegraph:Symbol:1"], 2);
     assert_eq!(less["tombstones"], 1);
+}
+
+/// A served store has several repositories and no working tree of any. So an
+/// answer names the commit that each repository it cites was read at.
+#[test]
+fn an_answer_names_the_commit_of_each_repository_that_it_cites() {
+    let demo = Demo::with_git();
+    demo.scan(Some("one"), 10);
+    let first = demo.head();
+    demo.put("src/lib.rs", "pub fn hello() {}\npub fn other() {}\n");
+    demo.commit();
+    demo.scan(Some("two"), 20);
+    let second = demo.head();
+    let nowhere = tempfile::tempdir().unwrap();
+    let stamped = |mut answer: Value| {
+        stamp_freshness(&demo.store, &mut answer, nowhere.path()).unwrap();
+        answer["freshness"].clone()
+    };
+    let scan = |freshness: &Value| -> Vec<(String, String, String)> {
+        let text = |value: &Value| value.as_str().unwrap().to_owned();
+        freshness["repositories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|repo| {
+                (
+                    text(&repo["name"]),
+                    text(&repo["head"]["sha"]),
+                    text(&repo["scanned_at"]),
+                )
+            })
+            .collect()
+    };
+    let one = ("one".to_owned(), first, "1970-01-01T00:00:10Z".to_owned());
+    let two = ("two".to_owned(), second, "1970-01-01T00:00:20Z".to_owned());
+
+    let question = RadiusQuestion {
+        handle: "bye",
+        depth: None,
+        repo: None,
+    };
+    let bye = stamped(blast_radius(&demo.store, &question).unwrap());
+    assert_eq!(scan(&bye), std::slice::from_ref(&one));
+    assert_eq!(bye["verdict"], "unknown");
+    let message = bye["message"].as_str().unwrap();
+    assert!(message.contains("`repositories`"), "{message}");
+
+    // An answer that cites no code is about the whole store.
+    let all = stamped(json!({ "ok": true, "matches": [] }));
+    assert_eq!(scan(&all), [one, two]);
 }
