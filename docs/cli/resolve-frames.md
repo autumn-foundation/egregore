@@ -43,20 +43,57 @@ symbol.
    span-containment resolver). A hit is **`resolved`** (edge → that symbol). A
    file that exists with no enclosing symbol (optimized-out / macro-generated
    frame) is **`path_only`** (edge → the `File` node).
-2. **Module-path name only** (no usable `file:line`) → exact `Symbol`-name
-   lookup. Exactly one match is **`resolved`**; two or more is **`ambiguous`**,
-   and *every* candidate gets its own edge.
+2. **Module-path name only** (no usable `file:line`, as in a release build) →
+   the `Symbol` with the whole path of the frame, in the crate that the frame
+   names ([Names without a line](#names-without-a-line)). Exactly one match is
+   **`resolved`**; two or more is **`ambiguous`**, and *every* candidate gets its
+   own edge. No match is **`unresolved`**.
 3. **A repo-relative path absent from the resolved view** (deleted / renamed
    since the log) is **`unresolved`** → the edge targets a `Diagnostic` node
    carrying the redacted frame text.
-4. **A standard-library or dependency frame** (module root `std`/`core`/`alloc`
-   /`proc_macro`/`test`/`backtrace`, or a file under `/rustc/`, `/registry/`,
+4. **A standard-library or dependency frame** (a name that shows no crate but
+   `std`/`core`/`alloc`/`proc_macro`/`test`/`backtrace`/`__rustc`, or a file under `/rustc/`, `/registry/`,
    `.cargo/`, `.rustup/`) is **`external`**: counted in a per-signature tally and
    minting **no** edge.
 
 `frame_resolution` is a **closed, stable** on-edge set:
 `{resolved, ambiguous, path_only, unresolved}`. `external` is a tally class, not
 an edge label.
+
+## Names without a line
+
+A release build has no debug information by default, so its frames have a name
+and no `at file:line` (issue #839). The name is matched as a whole:
+
+| In the frame | Rule |
+| --- | --- |
+| `app::store::load` | The function `load` in the module `store` of the crate `app`. Never a `load` somewhere else. |
+| The crate | The package name, with `_` for `-`. A file in `src/bin`, `tests`, `examples` or `benches` is a crate of its own. |
+| `<app::Pool as app::Job>::run`, `app::a::<impl app::Job for app::Pool>::run` | The method in the `impl` block for that type and trait. Generic arguments tell `From<A>` from `From<B>`. |
+| `<fn(app::a::P) -> u8 as app::Job>::go`, `<dyn core::ops::function::Fn<(app::a::P,), Output = u8> as app::Job>::go` | The method in the block for `fn(a::P) -> u8`, or for `dyn Fn(a::P) -> u8`. Each input, the output, `unsafe`, the ABI, each trait and each associated type must fit. |
+| `app::Job::stop`, `<app::Pool as app::Job>::stop` | The default method of the trait, when no block of the type has the method. |
+| `app::load::{closure#0}` | A closure counts as the function that it is in. |
+| `app::outer::inner` | A function in a function. |
+| `0x5589… - app[75c4…]::load`, `app::load::h8d27…` | `RUST_BACKTRACE=full`: the address and the hashes are left out. |
+| `exported` | A name without a path is the whole name of a symbol. `main` with an address is the C function that starts the program, so it is `external`. |
+
+- **An unknown crate is `unresolved`, not `external`.** The code graph does not
+  say that a crate is a dependency, only that no package here has the name.
+- **A library or a program that `[lib]` or `[[bin]]` names differently from its
+  package is an unknown crate.** The graph has the names of packages only. Its
+  frames are `unresolved` unless they have a line.
+- A crate is not checked for a symbol without a package, as in a graph from
+  before issue #117.
+- **What cannot be told apart is not guessed.** When an `impl` block writes a
+  type by an imported name, and the crate has several types with that name, the
+  frame is `unresolved`. So is a function that a macro or a `derive` makes, a
+  function in a submodule of a test target, and a name that is cut off at 200
+  characters.
+- A trait that the source writes without a path (`impl Write for Pool`) is taken
+  for the one in the frame. The scan does not follow the import to its crate.
+
+To get lines in a release build, set `debug = "line-tables-only"` in
+`[profile.release]`.
 
 ## Span signatures
 

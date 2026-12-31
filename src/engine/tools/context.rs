@@ -2,11 +2,13 @@
 
 use crate::engine::store::read::{Entry, Way};
 use crate::engine::store::{EdgeLabel, Store, Value as Stored};
-use crate::evidence_answers::tool_symbol_context_from_records_with_candidate;
+use crate::evidence_answers::{tell_deleted_code, tool_symbol_context_from_records_with_candidate};
 use crate::ir::{EdgeLabel as Relation, GraphRecord};
+use crate::query::HandleScope;
 use serde_json::{Value, json};
 
 use crate::engine::tools::error::ToolError;
+use crate::engine::tools::gone::{before, gone};
 use crate::engine::tools::records::{Records, record_id};
 use crate::engine::tools::view::{View, by_id, id_of, repo_name};
 use crate::engine::tools::{handle, questions, reports, row};
@@ -35,11 +37,16 @@ pub fn symbol_context(
     }
     let view = View::new(store)?;
     if let Some(candidate) = candidate {
-        let Some(symbol) = picked(&view, candidate)? else {
-            let about = json!({ "candidate": row::clean(candidate) });
-            return Ok(row::error("no_match", None, about));
-        };
-        return context(&view, &symbol);
+        let found = picked(&view, candidate)?;
+        // Two repositories can have the same code at one place. That names none.
+        let mut live = found.iter().filter(|symbol| symbol.live);
+        if let (Some(symbol), None) = (live.next(), live.next()) {
+            return context(&view, symbol);
+        }
+        let about = json!({ "candidate": row::clean(candidate) });
+        let mut answer = row::error("no_match", None, about);
+        tell_deleted(&view, &found, &mut answer)?;
+        return Ok(answer);
     }
     let found = handle::named(&view, name)?;
     let live = found.iter().filter(|symbol| symbol.live).collect();
@@ -53,6 +60,7 @@ pub fn symbol_context(
                 format!("the code no longer has this symbol since {time}; symbol_at reads it")
             });
             let mut answer = row::error("no_match", message.as_deref(), about);
+            tell_deleted(&view, &found, &mut answer)?;
             handle::suggest(&view, name, None, &mut answer)?;
             Ok(answer)
         }
@@ -60,34 +68,70 @@ pub fn symbol_context(
     }
 }
 
-/// The live symbol that a candidate of an earlier answer names.
-fn picked(view: &View<'_>, candidate: &str) -> Result<Option<Entry>, ToolError> {
+/// Adds the symbols of `found` that are gone to a refusal, with what deleted
+/// each one.
+fn tell_deleted(view: &View<'_>, found: &[Entry], answer: &mut Value) -> Result<(), ToolError> {
+    let gone = found.iter().filter(|symbol| !symbol.live).collect();
+    let mut gone: Vec<&Entry> = handle::without_modules(gone, |symbol| symbol);
+    gone.sort_by_key(|symbol| symbol.key());
+    let records = Records::around(view, gone.iter().map(|symbol| symbol.id()), 0, 0)?;
+    let mut rows = Vec::new();
+    for symbol in gone {
+        // The rule for one record ID gives the row of one symbol.
+        let mut told = json!({ "error": {} });
+        let id = record_id(symbol);
+        tell_deleted_code(&mut told, &records.list, &[], &id, HandleScope::Symbols);
+        if let Some(Value::Array(told)) = told["error"].get_mut("deleted").map(Value::take) {
+            rows.extend(told);
+        }
+    }
+    if !rows.is_empty() {
+        answer["error"]["deleted"] = json!(records.shown(rows));
+    }
+    Ok(())
+}
+
+/// The symbols that a candidate of an earlier answer names, deleted or not.
+fn picked(view: &View<'_>, candidate: &str) -> Result<Vec<Entry>, ToolError> {
     if let Some(entry) = by_id(view.store, candidate)? {
         let is_symbol = entry.label == crate::engine::store::NodeLabel::Symbol;
-        return Ok((entry.live && is_symbol).then_some(entry));
+        return Ok(is_symbol.then_some(entry).into_iter().collect());
     }
     let Some((path, _)) = candidate.rsplit_once(':') else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
-    let mut found = None;
+    let mut symbols = Vec::new();
     for repo in view.repos() {
         let path = format!("{}/{path}", repo_name(repo));
         let with = [("path", Stored::from(path))];
-        for symbol in questions::SYMBOLS_IN.ask(view.store, &with)? {
-            if symbol.live && place(view, &symbol)? == candidate {
-                // Two repositories can have the same code. That names none.
-                if found.replace(symbol).is_some() {
-                    return Ok(None);
-                }
+        symbols.extend(questions::SYMBOLS_IN.ask(view.store, &with)?);
+    }
+    symbols.sort_by_key(Entry::id);
+    symbols.dedup_by_key(|symbol| symbol.id());
+    // The place of deleted code is in the past, which costs more to read.
+    for live in [true, false] {
+        let mut found = Vec::new();
+        for symbol in symbols.iter().filter(|symbol| symbol.live == live) {
+            if place(view, symbol)? == candidate {
+                found.push(symbol.clone());
             }
         }
+        if !found.is_empty() {
+            return Ok(found);
+        }
     }
-    Ok(found)
+    Ok(Vec::new())
 }
 
 fn place(view: &View<'_>, symbol: &Entry) -> Result<String, ToolError> {
-    let path = view.path(symbol)?.unwrap_or_default();
-    Ok(row::place_handle(path, view.span(symbol)?))
+    if symbol.live {
+        let path = view.path(symbol)?.unwrap_or_default();
+        return Ok(row::place_handle(path, view.span(symbol)?));
+    }
+    let at = before(symbol);
+    let path = view.path_at(symbol, Some(at))?.unwrap_or_default();
+    let span = gone(view, symbol)?.and_then(|gone| gone.span);
+    Ok(row::place_handle(path, span))
 }
 
 /// Several symbols have the name. The answer lists them and picks none

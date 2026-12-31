@@ -1108,59 +1108,6 @@ fn unwrap_expect_query_is_read_only() {
     );
 }
 
-/// The lane's read-only guarantee must hold for the embedded store too:
-/// opening the engine in place re-persists index files, so the `--data-dir`
-/// path must read from a throwaway copy and leave the live store
-/// byte-for-byte untouched.
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn unwrap_expect_query_is_read_only_for_embedded_store() {
-    let (temp, graph) = fixture_scanned();
-    let data_dir = temp.path().join("store");
-
-    egregore()
-        .arg("ingest")
-        .arg(&graph)
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success();
-
-    let bytes_before = dir_contents(&data_dir);
-
-    egregore()
-        .args(["query", "unwrap-expect", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success();
-
-    assert_eq!(
-        dir_contents(&data_dir),
-        bytes_before,
-        "querying must leave the live embedded store byte-for-byte untouched"
-    );
-}
-
-/// Recursive path -> content map for byte-exact store comparisons.
-#[cfg(feature = "embedded-aletheiadb")]
-fn dir_contents(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
-    let mut contents = std::collections::BTreeMap::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for entry in fs::read_dir(&dir).expect("dir should read") {
-            let entry = entry.expect("dir entry");
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else {
-                let bytes = fs::read(&path).expect("file should read");
-                contents.insert(path.display().to_string(), bytes);
-            }
-        }
-    }
-    contents
-}
-
 fn dir_listing(root: &Path) -> Vec<String> {
     let mut entries = Vec::new();
     let mut stack = vec![root.to_path_buf()];
@@ -1225,42 +1172,3 @@ fn unwrap_expect_enclosing_symbol_is_explicit_null_when_top_level() {
 // ---------------------------------------------------------------------------
 // Embedded store round-trip
 // ---------------------------------------------------------------------------
-
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn unwrap_expect_round_trips_through_embedded_store() {
-    let (temp, graph) = fixture_scanned();
-    let data_dir = temp.path().join("store");
-
-    egregore()
-        .arg("ingest")
-        .arg(&graph)
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success();
-
-    let output = egregore()
-        .args(["query", "unwrap-expect", "--data-dir"])
-        .arg(&data_dir)
-        .output()
-        .expect("query should execute");
-    assert!(
-        output.status.success(),
-        "embedded query failed\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let envelope: Value =
-        serde_json::from_slice(&output.stdout).expect("stdout should be one JSON envelope");
-    assert_eq!(envelope["counts"]["total"], 4);
-    let tuples = site_tuples(&envelope);
-    assert_eq!(
-        tuples
-            .iter()
-            .filter(|(_, context, _, _)| context == "test")
-            .count(),
-        2,
-        "call_context must round-trip through the embedded adapter"
-    );
-}

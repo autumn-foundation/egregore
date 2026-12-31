@@ -32,7 +32,7 @@ pub(crate) fn query_clone_divergence_cmd(
         query::NEAR_CLONES_MIN_TOKENS_FLOOR,
         query::NEAR_CLONES_MIN_TOKENS_CEILING,
     );
-    match query::clone_divergence(records, index, options) {
+    match query::clone_divergence_held(records, &held_snapshots(), index, options) {
         Ok(answer) => {
             match format {
                 OutputFormat::Json => {

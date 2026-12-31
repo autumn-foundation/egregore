@@ -877,6 +877,325 @@ fn a_capitalised_name_is_a_constant_only_when_one_is_known() {
     );
 }
 
+/// The outcome in `g` when it is asked about `K { A, B }` with the arms
+/// `K::A` and `{name}`. Every case was compiled with a third variant: rustc
+/// reports E0004 for those that say `stops_compiling` and no others.
+fn lowercase_arm(files: &[(&str, &str)]) -> Vec<String> {
+    let mut files = files.to_vec();
+    files.push((
+        "src/k.rs",
+        "#[derive(PartialEq, Eq)]\npub enum K { A, B }\n",
+    ));
+    rows(&files, "K")
+        .iter()
+        .map(|line| line.split(' ').nth(1).unwrap().to_owned())
+        .collect()
+}
+
+const G: &str = "pub fn g(k: K) { match k { K::A => {}, fallback => {} } }";
+const FALLBACK: &str = "pub const fallback: K = K::B;";
+
+#[test]
+fn a_lowercase_constant_in_scope_is_no_catch_all() {
+    let same_file = format!("mod k; use k::K; {FALLBACK} {G}");
+    let in_a_module = format!("mod k; mod m {{ use crate::k::K; {FALLBACK} {G} }}");
+    let above = format!("mod k; use k::K; const fallback: K = K::B; mod m {{ use super::*; {G} }}");
+    let in_the_body = "mod k; use k::K; pub fn g(k: K) { const fallback: K = K::B; \
+        match k { K::A => {}, fallback => {} } }";
+    let around_a_macro = "mod k; use k::K; pub fn g(k: K) -> bool { const fallback: K = K::B; \
+        vec![match k { K::A => true, fallback => false }][0] }";
+    let in_a_field = format!(
+        "mod k; use k::K; pub struct S {{ fallback: K }} {FALLBACK} \
+         pub fn g(s: S) {{ match s {{ S {{ fallback: K::A }} => {{}}, S {{ fallback }} => {{}} }} }}"
+    );
+    for source in [
+        same_file.as_str(),
+        &in_a_module,
+        &above,
+        in_the_body,
+        around_a_macro,
+        &in_a_field,
+    ] {
+        assert_eq!(
+            lowercase_arm(&[("src/lib.rs", source)]),
+            ["stops_compiling"],
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn an_imported_lowercase_constant_is_no_catch_all() {
+    let constants = format!("use crate::k::K; {FALLBACK} pub const OTHER: K = K::B;");
+    for (import, reexport) in [
+        ("use crate::c::fallback;", ""),
+        ("use c::fallback;", ""),
+        ("use c::{fallback, OTHER};", ""),
+        ("use c::*;", ""),
+        ("use c::OTHER as fallback;", ""),
+        ("use d::fallback;", "pub use crate::c::fallback;"),
+        ("use d::fallback;", "pub use super::c::*;"),
+        ("use d::fallback;", "pub use crate::c::OTHER as fallback;"),
+    ] {
+        let user = format!("mod k; mod c; mod d; use k::K; {import} {G}");
+        let files = [
+            ("src/lib.rs", user.as_str()),
+            ("src/c.rs", &constants),
+            ("src/d.rs", reexport),
+        ];
+        assert_eq!(
+            lowercase_arm(&files),
+            ["stops_compiling"],
+            "{import} {reexport}"
+        );
+    }
+    for import in ["c::fallback", "c::*", "c::OTHER as fallback"] {
+        let in_the_body = format!(
+            "mod k; mod c; use k::K; pub fn g(k: K) {{ use crate::{import}; \
+             {{ match k {{ K::A => {{}}, fallback => {{}} }} }} }}"
+        );
+        assert_eq!(
+            lowercase_arm(&[("src/lib.rs", &in_the_body), ("src/c.rs", &constants)]),
+            ["stops_compiling"],
+            "{import} in the body"
+        );
+    }
+    // The import stands in the module above another file.
+    let root = "mod k; mod c; mod m; use k::K; use c::fallback;";
+    let child = format!("use super::*; {G}");
+    assert_eq!(
+        lowercase_arm(&[
+            ("src/lib.rs", root),
+            ("src/c.rs", &constants),
+            ("src/m.rs", &child)
+        ]),
+        ["stops_compiling"]
+    );
+}
+
+#[test]
+fn a_binding_named_like_a_constant_elsewhere_is_a_catch_all() {
+    let constants = format!("use crate::k::K; {FALLBACK}");
+    for (what, source) in [
+        ("another file", format!("mod k; mod c; use k::K; {G}")),
+        (
+            "an associated constant",
+            format!("mod k; mod c; use k::K; pub struct S; impl S {{ {FALLBACK} }} {G}"),
+        ),
+        (
+            "a constant of a trait",
+            format!("mod k; mod c; use k::K; pub trait T {{ const fallback: K; }} {G}"),
+        ),
+        (
+            "the module above, without a glob",
+            format!("mod k; mod c; {FALLBACK} use k::K; mod m {{ use crate::k::K; {G} }}"),
+        ),
+        (
+            "a module below",
+            format!("mod k; mod c; use k::K; mod m {{ use crate::k::K; {FALLBACK} }} {G}"),
+        ),
+        (
+            "an import of a module below",
+            format!("mod k; mod c; use k::K; mod m {{ pub use crate::c::fallback; }} {G}"),
+        ),
+        (
+            "another function",
+            format!("mod k; mod c; use k::K; fn h() {{ const fallback: K = K::B; }} {G}"),
+        ),
+        (
+            "an import in another function",
+            format!("mod k; mod c; use k::K; fn h() {{ use crate::c::fallback; }} {G}"),
+        ),
+        (
+            "a block that has ended",
+            "mod k; mod c; use k::K; pub fn g(k: K) { { const fallback: K = K::B; } \
+             match k { K::A => {}, fallback => {} } }"
+                .to_owned(),
+        ),
+        (
+            "an import in a block that has ended",
+            "mod k; mod c; use k::K; pub fn g(k: K) { { use crate::c::fallback; } \
+             match k { K::A => {}, fallback => {} } }"
+                .to_owned(),
+        ),
+        (
+            "a private constant behind a glob",
+            format!(
+                "mod k; mod c; mod p {{ const fallback: super::K = super::K::B; }} \
+                     use k::K; use p::*; {G}"
+            ),
+        ),
+        (
+            "a private import behind a glob",
+            format!("mod k; mod c; mod p {{ use crate::c::fallback; }} use k::K; use p::*; {G}"),
+        ),
+        (
+            "a nearer import of a function",
+            format!(
+                "mod k; mod c; mod d; use k::K; {FALLBACK} pub fn g(k: K) {{ \
+                 use crate::d::fallback; match k {{ K::A => {{}}, fallback => {{}} }} }}"
+            ),
+        ),
+        (
+            "an imported function",
+            format!("mod k; mod c; mod d; use k::K; use d::fallback; {G}"),
+        ),
+        (
+            "an imported module",
+            format!("mod k; mod c; mod d; use k::K; use d::inner::fallback; {G}"),
+        ),
+    ] {
+        let functions = "pub fn fallback() {} pub mod inner { pub mod fallback {} }";
+        let files = [
+            ("src/lib.rs", source.as_str()),
+            ("src/c.rs", &constants),
+            ("src/d.rs", functions),
+        ];
+        assert_eq!(lowercase_arm(&files), ["absorbed"], "{what}");
+    }
+}
+
+/// The files around `source`: the constant, a function and a module of the same
+/// name, and modules that open a glob beside a function of their own.
+fn beside_a_glob(source: &str) -> Vec<String> {
+    let constants = format!("use crate::k::K; {FALLBACK} pub mod fallback {{}}");
+    let root = format!("mod k; mod c; mod d; mod e; mod t; use k::K; {source}");
+    lowercase_arm(&[
+        ("src/lib.rs", &root),
+        ("src/c.rs", &constants),
+        (
+            "src/d.rs",
+            "pub fn fallback() {} pub fn other() {} pub mod inner { pub mod fallback {} }",
+        ),
+        (
+            "src/e.rs",
+            "pub mod public { pub use crate::c::*; pub fn fallback() {} }
+             pub mod private { pub use crate::c::*; fn fallback() {} }
+             pub mod constant { pub use crate::c::*; const fallback: u8 = 1; }
+             pub mod import { pub use crate::c::*; use crate::d::fallback; }",
+        ),
+        (
+            "src/t.rs",
+            "pub struct fallback { pub x: u8 } pub enum other {} pub struct Thing { pub x: u8 }
+             pub mod renamed { pub use super::Thing as fallback; pub use super::Thing as middle; }
+             pub mod module { pub use crate::d::inner::fallback; }
+             pub mod glob { pub use super::*; pub use super::circle::*; }
+             pub mod circle { pub use super::glob::*; }",
+        ),
+    ])
+}
+
+#[test]
+fn a_function_hides_a_lowercase_constant_behind_a_glob() {
+    for source in [
+        format!("use c::*; fn fallback() {{}} {G}"),
+        format!("use c::*; use d::fallback; {G}"),
+        format!("use {{c::*, d::fallback}}; {G}"),
+        format!("use c::*; use d::other as fallback; {G}"),
+        format!("use e::public::*; {G}"),
+        format!("use e::public::fallback; {G}"),
+        format!("use e::private::*; {G}"),
+        format!("use e::constant::*; {G}"),
+        format!("use e::import::*; {G}"),
+        in_the_body("fn fallback() {} use crate::c::*;"),
+        in_the_body("use crate::d::fallback; use crate::c::*;"),
+        format!("use c::*; {}", in_the_body("fn fallback() {}")),
+        format!("{FALLBACK} {}", in_the_body("use crate::d::*;")),
+    ] {
+        assert_eq!(beside_a_glob(&source), ["absorbed"], "{source}");
+    }
+}
+
+#[test]
+fn what_is_no_nearer_value_does_not_hide_a_lowercase_constant() {
+    for source in [
+        format!("use c::*; mod fallback {{}} {G}"),
+        format!("use c::*; use d::inner::fallback; {G}"),
+        format!("use c::*; use t::fallback; {G}"),
+        format!("use c::*; use t::other as fallback; {G}"),
+        format!("use c::*; use t::renamed::fallback; {G}"),
+        format!("use c::*; use t::renamed::middle as fallback; {G}"),
+        format!("use c::*; use t::module::fallback; {G}"),
+        format!("use c::*; use t::glob::fallback; {G}"),
+        format!("use c::*; pub struct S; impl S {{ pub fn fallback() {{}} }} {G}"),
+        format!("use c::*; pub trait T {{ fn fallback(); }} {G}"),
+        format!("use c::*; pub fn h() {{ fn fallback() {{}} }} {G}"),
+        format!("use c::*; pub mod m {{ pub fn fallback() {{}} }} {G}"),
+        format!("fn fallback() {{}} mod m {{ use crate::c::*; use crate::k::K; {G} }}"),
+        format!("fn fallback() {{}} {}", in_the_body("use crate::c::*;")),
+        format!(
+            "{FALLBACK} {}",
+            in_the_body("use crate::d::inner::fallback;")
+        ),
+        format!("use c::*; {}", in_the_body("{ fn fallback() {} }")),
+    ] {
+        assert_eq!(beside_a_glob(&source), ["stops_compiling"], "{source}");
+    }
+}
+
+#[test]
+fn an_import_that_is_not_followed_leaves_a_lowercase_constant_unclear() {
+    for source in [
+        format!("use c::*; use std::mem::swap as fallback; {G}"),
+        format!("use c::*; use std::mem as m; use m::swap as fallback; {G}"),
+        format!("use c::*; use t as alias; use alias::Thing as fallback; {G}"),
+        in_the_body("use std::fmt as fallback; use crate::c::*;"),
+        format!(
+            "{FALLBACK} {}",
+            in_the_body("use std::mem::swap as fallback;")
+        ),
+        format!("mod m {{ pub use crate::c::*; use std::fmt as fallback; }} use m::*; {G}"),
+    ] {
+        assert_eq!(beside_a_glob(&source), ["unclear"], "{source}");
+    }
+    // Without a constant behind it, the name is a binding either way.
+    let source = format!("use std::mem::swap as fallback; {G}");
+    assert_eq!(beside_a_glob(&source), ["absorbed"]);
+}
+
+/// `g` with `items` at the top of its body.
+fn in_the_body(items: &str) -> String {
+    format!("pub fn g(k: K) {{ {items} match k {{ K::A => {{}}, fallback => {{}} }} }}")
+}
+
+#[test]
+fn a_lowercase_constant_of_another_target_is_not_in_scope() {
+    let library = format!("pub mod k; use k::K; {FALLBACK}");
+    let binary = format!("use match_fix::k::K; fn main() {{}} mod m {{ use super::*; {G} }}");
+    let found = |import: &str| {
+        let binary = format!("{import} {binary}");
+        lowercase_arm(&[("src/lib.rs", &library), ("src/main.rs", &binary)])
+    };
+    assert_eq!(found(""), ["absorbed"]);
+    assert_eq!(found("use match_fix::fallback;"), ["stops_compiling"]);
+    // A module in a file of its own belongs to the root that declares it.
+    let globbed = format!("use crate::*; {G}");
+    let of_the_binary = |import: &str| {
+        let binary = format!("mod m; use match_fix::k::K; {import} fn main() {{}}");
+        lowercase_arm(&[
+            ("src/lib.rs", &library),
+            ("src/main.rs", &binary),
+            ("src/m.rs", &globbed),
+        ])
+    };
+    assert_eq!(of_the_binary(""), ["absorbed"]);
+    assert_eq!(
+        of_the_binary("use match_fix::fallback;"),
+        ["stops_compiling"]
+    );
+    let crate_root = format!("use crate::fallback; {G}");
+    let binary = format!("mod m; use match_fix::k::K; {FALLBACK} fn main() {{}}");
+    let module = format!("use super::*; {crate_root}");
+    assert_eq!(
+        lowercase_arm(&[
+            ("src/lib.rs", "pub mod k;"),
+            ("src/main.rs", &binary),
+            ("src/m.rs", &module)
+        ]),
+        ["stops_compiling"]
+    );
+}
+
 #[test]
 fn a_reexported_variant_is_followed() {
     let found = |reexport: &str, names: &str, user: &str| {

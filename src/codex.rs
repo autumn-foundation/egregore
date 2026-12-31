@@ -636,7 +636,7 @@ pub fn import_codex(path: &Path, opts: &ImportOptions) -> Result<Graph> {
 
     // Determine metadata from flavor header.
     // Timestamps are validated before use; malformed values fall back to DEFAULT_TIMESTAMP
-    // so that a bad header field never propagates invalid dates into daemon-visible records.
+    // so that a bad header field never propagates invalid dates into the stored records.
     let (header_model, header_timestamp) = match &grouped.flavor {
         SessionFlavor::Session(h) => (
             h.model.clone(),
@@ -1254,7 +1254,7 @@ fn emit_malformed_lines_diagnostic(graph: &mut Graph, count: usize, run_id: &str
 // ── Command helpers ───────────────────────────────────────────────────────────
 
 fn tool_kind_for(tool_name: &str, cmd_parts: &[String]) -> String {
-    // Values must be in daemon's TOOL_KIND_VALUES:
+    // Values must be in the write path's TOOL_KIND_VALUES:
     // bash | file_edit | file_read | search | network_request | code_execution | other
     match tool_name {
         "shell" => {

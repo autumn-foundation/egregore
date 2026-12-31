@@ -145,7 +145,7 @@ pub(crate) fn transitive_row_json<'a>(
 /// How a fallible `--at`/`--as-of` commit-view resolution failed: the typed
 /// payload to print, the CLI exit code the verb must use, and which stream
 /// the payload goes to (`true` = stdout for error envelopes, `false` =
-/// stderr for usage diagnostics). Lets the daemon verb (issue #126) reuse
+/// stderr for usage diagnostics). Lets the MCP tool (issue #126) reuse
 /// the same resolution without process-exiting.
 pub(crate) struct CommitViewFailure {
     pub payload: serde_json::Value,

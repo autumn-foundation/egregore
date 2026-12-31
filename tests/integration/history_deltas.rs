@@ -3,8 +3,7 @@
 //! Per-commit history deltas (ADR 0009).
 //!
 //! `eg scan-history` writes only what changed at each commit. These tests pin
-//! the reader contract: every lane answers over a delta graph, and over a
-//! store it was ingested into, exactly as over a full-copy replay of the same
+//! the reader contract: every lane answers over a delta graph exactly as over a full-copy replay of the same
 //! history, at every commit, including deleted and re-added symbols; and a
 //! resumed replay continues the chain.
 
@@ -163,19 +162,6 @@ fn scan_history(repo: &Path, out: &Path, resume_from: Option<&Path>) {
     assert_eq!(code, 0, "scan-history {args:?}");
 }
 
-fn ingest(graph: &Path, data_dir: &Path) {
-    let (_, code) = eg(&[
-        "ingest",
-        path_arg(graph),
-        "--adapter",
-        "embedded",
-        "--data-dir",
-        path_arg(data_dir),
-        "--no-index",
-    ]);
-    assert_eq!(code, 0, "ingest {}", graph.display());
-}
-
 fn assert_same_answers(got: &[(String, String, i32)], want: &[(String, String, i32)]) {
     assert_eq!(got.len(), want.len());
     for (got, want) in got.iter().zip(want) {
@@ -256,16 +242,6 @@ fn delta_history_answers_like_the_full_copy_replay() {
 
     let reference = answers(&["--graph", path_arg(&full)], &shas);
     assert_same_answers(&answers(&["--graph", path_arg(&delta)], &shas), &reference);
-
-    // A store the deltas were ingested into answers like the `--graph` read.
-    if cfg!(feature = "embedded-aletheiadb") {
-        let delta_store = temp.path().join("delta-store");
-        ingest(&delta, &delta_store);
-        assert_same_answers(
-            &answers(&["--data-dir", path_arg(&delta_store)], &shas),
-            &reference,
-        );
-    }
 }
 
 #[test]
@@ -322,8 +298,7 @@ fn resumed_replay_continues_the_delta_chain() {
         fs::read_to_string(&fresh).expect("fresh")
     );
 
-    // Ingesting only the new commits' lines on top of the frontier store
-    // answers like the fresh store (the serve feed's incremental path).
+    // The first new commit goes on from the last one of the frontier.
     let frontier_text = fs::read_to_string(&frontier).expect("frontier");
     let prior: std::collections::BTreeSet<&str> = frontier_text.lines().collect();
     let resumed_text = fs::read_to_string(&resumed).expect("resumed");
@@ -342,34 +317,17 @@ fn resumed_replay_continues_the_delta_chain() {
         first_new_marker.retired.iter().any(|id| id.contains(':')),
         "the tip's commit node is retired"
     );
-    if !cfg!(feature = "embedded-aletheiadb") {
-        return;
-    }
-    let increment = temp.path().join("increment.jsonl");
-    fs::write(&increment, format!("{}\n", new_lines.join("\n"))).expect("write increment");
-    let store = temp.path().join("store");
-    ingest(&frontier, &store);
-    ingest(&increment, &store);
-    assert_same_answers(
-        &answers(&["--data-dir", path_arg(&store)], &shas),
-        &answers(&["--graph", path_arg(&fresh)], &shas),
-    );
 }
 
 #[test]
-fn a_shifted_history_window_ingests_over_the_earlier_window() {
-    // The serve feed's bounded replay: each run replays the newest commits
-    // only, so the window's first commit is re-rooted (a full copy with an
-    // empty marker) when the window moves. Its commit node is then stored
-    // twice at one commit, and an edge of a later commit that names it
-    // must still resolve.
-    if !cfg!(feature = "embedded-aletheiadb") {
-        return;
-    }
+fn a_shifted_history_window_reads_after_the_earlier_window() {
+    // Each run replays the newest commits only, so the window's first commit
+    // is re-rooted (a full copy with an empty marker) when the window moves.
+    // Its commit node is then there twice at one commit, and an edge of a
+    // later commit that names it must still resolve.
     let temp = tempfile::tempdir().expect("temp");
     let repo = temp.path().join("repo");
     let mut shas = seed_first_commits(&repo);
-    let store = temp.path().join("store");
     let first = temp.path().join("first.jsonl");
     let (_, code) = eg(&[
         "scan-history",
@@ -382,7 +340,6 @@ fn a_shifted_history_window_ingests_over_the_earlier_window() {
     ]);
     assert_eq!(code, 0, "first window");
     // Commits 1..=3; the shifted window is 3..=5, so commit 3 overlaps.
-    ingest(&first, &store);
 
     shas.extend(seed_later_commits(&repo));
     let shifted = temp.path().join("shifted.jsonl");
@@ -396,7 +353,9 @@ fn a_shifted_history_window_ingests_over_the_earlier_window() {
         "--no-index",
     ]);
     assert_eq!(code, 0, "shifted window");
-    ingest(&shifted, &store);
+    let both = temp.path().join("both.jsonl");
+    let read = |path: &Path| fs::read_to_string(path).expect("graph");
+    fs::write(&both, read(&first) + &read(&shifted)).expect("write");
 
     let head = shas.last().expect("head");
     let (stdout, code) = eg(&[
@@ -405,8 +364,8 @@ fn a_shifted_history_window_ingests_over_the_earlier_window() {
         "util::other",
         "--at",
         head,
-        "--data-dir",
-        path_arg(&store),
+        "--graph",
+        path_arg(&both),
     ]);
     assert_eq!(code, 0, "{stdout}");
     assert!(stdout.contains(head.as_str()), "{stdout}");

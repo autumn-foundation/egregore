@@ -236,6 +236,10 @@ fn scanned(records: &[GraphRecord]) -> Facts {
                     ),
                 );
             }
+            NodeKind::Diagnostic if name == "syntax_error" => {
+                let places = summary.split(' ').nth(2).unwrap_or_default();
+                facts.say("marks", format!("{path} {at} broken {places}"));
+            }
             NodeKind::Diagnostic if summary.starts_with("unsupported macro") => {
                 facts.say("outside macros", format!("{path} {name} {at}"));
             }
@@ -371,6 +375,7 @@ fn stored(store: &Store, repo: &NodeRef) -> Outcome<Facts> {
                 match mark {
                     Mark::Panic { call, test } => format!("{path} {at} panic {call} {test}"),
                     Mark::Unsafe { what } => format!("{path} {at} unsafe {what}"),
+                    Mark::Broken { places } => format!("{path} {at} broken {places}"),
                     Mark::Debt { category, note } => {
                         format!("{path} {at} debt {category} {note}")
                     }

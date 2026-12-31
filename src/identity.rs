@@ -63,7 +63,7 @@ pub fn compute_repository_identity(
 
     // Case 1: .git with at least one non-local remote → use lowest-name-sorted remote URL.
     // Case 1b: all remotes are machine-local (file://, /path, ../rel) → skip Case 2 and go
-    //   directly to Case 3 (LocalPath) so the daemon's local-path shared-store guard applies.
+    //   directly to Case 3 (LocalPath) so the write path's local-path shared-store guard applies.
     //   LocalRootCommit is intentionally skipped: root commits are shared across unrelated forks
     //   that clone the same template, so they are not a reliable shared-store-safe identity.
     let all_local_remotes = match git_canonical_remote_url(repo_root) {
@@ -397,6 +397,52 @@ pub fn working_tree_snapshot_excluding(
         // never silently downgraded to clean (which could report a false `fresh`).
         let dirty = git_tree_dirty(repo_root, exclude_rel).unwrap_or(true);
         (SnapshotHead::Commit { sha }, dirty)
+    })
+}
+
+/// Whether the working tree has something besides `HEAD` that a scan reads.
+///
+/// The dirty probe is about cited source. It leaves out Cargo manifests, and a
+/// scan reads them. It reads a `Cargo.lock` also when Git does not track it, and
+/// it takes its scope from `egregore.toml`, which counts in each state too.
+/// An unknown state counts as an edit.
+#[must_use]
+pub fn working_tree_has_edits(repo_root: &Path) -> bool {
+    let mut command = read_only_git(repo_root);
+    command.args([
+        "status",
+        "--porcelain",
+        "-z",
+        "--no-renames",
+        "--untracked-files=all",
+        "--ignore-submodules=all",
+    ]);
+    let Ok(output) = command.output() else {
+        return true;
+    };
+    if !output.status.success() {
+        return true;
+    }
+    let is_read = |state: &[u8], path: &str| {
+        let name = path.rsplit('/').next().unwrap_or_default();
+        if name == crate::project_config::CONFIG_FILE_NAME {
+            return true;
+        }
+        let is_read = if state == b"??" {
+            name == "Cargo.lock"
+        } else {
+            matches!(name, "Cargo.toml" | "Cargo.lock")
+                || crate::extract::language_of(path).is_some()
+        };
+        is_read
+            && !path.split('/').any(|part| part == "target")
+            && crate::scan_scope::current().admits(path)
+    };
+    // Each entry is the state in two letters, a space and the path.
+    let mut entries = output.stdout.split(|byte| *byte == 0);
+    entries.any(|entry| {
+        let parts = entry.split_at_checked(3);
+        parts.is_some_and(|(state, path)| is_read(&state[..2], &String::from_utf8_lossy(path)))
     })
 }
 

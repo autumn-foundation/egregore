@@ -9,13 +9,12 @@
 #![allow(clippy::doc_markdown)]
 #![cfg(feature = "embedded-aletheiadb")]
 
+use aletheia_egregore::evidence_answers::{
+    tool_symbol_context_from_records, tool_task_evidence_from_records,
+};
 use aletheia_egregore::{
-    EvidenceLink, GraphRecord, NodeKind, SourceSpan,
-    ir::AGENT_MEMORY_SCHEMA_VERSION,
-    mcp::{
-        EgregoreMcpServer, tool_inspect_store_from_records, tool_symbol_context_from_records,
-        tool_task_evidence_from_records,
-    },
+    EvidenceLink, GraphRecord, NodeKind, SourceSpan, ir::AGENT_MEMORY_SCHEMA_VERSION,
+    mcp::EgregoreMcpServer,
 };
 use rmcp::ServerHandler as _;
 
@@ -199,42 +198,6 @@ fn all_tools_have_nonempty_description_and_object_input_schema() {
 
 // ── AC3: inspect_store ────────────────────────────────────────────────────────
 
-/// inspect_store must return a structured JSON object with domain counts and snapshot_timestamp.
-#[test]
-fn inspect_store_returns_structured_output() {
-    let records = fixture_records();
-    let result = tool_inspect_store_from_records(&records, &[], "2026-01-01T00:00:00Z");
-
-    assert!(
-        result["ok"].as_bool().unwrap_or(false),
-        "ok must be true; got {result}"
-    );
-    assert!(
-        result["snapshot_timestamp"].as_str().is_some(),
-        "must include snapshot_timestamp; got {result}"
-    );
-    assert!(
-        result["domain_counts"].is_object(),
-        "must include domain_counts object; got {result}"
-    );
-}
-
-/// inspect_store must return non-zero total record count for records that are present.
-#[test]
-fn inspect_store_counts_reflect_fixture_records() {
-    let records = fixture_records();
-    let result = tool_inspect_store_from_records(&records, &[], "2026-01-01T00:00:00Z");
-
-    let total = result["records"]
-        .as_u64()
-        .expect("records must be a u64 count");
-
-    assert!(
-        total >= 2,
-        "total record count must be at least 2 (one symbol + one observation); got {total}"
-    );
-}
-
 // ── AC4: symbol_context ───────────────────────────────────────────────────────
 
 /// symbol_context must return a structured response with source_facts separated from observations.
@@ -394,21 +357,6 @@ fn symbol_context_separates_source_facts_from_observations() {
     );
 }
 
-/// inspect_store must attribute records to their domain (codegraph vs agent_memory).
-#[test]
-fn inspect_store_separates_domains() {
-    let records = fixture_records();
-    let result = tool_inspect_store_from_records(&records, &[], "2026-01-01T00:00:00Z");
-
-    let domain_counts = result["domain_counts"]
-        .as_object()
-        .expect("domain_counts must be object");
-    assert!(
-        domain_counts.len() >= 2,
-        "must track at least 2 domain categories; got {domain_counts:?}"
-    );
-}
-
 // ── AC7: No bearer tokens ─────────────────────────────────────────────────────
 
 /// Tool descriptions must not contain any bearer token strings.
@@ -470,45 +418,7 @@ fn symbol_context_output_is_deterministic() {
     );
 }
 
-/// inspect_store called twice with the same inputs must return the same output.
-#[test]
-fn inspect_store_output_is_deterministic() {
-    let records = fixture_records();
-    let result1 = tool_inspect_store_from_records(&records, &[], "2026-01-01T00:00:00Z");
-    let result2 = tool_inspect_store_from_records(&records, &[], "2026-01-01T00:00:00Z");
-
-    assert_eq!(
-        result1, result2,
-        "inspect_store must be deterministic across identical calls"
-    );
-}
-
 // ── AC9: Offline operation ────────────────────────────────────────────────────
-
-/// The tool_*_from_records functions must work without a running daemon.
-/// (By definition — they accept pre-loaded records, not a data directory.)
-#[test]
-fn tool_functions_work_without_daemon() {
-    let records = fixture_records();
-
-    // None of these must panic or require network/daemon access.
-    let r1 = tool_inspect_store_from_records(&records, &[], "2026-06-04T00:00:00Z");
-    let r2 = tool_symbol_context_from_records(&records, "my_function");
-    let r3 = tool_task_evidence_from_records(&records, "task:nonexistent");
-
-    assert!(
-        r1["ok"].is_boolean(),
-        "inspect_store must return JSON with ok field"
-    );
-    assert!(
-        r2["ok"].is_boolean(),
-        "symbol_context must return JSON with ok field"
-    );
-    assert!(
-        r3["ok"].is_boolean(),
-        "task_evidence must return JSON with ok field"
-    );
-}
 
 /// Tool metadata (names, descriptions, schemas) is available without a running daemon.
 #[test]
@@ -523,34 +433,6 @@ fn tool_registration_works_without_daemon() {
 }
 
 // ── AC10: Domain categories ───────────────────────────────────────────────────
-
-/// inspect_store must label domain categories in human-readable form.
-///
-/// The `domain_counts` keys are the category labels (e.g. "Deterministic Source Facts").
-#[test]
-fn inspect_store_domain_categories_are_labeled() {
-    let records = fixture_records();
-    let result = tool_inspect_store_from_records(&records, &[], "2026-01-01T00:00:00Z");
-
-    let domain_counts = result["domain_counts"]
-        .as_object()
-        .expect("domain_counts must be object");
-
-    assert!(
-        !domain_counts.is_empty(),
-        "domain_counts must not be empty for fixture records"
-    );
-    for (key, _) in domain_counts {
-        assert!(
-            !key.is_empty(),
-            "domain category key must be a non-empty label string"
-        );
-        assert!(
-            !matches!(key.as_str(), "codegraph" | "agent_memory" | "semantic"),
-            "domain category '{key}' must be a human-readable label, not a raw domain string"
-        );
-    }
-}
 
 // ── Issue #192: ambiguous_symbol disambiguation contract ──────────────────────
 
@@ -586,7 +468,7 @@ fn ambiguous_symbol_fixture() -> Vec<GraphRecord> {
 
 #[test]
 fn symbol_context_ambiguous_name_surfaces_ambiguous_symbol_code() {
-    use aletheia_egregore::mcp::tool_symbol_context_from_records_with_candidate;
+    use aletheia_egregore::evidence_answers::tool_symbol_context_from_records_with_candidate;
 
     let records = ambiguous_symbol_fixture();
     let payload = tool_symbol_context_from_records_with_candidate(&records, "build", None);
@@ -629,7 +511,7 @@ fn symbol_context_ambiguous_name_surfaces_ambiguous_symbol_code() {
 
 #[test]
 fn symbol_context_candidate_record_id_returns_identity_pure_context() {
-    use aletheia_egregore::mcp::tool_symbol_context_from_records_with_candidate;
+    use aletheia_egregore::evidence_answers::tool_symbol_context_from_records_with_candidate;
 
     let records = ambiguous_symbol_fixture();
     let payload = tool_symbol_context_from_records_with_candidate(
@@ -662,7 +544,7 @@ fn symbol_context_candidate_record_id_returns_identity_pure_context() {
 
 #[test]
 fn symbol_context_candidate_file_span_handle_returns_identity_pure_context() {
-    use aletheia_egregore::mcp::tool_symbol_context_from_records_with_candidate;
+    use aletheia_egregore::evidence_answers::tool_symbol_context_from_records_with_candidate;
 
     let records = ambiguous_symbol_fixture();
     let payload = tool_symbol_context_from_records_with_candidate(
@@ -685,7 +567,7 @@ fn symbol_context_candidate_file_span_handle_returns_identity_pure_context() {
 
 #[test]
 fn symbol_context_unresolvable_candidate_is_no_match() {
-    use aletheia_egregore::mcp::tool_symbol_context_from_records_with_candidate;
+    use aletheia_egregore::evidence_answers::tool_symbol_context_from_records_with_candidate;
 
     let records = ambiguous_symbol_fixture();
     let payload = tool_symbol_context_from_records_with_candidate(

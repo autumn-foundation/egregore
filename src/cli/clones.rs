@@ -17,10 +17,7 @@ pub(crate) fn query_clones_cmd(
     print_clone_classes_report(&report, format)
 }
 
-/// Prints a [`query::CloneClassReport`] in the requested format. Shared by the
-/// local `--graph` / `--data-dir` path and the `--daemon` path (which
-/// round-trips the daemon-computed report through the same struct), so the two
-/// transports emit the same envelope.
+/// Prints a [`query::CloneClassReport`] in the requested format.
 pub(crate) fn print_clone_classes_report(
     report: &query::CloneClassReport,
     format: OutputFormat,
@@ -64,30 +61,4 @@ pub(crate) fn print_clone_classes_report(
         }
     }
     Ok(())
-}
-
-#[cfg(feature = "embedded-aletheiadb")]
-pub(crate) fn query_clones_via_daemon(
-    data_dir: &Path,
-    min_size: usize,
-    limit: usize,
-    repo: Option<&str>,
-    format: OutputFormat,
-) -> Result<()> {
-    let client = DaemonClient::from_data_dir(data_dir)
-        .with_context(|| format!("failed to connect to daemon at {}", data_dir.display()))?;
-    let mut params = serde_json::json!({ "limit": limit as u64, "min_size": min_size as u64 });
-    if let Some(repo) = repo {
-        params["repo"] = serde_json::json!(repo);
-    }
-    let result = client
-        .query_verb_raw("clone_classes", &params, None)
-        .map_err(|e| surface_daemon_selector_rejection(e, repo))?;
-    // The daemon returns the full report under `result.report` (plus the
-    // classes as `result.records` for row-oriented consumers); deserialize it
-    // into the shared report struct so the daemon transport prints the same
-    // envelope as the local path.
-    let report: query::CloneClassReport = serde_json::from_value(result["report"].clone())
-        .context("daemon clone_classes response missing report")?;
-    print_clone_classes_report(&report, format)
 }

@@ -16,7 +16,7 @@ use predicates::prelude::*;
 
 #[cfg(feature = "embedded-aletheiadb")]
 use aletheia_egregore::{
-    GraphRecord, NodeKind, SCHEMA_VERSION,
+    GraphRecord, NodeKind,
     ir::{AGENT_MEMORY_SCHEMA_VERSION, PROJECT_SCHEMA_VERSION},
 };
 
@@ -50,25 +50,10 @@ fn node_with_version(
     record
 }
 
-/// A small graph spanning three domains and three `(domain, kind, schema_version)`
-/// tuples: codegraph Repository + File, `agent_memory` Observation, project Task.
+/// Two reports of two domains: an `agent_memory` Observation and a project Task.
 #[cfg(feature = "embedded-aletheiadb")]
 fn mixed_domain_jsonl() -> String {
     let records = vec![
-        node_with_version(
-            "codegraph:v5:test-repo",
-            NodeKind::Repository,
-            SCHEMA_VERSION,
-            "test-repo",
-            "test repo",
-        ),
-        node_with_version(
-            "codegraph:v5:test-file",
-            NodeKind::File,
-            SCHEMA_VERSION,
-            "src/lib.rs",
-            "file record",
-        ),
         node_with_version(
             "agent_memory:v1:obs-1",
             NodeKind::Observation,
@@ -94,16 +79,7 @@ fn mixed_domain_jsonl() -> String {
 
 #[cfg(feature = "embedded-aletheiadb")]
 fn ingest_embedded(graph_path: &Path, data_dir: &Path) {
-    Command::cargo_bin("egregore")
-        .expect("binary should run")
-        .arg("ingest")
-        .arg(graph_path)
-        .arg("--adapter")
-        .arg("embedded")
-        .arg("--data-dir")
-        .arg(data_dir)
-        .assert()
-        .success();
+    crate::stored::ingest(graph_path, data_dir);
 }
 
 #[cfg(feature = "embedded-aletheiadb")]
@@ -183,9 +159,9 @@ fn review_state_transition_jsonl() -> String {
 
 #[cfg(feature = "embedded-aletheiadb")]
 #[test]
-fn inspect_data_dir_counts_review_state_transition_under_project_v1() {
+fn inspect_data_dir_counts_a_review_state_transition_as_a_review() {
     // Issue #336: a persisted ReviewStateTransition is counted by
-    // `eg inspect --data-dir` under the (project, ReviewStateTransition, 1) tuple.
+    // `eg inspect --data-dir`. The store has it as a review.
     let temp = tempfile::tempdir().expect("temp dir should be created");
     let graph_path = temp.path().join("graph.jsonl");
     let data_dir = temp.path().join("store");
@@ -199,9 +175,9 @@ fn inspect_data_dir_counts_review_state_transition_under_project_v1() {
         .as_object()
         .expect("schema_versions must be an object");
     assert_eq!(
-        versions[&format!("project:ReviewStateTransition:{PROJECT_SCHEMA_VERSION}")],
+        versions[&format!("project:Review:{PROJECT_SCHEMA_VERSION}")],
         1,
-        "inspect must count the transition under (project, ReviewStateTransition, 1): {stdout}"
+        "inspect must count the transition as a review: {stdout}"
     );
 }
 
@@ -210,7 +186,8 @@ fn inspect_data_dir_counts_review_state_transition_under_project_v1() {
 fn inspect_data_dir_defaults_to_single_line_json_with_trust_class_counts() {
     let temp = tempfile::tempdir().expect("temp dir should be created");
     let graph_path = temp.path().join("graph.jsonl");
-    let data_dir = temp.path().join("store");
+    let code = crate::stored::Code::new(&[("src/lib.rs", "pub fn leaf() {}\n")]);
+    let data_dir = code.dir();
     fs::write(&graph_path, mixed_domain_jsonl()).expect("fixture should write");
     ingest_embedded(&graph_path, &data_dir);
 
@@ -224,9 +201,8 @@ fn inspect_data_dir_defaults_to_single_line_json_with_trust_class_counts() {
     let parsed: serde_json::Value =
         serde_json::from_str(stdout.trim()).expect("default output must be valid JSON");
 
-    assert_eq!(parsed["records"], 4);
-    assert_eq!(parsed["nodes"], 4);
-    assert_eq!(parsed["edges"], 0);
+    let count = |field: &str| parsed[field].as_u64().expect("a count");
+    assert_eq!(count("records"), count("nodes") + count("edges"));
     assert_eq!(parsed["tombstones"], 0);
     assert_eq!(parsed["diagnostics"], 0);
 
@@ -235,10 +211,10 @@ fn inspect_data_dir_defaults_to_single_line_json_with_trust_class_counts() {
         .as_object()
         .expect("schema_versions must be an object");
     assert_eq!(
-        versions[&format!("codegraph:Repository:{SCHEMA_VERSION}")],
-        1
+        versions["codegraph:Repo:1"], 1,
+        "the code has the labels and the version of the store"
     );
-    assert_eq!(versions[&format!("codegraph:File:{SCHEMA_VERSION}")], 1);
+    assert_eq!(versions["codegraph:File:1"], 1);
     assert_eq!(
         versions[&format!("agent_memory:Observation:{AGENT_MEMORY_SCHEMA_VERSION}")],
         1
@@ -271,14 +247,15 @@ fn inspect_data_dir_defaults_to_single_line_json_with_trust_class_counts() {
 fn inspect_data_dir_format_text_matches_existing_inspect_style() {
     let temp = tempfile::tempdir().expect("temp dir should be created");
     let graph_path = temp.path().join("graph.jsonl");
-    let data_dir = temp.path().join("store");
+    let code = crate::stored::Code::new(&[("src/lib.rs", "pub fn leaf() {}\n")]);
+    let data_dir = code.dir();
     fs::write(&graph_path, mixed_domain_jsonl()).expect("fixture should write");
     ingest_embedded(&graph_path, &data_dir);
 
     let stdout = inspect_data_dir_stdout(&data_dir, Some("text"));
 
-    assert!(stdout.contains("records: 4"));
-    assert!(stdout.contains("nodes: 4"));
+    assert!(stdout.contains("records: "));
+    assert!(stdout.contains("nodes: "));
     assert!(stdout.contains("Deterministic Source Facts (codegraph)"));
     assert!(stdout.contains("Agent-Authored Claims (agent_memory)"));
     assert!(stdout.contains("Project/Work State (project)"));
@@ -322,8 +299,6 @@ fn inspect_data_dir_counts_match_inspect_jsonl_with_full_parity() {
         "schema_versions",
         "unknown_schema_versions",
         "domain_counts",
-        "producer_kinds",
-        "egregore_versions",
     ] {
         assert_eq!(
             store_parsed[field], jsonl_parsed[field],
@@ -353,17 +328,10 @@ fn inspect_data_dir_is_read_only_and_byte_identical_across_five_runs() {
     let graph_path = temp.path().join("graph.jsonl");
     let data_dir = temp.path().join("store");
 
-    // >= 1,000 records spanning three domains and multiple schema-version tuples
+    // >= 1,000 records of two domains
     // (issue #125 success metric fixture).
     let mut jsonl = mixed_domain_jsonl();
-    for index in 0..400 {
-        let file = node_with_version(
-            &format!("codegraph:v5:bulk-file-{index}"),
-            NodeKind::File,
-            SCHEMA_VERSION,
-            &format!("src/bulk_{index}.rs"),
-            "bulk file record",
-        );
+    for index in 0..600 {
         let observation = node_with_version(
             &format!("agent_memory:v1:bulk-obs-{index}"),
             NodeKind::Observation,
@@ -378,7 +346,7 @@ fn inspect_data_dir_is_read_only_and_byte_identical_across_five_runs() {
             &format!("bulk-task-{index}"),
             "bulk task record",
         );
-        for record in [&file, &observation, &task] {
+        for record in [&observation, &task] {
             jsonl.push_str(&serde_json::to_string(record).expect("record should serialize"));
             jsonl.push('\n');
         }
@@ -405,52 +373,7 @@ fn inspect_data_dir_is_read_only_and_byte_identical_across_five_runs() {
 
     let parsed: serde_json::Value =
         serde_json::from_str(first.trim()).expect("output must be valid JSON");
-    assert_eq!(parsed["records"], 4 + 3 * 400);
-}
-
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn inspect_data_dir_labels_unknown_schema_version_distinctly() {
-    let temp = tempfile::tempdir().expect("temp dir should be created");
-    let data_dir = temp.path().join("store");
-
-    let future_version = SCHEMA_VERSION + 1;
-    // Write a well-formed node with an unknown future schema version directly
-    // into a raw AletheiaDB store (a CLI ingest would reject it).
-    {
-        let config = aletheiadb::config::durable_config_for_data_dir(&data_dir);
-        let db = aletheiadb::AletheiaDB::with_unified_config(config).expect("should open raw db");
-        let properties = aletheiadb::PropertyMapBuilder::new()
-            .insert("codegraph_id", "codegraph:v6:future-repo")
-            .insert("record_type", "node")
-            .insert("kind", "Repository")
-            .insert("schema_version", i64::from(future_version))
-            .insert("domain", "codegraph")
-            .build();
-        db.create_node("Repository", properties)
-            .expect("should create raw node");
-    }
-
-    let stdout = inspect_data_dir_stdout(&data_dir, Some("json"));
-    let parsed: serde_json::Value =
-        serde_json::from_str(stdout.trim()).expect("output must be valid JSON");
-
-    // Counted and labeled distinctly, never folded into known versions.
-    assert_eq!(parsed["records"], 1);
-    assert_eq!(
-        parsed["unknown_schema_versions"][format!("codegraph:Repository:{future_version}")],
-        1
-    );
-    assert_eq!(
-        parsed["schema_versions"]
-            .as_object()
-            .expect("schema_versions must be an object")
-            .len(),
-        0
-    );
-    assert_eq!(parsed["nodes"], 0);
-    assert_eq!(parsed["edges"], 0);
-    assert_eq!(parsed["tombstones"], 0);
+    assert_eq!(parsed["records"], 2 + 2 * 600);
 }
 
 #[cfg(feature = "embedded-aletheiadb")]
@@ -516,7 +439,7 @@ fn inspect_data_dir_record_empty_store_fails_naming_the_path() {
         .arg(&data_dir)
         .assert()
         .failure()
-        .stderr(predicate::str::contains("contains no Egregore records"))
+        .stderr(predicate::str::contains("is empty"))
         .stderr(predicate::str::contains(
             data_dir.to_string_lossy().as_ref(),
         ));

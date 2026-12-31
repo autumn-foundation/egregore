@@ -111,36 +111,11 @@ fn manual_sequence_with_bounded_history_reaches_a_first_answer() {
     let temp = tempfile::tempdir().expect("temp dir should be created");
     let repo = temp.path().join("widget");
     fresh_repository(&repo);
-    let work = temp.path().join("work");
-    fs::create_dir_all(&work).expect("work dir should be created");
-    let graph = work.join("graph.jsonl");
-    let history = work.join("history.graph.jsonl");
-    let data_dir = work.join("store");
-    let (graph, history, data_dir) = (
-        graph.to_str().expect("utf-8 path"),
-        history.to_str().expect("utf-8 path"),
-        data_dir.to_str().expect("utf-8 path"),
-    );
+    let data_dir = temp.path().join("store");
+    let data_dir = data_dir.to_str().expect("utf-8 path");
 
-    let steps: [Vec<&str>; 5] = [
-        vec!["scan", ".", "--out", graph],
-        vec![
-            "ingest",
-            graph,
-            "--adapter",
-            "embedded",
-            "--data-dir",
-            data_dir,
-        ],
-        vec!["scan-history", ".", "--out", history, "--max-commits", "10"],
-        vec![
-            "ingest",
-            history,
-            "--adapter",
-            "embedded",
-            "--data-dir",
-            data_dir,
-        ],
+    let steps: [Vec<&str>; 2] = [
+        vec!["init", ".", "--data-dir", data_dir, "--max-commits", "10"],
         vec![
             "query",
             "symbol",
@@ -159,7 +134,7 @@ fn manual_sequence_with_bounded_history_reaches_a_first_answer() {
     }
 
     let answer =
-        String::from_utf8(last.expect("five steps ran").stdout).expect("answer should be utf-8");
+        String::from_utf8(last.expect("two steps ran").stdout).expect("answer should be utf-8");
     assert!(
         answer.contains("parse_widget") && answer.contains("src/lib.rs"),
         "the first answer must cite the symbol and its file, got:\n{answer}"

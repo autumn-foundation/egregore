@@ -213,21 +213,6 @@ impl Drop for ScanScopeNote {
     }
 }
 
-/// The config-pinned embedding model, if any.
-pub(crate) fn config_embedding_model() -> Option<String> {
-    cli_project_config().and_then(|loaded| loaded.config.embeddings.model)
-}
-
-/// Resolve the effective embedding model: explicit `--embed-model` >
-/// `[embeddings].model` > built-in default (issue #261).
-pub(crate) fn resolve_embed_model(flag: Option<String>) -> (String, ValueSource) {
-    resolve_value(
-        flag,
-        config_embedding_model(),
-        crate::project_config::default_embedding_model(),
-    )
-}
-
 /// One `{value, source}` pair for the `eg config show` JSON contract.
 fn valued<T: serde::Serialize>(value: T, source: ValueSource) -> serde_json::Value {
     serde_json::json!({"value": value, "source": source})
@@ -251,7 +236,7 @@ pub(crate) fn config_show() -> Result<()> {
         None::<String>,
         config.and_then(|c| c.repo_id_override.clone()),
     );
-    let (model, model_source) = resolve_embed_model(None);
+    let model = crate::project_config::default_embedding_model();
     let (include, include_source) = resolve_opt(
         None::<Vec<String>>,
         config.and_then(|c| c.scan.include.clone()),
@@ -298,7 +283,7 @@ pub(crate) fn config_show() -> Result<()> {
         "data_dir": valued(data_dir.to_string_lossy(), data_dir_source),
         "repo_id_override": valued(repo_id_override, repo_id_source),
         "embeddings": {
-            "model": valued(model, model_source),
+            "model": valued(model, ValueSource::Default),
         },
         "scan": {
             "include": valued(

@@ -32,7 +32,7 @@ is exercised at runtime.
 |----------|----------|-------------|
 | `<MODULE-PATH>` | yes | A `::`-separated module path (`serde`, `foo::bar`, `crate::query::liveness`). Empty, leading/trailing `::`, an empty interior segment (`a::::b`), or a whitespace-bearing segment is rejected (exit `1`). |
 | `--graph <PATH>` | one of | Graph JSONL produced by `eg scan` or `eg scan-history`. |
-| `--data-dir <DIR>` | one of | Embedded `AletheiaDB` store populated by `eg ingest --adapter embedded`. Read from a throwaway copy — the store is never mutated. |
+| `--data-dir <DIR>` | one of | A store of [`eg init`](init.md). Read from a throwaway copy — the store is never mutated. |
 | `--crate <NAME>` | no | Override the owning-crate resolution: unify a leading `crate::` with this crate name for the query and every import (see [crate-unification](#crate-unification)). |
 | `--repo <SELECTOR>` | no | Restrict the importer set to one repository in a multi-repo store (see [query.md](query.md#repository-scope---repo-issue-67)). |
 | `--at-head` | no | Corpus selector (issue #427): head-anchor the current-state view to each repository's stamped HEAD, excluding imports removed at HEAD. The default over a `scan-history` store carrying a `source_snapshot`; mutually exclusive with `--all-history`. |

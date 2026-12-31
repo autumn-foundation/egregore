@@ -5,11 +5,12 @@ use std::fs;
 use aletheia_egregore::engine::extract::{Dangling, Extractor, Repository, feeds, write_reports};
 use aletheia_egregore::engine::store::Store;
 use aletheia_egregore::engine::tools::{HotPathsArgs, hot_paths};
-use aletheia_egregore::evidence_answers::tool_hot_paths_from_records;
+use aletheia_egregore::evidence_answers::{hot_paths_answer, hot_paths_options};
 use aletheia_egregore::feed_formats::pick_repository_id;
 use aletheia_egregore::git_command::git;
 use aletheia_egregore::history::scan_repository_history_with_override;
 use aletheia_egregore::ir::{GraphRecord, LogPayload};
+use aletheia_egregore::query::{self, RepositoryIndex};
 use serde_json::{Value, json};
 
 use super::same;
@@ -23,6 +24,25 @@ struct Demo {
     /// The two commits.
     revisions: [String; 2],
     _dirs: [tempfile::TempDir; 2],
+}
+
+/// The answer over the records of a graph.
+fn of_records(records: &[GraphRecord], asked: &HotPathsArgs) -> Value {
+    let index = RepositoryIndex::build(records);
+    let mut options = match hot_paths_options(asked) {
+        Ok(options) => options,
+        Err(answer) => return answer,
+    };
+    if let Some(selector) = asked.repo.as_deref() {
+        match index.resolve_selector(selector) {
+            Ok(id) => options.repo_scope = Some(id),
+            Err(error) => {
+                let error = json!({ "code": error.code(), "selector": selector });
+                return json!({ "ok": false, "error": error });
+            }
+        }
+    }
+    hot_paths_answer(query::hot_paths(records, &options))
 }
 
 /// A span of one hour, with `slow` spans of about 65 ms and one of 1 ms.
@@ -124,7 +144,7 @@ impl Demo {
     /// Asks both, and fails when they do not say the same.
     fn same(&self, asked: &HotPathsArgs) -> Value {
         let mut new = hot_paths(&self.store, asked).unwrap();
-        let mut old = tool_hot_paths_from_records(&self.records, asked);
+        let mut old = of_records(&self.records, asked);
         translate(&self.store, &mut old);
         for answer in [&mut new, &mut old] {
             // Equal rows sort by their ID, and the two have other ones.

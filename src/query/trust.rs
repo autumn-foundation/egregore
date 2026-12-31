@@ -477,7 +477,7 @@ impl<'a> TrustIndex<'a> {
     /// its own `Observation`, and have Egregore label that observation
     /// `agent_verified` — an agent-authored claim counted as evidence for
     /// itself, the exact standing invariant the citation audit exists to
-    /// protect. The gate mirrors the daemon write path's
+    /// protect. The gate mirrors the write path's
     /// `validate_evidence_target_domain` rule, applied here because the
     /// `--graph` read path never enforced it.
     ///
@@ -520,7 +520,7 @@ const VERIFICATION_ID_PREFIX: &str = "verification:v";
 /// downgrading every verified claim to `agent_unverified`.
 ///
 /// **Not sufficient on its own** for a reader deciding "is this really a
-/// verification record?": the embedded ingest path does not run the daemon's
+/// verification record?": the embedded ingest path does not run the write path's
 /// validator, so a store can hold a node with a `verification:v<N>:` ID and an
 /// `Observation` (or `Task`, or `AcceptanceCriterion`) kind. Pair it with
 /// [`is_verification_domain_kind`].
@@ -537,7 +537,7 @@ pub fn is_verification_domain_record(record: &GraphRecord) -> bool {
 
 /// The node kinds permitted under the verification domain.
 ///
-/// The single definition shared with the daemon write path's
+/// The single definition shared with the write path's
 /// `validate_verification_domain_records`, so "what may be persisted as a
 /// verification record" and "what a reader may treat as one" are one list — a
 /// kind added to the domain cannot become persistable without also becoming
@@ -555,7 +555,7 @@ pub const VERIFICATION_DOMAIN_KINDS: &[NodeKind] = &[
 /// The node kinds a `CLOSES_ACCEPTANCE_CRITERION` edge may target.
 ///
 /// NARROWER than [`VERIFICATION_DOMAIN_KINDS`]: the project-graph edge registry
-/// (`docs/schema/project-graph.md` §7) and the daemon's `validate_project_edge`
+/// (`docs/schema/project-graph.md` §7) and the write path's `validate_project_edge`
 /// admit only these three, so a `CoverageReport` or `BenchmarkRun` closing a
 /// criterion is a relationship the write API REJECTS. Shared so a reader cannot
 /// accept a closure the writer would refuse.
@@ -575,7 +575,7 @@ pub fn is_closure_target_kind(record: &GraphRecord) -> bool {
 /// Returns `true` when a verification-domain record carries the evidence handle
 /// `docs/schema/verification.md` requires.
 ///
-/// The daemon write path refuses a verification record with no
+/// The write path refuses a verification record with no
 /// `source_artifact_hash`, `source_artifact_path`, or output-handle hash
 /// (`MissingEvidenceHandle`). `--graph` reads and embedded ingest bypass that
 /// validator, so a reader treating such a record as evidence would accept a bare

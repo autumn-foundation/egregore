@@ -3,7 +3,6 @@
 //! Integration tests for `eg audit evidence-links` (issue #217): exit codes,
 //! JSON field stability, redaction safety, read-only behavior, and determinism.
 
-use std::collections::BTreeSet;
 use std::path::Path;
 
 use aletheia_egregore::ir::{
@@ -391,66 +390,4 @@ fn usage_and_load_errors_exit_2() {
         ])
         .assert()
         .code(2);
-}
-
-/// Recursively snapshots (relative path, bytes) of every file under `dir`.
-fn snapshot_dir(dir: &Path) -> BTreeSet<(String, Vec<u8>)> {
-    let mut out = BTreeSet::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(current) = stack.pop() {
-        for entry in std::fs::read_dir(&current).unwrap() {
-            let entry = entry.unwrap();
-            let path = entry.path();
-            if entry.file_type().unwrap().is_dir() {
-                stack.push(path);
-            } else {
-                let rel = path
-                    .strip_prefix(dir)
-                    .unwrap()
-                    .to_string_lossy()
-                    .to_string();
-                out.insert((rel, std::fs::read(&path).unwrap()));
-            }
-        }
-    }
-    out
-}
-
-// AC6: running over a `--data-dir` store mutates zero files. The read-only
-// guarantee is independent of the verdict, so this uses a clean ingestable store
-// (broken-edge behavior is covered by the `--graph` tests above; the embedded
-// write path validates referential integrity, so a dangling store is seeded
-// through `--graph`, not `ingest`).
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn data_dir_store_untouched() {
-    let tmp = tempfile::tempdir().unwrap();
-    let graph = write_graph(tmp.path(), "clean.jsonl", &clean_records());
-    let store = tmp.path().join("store");
-
-    // Ingest the seeded records into an embedded store.
-    egregore()
-        .args([
-            "ingest",
-            graph.to_str().unwrap(),
-            "--adapter",
-            "embedded",
-            "--data-dir",
-            store.to_str().unwrap(),
-        ])
-        .assert()
-        .success();
-
-    let before = snapshot_dir(&store);
-    egregore()
-        .args([
-            "audit",
-            "evidence-links",
-            "--data-dir",
-            store.to_str().unwrap(),
-        ])
-        .assert()
-        .success();
-    let after = snapshot_dir(&store);
-    assert_eq!(before, after, "the audit must not mutate the store");
 }

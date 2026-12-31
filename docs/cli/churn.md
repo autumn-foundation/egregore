@@ -33,7 +33,7 @@ eg query churn --graph history.graph.jsonl --limit 10 --format text
 | Argument | Required | Description |
 |----------|----------|-------------|
 | `--graph <PATH>` | one of | Graph JSONL produced by `eg scan-history`. |
-| `--data-dir <DIR>` | one of | Embedded `AletheiaDB` store populated by `eg ingest --adapter embedded` from a `scan-history` graph. Providing both `--graph` and `--data-dir` is an error. |
+| `--data-dir <DIR>` | one of | A store of [`eg init`](init.md). Providing both `--graph` and `--data-dir` is an error. |
 | `--repo <SELECTOR>` | no | Restrict the ranking to one repository (see [Repository scope](query.md#repository-scope---repo-issue-67)). Unknown or ambiguous selectors exit `1` with the standard machine-readable stderr diagnostic. |
 | `--limit N` | no | Maximum ranked files returned. **Default `50`, maximum `500`.** Values outside `1..=500` are rejected with an `invalid_limit` diagnostic on stderr and exit `1`. |
 | `--format` | no | `json` (default) or `text`. |

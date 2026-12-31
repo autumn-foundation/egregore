@@ -51,9 +51,11 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 // Re-exported test helpers from the crate.
-use aletheia_egregore::ir::GraphRecord;
 #[cfg(feature = "embedded-aletheiadb")]
-use aletheia_egregore::mcp::{tool_symbol_context_from_records, tool_task_evidence_from_records};
+use aletheia_egregore::evidence_answers::{
+    tool_symbol_context_from_records, tool_task_evidence_from_records,
+};
+use aletheia_egregore::ir::GraphRecord;
 
 fn eg_bin() -> PathBuf {
     // The test binary is built alongside the `eg` binary.
@@ -506,8 +508,8 @@ fn mcp_twins_report_identical_coverage() {
 /// AC5 (embedded): `--data-dir` answers report the same coverage values as
 /// `--graph` answers for the same store.
 ///
-/// Ingests each store into a real embedded data dir, then queries via the
-/// CLI's `--data-dir` lane.
+/// Reads the code of a repository into a real store, adds the reports of the
+/// full one, then queries via the CLI's `--data-dir` lane.
 #[cfg(feature = "embedded-aletheiadb")]
 #[test]
 fn embedded_store_reports_identical_coverage() {
@@ -516,21 +518,12 @@ fn embedded_store_reports_identical_coverage() {
     let (structural, full) = build_stores(&fixture, work.path());
 
     for (store, expected) in [(&structural, EXPECTED_STRUCTURAL), (&full, EXPECTED_FULL)] {
-        let data_dir = work.path().join(format!(
-            "embedded-{}",
-            store.file_stem().expect("stem").to_string_lossy()
-        ));
-        let data_dir_s = data_dir.to_str().expect("utf8").to_owned();
-        // Ingest into the embedded store.
-        let out = run_eg(&[
-            "ingest",
-            store.to_str().expect("utf8"),
-            "--adapter",
-            "embedded",
-            "--data-dir",
-            &data_dir_s,
-        ]);
-        assert!(out.status.success(), "ingest succeeds");
+        let code = crate::stored::Code::new(&[("src/lib.rs", "pub fn probe_symbol() {}\n")]);
+        let is_report = |record: &GraphRecord| record.node_kind_name() != Some("Symbol");
+        let reports: Vec<_> = load_records(store).into_iter().filter(is_report).collect();
+        let reports = crate::stored::timed(reports, "2026-06-01T00:00:00Z");
+        crate::stored::write(&code.dir(), &reports);
+        let data_dir_s = code.dir().to_str().expect("utf8").to_owned();
 
         // Query via --data-dir. Compare parsed Values (order-agnostic);
         // the CLI's declaration order is verified by the --graph tests.
@@ -577,216 +570,5 @@ fn embedded_store_reports_identical_coverage() {
                 "embedded task coverage values match --graph"
             );
         }
-    }
-}
-
-/// AC5 (daemon): direct `DaemonClient` verb coverage.
-///
-/// Spins up a real daemon per store and drives the public
-/// `DaemonClient::query_verb_raw` verbs (`observations_for_symbol` and
-/// `criteria_for_task`) the CLI's `--daemon` lane uses. Coverage values must
-/// match the CLI answers semantically; five consecutive verb calls must
-/// render byte-identical `store_coverage` (AC6).
-#[cfg(feature = "embedded-aletheiadb")]
-mod daemon_path {
-    use std::process::{Child, Stdio};
-    use std::thread;
-    use std::time::{Duration, Instant};
-
-    use super::*;
-    use aletheia_egregore::daemon::{DaemonClient, DaemonQueryRejection, runtime_dir_for_data_dir};
-
-    /// A running `egregore daemon run` child, killed on drop.
-    struct RunningDaemon {
-        child: Child,
-    }
-
-    impl Drop for RunningDaemon {
-        fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-
-    fn start_daemon(data_dir: &Path) -> (RunningDaemon, DaemonClient) {
-        fs::create_dir_all(data_dir).expect("create data dir");
-        let mut command = Command::new(assert_cmd::cargo::cargo_bin("egregore"));
-        command
-            .arg("daemon")
-            .arg("run")
-            .arg("--data-dir")
-            .arg(data_dir)
-            .arg("--port")
-            .arg("0")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let child = command.spawn().expect("daemon should spawn");
-
-        // Wait for the daemon to write its running metadata.
-        let metadata_path = runtime_dir_for_data_dir(data_dir).join("egregored.json");
-        let start = Instant::now();
-        loop {
-            if let Ok(contents) = fs::read_to_string(&metadata_path)
-                && serde_json::from_str::<Value>(&contents).is_ok()
-            {
-                break;
-            }
-            assert!(
-                start.elapsed() < Duration::from_mins(1),
-                "daemon metadata should appear at {}",
-                metadata_path.display()
-            );
-            thread::sleep(Duration::from_millis(50));
-        }
-
-        let client =
-            DaemonClient::from_data_dir(data_dir).expect("client should connect to the daemon");
-        (RunningDaemon { child }, client)
-    }
-
-    fn ingest_into_data_dir(store: &Path, data_dir: &Path) {
-        let out = run_eg(&[
-            "ingest",
-            store.to_str().expect("utf8"),
-            "--adapter",
-            "embedded",
-            "--data-dir",
-            data_dir.to_str().expect("utf8"),
-        ]);
-        assert!(out.status.success(), "ingest succeeds");
-    }
-
-    fn rejection_code(err: &anyhow::Error) -> String {
-        err.downcast_ref::<DaemonQueryRejection>().map_or_else(
-            || format!("unrecognized error: {err:?}"),
-            |r| r.code.clone(),
-        )
-    }
-
-    #[test]
-    fn daemon_verbs_report_identical_coverage() {
-        let fixture = fixture_dir();
-        let work = TempDir::new().expect("work tempdir");
-        let (structural, full) = build_stores(&fixture, work.path());
-
-        for (store, expected) in [(&structural, EXPECTED_STRUCTURAL), (&full, EXPECTED_FULL)] {
-            let data_dir = work.path().join(format!(
-                "daemon-{}",
-                store.file_stem().expect("stem").to_string_lossy()
-            ));
-            ingest_into_data_dir(store, &data_dir);
-            let (_daemon, client) = start_daemon(&data_dir);
-
-            // `observations_for_symbol`: coverage values match the CLI.
-            let mut rendered = Vec::new();
-            for _ in 0..5 {
-                let result = client
-                    .query_verb_raw(
-                        "observations_for_symbol",
-                        &serde_json::json!({ "name": PROBE_SYMBOL }),
-                        None,
-                    )
-                    .expect("observations_for_symbol succeeds");
-                assert_eq!(
-                    result["store_coverage"],
-                    expected_value(expected),
-                    "daemon symbol coverage values must match the CLI answer"
-                );
-                rendered.push(
-                    serde_json::to_string(&result["store_coverage"]).expect("coverage serializes"),
-                );
-            }
-            // AC6: five verb calls render byte-identical coverage.
-            for r in &rendered[1..] {
-                assert_eq!(r, &rendered[0], "daemon 5 calls byte-identical");
-            }
-
-            // `criteria_for_task`: coverage values match the CLI.
-            match client.query_verb_raw(
-                "criteria_for_task",
-                &serde_json::json!({ "task_id": TASK_HANDLE }),
-                None,
-            ) {
-                Ok(result) => {
-                    assert_eq!(
-                        result["store_coverage"],
-                        expected_value(expected),
-                        "daemon task coverage values must match the CLI answer"
-                    );
-                }
-                Err(e) => {
-                    // The structural store has no tasks: the verb must reject
-                    // with not_found and no coverage payload.
-                    assert_eq!(
-                        store, &structural,
-                        "only the structural store may reject criteria_for_task"
-                    );
-                    assert_eq!(rejection_code(&e), "not_found");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn daemon_error_verbs_carry_no_coverage() {
-        let fixture = fixture_dir();
-        let work = TempDir::new().expect("work tempdir");
-        let (_structural, full) = build_stores(&fixture, work.path());
-        let ambiguous = build_ambiguous_store(work.path());
-
-        let data_dir = work.path().join("daemon-errors");
-        ingest_into_data_dir(&full, &data_dir);
-        let (_daemon, client) = start_daemon(&data_dir);
-
-        // no_match: unknown symbol.
-        let err = client
-            .query_verb_raw(
-                "observations_for_symbol",
-                &serde_json::json!({ "name": UNKNOWN_SYMBOL }),
-                None,
-            )
-            .expect_err("unknown symbol must be rejected");
-        assert_eq!(rejection_code(&err), "not_found");
-
-        // no_match: unknown task handle.
-        let err = client
-            .query_verb_raw(
-                "criteria_for_task",
-                &serde_json::json!({ "task_id": UNKNOWN_TASK_HANDLE }),
-                None,
-            )
-            .expect_err("unknown task handle must be rejected");
-        assert_eq!(rejection_code(&err), "not_found");
-
-        // unsupported_handle: unrecognized handle format.
-        let err = client
-            .query_verb_raw(
-                "criteria_for_task",
-                &serde_json::json!({ "task_id": UNSUPPORTED_HANDLE }),
-                None,
-            )
-            .expect_err("unsupported handle must be rejected");
-        assert_eq!(rejection_code(&err), "bad_request");
-        assert!(
-            format!("{err:?}").contains("unsupported"),
-            "rejection mentions unsupported, got: {err:?}"
-        );
-
-        // ambiguous_handle: one handle matching two tasks.
-        let amb_dir = work.path().join("daemon-ambiguous");
-        ingest_into_data_dir(&ambiguous, &amb_dir);
-        let (_amb_daemon, amb_client) = start_daemon(&amb_dir);
-        let err = amb_client
-            .query_verb_raw(
-                "criteria_for_task",
-                &serde_json::json!({ "task_id": AMBIGUOUS_HANDLE }),
-                None,
-            )
-            .expect_err("ambiguous handle must be rejected");
-        assert_eq!(rejection_code(&err), "bad_request");
-        assert!(
-            format!("{err:?}").contains("ambiguous"),
-            "rejection mentions ambiguous, got: {err:?}"
-        );
     }
 }

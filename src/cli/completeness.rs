@@ -92,43 +92,6 @@ impl RowCompleteness {
             }
         }
     }
-
-    /// Rebuilds the stamp from a daemon verb `page` envelope (issue #121).
-    /// Returns `None` when the daemon predates the signal — without the
-    /// server-side pre-truncate pool the client cannot stamp anything
-    /// truthful, so it stamps nothing rather than guessing.
-    #[cfg_attr(not(feature = "embedded-aletheiadb"), allow(dead_code))]
-    pub(crate) fn from_daemon_page(page: &serde_json::Value) -> Option<Self> {
-        let total_matches = usize::try_from(page.get("total_matches")?.as_u64()?).ok()?;
-        let applied_limit = usize::try_from(page.get("applied_limit")?.as_u64()?).ok()?;
-        Some(Self::capped(total_matches, applied_limit))
-    }
-}
-
-/// Merges a [`RowCompleteness`] stamp into a raw JSON row object — the daemon
-/// `--daemon` transport prints untyped rows, so the stamp is merged
-/// key-by-key instead of via `#[serde(flatten)]`. A no-op for non-objects.
-#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(dead_code))]
-pub(crate) fn stamp_json_row(row: &mut serde_json::Value, completeness: RowCompleteness) {
-    let Some(obj) = row.as_object_mut() else {
-        return;
-    };
-    obj.insert(
-        "result_complete".to_owned(),
-        serde_json::Value::from(completeness.result_complete),
-    );
-    if let Some(total_matches) = completeness.total_matches {
-        obj.insert(
-            "total_matches".to_owned(),
-            serde_json::Value::from(total_matches),
-        );
-    }
-    if let Some(applied_limit) = completeness.applied_limit {
-        obj.insert(
-            "applied_limit".to_owned(),
-            serde_json::Value::from(applied_limit),
-        );
-    }
 }
 
 #[cfg(test)]
@@ -193,39 +156,5 @@ mod tests {
             assert!(json.get("total_matches").is_none());
             assert!(json.get("applied_limit").is_none());
         }
-    }
-
-    #[test]
-    fn from_daemon_page_rebuilds_stamp() {
-        let page = serde_json::json!({ "total_matches": 9, "applied_limit": 5 });
-        assert_eq!(
-            RowCompleteness::from_daemon_page(&page),
-            Some(RowCompleteness::capped(9, 5))
-        );
-    }
-
-    #[test]
-    fn from_daemon_page_returns_none_without_server_totals() {
-        let page = serde_json::json!({ "cursor": null, "has_more": false, "returned": 2 });
-        assert_eq!(RowCompleteness::from_daemon_page(&page), None);
-    }
-
-    #[test]
-    fn stamp_json_row_merges_keys() {
-        let mut row = serde_json::json!({ "record_id": "r1" });
-        stamp_json_row(&mut row, RowCompleteness::capped(9, 5));
-        assert_eq!(row["result_complete"], false);
-        assert_eq!(row["total_matches"], 9);
-        assert_eq!(row["applied_limit"], 5);
-        assert_eq!(row["record_id"], "r1");
-    }
-
-    #[test]
-    fn stamp_json_row_omits_totals_when_complete() {
-        let mut row = serde_json::json!({ "record_id": "r1" });
-        stamp_json_row(&mut row, RowCompleteness::exhaustive());
-        assert_eq!(row["result_complete"], true);
-        assert!(row.get("total_matches").is_none());
-        assert!(row.get("applied_limit").is_none());
     }
 }

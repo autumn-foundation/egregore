@@ -29,12 +29,9 @@ Coordination links:
 **Normative MUSTs:**
 
 - The importer is invoked exclusively via the explicit CLI verb `eg import github <owner>/<repo>`.
-- The importer MUST NOT run inside daemon process. It runs as a separate `eg`
-  subcommand that fetches from GitHub, writes a local JSONL handoff file, then
-  exits. The daemon remains a local-only HTTP server.
-- Rationale: ADR 0003 freezes the daemon's local-first guarantee. Allowing
-  network HTTP clients inside the daemon would violate that guarantee and
-  create an implicit background service.
+- The importer fetches from GitHub, writes a local JSONL file, then exits. The GitHub feed of
+  [`eg serve`](../cli/serve.md) runs the same importer for the one repository that a request with
+  the serve token names.
 - The importer MUST NOT subscribe to webhooks, poll on a schedule, or
   enumerate any repository beyond the explicitly-named `<owner>/<repo>`.
 - **watch mode** (continuous polling or webhook subscription) is explicitly
@@ -70,7 +67,7 @@ permitted without a policy update.
 
 Rules:
 
-- NO config file storage of the token. NO daemon-runtime file storage.
+- NO config file storage of the token. 
 
 - **Repository probe and auth-missing rule:** Before fetching issue or PR data
   the importer uses a two-step probe:
@@ -510,8 +507,7 @@ emits neither edge nor diagnostic. Without a seeded
 `MERGED_AS` is a project-only, evidence-class edge label: it is rejected on
 `agent_memory:v1:` edges, exactly like `TOUCHES_FILE` and `EXTERNAL_HANDLE`. The
 edge itself is a **project-domain edge**: its own record ID carries the
-`project:v1:` prefix and `PROJECT_SCHEMA_VERSION`, so the daemon project-edge
-validator sees it and `project:v1:` consumers find the link (its `Commit` *target*
+`project:v1:` prefix and `PROJECT_SCHEMA_VERSION`, so `project:v1:` consumers find the link (its `Commit` *target*
 stays a `codegraph:` node). Only the `(Task, Commit, MERGED_AS)` triple
 identifies the edge — the promoted flat PR fields never enter its stable ID, so
 output stays byte-identical across runs.
@@ -577,10 +573,10 @@ a seeded `--code-graph`, `review_commit_sha` is still populated but no
 `REVIEWS_COMMIT` edges and no diagnostics are produced. `REVIEWS_COMMIT` is a
 project-only, evidence-class edge label: it is rejected on `agent_memory:v1:`
 edges, exactly like `MERGED_AS`. The edge itself is a **project-domain edge**: its
-own record ID carries the `project:v1:` prefix and `PROJECT_SCHEMA_VERSION`, so the
-daemon project-edge validator sees it (and requires the FROM `Review` node's
-`source_kind` to be `github_review`, the review-side analog of `MERGED_AS`'s
-`github_pr` gate); its `Commit` *target* stays a `codegraph:` node. "Anchored at
+own record ID carries the `project:v1:` prefix and `PROJECT_SCHEMA_VERSION`, so its
+consumers find it. The FROM `Review` node's
+`source_kind` is `github_review`, the review-side analog of `MERGED_AS`'s
+`github_pr` gate. Its `Commit` *target* stays a `codegraph:` node. "Anchored at
 this SHA" is **not** "approved all changes in a range": the edge names the tree the
 review observed, never a verdict on it. Only the `(Review, Commit, REVIEWS_COMMIT)`
 triple identifies the edge, so output stays byte-identical across runs.
@@ -627,13 +623,10 @@ in the already-fetched `/pulls` payload — no new endpoint) yields one
 (`requested_teams`) is **never expanded to member logins**: it is recorded as a
 `github_team_review_request_unexpanded` project `Diagnostic` carrying the team
 slug and the PR `Task` id — never silently dropped. Both edges are directly-
-submitted **project-domain edges** carrying `project:v1:` identity and are
-validated by the daemon like `MERGED_AS`/`REVIEWS_COMMIT` (the FROM node's importer
-`source_kind` is required; both terminate at `ExternalIdentity` ONLY). The daemon
-additionally requires every `ExternalIdentity` node to carry a non-empty `author`
-(login) and `identity_system` before it is accepted, so a reviewer edge can never
-bind to a login-less anonymous identity; the importer's own identity nodes always
-carry both. The offline `eg validate` gate enforces the same directions on the
+submitted **project-domain edges** carrying `project:v1:` identity, like
+`MERGED_AS`/`REVIEWS_COMMIT`, and both terminate at `ExternalIdentity` ONLY. Every
+`ExternalIdentity` node of the importer carries a non-empty `author` (login) and
+`identity_system`, so a reviewer edge never binds to an anonymous identity. The offline `eg validate` gate enforces the same directions on the
 edges — `REVIEWED_BY` must originate from a `Review` and `REQUESTED_REVIEW_FROM`
 from a `Task` — reporting a wrong-source reviewer edge as an
 `edge_source_kind_violation` defect. Within one
@@ -680,9 +673,8 @@ node, or an immutable `REVIEWED_BY` edge.
 
 **`valid_time_source`:** All GitHub-sourced records use `github_updated_at`.
 **`source_kind`:** Issues use `github_issue`; PRs use `github_pr`; every `Review`
-node (issue_comment / pr_review / pr_review_comment) uses `github_review` — the
-daemon `REVIEWS_COMMIT` and `REVIEWED_BY` project-edge validators require this exact
-source kind on the FROM node (issues #334/#335).
+node (issue_comment / pr_review / pr_review_comment) uses `github_review`,
+which `REVIEWS_COMMIT` and `REVIEWED_BY` need on the FROM node (issues #334/#335).
 
 ---
 
@@ -852,8 +844,6 @@ implemented in v1:
 | Multi-repo file input | `--file <repos.txt>` | Convenience wrapper over `--org`; blocked on the same boundary review |
 | Webhook / review-agent receiver | (separate push-import surface) | A future capability where GitHub pushes events to a long-lived receiver so an agent can respond to review comments. This is a **push** surface, distinct from this **pull** importer, and is exactly the `watch mode` reserved in section 1. It requires its own ADR and network-boundary review, would carry its own auth model (App JWT + installation tokens + webhook-secret HMAC), and is a candidate consumer of a GitHub App SDK (e.g. `github-bot-sdk`). It MUST NOT be wired into this token-based pull importer. |
 
-Both org/file slices MUST NOT be wired to the daemon process when they ship.
-
 ---
 
 ## 11 - Conformance Tests
@@ -900,8 +890,7 @@ This policy document coordinates with:
   from GitHub `Review` records are defined in section 6.
 - **Issue #5** (HTTP wire contract): `github_auth_missing` and
   `github_auth_rejected` are reserved on the error-code enum.
-- **Issue #18** (runtime-dir layout): the daemon runtime-dir MUST NOT include
-  the GitHub idempotency state file; it lives alongside the JSONL handoff in
+- **Issue #18:** the GitHub idempotency state file lives next to the JSONL file in
   the operator-specified `<output-dir>`.
 
 ---
@@ -920,8 +909,7 @@ This policy document coordinates with:
 
 **Breaking changes (require new `/v2/` bump and `schema_version = 2`):**
 
-- Changing the network-access boundary (e.g., allowing daemon-process network
-  calls). This requires its own ADR because it breaks the daemon-process exclusion.
+- Changing the network-access boundary. This requires its own ADR.
 - Renaming or removing record-shape mappings from section 6.
 - Changing the ID composition formula in section 9.
 - Removing an auth-surface enumeration entry from section 2.

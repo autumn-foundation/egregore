@@ -28,7 +28,6 @@ mod embedded {
 
     use aletheia_egregore::{
         GraphRecord, NodeKind,
-        adapters::{EmbeddedAletheiaSink, GraphSink},
         ir::{AGENT_MEMORY_SCHEMA_VERSION, EvidenceLink, agent_memory_stable_id},
     };
     use assert_cmd::Command;
@@ -110,17 +109,6 @@ mod embedded {
         node
     }
 
-    fn symbol_node() -> GraphRecord {
-        GraphRecord::node(
-            "codegraph:v1:repo:src/main.rs:main".to_owned(),
-            NodeKind::Symbol,
-            Some("src/main.rs".to_owned()),
-            None,
-            Some("main".to_owned()),
-            "fn main".to_owned(),
-        )
-    }
-
     fn run_node() -> GraphRecord {
         let mut node = GraphRecord::node(
             "agent_memory:v1:run-156".to_owned(),
@@ -130,8 +118,14 @@ mod embedded {
             None,
             "agent run".to_owned(),
         );
-        if let GraphRecord::Node { schema_version, .. } = &mut node {
+        if let GraphRecord::Node {
+            schema_version,
+            started_at,
+            ..
+        } = &mut node
+        {
             *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
+            *started_at = Some("2026-09-01T00:00:00Z".into());
         }
         node
     }
@@ -171,52 +165,22 @@ mod embedded {
                     "OBSERVES",
                 )],
             ),
-            symbol_node(),
             run_node(),
         ]
     }
 
-    /// Writes the seed fixture to JSONL and ingests it into a fresh embedded
-    /// store at `<dir>/store`, returning the store path.
-    ///
-    /// The `drifted` fixture cites a handle that resolves to nothing; the
-    /// ingest CLI would quarantine it under the default dangling-citation
-    /// policy, so it is written directly through the sink instead. That is
-    /// exactly the production shape: the citation was valid at write time and
-    /// the target vanished later.
+    /// A store at `<dir>/store` with the code of `main` and the seed reports.
     fn seed_store(dir: &Path) -> std::path::PathBuf {
-        let graph = dir.join("seed.jsonl");
-        let drifted_id = obs_id("drifted");
-        let mut lines = String::new();
-        let mut drifted = None;
-        for record in seed_records() {
-            if record.id() == drifted_id {
-                drifted = Some(record);
-                continue;
-            }
-            lines.push_str(&serde_json::to_string(&record).expect("serializable"));
-            lines.push('\n');
-        }
-        fs::write(&graph, lines).expect("seed JSONL written");
-        let store = dir.join("store");
-        egregore()
-            .args(["ingest"])
-            .arg(&graph)
-            .args(["--adapter", "embedded", "--data-dir"])
-            .arg(&store)
-            .assert()
-            .success();
-        if let Some(record) = drifted {
-            let mut sink = EmbeddedAletheiaSink::open(&store).expect("store opens");
-            GraphSink::write_record(&mut sink, &record).expect("drifted record writes");
-            sink.persist_indexes().expect("indexes persist");
-        }
+        let (repo, store) = (dir.join("demo"), dir.join("store"));
+        fs::create_dir_all(repo.join("src")).expect("directories");
+        fs::write(repo.join("src/main.rs"), "fn main() {}\n").expect("a source file");
+        crate::stored::init(&repo, &store, &[]);
+        crate::stored::write(&store, &seed_records());
         store
     }
 
     fn record_count(store: &Path) -> usize {
-        let sink = EmbeddedAletheiaSink::open(store).expect("store opens");
-        sink.read_all_records().expect("reads").len()
+        crate::stored::records(store).len()
     }
 
     fn run(store: &Path, args: &[&str]) -> (i32, String, String) {
@@ -307,6 +271,7 @@ mod embedded {
         let temp = tempfile::tempdir().expect("temp dir");
         let store = seed_store(temp.path());
         let old = obs_id("old");
+        let before = record_count(&store);
         let (code, _, stderr) = run(
             &store,
             &[
@@ -323,7 +288,7 @@ mod embedded {
             stderr.contains("--reason"),
             "usage error should name --reason"
         );
-        assert_eq!(record_count(&store), 6, "refusal must write nothing");
+        assert_eq!(record_count(&store), before, "refusal must write nothing");
     }
 
     #[test]
@@ -358,6 +323,7 @@ mod embedded {
         let temp = tempfile::tempdir().expect("temp dir");
         let store = seed_store(temp.path());
         let old = obs_id("old");
+        let before = record_count(&store);
         let (code, _, stderr) = run(
             &store,
             &[
@@ -381,7 +347,7 @@ mod embedded {
             "retire_dangling_superseding_record"
         );
         assert_eq!(envelope["error"]["superseded_by"], "agent_memory:v1:ghost");
-        assert_eq!(record_count(&store), 6, "refusal must write nothing");
+        assert_eq!(record_count(&store), before, "refusal must write nothing");
     }
 
     // -- AC6: per-reason gates ------------------------------------------------------
@@ -720,15 +686,11 @@ mod embedded {
         let new = obs_id("new");
 
         // Snapshot the target's provenance bytes before retirement.
-        let sink = EmbeddedAletheiaSink::open(&store).expect("store opens");
-        let before: Vec<String> = sink
-            .read_all_records()
-            .expect("reads")
+        let before: Vec<String> = crate::stored::records(&store)
             .iter()
             .filter(|record| record.id() == old)
             .map(|record| serde_json::to_string(record).expect("serializable"))
             .collect();
-        drop(sink);
         assert_eq!(before.len(), 1);
 
         let (code, _, _) = run(
@@ -749,15 +711,11 @@ mod embedded {
         assert_eq!(code, 0);
 
         // The original record's bytes are unchanged.
-        let sink = EmbeddedAletheiaSink::open(&store).expect("store opens");
-        let after: Vec<String> = sink
-            .read_all_records()
-            .expect("reads")
+        let after: Vec<String> = crate::stored::records(&store)
             .iter()
             .filter(|record| record.id() == old)
             .map(|record| serde_json::to_string(record).expect("serializable"))
             .collect();
-        drop(sink);
         assert_eq!(before, after, "retirement must not mutate the target");
 
         // The receipt is queryable.
@@ -786,7 +744,7 @@ mod embedded {
             &store,
             &[
                 "retire",
-                "codegraph:v1:repo:src/main.rs:main",
+                &crate::stored::id(&store, "src/main.rs", "main"),
                 "--reason",
                 "operator-decision",
                 "--retired-by",
@@ -912,14 +870,14 @@ mod embedded {
             "reinstate should succeed: {}",
             String::from_utf8_lossy(&reinstate_output.stderr)
         );
-        // Three records appended to the seed of six: retirement receipt,
+        // Three records appended to the seed of five: retirement receipt,
         // SUPERSEDES edge, reinstatement receipt.
         let written = fs::read_to_string(graph).expect("graph readable");
         let appended: Vec<&str> = written.lines().collect();
         assert_eq!(
             appended.len(),
-            9,
-            "three records appended to the seed of six"
+            8,
+            "three records appended to the seed of five"
         );
         // Final recall output: `query retirement` sees the record active
         // again with the full retire+reinstate trail.
@@ -935,10 +893,10 @@ mod embedded {
             String::from_utf8_lossy(&recall_output.stderr)
         );
         SequenceArtifacts {
-            retire_receipt: appended[6].to_owned(),
-            edge: appended[7].to_owned(),
+            retire_receipt: appended[5].to_owned(),
+            edge: appended[6].to_owned(),
             retire_envelope: String::from_utf8_lossy(&retire_output.stdout).into_owned(),
-            reinstate_receipt: appended[8].to_owned(),
+            reinstate_receipt: appended[7].to_owned(),
             reinstate_envelope: String::from_utf8_lossy(&reinstate_output.stdout).into_owned(),
             recall_output: String::from_utf8_lossy(&recall_output.stdout).into_owned(),
         }
@@ -1095,8 +1053,8 @@ mod embedded {
         );
         let written = fs::read_to_string(&graph).expect("graph readable");
         let appended: Vec<&str> = written.lines().collect();
-        assert_eq!(appended.len(), 7, "one receipt line appended");
-        let receipt: GraphRecord = serde_json::from_str(appended[6]).expect("receipt parses");
+        assert_eq!(appended.len(), 6, "one receipt line appended");
+        let receipt: GraphRecord = serde_json::from_str(appended[5]).expect("receipt parses");
         match receipt {
             GraphRecord::Node {
                 kind,
@@ -1150,6 +1108,6 @@ mod embedded {
         );
         // Zero writes: the graph file is untouched.
         let written = fs::read_to_string(&graph).expect("graph readable");
-        assert_eq!(written.lines().count(), 6, "no receipt appended");
+        assert_eq!(written.lines().count(), 5, "no receipt appended");
     }
 }

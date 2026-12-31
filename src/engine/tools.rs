@@ -13,6 +13,7 @@ mod context;
 mod error;
 mod evidence;
 mod explore;
+pub(in crate::engine) mod gone;
 mod handle;
 mod known;
 mod places;
@@ -31,7 +32,7 @@ pub(in crate::engine) mod view;
 
 pub use crate::evidence_answers::HotPathsArgs;
 pub use crate::explore::BrowseQuery;
-pub use at::{AtQuestion, symbol_at};
+pub use at::{AtQuestion, Sightings, symbol_at};
 pub use context::symbol_context;
 pub use error::ToolError;
 pub use explore::{browse_nodes, node_neighbors};

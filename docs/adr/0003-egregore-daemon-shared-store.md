@@ -11,6 +11,9 @@ Accepted
 > daemon via the same `DaemonClient::from_data_dir` contract. The decision
 > itself is unchanged; only the "future" framing is stale.
 
+> **Update (2026-12-30):** the daemon is gone. `eg serve` has the store open in its own process
+> ([The Database Is the Engine](the-database-is-the-engine.md)).
+
 ## Wire Contract
 
 The HTTP/JSON wire contract for `egregored` is frozen in

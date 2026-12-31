@@ -4,7 +4,7 @@
 //! as an entry in the citing node's `evidence_links` array, and as a graph
 //! edge for traversal lanes (`evidence-path`, `sessions`, `blind-spots`,
 //! `load-bearing`, `track-record`). Both representations must agree at write
-//! time, whatever the transport. The daemon applier, `eg decide` and every
+//! time, whatever the transport. The write path, `eg decide` and every
 //! ingest (embedded, chunked, dry-run) build that edge here, so a record
 //! written by `eg write … --out` + `eg ingest` and the same record written
 //! through MCP store the same graph.
@@ -42,7 +42,7 @@ pub fn evidence_link_edge(
 /// The commit of the current observation among `observations`: the newest
 /// by `(valid_time, observed_at, git_commit)`, times compared as UTC instants
 /// (scan-history keeps each commit's offset, so text order can lie). An
-/// unparseable time sorts lowest. This is the one rule the daemon applier
+/// unparseable time sorts lowest. This is the one rule the write path
 /// (issue #560) and ingest (issue #550) use to route an evidence edge that
 /// names no commit to a target held at several commits.
 #[must_use]
@@ -81,7 +81,7 @@ pub fn routing_temporal(git_commit: String) -> TemporalMetadata {
 
 /// True when an inline evidence link with this relation is materialized as an
 /// agent-memory edge. The project-only relations are refused inline by the
-/// daemon and are written as project edges by their importers instead, so
+/// write path and are written as project edges by their importers instead, so
 /// they never get an agent-memory twin here.
 const fn synthesizes_edge(label: EdgeLabel) -> bool {
     label.is_evidence_link_label()
@@ -100,7 +100,7 @@ const fn synthesizes_edge(label: EdgeLabel) -> bool {
 }
 
 /// The commit an inline link routes its edge to: its `as_of_commit`, else
-/// the `target_git_commit` of a triple the daemon canonicalized (it fills
+/// the `target_git_commit` of a triple the write path canonicalized (it fills
 /// `target_record_id` and keeps the triple's commit as the route).
 fn routing_commit(link: &EvidenceLink) -> Option<&str> {
     link.as_of_commit
@@ -111,7 +111,7 @@ fn routing_commit(link: &EvidenceLink) -> Option<&str> {
 /// The edge for one inline link of `source`, or `None` when the link has no
 /// edge twin: an unknown or non-evidence relation, or a triple-only link
 /// (no `target_record_id`). A triple-only link names no record, so only the
-/// daemon, which resolves the triple against the store, can link it.
+/// write path, which resolves the triple against the store, can link it.
 fn inline_link_edge(source: &str, link: &EvidenceLink) -> Option<GraphRecord> {
     let label = EdgeLabel::from_relation(&link.relation).filter(|l| synthesizes_edge(*l))?;
     let target = link
@@ -130,11 +130,11 @@ fn inline_link_edge(source: &str, link: &EvidenceLink) -> Option<GraphRecord> {
 /// The §5 traversal edges the batch's inline evidence links require and the
 /// batch does not already carry.
 ///
-/// Only agent-memory and verification nodes carry evidence links (the daemon
+/// Only agent-memory and verification nodes carry evidence links (the write path
 /// refuses them anywhere else). A node whose ID `skip` accepts is left out:
 /// the ingest passes its quarantined records, whose edges must not be
 /// written either. An edge whose ID is already in the batch is left out, so
-/// a batch that carries its edges (a daemon write, or a re-ingested export)
+/// a batch that carries its edges (an `eg decide` write, or a re-ingested export)
 /// is unchanged. Output is in batch order, each edge once.
 #[must_use]
 pub fn missing_inline_evidence_edges(
@@ -171,12 +171,12 @@ pub fn missing_inline_evidence_edges(
 
 /// Stable code of the ingest diagnostic for two inline links of one record
 /// that map to the same traversal edge but disagree on confidence or
-/// `as_of_commit` (issue #550). The daemon applier refuses the same pair.
+/// `as_of_commit` (issue #550). The write path refuses the same pair.
 pub const CONFLICTING_EVIDENCE_LINKS_CODE: &str = "conflicting_evidence_links";
 
 /// Stable code of the ingest diagnostic for an inline link whose
 /// `as_of_commit` names no observation of its target in the batch or the
-/// store (issue #550). The daemon applier refuses the same link.
+/// store (issue #550). The write path refuses the same link.
 pub const UNRESOLVED_EVIDENCE_COMMIT_CODE: &str = "unresolved_evidence_commit";
 
 /// Records whose inline links cannot become their traversal edges as
@@ -439,7 +439,7 @@ mod tests {
     // Issue #580: a no-commit link routes to the target's current commit, so
     // it agrees with a link pinned there and disagrees with an older pin. A
     // target with one observation (no current routing commit) keeps the
-    // daemon's rule: unpinned and pinned differ.
+    // write path's rule: unpinned and pinned differ.
     #[test]
     fn an_unpinned_link_agrees_with_a_pin_at_the_current_commit() {
         let unpinned = link(Some("codegraph:v1:a"), "OBSERVES", None);

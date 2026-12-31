@@ -557,3 +557,63 @@ fn dir_listing(root: &Path) -> Vec<String> {
     entries.sort();
     entries
 }
+
+// ---------------------------------------------------------------------------
+// Appended graphs (issue #829)
+// ---------------------------------------------------------------------------
+
+/// A `use` that moved between two scans must not veto the symbol from its old
+/// position: the appended `--graph` and the `--data-dir` read of the same
+/// records agree with the second scan alone.
+#[test]
+fn suppressions_moved_use_does_not_veto_from_its_old_position() {
+    // Not a Git checkout, so the records of both scans are current-tree ones.
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = temp.path().join("r");
+    write(
+        &repo,
+        "Cargo.toml",
+        "[package]\nname = \"r\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    let scan = |source: &str, out: &str| {
+        write(&repo, "src/lib.rs", source);
+        let out = temp.path().join(out);
+        egregore()
+            .arg("scan")
+            .arg(&repo)
+            .arg("--out")
+            .arg(&out)
+            .assert()
+            .success();
+        out
+    };
+    let first = scan(
+        "pub fn padding_one() -> u32 { 1 }\n#[allow(dead_code)]\nuse std::fmt::Debug;\nfn target() {}\n",
+        "a.jsonl",
+    );
+    let second = scan(
+        "use std::fmt::Debug;\n#[allow(dead_code)]\n// A comment that explains why this one stays here for now.\nfn target() {}\n",
+        "b.jsonl",
+    );
+    let appended = temp.path().join("ab.jsonl");
+    let both = [first, second.clone()].map(|path| fs::read_to_string(path).expect("graph"));
+    fs::write(&appended, both.concat()).expect("appended graph");
+
+    let assert_target = |source: &Path| {
+        let output = egregore()
+            .args(["query", "suppressions", "--all-history", "--graph"])
+            .arg(source)
+            .output()
+            .expect("query should run");
+        assert!(output.status.success(), "{}", source.display());
+        let envelope: Value = serde_json::from_slice(&output.stdout).expect("JSON envelope");
+        let rows = envelope["suppressions"].as_array().expect("rows");
+        let names: Vec<&Value> = rows
+            .iter()
+            .map(|row| &row["enclosing_symbol"]["name"])
+            .collect();
+        assert_eq!(names, ["target"], "{}", source.display());
+    };
+    assert_target(&second);
+    assert_target(&appended);
+}

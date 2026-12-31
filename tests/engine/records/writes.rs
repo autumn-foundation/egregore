@@ -1,0 +1,533 @@
+//! What each command that writes reports does to a store.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::process::{Command, Output};
+
+use aletheia_egregore::engine::extract::{Extractor, Repository, find};
+use aletheia_egregore::engine::store::{Store, ValidTime};
+use aletheia_egregore::ir::{GraphRecord, NodeKind};
+use serde_json::Value;
+
+use super::Pair;
+use super::lanes::{Both, history, main_line, without_merges};
+use super::reports::{CODE, HASH, Made, claims, feed, id_of, lines_of, symbol, work};
+
+const AT: &str = "2026-12-20T10:00:00Z";
+
+/// A store with the code and the reports of one repository.
+pub struct Stores {
+    new: Both,
+    made: Made,
+}
+
+pub fn eg(words: &[&str], store: &Path) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_eg"));
+    command.args(words).arg("--data-dir").arg(store);
+    command.output().unwrap()
+}
+
+impl Stores {
+    pub fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(root.path().join("src/lib.rs"), CODE).unwrap();
+        let pair = Pair::of(&[(root.path(), "demo")]);
+        let mut made = Made {
+            dir: tempfile::tempdir().unwrap(),
+            batches: Vec::new(),
+        };
+        let task = feed(&mut made, root.path(), &pair.scan);
+        claims(&mut made, &pair.scan, &task);
+        work(&mut made);
+        let stores = Self {
+            new: Both::of(pair),
+            made,
+        };
+        for (number, batch) in stores.made.batches.iter().enumerate() {
+            let file = stores.file(&format!("{number}.jsonl"), batch);
+            let done = Self::ingest(&file, &stores.new.store);
+            assert!(done.status.success(), "{number}: {done:?}");
+        }
+        stores
+    }
+
+    #[cfg(feature = "embeddings")]
+    pub fn new_store(&self) -> &Path {
+        &self.new.store
+    }
+
+    fn file(&self, name: &str, records: &[GraphRecord]) -> String {
+        let file = self.made.dir.path().join(name);
+        std::fs::write(&file, lines_of(records.iter())).unwrap();
+        file.to_str().unwrap().to_owned()
+    }
+
+    fn ingest(file: &str, store: &Path) -> Output {
+        eg(&["ingest", file, "--adapter", "embedded"], store)
+    }
+
+    /// Runs a command on the store: its status and what it says.
+    fn run(&self, words: &[&str]) -> (Option<i32>, String) {
+        let (status, said) = Both::ask("--data-dir", &self.new.store, words);
+        (status, said.concat())
+    }
+
+    fn records(&self, wanted: NodeKind) -> String {
+        id_of(&self.made.batches.concat(), wanted)
+    }
+}
+
+#[test]
+fn a_report_retires_and_comes_back() {
+    let stores = Stores::new();
+    let seen = stores.records(NodeKind::Observation);
+    let memory = ["memory", &seen];
+    let before = stores.run(&memory);
+    let retire = [
+        "eg",
+        "retire",
+        &seen,
+        "--reason",
+        "operator-decision",
+        "--transaction-time",
+        AT,
+    ];
+    assert!(stores.run(&retire).1.contains("\"retired\""));
+    // The same again changes nothing.
+    assert!(stores.run(&retire).1.contains("already_retired"));
+    let (_, said) = stores.run(&["retirement", &seen]);
+    assert!(said.contains(AT), "{said}");
+    let back = ["eg", "reinstate", &seen, "--reason", "it was right"];
+    let back = [&back[..], &["--transaction-time", "2026-12-21T10:00:00Z"]].concat();
+    assert!(stores.run(&back).1.contains("\"reinstated\""));
+    stores.run(&["retirement", &seen]);
+    assert_eq!(stores.run(&memory).0, before.0);
+    let nothing = ["eg", "retire", "agent_memory:v1:none", "--reason"];
+    let nothing = [&nothing[..], &["operator-decision"]].concat();
+    assert_eq!(stores.run(&nothing).0, Some(2));
+}
+
+#[test]
+fn a_forgotten_report_is_gone() {
+    let stores = Stores::new();
+    let failure = stores.records(NodeKind::Failure);
+    let forget = ["eg", "forget", &failure, "--reason", "a secret"];
+    let forget = [&forget[..], &["--transaction-time", AT]].concat();
+    assert!(stores.run(&forget).1.contains("\"retracted\""));
+    assert!(stores.run(&forget).1.contains("already_retracted"));
+    let (_, said) = stores.run(&["failures", "--symbol", "open"]);
+    assert!(!said.contains(&failure), "{said}");
+    let code = symbol(&stores.new.scan, "open");
+    let (status, _) = stores.run(&["eg", "forget", &code, "--reason", "no"]);
+    assert_eq!(status, Some(1));
+}
+
+/// The IDs in the export of a store.
+fn exported(stores: &Stores) -> BTreeSet<String> {
+    let out = stores.made.dir.path().join("export.jsonl");
+    let done = eg(
+        &["export", "--out", out.to_str().unwrap()],
+        &stores.new.store,
+    );
+    assert!(done.status.success(), "{done:?}");
+    let text = std::fs::read_to_string(out).unwrap();
+    let records = text.lines().map(serde_json::from_str::<GraphRecord>);
+    records
+        .map(|record| record.unwrap().id().to_owned())
+        .collect()
+}
+
+/// It was forgotten for what it says, so no file gets it again.
+#[test]
+fn a_forgotten_report_that_comes_back_stays_out_of_the_export() {
+    let stores = Stores::new();
+    let failure = stores.records(NodeKind::Failure);
+    assert!(exported(&stores).contains(&failure));
+    let forget = ["eg", "forget", &failure, "--reason", "a secret"];
+    stores.run(&[&forget[..], &["--transaction-time", AT]].concat());
+    for (number, batch) in stores.made.batches.iter().enumerate() {
+        let file = stores.file(&format!("again{number}.jsonl"), batch);
+        assert!(Stores::ingest(&file, &stores.new.store).status.success());
+    }
+    let kept = stores.records(NodeKind::Observation);
+    let there = exported(&stores);
+    assert!(!there.contains(&failure) && there.contains(&kept));
+}
+
+/// A session has no node of its own: each of its reports keeps it.
+#[test]
+fn a_forgotten_part_of_a_report_is_gone() {
+    let stores = Stores::new();
+    let session = stores.records(NodeKind::AgentSession);
+    let (_, before) = stores.run(&["sessions", "demo"]);
+    assert!(before.contains(&session), "{before}");
+    let forget = ["eg", "forget", &session, "--reason", "a secret"];
+    let forget = [&forget[..], &["--transaction-time", AT]].concat();
+    assert!(stores.run(&forget).1.contains("\"retracted\""));
+    let (_, said) = stores.run(&["sessions", "demo"]);
+    assert!(!said.contains(&session), "{said}");
+    assert!(stores.run(&forget).1.contains("already_retracted"));
+    // The reports of the session stay.
+    let first = stores.records(NodeKind::Observation);
+    assert_eq!(stores.run(&["memory", &first]).0, Some(0));
+}
+
+/// A candidate that an owner can decide on.
+fn candidate(stores: &Stores, own: &str) -> GraphRecord {
+    let known = format!("user_context:v1:{HASH}");
+    let batches = stores.made.batches.iter().flatten();
+    let mut found = batches.filter(|record| record.id() == known);
+    let mut candidate = found.next().unwrap().clone();
+    if let GraphRecord::Node {
+        id,
+        domain,
+        valid_time,
+        valid_time_source,
+        ..
+    } = &mut candidate
+    {
+        own.clone_into(id);
+        *domain = Some("user_context".into());
+        *valid_time = Some(AT.into());
+        *valid_time_source = Some("observed_at".into());
+    }
+    candidate
+}
+
+#[test]
+fn an_owner_decides_in_the_store() {
+    let stores = Stores::new();
+    let id = format!("user_context:v1:{}", HASH.replace('0', "f"));
+    let file = stores.file("other.jsonl", &[candidate(&stores, &id)]);
+    assert!(Stores::ingest(&file, &stores.new.store).status.success());
+    let decide = ["eg", "decide", &id, "--outcome", "rejected"];
+    let decide = [&decide[..], &["--rationale", "not a rule"]].concat();
+    let done = stores.run(&decide);
+    assert_eq!(done.0, Some(0), "{}", done.1);
+    let (_, said) = Both::ask("--data-dir", &stores.new.store, &["candidates"]);
+    assert!(!said.concat().contains(&id), "{said:?}");
+    // The decision left the claims that it copied alone.
+    let first = stores.records(NodeKind::Observation);
+    for lane in [
+        &["conflicts", "open"][..],
+        &["memory", &first],
+        &["belief-timeline", "open"],
+    ] {
+        let (status, said) = stores.run(lane);
+        assert_eq!(status, Some(0), "{lane:?}: {said}");
+    }
+    // From a file, into the store.
+    let from = ["eg", "decide", &id, "--outcome", "approved", "--graph"];
+    let from = [&from[..], &[&file]].concat();
+    assert_eq!(stores.run(&from).0, stores.run(&from).0);
+}
+
+#[test]
+fn a_write_checks_what_it_replaces_in_the_store() {
+    let stores = Stores::new();
+    let (seen, open) = (
+        stores.records(NodeKind::Observation),
+        symbol(&stores.new.scan, "open"),
+    );
+    let out = stores.made.dir.path().join("write.jsonl");
+    let write = |target: &str, store: &Path| {
+        let words = [
+            "write",
+            "observation",
+            "--agent-id",
+            "ann",
+            "--agent-kind",
+            "claude-code",
+            "--session-id",
+            "s-2",
+            "--observed-at",
+            AT,
+            "--source-handle",
+            "notes",
+            "--text",
+            "open does not read",
+            "--confidence",
+            "0.9",
+            "--evidence-target",
+            &open,
+            "--evidence-domain",
+            "codegraph",
+            "--supersedes",
+            target,
+            "--out",
+            out.to_str().unwrap(),
+        ];
+        eg(&words, store).status.code()
+    };
+    assert_eq!(write(&seen, &stores.new.store), Some(0));
+    // Code is no report, and nothing is there under the other ID.
+    assert_eq!(write(&open, &stores.new.store), Some(1));
+    assert_eq!(write("agent_memory:v1:none", &stores.new.store), Some(2));
+}
+
+#[test]
+fn the_new_store_says_what_it_does_not_take() {
+    let stores = Stores::new();
+    let code = stores.file("code.jsonl", &stores.new.scan);
+    let done = Stores::ingest(&code, &stores.new.store);
+    let said = String::from_utf8_lossy(&done.stderr).into_owned();
+    assert!(
+        !done.status.success() && said.contains("eg refresh"),
+        "{said}"
+    );
+    // So is a part of a scan without a symbol.
+    let mut part = stores.new.scan.clone();
+    part.retain(|record| {
+        let coverage = NodeKind::ScanCoverage;
+        matches!(record, GraphRecord::Node { kind, .. } if *kind == coverage)
+    });
+    assert!(!part.is_empty());
+    let part = stores.file("part.jsonl", &part);
+    let done = Stores::ingest(&part, &stores.new.store);
+    assert!(!done.status.success(), "{done:?}");
+    // A link to nothing: the report without it, or nothing at all.
+    let mut lone = stores.made.batches.concat();
+    let seen = stores.records(NodeKind::Decision);
+    lone.retain(|record| record.id() == seen);
+    if let Some(GraphRecord::Node {
+        id, evidence_links, ..
+    }) = lone.first_mut()
+    {
+        *id = "agent_memory:v1:lone".to_owned();
+        for link in evidence_links.iter_mut().flatten() {
+            link.target_record_id = Some("codegraph:v7:gone".to_owned());
+        }
+    }
+    let file = stores.file("lone.jsonl", &lone[..1]);
+    let refuse = ["ingest", &file, "--adapter", "embedded"];
+    let refuse = [&refuse[..], &["--dangling-citation-policy", "reject-batch"]].concat();
+    assert!(!eg(&refuse, &stores.new.store).status.success());
+    let done = Stores::ingest(&file, &stores.new.store);
+    let said = String::from_utf8_lossy(&done.stderr).into_owned();
+    assert!(
+        done.status.success() && said.contains("codegraph:v7:gone"),
+        "{said}"
+    );
+    // The record still says what it cites, and an audit says that this is gone.
+    let audit = ["audit", "evidence-links", "--data-dir"];
+    let mut command = Command::new(env!("CARGO_BIN_EXE_eg"));
+    let audit = command.args(audit).arg(&stores.new.store).output().unwrap();
+    let said = String::from_utf8_lossy(&audit.stdout).into_owned();
+    assert_eq!(audit.status.code(), Some(1), "{said}");
+    assert!(
+        said.contains("agent_memory:v1:lone") && said.contains("codegraph:v7:gone"),
+        "{said}"
+    );
+    // One process at a time has it open.
+    let open = Store::open(&stores.new.store).unwrap();
+    let done = Stores::ingest(&file, &stores.new.store);
+    let said = String::from_utf8_lossy(&done.stdout).into_owned();
+    assert!(
+        !done.status.success() && said.contains("store_contended"),
+        "{said}"
+    );
+    drop(open);
+}
+
+#[test]
+fn a_command_that_joins_logs_and_code_writes_the_same_file() {
+    let stores = Stores::new();
+    let out = stores.made.dir.path().join("out.jsonl");
+    let out = out.to_str().unwrap();
+    for command in ["resolve-frames", "link-logs"] {
+        let output = eg(&[command, "--out", out], &stores.new.store);
+        assert!(output.status.success(), "{command}: {output:?}");
+        let written = std::fs::read_to_string(out).unwrap();
+        // The same command over the records of the store in a file.
+        let graph = stores.made.dir.path().join("graph.jsonl");
+        let done = eg(
+            &["export", "--out", graph.to_str().unwrap()],
+            &stores.new.store,
+        );
+        assert!(done.status.success(), "{done:?}");
+        let mut again = Command::new(env!("CARGO_BIN_EXE_eg"));
+        again.args([command, "--out", out]);
+        // `resolve-frames` takes the log graph by position. This one has the code too.
+        if command == "link-logs" {
+            again.arg("--graph");
+        }
+        let again = again.arg(&graph).output().unwrap();
+        assert!(again.status.success(), "{command}: {again:?}");
+        assert_eq!(output.stdout, again.stdout, "{command}");
+        assert_eq!(written, std::fs::read_to_string(out).unwrap(), "{command}");
+        assert!(written.lines().count() > 3, "{command}");
+    }
+}
+
+#[test]
+fn inspect_counts_what_the_store_has() {
+    let stores = Stores::new();
+    let inspect = |store: &Path, more: &[&str]| {
+        let output = eg(&[&["inspect"], more].concat(), store);
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let json = |store: &Path| serde_json::from_str::<Value>(&inspect(store, &[])).unwrap();
+    let new = json(&stores.new.store);
+    let repositories = new["repositories"].as_array().unwrap();
+    assert_eq!(repositories.len(), 1, "{new}");
+    assert_eq!(new["schema_versions"]["codegraph:Symbol:1"], 2, "{new}");
+    let text = inspect(&stores.new.store, &["--format", "text"]);
+    assert!(
+        text.contains("Deterministic Source Facts") && text.contains("repository: "),
+        "{text}"
+    );
+    let empty = tempfile::tempdir().unwrap();
+    drop(Store::open(empty.path()).unwrap());
+    let output = eg(&["inspect"], empty.path());
+    let said = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        !output.status.success() && said.contains("eg refresh"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_forgotten_repository_is_gone_with_its_reports() {
+    let stores = Stores::new();
+    let forget = |more: &[&str]| {
+        let words = ["forget-repo", "demo", "--reason", "done with it"];
+        let words = [&words[..], &["--transaction-time", AT], more].concat();
+        let output = eg(&words, &stores.new.store);
+        assert!(output.status.success(), "{output:?}");
+        let answer = serde_json::from_slice::<Value>(&output.stdout).unwrap();
+        assert_eq!(answer["reason"], "done with it", "{answer}");
+        answer
+    };
+    let planned = forget(&[]);
+    assert_eq!(planned["action"], "dry_run");
+    let reports = &planned["planned"]["by_domain"]["agent_memory"];
+    assert!(reports.as_u64() > Some(0), "{planned}");
+    assert_eq!(forget(&["--confirm"])["action"], "evicted");
+    assert_eq!(forget(&["--confirm"])["action"], "already_evicted");
+    assert_eq!(forget(&[])["action"], "already_evicted");
+    for lane in [
+        &["symbol", "open"][..],
+        &["symbols", "*"],
+        &["failures", "--symbol", "open"],
+        &["conflicts", "open"],
+        &["task-list"],
+    ] {
+        let (_, said) = stores.run(lane);
+        let failure = stores.records(NodeKind::Failure);
+        assert!(!said.contains(&failure), "{lane:?}: {said}");
+        assert!(!said.contains("src/lib.rs"), "{lane:?}: {said}");
+    }
+    // No code and no log of it stays.
+    let left = eg(&["inspect"], &stores.new.store);
+    let left: Value = serde_json::from_slice(&left.stdout).unwrap();
+    assert_eq!(left["repositories"], serde_json::json!([]));
+    for gone in ["Runtime Observations", "Deterministic Source Facts"] {
+        assert!(left["domain_counts"][gone].is_null(), "{left}");
+    }
+    let words = ["forget-repo", "nobody", "--reason", "x"];
+    assert_eq!(eg(&words, &stores.new.store).status.code(), Some(2));
+}
+
+/// The repository is back, but its export says no more than before.
+#[test]
+fn a_forgotten_repository_that_comes_back_stays_out_of_the_export() {
+    let stores = Stores::new();
+    let words = ["forget-repo", "demo", "--reason", "done", "--confirm"];
+    let failure = stores.records(NodeKind::Failure);
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("src")).unwrap();
+    std::fs::write(root.path().join("src/lib.rs"), CODE).unwrap();
+    assert!(exported(&stores).contains(&failure));
+    assert!(eg(&words, &stores.new.store).status.success());
+    let store = Store::open(&stores.new.store).unwrap();
+    let demo = Repository::of(root.path(), Some("demo"));
+    let mut extractor = Extractor::new(&store, demo);
+    extractor.scan(root.path(), ValidTime::now()).unwrap();
+    store.save().unwrap();
+    drop(extractor);
+    drop(store);
+    for (number, batch) in stores.made.batches.iter().enumerate() {
+        let file = stores.file(&format!("again{number}.jsonl"), batch);
+        assert!(Stores::ingest(&file, &stores.new.store).status.success());
+    }
+    assert!(!exported(&stores).contains(&failure));
+}
+
+/// A decision with another ID and links to one target.
+fn about(stores: &Stores, name: &str, target: &str, commit: Option<&str>) -> GraphRecord {
+    let decision = stores.records(NodeKind::Decision);
+    let made = stores.made.batches.concat();
+    let mut record = made.into_iter().find(|r| r.id() == decision).unwrap();
+    if let GraphRecord::Node {
+        id, evidence_links, ..
+    } = &mut record
+    {
+        *id = format!("agent_memory:v1:{name}");
+        for link in evidence_links.iter_mut().flatten() {
+            link.target_record_id = Some(target.to_owned());
+            link.as_of_commit = commit.map(str::to_owned);
+        }
+    }
+    record
+}
+
+/// More reports than one transaction takes, and the last one has a link to
+/// nothing.
+#[test]
+fn a_refused_batch_writes_none_of_its_reports() {
+    let stores = Stores::new();
+    let open = symbol(&stores.new.scan, "open");
+    let good = about(&stores, "good", &open, None);
+    let mut many: Vec<GraphRecord> = (0..4_100)
+        .map(|n| {
+            let mut one = good.clone();
+            if let GraphRecord::Node { id, .. } = &mut one {
+                *id = format!("agent_memory:v1:good{n}");
+            }
+            one
+        })
+        .collect();
+    many.push(about(&stores, "lone", "codegraph:v7:gone", None));
+    let file = stores.file("many.jsonl", &many);
+    let words = ["ingest", &file, "--adapter", "embedded"];
+    let words = [&words[..], &["--dangling-citation-policy", "reject-batch"]].concat();
+    let done = eg(&words, &stores.new.store);
+    assert!(!done.status.success(), "{done:?}");
+    let store = Store::open(&stores.new.store).unwrap();
+    assert!(find(&store, many[0].id()).unwrap().is_none());
+}
+
+/// A claim about code at a commit that did not have the code is no evidence.
+#[test]
+fn a_report_about_a_commit_without_the_code_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    without_merges(root.path());
+    let pair = history(root.path());
+    let line = main_line(root.path());
+    let more = symbol(&pair.scan, "more");
+    let stores = Stores {
+        new: Both::of(pair),
+        made: Stores::new().made,
+    };
+    // `more` came with the third commit.
+    let early = about(&stores, "early", &more, Some(&line[1]));
+    let right = about(&stores, "right", &more, Some(&line[2]));
+    let file = stores.file("pins.jsonl", &[early, right]);
+    let words = ["ingest", &file, "--adapter", "embedded"];
+    let refuse = [&words[..], &["--dangling-citation-policy", "reject-batch"]].concat();
+    let has = |name: &str| {
+        let store = Store::open(&stores.new.store).unwrap();
+        let id = format!("agent_memory:v1:{name}");
+        find(&store, &id).unwrap().is_some()
+    };
+    for (words, kept) in [(&refuse[..], false), (&words, true)] {
+        let done = eg(words, &stores.new.store);
+        let said = String::from_utf8_lossy(&done.stderr).into_owned();
+        assert!(!done.status.success(), "{said}");
+        assert!(said.contains("unresolved_evidence_commit"), "{said}");
+        assert!(!has("early"));
+        assert_eq!(has("right"), kept);
+    }
+}

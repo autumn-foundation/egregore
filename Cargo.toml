@@ -61,9 +61,6 @@ required-features = ["embedded-aletheiadb"]
 default = ["embedded-aletheiadb", "embeddings"]
 embedded-aletheiadb = [
     "dep:aletheiadb",
-    "aletheiadb/semantic-search",
-    "aletheiadb/semantic-temporal",
-    "aletheiadb/semantic-diagnostics",
     "aletheiadb/encryption",
     "aletheiadb/cypher",
     "dep:rmcp",
@@ -76,15 +73,6 @@ embedded-aletheiadb = [
 ]
 embeddings = ["embedded-aletheiadb", "aletheiadb/embeddings", "dep:tokio"]
 nova = ["embedded-aletheiadb", "aletheiadb/nova"]
-# NOTE (issue #486): there is deliberately NO `test-fixtures` feature. Raw-write
-# store fixtures - which can plant a record bypassing every Egregore invariant,
-# precisely what the schema-constraint backstop exists to catch - live in the
-# integration test crate (`tests/integration/schema_constraints.rs`), not behind
-# a published feature. A Cargo feature is consumer-selectable, so gating them
-# that way would have made them reachable API of the published crate no matter
-# how the feature was documented; only test-crate code is genuinely unreachable
-# by a consumer. The fixtures open the store through `aletheiadb`'s own public
-# config helper, so they need no crate-private access.
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -96,7 +84,7 @@ pedantic = "warn"
 nursery = "warn"
 
 [dependencies]
-aletheiadb = { version = "0.6.0", default-features = false, optional = true }
+aletheiadb = { version = "0.7.0", default-features = false, optional = true }
 anyhow = "1.0.102"
 blake3 = "1.8.3"
 chrono = { version = "0.4.42", default-features = false, features = ["std", "clock"] }
@@ -143,12 +131,12 @@ hyper-util = { version = "0.1", features = ["tokio", "server", "service"], optio
 schemars = "1"
 # `signal`: `eg refresh --watch` finishes its current refresh on Ctrl-C /
 # SIGTERM instead of dying mid-write. Adds no crate (signal-hook-registry is
-# already in the lock file). `eg serve` and the daemon drain on the same
-# signals; `macros` and `time` are for the bounded drain of `eg serve`.
+# already in the lock file). `eg serve` drains on the same signals;
+# `macros` and `time` are for its bounded drain.
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"], optional = true }
 ureq = "2.12"
 zeroize = "1.8.2"
-# The daemon keeps the answer of `GET /v1/records` packed between writes.
+# Packs the records and lines that a node keeps (`src/engine/store/pack.rs`).
 # Already in the lock file through aletheiadb, so it adds no crate.
 zstd = { version = "0.13", default-features = false, optional = true }
 tree-sitter = "0.26.8"
@@ -174,13 +162,8 @@ assert_cmd = "2.1.2"
 predicates = "3.1.4"
 proptest = { version = "1", default-features = false, features = ["std"] }
 tempfile = "3.27.0"
-# Direct store access for the integration-test fixtures (issue #486). Only the
-# test crate sees this, so the raw-write helpers it enables can never be reached
-# from the published library - unlike a Cargo feature, which any consumer may
-# select. `default-features = false` mirrors the lib's own dependency line; the
-# fixtures use only upstream's public `config::durable_config_for_data_dir` +
-# `AletheiaDB`, so no Egregore-private item is exposed to make them work.
-aletheiadb = { version = "0.6.0", default-features = false }
+# The tests of the store read the database without it.
+aletheiadb = { version = "0.7.0", default-features = false }
 # JSON Schema validation for the MCP tool I/O contract conformance tests
 # (issue #194). Draft 2020-12; pure Rust.
 jsonschema = "0.33"

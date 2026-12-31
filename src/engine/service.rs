@@ -12,22 +12,20 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use thiserror::Error;
 
+use crate::adapters::read_copy::{ReadCopyDir, copy_store_tree};
 use crate::code_search::Embed;
 use crate::engine::extract::feeds::{self, FeedError};
-use crate::engine::extract::{
-    Copied, ExtractError, Extractor, Replayed, Reported, Repository, copy_reports,
-};
+use crate::engine::extract::{ExtractError, Extractor, Replayed, Reported, Repository};
 use crate::engine::store::{Receipt, Store, StoreError};
 use crate::engine::tools::{Asked, CodeVectors, Cursors, ToolError, VectorError, stamp_freshness};
 use crate::github::import::ImportOptions;
 use crate::github::state::State;
 use crate::idle_release::{KEEP_IDLE, ReleaseIdle, release_when_idle};
-use crate::ir::GraphRecord;
 
 /// After this many new versions the indexes are saved. An open reads the log
 /// after the last save again, so this limits how long an open takes after a
 /// process was killed.
-const SAVE_AFTER: usize = 20_000;
+const SAVE_AFTER: usize = 2_000;
 
 /// How long the vectors wait after the model or the store failed, at first and
 /// at most. The wait doubles in between.
@@ -47,11 +45,16 @@ pub enum EngineError {
     /// The thread that makes the vectors does not start.
     #[error("the thread of the code vectors: {0}")]
     Thread(#[from] std::io::Error),
+    /// The private copy for a read cannot be made.
+    #[error("the copy of the store: {0}")]
+    Copy(std::io::Error),
 }
 
 /// An open store, its open queries and its code vectors.
 pub struct Engine {
     store: Store,
+    /// The directory of the store, when it is a copy. It goes after the store.
+    _copy: Option<ReadCopyDir>,
     cursors: Cursors,
     search: Option<Search>,
     /// The versions written since the last save.
@@ -77,6 +80,8 @@ struct Search {
     model: Mutex<Option<(Arc<dyn Embed>, Instant)>>,
     work: Mutex<Work>,
     wake: Condvar,
+    /// Held by the question that makes the vectors, when no thread does it.
+    on_demand: Option<Mutex<()>>,
 }
 
 /// What the thread of the vectors has to do.
@@ -95,6 +100,17 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Search {
+    fn new(loader: Loader, on_demand: Option<Mutex<()>>) -> Self {
+        Self {
+            vectors: CodeVectors::default(),
+            loader,
+            model: Mutex::new(None),
+            work: Mutex::new(Work::Follow),
+            wake: Condvar::new(),
+            on_demand,
+        }
+    }
+
     fn model(&self) -> Result<Arc<dyn Embed>, String> {
         let mut kept = lock(&self.model);
         let model = match kept.take() {
@@ -159,17 +175,11 @@ impl Engine {
     ///
     /// When `dir` holds something else, or another process has it open.
     pub fn open(dir: &Path, loader: Option<Loader>) -> Result<Arc<Self>, EngineError> {
-        let search = loader.map(|loader| Search {
-            vectors: CodeVectors::default(),
-            loader,
-            model: Mutex::new(None),
-            work: Mutex::new(Work::Follow),
-            wake: Condvar::new(),
-        });
         let engine = Arc::new(Self {
             store: Store::open(dir)?,
+            _copy: None,
             cursors: Cursors::default(),
-            search,
+            search: loader.map(|loader| Search::new(loader, None)),
             unsaved: AtomicUsize::new(0),
         });
         if engine.search.is_some() {
@@ -180,6 +190,26 @@ impl Engine {
         }
         release_when_idle(&engine, KEEP_IDLE);
         Ok(engine)
+    }
+
+    /// Opens a private copy of the store in `dir`, to read from it. The store
+    /// stays free for other processes. The first search by meaning makes the
+    /// vectors, and waits for them.
+    ///
+    /// # Errors
+    ///
+    /// When there is no store in `dir`, or the copy fails.
+    pub fn open_copy(dir: &Path, loader: Option<Loader>) -> Result<Arc<Self>, EngineError> {
+        let copy = ReadCopyDir::claim(dir).map_err(EngineError::Copy)?;
+        let root = copy.path().join("store");
+        copy_store_tree(dir, &root).map_err(EngineError::Copy)?;
+        Ok(Arc::new(Self {
+            store: Store::open_copy(&root)?,
+            _copy: Some(copy),
+            cursors: Cursors::default(),
+            search: loader.map(|loader| Search::new(loader, Some(Mutex::default()))),
+            unsaved: AtomicUsize::new(0),
+        }))
     }
 
     fn make_vectors(&self) {
@@ -248,6 +278,14 @@ impl Engine {
         let Some(search) = &self.search else {
             return off("this server runs without --embed, so it has no vectors");
         };
+        if let Some(one_at_a_time) = &search.on_demand {
+            let made = lock(one_at_a_time);
+            let done = search.follow(&self.store);
+            drop(made);
+            if let Err(problem) = done {
+                return off(&format!("the vectors of the code: {problem}"));
+            }
+        }
         match search.model() {
             Ok(model) => self.answer(repo_path, |store| {
                 let vectors = &search.vectors;
@@ -292,17 +330,6 @@ impl Engine {
     ) -> Result<(Reported, State), FeedError> {
         let done = feeds::github(&self.store, options, state)?;
         self.wrote(versions(&done.0.receipt));
-        Ok(done)
-    }
-
-    /// Writes the reports of an old store ([`copy_reports`]).
-    ///
-    /// # Errors
-    ///
-    /// When the store refuses.
-    pub fn copy(&self, records: &[GraphRecord], copied: &Copied) -> Result<Reported, ExtractError> {
-        let done = copy_reports(&self.store, records, copied)?;
-        self.wrote(versions(&done.receipt));
         Ok(done)
     }
 
@@ -371,7 +398,7 @@ pub const fn versions(receipt: &Receipt) -> usize {
 }
 
 /// An answer as text. A store that cannot be read is an answer too.
-fn said(answer: Result<Value, ToolError>) -> String {
+pub(crate) fn said(answer: Result<Value, ToolError>) -> String {
     let answer = answer.unwrap_or_else(|error| {
         let error = json!({ "code": "store_failed", "message": error.to_string() });
         json!({ "ok": false, "error": error })

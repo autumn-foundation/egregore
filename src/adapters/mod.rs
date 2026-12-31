@@ -1,6 +1,6 @@
 //! Ingestion adapters for graph records.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::{
     evidence_link_audit::{edge_label_from_wire, is_integrity_checked_evidence_edge},
@@ -12,54 +12,20 @@ use crate::{
     },
 };
 
-#[cfg(feature = "embedded-aletheiadb")]
-pub(crate) mod aletheiadb;
-
-/// Chunked JSONL ingest that streams a graph file instead of loading it (issue #519).
-pub mod chunked;
 /// The traversal edge behind each inline evidence link (issue #550).
 pub(crate) mod evidence_edges;
 
 #[cfg(feature = "embedded-aletheiadb")]
 pub(crate) mod read_copy;
 
-#[cfg(feature = "embeddings")]
-pub use aletheiadb::SemanticMatch;
-#[cfg(feature = "embeddings")]
-pub use aletheiadb::compare_semantic_matches;
-#[cfg(all(test, feature = "embedded-aletheiadb"))]
-pub(crate) use aletheiadb::read_snapshot_opens_for_test;
-#[cfg(feature = "embeddings")]
-pub use aletheiadb::{
-    CodeCursor, CodeText, ReembedNode, ReembedVectorUpdate, remove_persisted_vector_index,
-};
-#[cfg(feature = "embedded-aletheiadb")]
-pub use aletheiadb::{
-    EmbeddedAletheiaSink, HISTORY_VERSIONS_REFUSED_CODE, PlacedHistory, PlannedRead, PlannedView,
-    Question, Reach, SharedStoreFacts, StoreReadSnapshot, StoredVersion, StoredVersionBody,
-    StoredVersionClass,
-};
-#[cfg(feature = "embedded-aletheiadb")]
-pub use aletheiadb::{
-    RecordRepairAction, StoredRecordRepairReport, StoredRecordScan, StoredRecordType,
-    UndecodableReason, UndecodableRecord, repair_stored_records, scan_stored_records,
-};
 /// Result type for adapter operations.
 pub type AdapterResult<T> = std::result::Result<T, AdapterError>;
 
 /// Stable machine code carried by every embedded write-lease contention refusal.
 ///
 /// Documented in `docs/cli/embedded-concurrency.md` (issue #200); agents match
-/// on this code to decide between routing through the daemon and retrying.
+/// on this code to decide between routing through the write path and retrying.
 pub const STORE_CONTENDED_CODE: &str = "store_contended";
-
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-#[cfg(feature = "embedded-aletheiadb")]
-pub(crate) enum ExpectedRecordState {
-    Matched,
-    Mismatched,
-    Missing,
-}
 
 /// Adapter-layer errors.
 #[derive(Debug, Clone, Eq, PartialEq, thiserror::Error)]
@@ -82,69 +48,6 @@ pub enum AdapterError {
         message: String,
     },
 
-    /// Another live writer (embedded peer or daemon) holds the embedded
-    /// store's exclusive write lease (issue #200).
-    ///
-    /// The refused open performed no partial or interleaved write. The message
-    /// names the holder when it is identifiable and always names the remedy:
-    /// route concurrent writers through the daemon, or retry after the current
-    /// writer releases the store. The display form is prefixed with the stable
-    /// [`STORE_CONTENDED_CODE`] machine code.
-    #[error("store_contended: {message}")]
-    Contended {
-        /// Data directory whose write lease is held.
-        data_dir: String,
-        /// Diagnosis naming the holder (when known) and the remedy.
-        message: String,
-    },
-
-    /// The requested storage mode disagrees with the store's durable state
-    /// (issue #54).
-    ///
-    /// Raised when `--encrypted` targets an existing plaintext store (no live
-    /// migration), or when the Egregore storage-mode marker and `AletheiaDB`'s
-    /// durable encryption authority disagree. The refused open performed no
-    /// write. The display form is prefixed with the stable
-    /// [`crate::encrypted_store::STORAGE_MODE_MISMATCH_CODE`] machine code.
-    #[error("storage_mode_mismatch: {message}")]
-    StorageModeMismatch {
-        /// Data directory the refusal concerns.
-        data_dir: String,
-        /// Diagnosis naming the disagreement and the remedy.
-        message: String,
-    },
-
-    /// An encrypted store's key material cannot be loaded (issue #54).
-    ///
-    /// Raised before any open attempt when the key file is missing/unreadable
-    /// or the passphrase env var is unset. The display form is prefixed with
-    /// the stable
-    /// [`crate::encrypted_store::ENCRYPTED_STORE_KEY_UNAVAILABLE_CODE`]
-    /// machine code. The `key_source` names the source (path / variable
-    /// name), never key material.
-    #[error("encrypted_store_key_unavailable: {message}")]
-    EncryptedStoreKeyUnavailable {
-        /// Non-secret key-source reference.
-        key_source: String,
-        /// Diagnosis naming what is missing and the remedy.
-        message: String,
-    },
-
-    /// An encrypted store failed to open under its key material (issue #54).
-    ///
-    /// Raised when the key material loaded but decryption failed (wrong key,
-    /// or the key file changed since creation). Nothing was modified. The
-    /// display form is prefixed with the stable
-    /// [`crate::encrypted_store::ENCRYPTED_STORE_KEY_ERROR_CODE`] machine
-    /// code.
-    #[error("encrypted_store_key_error: {message}")]
-    EncryptedStoreKeyError {
-        /// Non-secret key-source reference.
-        key_source: String,
-        /// Upstream detail plus the remedy.
-        message: String,
-    },
-
     /// A write succeeded but read-back did not return the same record.
     #[error("read-back verification failed for record {record_id}: {message}")]
     ReadBack {
@@ -152,13 +55,6 @@ pub enum AdapterError {
         record_id: String,
         /// Verification failure.
         message: String,
-    },
-
-    /// A read-back operation exceeded its caller-supplied budget.
-    #[error("read-back timed out for record {record_id}")]
-    TimedOut {
-        /// Graph record ID.
-        record_id: String,
     },
 
     /// A record carried a schema-version tuple unknown to this reader.
@@ -206,9 +102,10 @@ pub trait GraphSink {
     /// Returns an error if the sink cannot perform read-back verification.
     fn read_back(&self, record_id: &str) -> AdapterResult<Option<GraphRecord>>;
 
-    /// True when the sink holds an observation of node `record_id` at
-    /// `git_commit` (issue #550: an evidence link's `as_of_commit` must name
-    /// a real observation before its edge is written). The default checks
+    /// True when node `record_id` is live at `git_commit` in the sink (issue
+    /// #550: an evidence link's `as_of_commit` must name a real observation
+    /// before its edge is written). A commit of a delta-encoded history that
+    /// left the node unchanged counts (issue #808). The default checks
     /// the current read-back; sinks that keep every temporal observation
     /// override it.
     fn has_observation_at_commit(&self, record_id: &str, git_commit: &str) -> bool {
@@ -317,8 +214,6 @@ pub struct IngestFailure {
     pub message: String,
 }
 
-use serde::{Deserialize, Serialize};
-
 /// Version-aware JSONL read report used by inspect-style commands.
 #[derive(Debug, Clone, Eq, PartialEq, Default)]
 pub struct JsonlRecordReport {
@@ -326,27 +221,6 @@ pub struct JsonlRecordReport {
     pub records: Vec<GraphRecord>,
     /// Unknown-version records that were rejected before concrete deserialization.
     pub unknown_schema_versions: Vec<UnknownSchemaVersion>,
-}
-
-/// Version-aware store inspection report returned by the daemon.
-#[derive(Debug, Clone, Eq, PartialEq, Default, Serialize, Deserialize)]
-pub struct InspectStoreReport {
-    /// Records whose `(domain, kind, schema_version)` tuple is known.
-    pub records: Vec<GraphRecord>,
-    /// Unknown-version records that were rejected before concrete deserialization.
-    pub unknown_schema_versions: Vec<UnknownSchemaVersion>,
-}
-
-/// Ingests graph records into a sink with read-back verification.
-///
-/// Dangling cross-domain evidence citations are enforced at the default
-/// [`DanglingCitationPolicy::Quarantine`]: records whose evidence links cite a
-/// target that resolves to no live node are skipped (with a machine-readable
-/// diagnostic) while the rest of the batch ingests. See
-/// [`ingest_records_with_policy`] for the policy-selected behavior.
-#[must_use]
-pub fn ingest_records<S: GraphSink>(records: &[GraphRecord], sink: &mut S) -> IngestReport {
-    ingest_records_with_policy(records, sink, DanglingCitationPolicy::default())
 }
 
 /// Stable machine code carried by every ingest-time dangling-citation
@@ -358,7 +232,7 @@ pub const DANGLING_EVIDENCE_CITATION_CODE: &str = "dangling_evidence_citation";
 /// does not resolve to a live node (issue #241).
 ///
 /// The offline `eg write` step is unchanged — it cannot see the store — so this
-/// policy is enforced at the ingest boundary (embedded and daemon adapters),
+/// policy is enforced at the ingest boundary (every adapter),
 /// which can see both the destination store and the batch.
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq, clap::ValueEnum)]
 pub enum DanglingCitationPolicy {
@@ -373,7 +247,7 @@ pub enum DanglingCitationPolicy {
 
 impl DanglingCitationPolicy {
     /// Stable wire string used by the `--dangling-citation-policy` CLI flag
-    /// and the daemon ingest payload (`dangling_citation_policy`).
+    /// and the write path ingest payload (`dangling_citation_policy`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -592,15 +466,9 @@ pub fn ingest_records_with_policy<S: GraphSink>(
     // written (an `as_of_commit` naming no observation of the target, or two
     // links to one edge that disagree) quarantines its citer up front, so the
     // node and its edges are written together or not at all, and citers of
-    // it cascade below. The daemon applier refuses the same links.
+    // it cascade below. The write path refuses the same links.
     let batch_observations = BatchObservations::new(records);
-    let has_commit = |id: &str, commit: &str| -> bool {
-        batch_observations
-            .of(id)
-            .iter()
-            .any(|t| t.git_commit == commit)
-            || sink.has_observation_at_commit(id, commit)
-    };
+    let has_commit = |id: &str, commit: &str| batch_observations.holds_at(id, commit, sink);
     // Issue #580: a link that names no commit routes to the target's current
     // observation, so it agrees with a link pinned to that commit.
     let current_commit = |id: &str| current_observation_commit(id, &batch_observations, sink);
@@ -669,10 +537,10 @@ pub fn ingest_records_with_policy<S: GraphSink>(
 
     // Issue #550: every inline evidence link is also stored as its §5
     // traversal edge (`docs/schema/agent-memory.md`), whatever the transport.
-    // The daemon applier submits those edges with the batch; a batch written
+    // The write path submits those edges with the batch; a batch written
     // by `eg write … --out` carries only the inline links, so the edges are
     // built here. Quarantined citers get none, and an edge whose target does
-    // not resolve is left out, as the daemon leaves out an unresolved link.
+    // not resolve is left out, as the write path leaves out an unresolved link.
     let mut synthesized = evidence_edges::missing_inline_evidence_edges(records, &|id| {
         resolution.quarantined.contains(id)
     });
@@ -692,11 +560,28 @@ pub fn ingest_records_with_policy<S: GraphSink>(
 /// batch (issue #550 review).
 struct BatchObservations<'a> {
     by_id: BTreeMap<&'a str, Vec<&'a crate::ir::TemporalMetadata>>,
+    /// The IDs that a history replay writes. Only these carry over to the
+    /// commits that leave them out: a captured benchmark run describes its
+    /// own commit alone.
+    replayed: HashSet<&'a str>,
+    /// The batch's delta-encoded commits, by SHA.
+    deltas: BTreeMap<&'a str, BatchDelta<'a>>,
+}
+
+/// What the batch's `Commit` nodes of one SHA say about their base. Two
+/// repositories can share a SHA; record IDs are per repository, so their
+/// retirements can share a set.
+#[derive(Default)]
+struct BatchDelta<'a> {
+    bases: BTreeSet<&'a str>,
+    retired: HashSet<&'a str>,
 }
 
 impl<'a> BatchObservations<'a> {
     fn new(records: &'a [GraphRecord]) -> Self {
         let mut by_id: BTreeMap<&'a str, Vec<&'a crate::ir::TemporalMetadata>> = BTreeMap::new();
+        let mut replayed = HashSet::new();
+        let mut deltas: BTreeMap<&'a str, BatchDelta<'a>> = BTreeMap::new();
         for record in records {
             if let GraphRecord::Node {
                 id,
@@ -705,9 +590,57 @@ impl<'a> BatchObservations<'a> {
             } = record
             {
                 by_id.entry(id.as_str()).or_default().push(t);
+                if crate::history_delta::is_replay_owned(record) {
+                    replayed.insert(id.as_str());
+                }
+                if let Some(payload) = record.history_delta() {
+                    let delta = deltas.entry(t.git_commit.as_str()).or_default();
+                    delta.bases.extend(payload.base_commit.as_deref());
+                    delta
+                        .retired
+                        .extend(payload.retired.iter().map(String::as_str));
+                }
             }
         }
-        Self { by_id }
+        Self {
+            by_id,
+            replayed,
+            deltas,
+        }
+    }
+
+    /// Whether node `id` is live at `commit` once the batch is in `sink`.
+    ///
+    /// A delta-encoded history has a node only at the commits that changed it
+    /// (issue #808), so this follows the batch's commits back to one that has
+    /// the node or retired it, and asks the sink about the commits that the
+    /// batch does not have.
+    fn holds_at<S: GraphSink>(&self, id: &str, commit: &str, sink: &S) -> bool {
+        let observed: HashSet<&str> = self.of(id).iter().map(|t| t.git_commit.as_str()).collect();
+        let carries_over = std::cell::LazyCell::new(|| {
+            if self.by_id.contains_key(id) {
+                return self.replayed.contains(id);
+            }
+            let stored = sink.read_back(id).ok().flatten();
+            stored.is_some_and(|record| crate::history_delta::is_replay_owned(&record))
+        });
+        let mut seen = HashSet::new();
+        let mut open = vec![commit];
+        while let Some(commit) = open.pop() {
+            if !seen.insert(commit) {
+                continue;
+            }
+            if observed.contains(commit) || sink.has_observation_at_commit(id, commit) {
+                return true;
+            }
+            if let Some(delta) = self.deltas.get(commit)
+                && !delta.retired.contains(id)
+                && *carries_over
+            {
+                open.extend(&delta.bases);
+            }
+        }
+        false
     }
 
     fn of(&self, id: &str) -> &[&'a crate::ir::TemporalMetadata] {
@@ -717,12 +650,12 @@ impl<'a> BatchObservations<'a> {
 
 /// The commit of `target`'s current observation when the batch and the
 /// store together hold several, else `None` (a target with zero or one
-/// observation needs no routing commit). "Current" follows the daemon's
+/// observation needs no routing commit). "Current" follows the write path's
 /// read-back rule: the newest by `(valid_time, observed_at, git_commit)`,
 /// times compared as UTC instants, among the batch's observations and the
 /// store's read-back. Ingest routes a no-commit evidence edge here (issue
 /// #550) and compares a no-commit link with a pinned one through it (issue
-/// #580), as the daemon's `resolve_evidence_target` does.
+/// #580), as the write path's `resolve_evidence_target` does.
 fn current_observation_commit<S: GraphSink>(
     target: &str,
     batch: &BatchObservations<'_>,
@@ -1212,6 +1145,132 @@ mod tests {
         assert_eq!(evidence_edge_ids(&sink).len(), 1);
     }
 
+    /// The `Commit` node of `commit` in a delta-encoded history.
+    fn delta_commit(commit: &str, base: Option<&str>, retired: &[&str]) -> GraphRecord {
+        let mut node = symbol_at(&format!("codegraph:v1:commit-{commit}"), commit);
+        if let GraphRecord::Node { kind, .. } = &mut node {
+            *kind = NodeKind::Commit;
+        }
+        node.with_history_delta(crate::ir::HistoryDeltaPayload {
+            base_commit: base.map(str::to_owned),
+            retired: retired.iter().map(|id| (*id).to_owned()).collect(),
+        })
+    }
+
+    // Issue #808: a batch that holds a delta-encoded history and a claim
+    // resolves the pin through the commits that left the symbol unchanged,
+    // on into the store when the batch only continues its history.
+    #[test]
+    fn a_pin_resolves_through_the_commits_of_the_batch() {
+        let sym = "codegraph:v1:sym";
+        let older = [symbol_at(sym, "c1"), delta_commit("c1", None, &[])];
+        let newer = [
+            delta_commit("c2", Some("c1"), &[]),
+            delta_commit("c3", Some("c2"), &[sym]),
+            delta_commit("c4", Some("c3"), &[]),
+        ];
+        for (commit, live) in [
+            ("c1", true),
+            ("c2", true),
+            ("c3", false),
+            ("c4", false),
+            ("c9", false),
+        ] {
+            for history_in_store in [false, true] {
+                let mut sink = DryRunSink::default();
+                let mut batch = newer.to_vec();
+                if history_in_store {
+                    assert!(
+                        ingest_records_with_policy(
+                            &older,
+                            &mut sink,
+                            DanglingCitationPolicy::Quarantine
+                        )
+                        .is_success()
+                    );
+                } else {
+                    batch.extend(older.clone());
+                }
+                batch.push(with_links(
+                    plain_node("agent_memory:v1:obs", NodeKind::Observation),
+                    vec![observes_link(sym, "0.9", Some(commit))],
+                ));
+                let report = ingest_records_with_policy(
+                    &batch,
+                    &mut sink,
+                    DanglingCitationPolicy::Quarantine,
+                );
+                assert_eq!(
+                    report.is_success(),
+                    live,
+                    "{commit}, store {history_in_store}: {report:?}"
+                );
+                assert_eq!(evidence_edge_ids(&sink).len(), usize::from(live));
+            }
+        }
+    }
+
+    // A benchmark run captured at c1 says nothing about c2.
+    #[test]
+    fn a_pin_does_not_carry_a_captured_record_to_a_later_commit() {
+        let bench = "verification:v1:bench";
+        let mut run = symbol_at(bench, "c1");
+        if let GraphRecord::Node {
+            kind,
+            schema_version,
+            domain,
+            ..
+        } = &mut run
+        {
+            *kind = NodeKind::BenchmarkRun;
+            *schema_version = crate::ir::VERIFICATION_SCHEMA_VERSION;
+            *domain = Some("verification".into());
+        }
+        for run_in_store in [false, true] {
+            let mut sink = DryRunSink::default();
+            let mut batch = vec![delta_commit("c2", Some("c1"), &[])];
+            if run_in_store {
+                assert!(
+                    ingest_records_with_policy(
+                        std::slice::from_ref(&run),
+                        &mut sink,
+                        DanglingCitationPolicy::Quarantine
+                    )
+                    .is_success()
+                );
+            } else {
+                batch.push(run.clone());
+            }
+            batch.push(with_links(
+                plain_node("agent_memory:v1:obs", NodeKind::Observation),
+                vec![observes_link(bench, "0.9", Some("c2"))],
+            ));
+            let report =
+                ingest_records_with_policy(&batch, &mut sink, DanglingCitationPolicy::Quarantine);
+            assert_eq!(report.failed, 1, "store {run_in_store}: {report:?}");
+        }
+    }
+
+    // A base link that loops must not hang the ingest.
+    #[test]
+    fn a_pin_on_a_looping_commit_chain_is_refused() {
+        let batch = [
+            symbol_at("codegraph:v1:sym", "c0"),
+            delta_commit("c1", Some("c2"), &[]),
+            delta_commit("c2", Some("c1"), &[]),
+            with_links(
+                plain_node("agent_memory:v1:obs", NodeKind::Observation),
+                vec![observes_link("codegraph:v1:sym", "0.9", Some("c1"))],
+            ),
+        ];
+        let report = ingest_records_with_policy(
+            &batch,
+            &mut DryRunSink::default(),
+            DanglingCitationPolicy::Quarantine,
+        );
+        assert_eq!(report.failed, 1, "{report:?}");
+    }
+
     // Issue #550 review: an as_of_commit naming no observation of the target
     // quarantines the citer instead of grounding it at another commit.
     #[test]
@@ -1629,7 +1688,8 @@ mod tests {
     fn first_ingest_reports_all_inserted_none_unchanged() {
         let records = reingest_fixture_records();
         let mut sink = FakeSink::default();
-        let report = ingest_records(&records, &mut sink);
+        let report =
+            ingest_records_with_policy(&records, &mut sink, DanglingCitationPolicy::Quarantine);
         assert!(report.is_success());
         assert_eq!(report.attempted, records.len());
         assert_eq!(report.succeeded, records.len());
@@ -1642,10 +1702,12 @@ mod tests {
     fn reingest_of_unchanged_batch_reports_all_unchanged_none_inserted() {
         let records = reingest_fixture_records();
         let mut sink = FakeSink::default();
-        let first = ingest_records(&records, &mut sink);
+        let first =
+            ingest_records_with_policy(&records, &mut sink, DanglingCitationPolicy::RejectBatch);
         assert!(first.is_success());
 
-        let second = ingest_records(&records, &mut sink);
+        let second =
+            ingest_records_with_policy(&records, &mut sink, DanglingCitationPolicy::RejectBatch);
         assert!(second.is_success());
         assert_eq!(second.attempted, records.len());
         assert_eq!(second.succeeded, records.len());
@@ -1661,7 +1723,11 @@ mod tests {
     #[test]
     fn changed_record_reingest_reports_inserted_not_unchanged() {
         let mut sink = FakeSink::default();
-        let first = ingest_records(&reingest_fixture_records(), &mut sink);
+        let first = ingest_records_with_policy(
+            &reingest_fixture_records(),
+            &mut sink,
+            DanglingCitationPolicy::Quarantine,
+        );
         assert!(first.is_success());
 
         // Same stable IDs, different payload: the changed record must count
@@ -1670,7 +1736,8 @@ mod tests {
         if let GraphRecord::Node { summary, .. } = &mut changed[0] {
             *summary = "changed summary".to_owned();
         }
-        let second = ingest_records(&changed, &mut sink);
+        let second =
+            ingest_records_with_policy(&changed, &mut sink, DanglingCitationPolicy::Quarantine);
         assert!(second.is_success());
         assert_eq!(second.inserted, 1);
         assert_eq!(second.unchanged, 1);

@@ -710,94 +710,6 @@ fn malformed_manifest_yields_diagnostic_not_failure() {
 // Embedded round-trip: `eg query manifest-deps --data-dir` equals the JSONL answer
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn query_deps_round_trips_through_the_embedded_store() {
-    let (temp, graph) = fixture_graph();
-    let data_dir = temp.path().join("store");
-    egregore()
-        .arg("ingest")
-        .arg(&graph)
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success();
-
-    let from_graph = run_query_deps(&graph, &[]);
-    let output = egregore()
-        .args(["query", "manifest-deps", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success()
-        .get_output()
-        .stdout
-        .clone();
-    let from_store: Value =
-        serde_json::from_str(std::str::from_utf8(&output).expect("utf8").trim())
-            .expect("store answer must be valid JSON");
-    assert_eq!(
-        from_store["declarations"], from_graph["declarations"],
-        "embedded store answer must match the JSONL answer"
-    );
-}
-
-/// Sorted `(relative path, bytes)` fingerprint of every file under `root`
-/// (mirrors `tests/integration/asof_file_symbols.rs`).
-#[cfg(feature = "embedded-aletheiadb")]
-fn dir_fingerprint(root: &Path) -> Vec<(String, Vec<u8>)> {
-    fn walk(dir: &Path, base: &Path, out: &mut Vec<(String, Vec<u8>)>) {
-        let mut entries: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap()).collect();
-        entries.sort_by_key(std::fs::DirEntry::path);
-        for entry in entries {
-            let ft = entry.file_type().unwrap();
-            let path = entry.path();
-            if ft.is_dir() {
-                walk(&path, base, out);
-            } else if ft.is_file() {
-                let rel = path
-                    .strip_prefix(base)
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned();
-                out.push((rel, fs::read(&path).unwrap()));
-            }
-        }
-    }
-    let mut out = Vec::new();
-    walk(root, root, &mut out);
-    out
-}
-
-/// PR #314 review: the store-backed query is strictly read-only. Opening the
-/// embedded engine in place re-persists its on-disk index files, so
-/// `--data-dir` must read from a throwaway copy and leave the live store
-/// byte-for-byte untouched (same contract as the other read-only lanes).
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn query_manifest_deps_data_dir_is_strictly_read_only() {
-    let (temp, graph) = fixture_graph();
-    let data_dir = temp.path().join("store");
-    egregore()
-        .arg("ingest")
-        .arg(&graph)
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success();
-
-    let before = dir_fingerprint(&data_dir);
-    egregore()
-        .args(["query", "manifest-deps", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success();
-    let after = dir_fingerprint(&data_dir);
-    assert_eq!(
-        before, after,
-        "query manifest-deps must not modify any store file when reading --data-dir"
-    );
-}
-
 // ---------------------------------------------------------------------------
 // PR #314 review: dependency facts must be attributable to their repository
 // ---------------------------------------------------------------------------
@@ -1036,37 +948,6 @@ fn rename_pair_yields_two_rows_resolved_per_requirement() {
 
     // The topology and identities stay referentially valid.
     egregore().arg("validate").arg(&graph).assert().success();
-}
-
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn rename_pair_round_trips_through_the_embedded_store() {
-    let (temp, graph) = rename_pair_graph();
-    let data_dir = temp.path().join("store");
-    egregore()
-        .arg("ingest")
-        .arg(&graph)
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success();
-
-    let from_graph = run_query_deps(&graph, &[]);
-    let output = egregore()
-        .args(["query", "manifest-deps", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success()
-        .get_output()
-        .stdout
-        .clone();
-    let from_store: Value =
-        serde_json::from_str(std::str::from_utf8(&output).expect("utf8").trim())
-            .expect("store answer must be valid JSON");
-    assert_eq!(
-        from_store["declarations"], from_graph["declarations"],
-        "declared_as and per-alias resolution must survive the embedded store"
-    );
 }
 
 // ---------------------------------------------------------------------------

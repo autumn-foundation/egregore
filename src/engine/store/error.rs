@@ -13,6 +13,9 @@ pub enum StoreError {
     /// The database refused.
     #[error("the database refused: {0}")]
     Database(#[from] aletheiadb::Error),
+    /// The store is encrypted, and its key or its marker does not fit.
+    #[error(transparent)]
+    Encryption(#[from] crate::encrypted_store::EncryptedStoreError),
     /// A file of the store cannot be read or written.
     #[error("cannot use {path}: {source}")]
     Io {
@@ -101,6 +104,9 @@ pub enum StoreError {
     /// A question would write. It has this clause.
     #[error("the question must only read, but it has the clause {0}")]
     Writes(&'static str),
+    /// A question asks for something that its rows do not have.
+    #[error("{0}")]
+    Question(String),
     /// The store breaks its own rules. Something else wrote to it.
     #[error("the store is damaged at {place}: {reason}")]
     Damaged {

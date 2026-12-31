@@ -10,7 +10,6 @@ use aletheia_egregore::engine::tools::{
     AtQuestion, BrowseQuery, CodeVectors, RangeQuestion, browse_nodes, node_neighbors,
     range_radius, symbol_at, symbol_context,
 };
-use aletheia_egregore::explore::Explorer;
 use aletheia_egregore::ir::{EmbeddingModel, NodeKind};
 use aletheia_egregore::query;
 use serde_json::{Value, json};
@@ -116,9 +115,32 @@ fn pages(
     }
 }
 
+/// The nodes of some kinds with a text in their ID, name or path.
+fn holding(records: &[GraphRecord], kinds: &[&str], text: &str) -> BTreeSet<String> {
+    let text = text.to_lowercase();
+    let mut found = BTreeSet::new();
+    for record in records {
+        if let GraphRecord::Node {
+            id,
+            kind,
+            name,
+            repo_relative_path: path,
+            ..
+        } = record
+            && kinds.contains(&kind.as_str())
+            && [Some(id), name.as_ref(), path.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|field| field.to_lowercase().contains(&text))
+        {
+            found.insert(super::key(id));
+        }
+    }
+    found
+}
+
 /// `browse_nodes` for the kinds of code, for all of it and for some texts.
 pub fn browsing(records: &[GraphRecord], store: &Store) -> Outcome<Vec<String>> {
-    let explorer = Explorer::new(records.to_vec());
     let named = named(records);
     let step = named.len().div_ceil(4).max(1);
     let mut wrong = Vec::new();
@@ -157,16 +179,7 @@ pub fn browsing(records: &[GraphRecord], store: &Store) -> Outcome<Vec<String>> 
                 limit: Some(200),
                 ..BrowseQuery::default()
             };
-            let mut old = BTreeSet::new();
-            for kind in old_kinds {
-                let (ids, _) = pages(|after| {
-                    Ok(explorer.browse(&BrowseQuery {
-                        after,
-                        ..query(kind)
-                    }))
-                })?;
-                old.extend(ids);
-            }
+            let old = holding(records, old_kinds, text.as_deref().unwrap_or_default());
             let (new, total) = pages(|after| {
                 Ok(browse_nodes(
                     store,
@@ -218,16 +231,60 @@ fn links(answer: &Value) -> Option<BTreeMap<String, u64>> {
     Some(links)
 }
 
+/// The edges of one node in the records, in the shape of `node_neighbors`.
+fn edges_at<'a>(
+    kinds: &BTreeMap<&str, NodeKind>,
+    edges: impl Iterator<Item = &'a GraphRecord>,
+    handle: &str,
+) -> Value {
+    let (mut incoming, mut outgoing) = (Vec::new(), Vec::new());
+    for edge in edges {
+        let GraphRecord::Edge {
+            label,
+            source,
+            target,
+            ..
+        } = edge
+        else {
+            continue;
+        };
+        for (end, other, way) in [
+            (target, source, &mut incoming),
+            (source, target, &mut outgoing),
+        ] {
+            if end == handle
+                && let Some(kind) = kinds.get(other.as_str())
+            {
+                way.push(json!({ "label": label.as_str(), "node": { "kind": kind.as_str() } }));
+            }
+        }
+    }
+    let counts = json!({ "incoming": incoming.len(), "outgoing": outgoing.len() });
+    json!({ "incoming": incoming, "outgoing": outgoing, "counts": counts })
+}
+
 /// `node_neighbors` of some symbols.
 pub fn neighbors<'a>(
     records: &[GraphRecord],
     store: &Store,
     handles: impl IntoIterator<Item = &'a str>,
 ) -> Outcome<Vec<String>> {
-    let explorer = Explorer::new(records.to_vec());
+    let mut kinds: BTreeMap<&str, NodeKind> = BTreeMap::new();
+    let mut edges: BTreeMap<&str, &GraphRecord> = BTreeMap::new();
+    for record in records {
+        match record {
+            GraphRecord::Node { id, kind, .. } => {
+                kinds.insert(id, *kind);
+            }
+            GraphRecord::Edge { id, .. } => {
+                edges.insert(id, record);
+            }
+            GraphRecord::Tombstone { .. } => {}
+        }
+    }
     let mut wrong = Vec::new();
     for handle in handles {
-        let old = links(&explorer.neighbors(handle, Some(MOST_LINKS)));
+        let old = links(&edges_at(&kinds, edges.values().copied(), handle));
         let new = links(&node_neighbors(store, handle, Some(MOST_LINKS))?);
         if old.is_some() && new.is_some() && old != new {
             wrong.push(format!(

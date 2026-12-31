@@ -46,10 +46,8 @@ lanes are sorted by id, and every list field uses a canonical order.
   plus the store selector the query loader enforces (`--graph | --data-dir`;
   `--data-dir` only for the embedding lanes, which accept no `--graph`).
 - **`store_mode`** — `structural` (JSONL graph or embedded store; no embedding
-  model needed) or `semantic` (embedded store ingested with `--embed`; the
-  lane needs a vector index and refuses a mismatched embedder identity —
-  except `similar`, which queries with the anchor's stored vector and so
-  needs no query-side model identity).
+  model needed) or `semantic` (a store; the lane loads the embedding model
+  and makes the vectors itself).
   Exactly the `semantic`, `semantic-context`, `semantic-memory`, and `similar`
   lanes are `semantic` (all four are only built with the `embeddings` cargo
   feature; without it the manifest lists just the structural lanes).

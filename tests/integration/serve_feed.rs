@@ -1,8 +1,7 @@
 //! End-to-end tests for the code feed of `eg serve` (ADR 0008).
 //!
-//! A real daemon owns a fresh store. `eg serve` clones a local git
-//! repository, replays its history and sends the new records to the
-//! daemon. An MCP call through the same `eg serve` then finds the symbol.
+//! `eg serve` has a fresh store open. It clones a local git repository and
+//! writes its history. An MCP call through the same `eg serve` then finds the symbol.
 
 #![cfg(feature = "embedded-aletheiadb")]
 
@@ -14,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use aletheia_egregore::{adapters::EmbeddedAletheiaSink, daemon::active_metadata};
+use aletheia_egregore::ir::{GraphRecord, NodeKind};
 use assert_cmd::cargo::cargo_bin;
 use serde_json::{Value, json};
 
@@ -32,12 +31,6 @@ impl Drop for Index {
     fn drop(&mut self) {
         let _ = self.serve.kill();
         let _ = self.serve.wait();
-        let _ = Command::new(cargo_bin("egregore"))
-            .args(["daemon", "stop", "--data-dir"])
-            .arg(&self.data_dir)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
     }
 }
 
@@ -69,7 +62,7 @@ fn start() -> Index {
     start_with(&[])
 }
 
-/// Starts a daemon and `eg serve` with `serve_args` added.
+/// Starts `eg serve` with `serve_args` added.
 fn start_with(serve_args: &[&str]) -> Index {
     start_binary(&cargo_bin("eg"), serve_args)
 }
@@ -88,24 +81,6 @@ fn start_binary(eg: &Path, serve_args: &[&str]) -> Index {
     );
 
     let data_dir = dir.path().join("store");
-    {
-        let sink = EmbeddedAletheiaSink::open(&data_dir).expect("store opens");
-        sink.persist_indexes().expect("store persists");
-    }
-    let status = Command::new(cargo_bin("egregore"))
-        .args(["daemon", "start", "--port", "0", "--data-dir"])
-        .arg(&data_dir)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .expect("daemon start runs");
-    assert!(status.success(), "daemon starts");
-    let started = Instant::now();
-    while active_metadata(&data_dir).unwrap_or(None).is_none() {
-        assert!(started.elapsed() < Duration::from_secs(30), "daemon ready");
-        thread::sleep(Duration::from_millis(100));
-    }
-
     let mut serve = Command::new(eg)
         .args(["serve", "--listen", "127.0.0.1:0", "--allow-local-remotes"])
         .args(serve_args)
@@ -364,27 +339,14 @@ fn a_long_history_replays_only_its_newest_commits() {
     }
 }
 
-/// The count, the oldest and the newest commit of the one window that the
-/// frontier of `acme/widget` names.
-fn fed_window(index: &Index) -> (u64, String, String) {
-    let windows: Vec<Value> = feed_frontier(index)
-        .into_iter()
-        .filter(|record| record["kind"] == "HistoryReplayWindow")
-        .collect();
-    let [window] = windows.as_slice() else {
-        panic!("one window, not {windows:?}");
-    };
-    let payload = &window["history_replay_window"];
-    let sha = |name: &str| payload[name].as_str().expect("a commit").to_owned();
-    (
-        payload["selected_commit_count"].as_u64().expect("a count"),
-        sha("oldest_commit_sha"),
-        sha("newest_commit_sha"),
-    )
+/// How many commits of the first-parent chain the store holds.
+fn fed_commits(index: &Index) -> u64 {
+    counts(index)["Deterministic Source Facts"]["Commit v1"]
+        .as_u64()
+        .expect("a count")
 }
 
-/// A window that slides writes the whole tree again at its new first commit.
-/// Each push of littleguy sent 290,000 of its 815,000 records again.
+/// A window that slides would write the whole tree again at each push.
 #[test]
 fn a_bounded_history_goes_on_from_its_last_run() {
     let index = start();
@@ -405,21 +367,17 @@ fn a_bounded_history_goes_on_from_its_last_run() {
         run
     };
     bounded(2);
-    let (count, oldest, _) = fed_window(&index);
-    assert_eq!((count, oldest), (2, rev_parse(&index.repo, "HEAD~1")));
+    assert_eq!(fed_commits(&index), 2);
 
     // A new commit is added to the window. The oldest commit stays.
-    let kept = rev_parse(&index.repo, "HEAD~1");
     commit(&index.repo, "src/e.rs", "pub fn e_probe() {}\n", "e");
     bounded(2);
-    assert_eq!(
-        fed_window(&index),
-        (3, kept, rev_parse(&index.repo, "HEAD"))
-    );
+    assert_eq!(fed_commits(&index), 3);
     assert_eq!(symbol_context(&index, "e::e_probe")["ok"], true);
     assert_eq!(bounded(2)["records_sent"], 0);
 
-    // More new commits than the bound: the newest ones only.
+    // The bound is for the first run. A store never misses a commit in its
+    // history, and never gets an older one.
     for name in ["f", "g", "h"] {
         commit(
             &index.repo,
@@ -429,29 +387,11 @@ fn a_bounded_history_goes_on_from_its_last_run() {
         );
     }
     bounded(2);
-    assert_eq!(fed_window(&index).0, 2);
-
-    // A wider bound asks for older commits, so it replays them.
-    bounded(4);
-    assert_eq!(
-        fed_window(&index),
-        (
-            4,
-            rev_parse(&index.repo, "HEAD~3"),
-            rev_parse(&index.repo, "HEAD")
-        )
-    );
-
-    // Without a bound, the whole history comes.
+    assert_eq!(fed_commits(&index), 6);
     let whole = feed_and_wait(&index);
     assert_eq!(whole["state"], "done", "{whole}");
-    assert!(whole.get("history_window").is_none(), "{whole}");
-    assert!(
-        feed_frontier(&index)
-            .iter()
-            .any(|record| record["kind"] == "HistoryReplayTip"),
-        "a full history ends at a tip"
-    );
+    assert_eq!(whole["records_sent"], 0, "{whole}");
+    assert_eq!(fed_commits(&index), 6);
 }
 
 /// The clone of `acme/widget` that the feed keeps.
@@ -527,40 +467,17 @@ fn a_long_history_replays_in_steps_that_keep_their_progress() {
     assert_eq!(again["records_sent"], 0, "{again}");
 }
 
-/// The frontier of the code feed of `acme/widget`, as records.
-fn feed_frontier(index: &Index) -> Vec<Value> {
-    let mut path = feed_clone(index).into_os_string();
-    path.push(".history.jsonl");
-    std::fs::read_to_string(path)
-        .expect("frontier")
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("json"))
-        .collect()
-}
-
-fn rev_parse(repo: &Path, rev: &str) -> String {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["rev-parse", rev])
-        .output()
-        .expect("git runs");
-    String::from_utf8_lossy(&out.stdout).trim().to_owned()
-}
-
 /// Adds a branch from the first commit, a trunk commit, and the late merge
-/// of the branch. Answers the branch commit.
-fn late_merge(repo: &Path) -> String {
+/// of the branch.
+fn late_merge(repo: &Path) {
     git(repo, &["checkout", "-q", "-b", "side", "HEAD"]);
     commit(repo, "src/side.rs", "pub fn side_probe() {}\n", "side");
-    let side = rev_parse(repo, "HEAD");
     git(repo, &["checkout", "-q", "main"]);
     commit(repo, "src/trunk.rs", "pub fn trunk_probe() {}\n", "trunk");
     git(
         repo,
         &["merge", "-q", "--no-ff", "-m", "merge side", "side"],
     );
-    side
 }
 
 #[test]
@@ -568,22 +485,9 @@ fn the_feed_replays_the_first_parent_chain() {
     // A topo replay of late merges re-emits most of the tree at each merge
     // and passed the memory cap on a real repository (issue #651).
     let index = start();
-    let side = late_merge(&index.repo);
+    late_merge(&index.repo);
     let run = feed_and_wait(&index);
     assert_eq!(run["state"], "done", "{run}");
-    let frontier = feed_frontier(&index);
-    let commits: Vec<&str> = frontier
-        .iter()
-        .filter(|record| record["kind"] == "Commit")
-        .map(|record| record["name"].as_str().expect("sha"))
-        .collect();
-    assert_eq!(commits.len(), 3, "first, trunk and the merge: {commits:?}");
-    assert!(!commits.contains(&side.as_str()));
-    let tip = frontier
-        .iter()
-        .find(|record| record["kind"] == "HistoryReplayTip")
-        .expect("tip");
-    assert_eq!(tip["history_replay_tip"]["first_parent"], true);
     // The merge brought the side branch in, so its symbol is found.
     assert_eq!(symbol_context(&index, "side::side_probe")["ok"], true);
 
@@ -597,42 +501,6 @@ fn the_feed_replays_the_first_parent_chain() {
         json!({ "max_commits": 2, "total_commits": 3 }),
         "{windowed}"
     );
-}
-
-#[test]
-fn a_topo_frontier_from_an_older_eg_gives_way_to_a_first_parent_replay() {
-    let index = start();
-    late_merge(&index.repo);
-    assert_eq!(feed_and_wait(&index)["state"], "done");
-    // Put a topo-order frontier where an older `eg serve` left one.
-    let mut frontier = feed_clone(&index).into_os_string();
-    frontier.push(".history.jsonl");
-    let status = Command::new(cargo_bin("egregore"))
-        .arg("scan-history")
-        .arg(feed_clone(&index))
-        .arg("--out")
-        .arg(&frontier)
-        .args(["--repo-id-override", "acme/widget", "--no-index"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .expect("scan-history runs");
-    assert!(status.success());
-
-    commit(
-        &index.repo,
-        "src/later.rs",
-        "pub fn later_probe() {}\n",
-        "later",
-    );
-    let run = feed_and_wait(&index);
-    assert_eq!(run["state"], "done", "{run}");
-    let tip = feed_frontier(&index)
-        .into_iter()
-        .find(|record| record["kind"] == "HistoryReplayTip")
-        .expect("tip");
-    assert_eq!(tip["history_replay_tip"]["first_parent"], true, "{tip}");
-    assert_eq!(symbol_context(&index, "later::later_probe")["ok"], true);
 }
 
 #[test]
@@ -756,7 +624,7 @@ fn a_replay_over_the_memory_cap_fails_cleanly_and_reports_why() {
     assert_eq!(run["state"], "failed", "{run}");
     assert_eq!(run["error_code"], "feed_memory_exceeded", "{run}");
     let error = run["error"].as_str().expect("error");
-    assert!(error.starts_with("eg scan-history was stopped"), "{run}");
+    assert!(error.contains("over its limit of 1 MiB"), "{run}");
     assert!(run["finished_at"].is_string(), "{run}");
     // The failed run left nothing behind that a later run would take for
     // its own output, and the server takes the next run.
@@ -848,29 +716,23 @@ fn post_data(index: &Index, path: &str, body: &str) -> (u16, Value) {
     (status, value)
 }
 
-/// The count of stored versions of `kind` in the store, read from a copy.
-fn count(index: &Index, kind: &str) -> u64 {
-    let output = Command::new(cargo_bin("eg"))
+/// How many nodes of a kind, or edges of a label, the store has.
+fn count(index: &Index, kind: &str) -> usize {
+    let empty = Command::new(cargo_bin("eg"))
         .args(["inspect", "--data-dir"])
         .arg(&index.data_dir)
         .output()
         .expect("inspect runs");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if stderr.contains("contains no Egregore records") {
+    if String::from_utf8_lossy(&empty.stderr).contains("is empty") {
         return 0;
     }
-    assert!(output.status.success(), "{stderr}");
-    let report: Value = serde_json::from_slice(&output.stdout).expect("inspect json");
-    let prefix = format!("{kind} v");
-    report["domain_counts"]
-        .as_object()
-        .into_iter()
-        .flat_map(|classes| classes.values())
-        .filter_map(Value::as_object)
-        .flat_map(|counts| counts.iter())
-        .filter(|(name, _)| name.starts_with(&prefix))
-        .filter_map(|(_, n)| n.as_u64())
-        .sum()
+    let records = crate::stored::records(&index.data_dir);
+    let named = |record: &&GraphRecord| match record {
+        GraphRecord::Node { kind: found, .. } => format!("{found:?}") == kind,
+        GraphRecord::Edge { label, .. } => label.as_str() == kind,
+        GraphRecord::Tombstone { .. } => false,
+    };
+    records.iter().filter(named).count()
 }
 
 #[test]
@@ -1067,9 +929,8 @@ fn an_inbox_project_becomes_tasks() {
 
 #[test]
 fn a_project_batch_keeps_the_external_link_of_a_criterion() {
-    // Issue #578: the feed left every EXTERNAL_HANDLE edge to the daemon,
-    // which makes only a task's source link from node fields, so the
-    // criterion's link was lost.
+    // Issue #578: only the source link of a task was kept, so the link of the
+    // criterion was lost.
     let index = start();
     let project = concat!(
         r#"{"kind":"header","schema_version":1,"project_slug":"inbox","created_at":"2026-12-07T00:00:00Z"}"#,
@@ -1089,9 +950,8 @@ fn a_project_batch_keeps_the_external_link_of_a_criterion() {
 }
 
 #[test]
-fn a_project_batch_with_two_revisions_of_one_task_keeps_both() {
-    // Issue #515: two revisions of one task make two Task nodes with one
-    // ID. One daemon request refuses that, so the feed sends them in order.
+fn a_project_batch_with_two_revisions_of_one_task_ends_with_the_later_one() {
+    // Issue #515: two revisions of one task make two Task nodes with one ID.
     let index = start();
     let project = concat!(
         r#"{"kind":"header","schema_version":1,"project_slug":"inbox","created_at":"2026-12-07T00:00:00Z"}"#,
@@ -1103,7 +963,22 @@ fn a_project_batch_with_two_revisions_of_one_task_keeps_both() {
     );
     let (status, reply) = post_data(&index, "/feed/project", project);
     assert_eq!(status, 200, "{reply}");
-    assert_eq!(count(&index, "Task"), 2, "both revisions are stored");
+    let tasks = crate::stored::records(&index.data_dir);
+    let tasks: Vec<_> = tasks
+        .iter()
+        .filter(|record| {
+            matches!(
+                record,
+                GraphRecord::Node {
+                    kind: NodeKind::Task,
+                    ..
+                }
+            )
+        })
+        .map(|record| serde_json::to_value(record).expect("json"))
+        .collect();
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    assert_eq!(tasks[0]["status"], "closed_completed", "{tasks:?}");
 }
 
 #[test]
@@ -1270,64 +1145,4 @@ fn a_github_feed_imports_through_the_named_api_base() {
         seen.iter().all(|value| value == "Bearer zerg-index-token"),
         "{seen:?}"
     );
-}
-
-/// Runs one GitHub feed through `api_base` and answers its finished run.
-fn github_run(index: &Index, api_base: &str) -> Value {
-    let (status, reply) = send(
-        ureq::post(&format!("{}/feed/github", index.base))
-            .set("Authorization", &format!("Bearer {TOKEN}")),
-        Some(&json!({ "repo": "acme/widget", "api_base": api_base, "token": "zerg-index-token" })),
-    );
-    assert_eq!(status, 202, "{reply}");
-    let started = Instant::now();
-    loop {
-        let (_, body) = send(
-            ureq::get(&format!("{}/feed/status", index.base))
-                .set("Authorization", &format!("Bearer {TOKEN}")),
-            None,
-        );
-        let run = body["repos"]["github:acme/widget"].clone();
-        if run["state"] != "running" {
-            break run;
-        }
-        assert!(started.elapsed() < Duration::from_mins(2));
-        thread::sleep(Duration::from_millis(100));
-    }
-}
-
-#[test]
-fn a_github_import_that_the_daemon_did_not_take_is_imported_again() {
-    let index = start();
-    let (api_base, _) = mock_github();
-    let daemon = |verb: &str| {
-        let status = Command::new(cargo_bin("egregore"))
-            .args(["daemon", verb])
-            .args(if verb == "start" {
-                &["--port", "0"][..]
-            } else {
-                &[][..]
-            })
-            .arg("--data-dir")
-            .arg(&index.data_dir)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .expect("daemon runs");
-        assert!(status.success(), "daemon {verb}");
-    };
-    daemon("stop");
-    let failed = github_run(&index, &api_base);
-    assert_eq!(failed["state"], "failed", "{failed}");
-    daemon("start");
-    let started = Instant::now();
-    while active_metadata(&index.data_dir).unwrap_or(None).is_none() {
-        assert!(started.elapsed() < Duration::from_secs(30), "daemon ready");
-        thread::sleep(Duration::from_millis(100));
-    }
-    // The failed run kept no checkpoint, so the issue and the pull request
-    // come again and reach the store.
-    let done = github_run(&index, &api_base);
-    assert_eq!(done["state"], "done", "{done}");
-    assert!(count(&index, "Task") >= 2, "{done}");
 }

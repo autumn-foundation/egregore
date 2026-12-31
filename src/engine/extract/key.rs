@@ -1,5 +1,7 @@
 //! The keys of the nodes.
 
+use std::borrow::Cow;
+
 use crate::engine::store::{NodeLabel, NodeRef};
 
 /// Characters of a key: 128 bits as hex.
@@ -7,9 +9,22 @@ const LENGTH: usize = 32;
 
 /// The key of a record ID, which ends with a hash: its first 128 bits. The
 /// hash is over the repository, the path and the name, never over a line.
-pub fn of_record(id: &str) -> &str {
-    let hash = id.rsplit(':').next().unwrap_or(id);
-    hash.get(..LENGTH).unwrap_or(hash)
+///
+/// A person can write an ID with a long name at its end. A cut would give two
+/// such names one key, and one report would take the place of the other. So
+/// their key is a hash of the name.
+pub fn of_record(id: &str) -> Cow<'_, str> {
+    let name = id.rsplit(':').next().unwrap_or(id);
+    let is_hash = name.bytes().all(|byte| byte.is_ascii_hexdigit());
+    match name.get(..LENGTH) {
+        Some(start) if is_hash => Cow::Borrowed(start),
+        _ if name.len() <= LENGTH => Cow::Borrowed(name),
+        _ => {
+            let mut hash = blake3::hash(name.as_bytes()).to_hex().to_string();
+            hash.truncate(LENGTH);
+            Cow::Owned(hash)
+        }
+    }
 }
 
 /// The key of a node that no record stands for. Its parts are its identity.
@@ -48,6 +63,8 @@ mod tests {
         let id = format!("codegraph:v12:{hash}");
         assert_eq!(of_record(&id), &hash[..32]);
         assert_eq!(of_record("short"), "short");
+        let long = |end: char| format!("agent_memory:v1:{hash}-{end}");
+        assert_ne!(of_record(&long('1')), of_record(&long('2')));
     }
 
     #[test]

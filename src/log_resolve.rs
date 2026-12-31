@@ -16,9 +16,12 @@
 //!    ([`location_context`]). A hit is **resolved** (edge → that symbol); a file
 //!    that exists with no enclosing symbol (optimized-out / macro-generated
 //!    frame) is **path_only** (edge → the `File` node).
-//! 2. **Module-path name only** (no usable `file:line`) → exact `Symbol`-name
-//!    lookup. Exactly one match is **resolved**; two or more is **ambiguous**,
-//!    and *every* candidate gets its own edge — no candidate is silently chosen.
+//! 2. **Module-path name only** (no usable `file:line`) → the `Symbol` with the
+//!    whole path of the frame, in the crate that the frame names
+//!    ([`definition`]). Exactly one match is **resolved**; two or more is
+//!    **ambiguous**, and *every* candidate gets its own edge — no candidate is
+//!    silently chosen. No match is **unresolved**, also for a crate that the
+//!    graph does not have.
 //! 3. **A repo-relative path absent from the resolved view** (deleted / renamed
 //!    since the log) is **unresolved** → the edge targets a `Diagnostic` node
 //!    carrying the redacted frame text, never an invented symbol.
@@ -33,6 +36,8 @@
 //! A frame binding proves only that the frame *names* the symbol — never that
 //! the symbol is at fault.
 
+use std::cell::{OnceCell, RefCell};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::DateTime;
@@ -44,13 +49,27 @@ use crate::ir::{
 use crate::query::{RepositoryIndex, location_context};
 use crate::schema_version::domain_from_record_id;
 
+use definition::{Definition, Named, Place, Type};
+use frame_name::FrameName;
+
+pub(crate) mod definition;
+pub(crate) mod frame_name;
 mod spans;
+mod type_shape;
 
 pub use spans::{SpanBasis, SpanOutcome, SpanResolution, SpanTarget, resolve_spans, span_frame};
 
-/// Standard-library / compiler crate roots. A frame whose module path begins
-/// with one of these is classified `external` and mints no edge.
-const STDLIB_MODULE_ROOTS: [&str; 6] = ["std", "core", "alloc", "proc_macro", "test", "backtrace"];
+/// Standard-library / compiler crate roots. A frame whose name shows no other
+/// crate is classified `external` and mints no edge.
+const STDLIB_MODULE_ROOTS: [&str; 7] = [
+    "std",
+    "core",
+    "alloc",
+    "proc_macro",
+    "test",
+    "backtrace",
+    "__rustc",
+];
 
 /// Normalized external-toolchain file-path prefixes (produced by
 /// `log_graph::normalize_frame_path`). A frame file under one of these is
@@ -542,10 +561,158 @@ impl<'a> ViewInputs<'a> {
     }
 }
 
-/// The symbols one view selects, by stable ID and by simple name.
+/// The symbols one view selects, by stable ID and by name.
 struct NameView<'a> {
     viewed_symbols: BTreeMap<&'a str, &'a GraphRecord>,
     symbols_by_name: BTreeMap<&'a str, BTreeSet<&'a str>>,
+    /// Made for the first frame that has a path and no line.
+    paths: OnceCell<PathView<'a>>,
+}
+
+/// The Rust symbols of a view, for frames that name a function by its path.
+#[derive(Default)]
+struct PathView<'a> {
+    /// The IDs of functions, by the last part of their names.
+    functions: BTreeMap<&'a str, Vec<&'a str>>,
+    /// The types and traits, by the last part of their names.
+    types: BTreeMap<&'a str, Vec<Type>>,
+    /// The symbols of each file of a repository.
+    files: BTreeMap<(&'a str, &'a str), Vec<(SourceSpan, Named<'a>)>>,
+    /// The definitions that a frame has asked for.
+    definitions: RefCell<BTreeMap<&'a str, Option<Definition>>>,
+}
+
+/// The parts of a Rust symbol that its path needs.
+fn rust_symbol(record: &GraphRecord) -> Option<(Named<'_>, &str, Option<SourceSpan>)> {
+    let GraphRecord::Node {
+        name: Some(name),
+        symbol_kind,
+        signature,
+        language,
+        repo_relative_path: Some(path),
+        span,
+        ..
+    } = record
+    else {
+        return None;
+    };
+    let named = Named {
+        name,
+        kind: symbol_kind.as_deref(),
+        signature: signature.as_deref(),
+    };
+    let rust = language
+        .as_deref()
+        .is_none_or(|language| language == "rust");
+    rust.then_some((named, path.as_str(), *span))
+}
+
+/// The repository and the crate of a symbol.
+fn place_of(record: &GraphRecord, path: &str, repo: &str) -> Place {
+    let GraphRecord::Node {
+        crate_attribution, ..
+    } = record
+    else {
+        return Place {
+            repo: repo.to_owned(),
+            krate: None,
+        };
+    };
+    let package = crate_attribution
+        .as_ref()
+        .and_then(|owner| owner.owning_package_for(path));
+    Place {
+        repo: repo.to_owned(),
+        krate: package.map(|(package, manifest)| definition::crate_of(path, package, manifest)),
+    }
+}
+
+impl<'a> PathView<'a> {
+    fn new(symbols: &BTreeMap<&'a str, &'a GraphRecord>, index: &'a RepositoryIndex) -> Self {
+        let mut view = Self::default();
+        for (&id, &record) in symbols {
+            let Some((named, path, span)) = rust_symbol(record) else {
+                continue;
+            };
+            let repo = index.owner_of(id).unwrap_or_default();
+            let last = definition::last_name(named.name);
+            if definition::is_type(named.kind) {
+                view.types.entry(last).or_default().push(Type {
+                    place: place_of(record, path, repo),
+                    path: definition::path_of(named.name),
+                });
+            } else if definition::is_code(named.kind) {
+                view.functions.entry(last).or_default().push(id);
+            }
+            if let Some(span) = span {
+                view.files
+                    .entry((repo, path))
+                    .or_default()
+                    .push((span, named));
+            }
+        }
+        view
+    }
+
+    /// The path of the symbol `id`, with what is around it in its file.
+    fn definition(&self, id: &'a str, record: &'a GraphRecord, repo: &str) -> Option<Definition> {
+        if let Some(known) = self.definitions.borrow().get(id) {
+            return known.clone();
+        }
+        let (named, path, span) = rust_symbol(record)?;
+        let file = self.files.get(&(repo, path)).map_or(&[][..], Vec::as_slice);
+        let around = span.map_or_else(Vec::new, |span| around(&span, file));
+        let found = Definition::of(named, &around, place_of(record, path, repo));
+        self.definitions.borrow_mut().insert(id, found.clone());
+        found
+    }
+
+    /// The IDs of the functions that `frame` can be, sorted.
+    fn find(
+        &self,
+        frame: &FrameName,
+        symbols: &BTreeMap<&'a str, &'a GraphRecord>,
+        index: &RepositoryIndex,
+        repo_scope: Option<&str>,
+    ) -> Vec<&'a str> {
+        let last_named = self.functions.get(frame.function());
+        let mut ids = Vec::new();
+        let mut definitions = Vec::new();
+        for &id in last_named.into_iter().flatten() {
+            let owner = index.owner_of(id);
+            if repo_scope.is_some_and(|scope| owner != Some(scope)) {
+                continue;
+            }
+            let record = symbols.get(id).copied();
+            let found =
+                record.and_then(|record| self.definition(id, record, owner.unwrap_or_default()));
+            if let Some(found) = found {
+                ids.push(id);
+                definitions.push(found);
+            }
+        }
+        let names = definition::type_names(frame);
+        let types = names
+            .iter()
+            .filter_map(|name| self.types.get(name.as_str()));
+        let types: Vec<Type> = types.flatten().cloned().collect();
+        let chosen = definition::choose(frame, &definitions, &types);
+        chosen.into_iter().map(|index| ids[index]).collect()
+    }
+}
+
+/// The symbols of a file whose spans enclose `span`, the outermost first.
+fn around<'a>(span: &SourceSpan, file: &[(SourceSpan, Named<'a>)]) -> Vec<Named<'a>> {
+    let size = |span: &SourceSpan| span.end_byte.saturating_sub(span.start_byte);
+    let mut found: Vec<&(SourceSpan, Named<'a>)> = file
+        .iter()
+        .filter(|(other, _)| {
+            let encloses = other.start_byte <= span.start_byte && span.end_byte <= other.end_byte;
+            encloses && size(other) > size(span)
+        })
+        .collect();
+    found.sort_by_key(|(other, _)| Reverse(size(other)));
+    found.into_iter().map(|(_, named)| *named).collect()
 }
 
 /// Selects the viewed `Symbol` version per stable ID, then keys it by name.
@@ -616,6 +783,7 @@ fn name_view<'a>(
     NameView {
         viewed_symbols,
         symbols_by_name,
+        paths: OnceCell::new(),
     }
 }
 
@@ -650,10 +818,10 @@ enum FrameOutcome {
 /// `repo_scope` keeps the ladder inside one repository: a span names the
 /// repository that ran it, so a path or a name in another repository of the
 /// same store is no match. An error frame passes `None`.
-fn classify_frame(
+fn classify_frame<'a>(
     records: &[GraphRecord],
-    index: &RepositoryIndex,
-    view: &NameView<'_>,
+    index: &'a RepositoryIndex,
+    view: &NameView<'a>,
     frame: &StackFrame,
     at_commit: Option<&str>,
     repo_scope: Option<&str>,
@@ -686,15 +854,21 @@ fn classify_frame(
         return FrameOutcome::Unresolved;
     }
 
-    // Ladder step 2: module-path name only → exact symbol-name lookup.
-    if let Some(simple) = simple_name(frame)
-        && let Some(ids) = view.symbols_by_name.get(simple)
-    {
-        let ids: Vec<&str> = ids
-            .iter()
-            .copied()
-            .filter(|id| repo_scope.is_none_or(|scope| index.owner_of(id) == Some(scope)))
-            .collect();
+    // Ladder step 2: module-path name only → the symbol with that path.
+    let name = frame.module_path.as_deref().and_then(FrameName::parse);
+    if let Some(name) = name {
+        let ids: Vec<&str> = if let FrameName::Bare(bare) = &name {
+            let ids = view.symbols_by_name.get(bare.as_str());
+            ids.into_iter()
+                .flatten()
+                .copied()
+                .filter(|id| repo_scope.is_none_or(|scope| index.owner_of(id) == Some(scope)))
+                .collect()
+        } else {
+            let symbols = &view.viewed_symbols;
+            let paths = view.paths.get_or_init(|| PathView::new(symbols, index));
+            paths.find(&name, symbols, index, repo_scope)
+        };
         match ids.as_slice() {
             [] => {}
             [only] => {
@@ -745,13 +919,22 @@ fn candidate_handles(
     })
 }
 
-/// True when the frame is a standard-library or dependency frame.
 /// Whether a frame is in the standard library or a dependency.
 #[must_use]
 pub fn is_external(frame: &StackFrame) -> bool {
     if let Some(module) = frame.module_path.as_deref() {
-        let root = module.split("::").next().unwrap_or(module);
-        if STDLIB_MODULE_ROOTS.contains(&root) {
+        // The C function that starts a Rust program, not a `main` of the code.
+        // Only a full backtrace shows it.
+        if frame_name::without_address(module) == Some("main") {
+            return true;
+        }
+        let is_library = |root: &str| STDLIB_MODULE_ROOTS.contains(&root);
+        let external = FrameName::parse(module).map_or_else(
+            // A name that is cut off still starts with a crate.
+            || frame_name::first_crate(module).is_some_and(|root| is_library(&root)),
+            |name| name.is_only_in(&STDLIB_MODULE_ROOTS),
+        );
+        if external {
             return true;
         }
     }
@@ -786,13 +969,11 @@ fn version_recency_key(record: &GraphRecord) -> (u8, Option<DateTime<chrono::Fix
     })
 }
 
-/// The last `::`-delimited segment of a frame's module path (the simple symbol
-/// name), stripped of any trailing hash disambiguator (`::h1a2b3c`).
+/// The function that the text of a frame names, without its path, its closures
+/// and what the compiler adds. `None` when the text is no whole name.
 #[must_use]
-pub fn simple_name(frame: &StackFrame) -> Option<&str> {
-    let module = frame.module_path.as_deref()?;
-    let last = module.rsplit("::").next()?;
-    if last.is_empty() { None } else { Some(last) }
+pub fn function_of(module: &str) -> Option<String> {
+    FrameName::parse(module).map(|name| name.function().to_owned())
 }
 
 /// Returns the parsed frames of an `ErrorSignature` by ID, if any.
@@ -848,9 +1029,12 @@ fn unresolved_diagnostic(frame: &StackFrame) -> GraphRecord {
 }
 
 /// A redaction-safe single-line display of a frame for a diagnostic marker.
+///
+/// It leaves out the address, which is another one in each run.
 fn frame_display(frame: &StackFrame) -> String {
+    let module = frame.module_path.as_deref();
     match (
-        frame.module_path.as_deref(),
+        module.map(|module| frame_name::without_address(module).unwrap_or(module)),
         frame.file_path.as_deref(),
         frame.line,
     ) {

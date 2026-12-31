@@ -190,7 +190,7 @@ fn gate_passes_on_reference_corpus() {
     phases.sort_unstable();
     assert_eq!(
         phases,
-        ["cold-scan", "embedding-setup", "history-replay", "ingest"],
+        ["cold-scan", "embedding-setup", "history-replay", "init"],
         "unexpected setup phases: {report}"
     );
 

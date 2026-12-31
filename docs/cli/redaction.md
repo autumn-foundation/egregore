@@ -147,7 +147,7 @@ cargo run -- inspect graph.jsonl | grep -c "redaction_policy_version"
 # Expect: >0 for any redacted record
 ```
 
-For shared daemon stores, use `jq` over the JSONL snapshot:
+For a store, use `jq` over the file of `eg export`:
 
 ```powershell
 jq 'select(.redaction_policy_version != null) | .redaction_policy_version' graph.jsonl

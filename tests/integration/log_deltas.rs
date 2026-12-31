@@ -983,64 +983,6 @@ fn signature_rows(
     rows
 }
 
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn log_deltas_embedded_data_dir_coalesces_like_graph_for_differing_scans() {
-    use aletheia_egregore::adapters::{EmbeddedAletheiaSink, GraphSink};
-
-    let records = split_signature_distinct_bucket_records();
-
-    // Build an embedded store by writing both scan outputs (same signature ID,
-    // differing content) plus their distinct buckets.
-    let temp = tempfile::tempdir().expect("temp dir should be created");
-    let data_dir = temp.path().join("split-store");
-    let mut sink = EmbeddedAletheiaSink::open(&data_dir).expect("embedded store should open");
-    for record in &records {
-        sink.write_record(record).expect("record should write");
-    }
-    let embedded_records = sink
-        .read_all_records_log_retained()
-        .expect("log-retained read should surface both signature versions");
-    drop(sink);
-
-    // `--graph` (concatenated JSONL) vs `--data-dir` (log-retained embedded read).
-    let graph = log_deltas(&records, "c1", "c3", None, false).expect("graph range should resolve");
-    let embedded = log_deltas(&embedded_records, "c1", "c3", None, true)
-        .expect("embedded range should resolve");
-
-    // The coalesced classification + occurrence data match byte-for-byte.
-    assert_eq!(
-        signature_rows(&embedded),
-        signature_rows(&graph),
-        "the embedded --data-dir result must coalesce exactly like the --graph result"
-    );
-
-    // And concretely: the merged signature is CEASED (the split case) — NOT the
-    // last-write-wins `new` a non-retaining read would have produced.
-    let sig = log_sig_id("split-boom");
-    assert_eq!(record_ids(&embedded.ceased_signatures), vec![sig.clone()]);
-    assert!(
-        embedded.new_signatures.iter().all(|r| r.record_id != sig),
-        "the coalesced signature must not classify as new on the embedded path"
-    );
-    let row = &embedded.ceased_signatures[0];
-    assert_eq!(row.first_seen, "2026-01-01T00:00:00Z");
-    assert_eq!(row.last_seen, NEW_LAST);
-    assert_eq!(row.occurrence_count, 8, "aggregate sums both scan payloads");
-    assert_eq!(row.base_window_occurrences, Some(3));
-    assert_eq!(row.head_window_occurrences, Some(8));
-
-    // The embedded path discloses the residual byte-identical-re-ingest caveat.
-    assert!(
-        embedded.embedded_log_retention_caveat.is_some(),
-        "the embedded path must still disclose the retention caveat"
-    );
-    assert!(
-        graph.embedded_log_retention_caveat.is_none(),
-        "the --graph path must not carry the retention caveat"
-    );
-}
-
 // ---------------------------------------------------------------------------
 // Source-aware bucket identity convergence (issue #361). Two cases prove that
 // per-window occurrence counts now CONVERGE between `--graph` and `--data-dir`:
@@ -1085,76 +1027,6 @@ fn rescan_identical_source_records() -> Vec<GraphRecord> {
     ]
 }
 
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn log_deltas_rescan_buckets_converge_across_graph_and_data_dir() {
-    use aletheia_egregore::adapters::{EmbeddedAletheiaSink, GraphSink};
-
-    let records = rescan_identical_source_records();
-
-    let temp = tempfile::tempdir().expect("temp dir should be created");
-    let data_dir = temp.path().join("rescan-store");
-    let mut sink = EmbeddedAletheiaSink::open(&data_dir).expect("embedded store should open");
-    for record in &records {
-        sink.write_record(record).expect("record should write");
-    }
-    let embedded_records = sink
-        .read_all_records_log_retained()
-        .expect("log-retained read");
-    drop(sink);
-
-    let sig = log_sig_id("rescan-boom");
-
-    // --data-dir: identical buckets are idempotent-write-deduped → counted once:
-    // 4 + 3 = 7.
-    let embedded = log_deltas(&embedded_records, "c1", "c3", None, true)
-        .expect("embedded range should resolve");
-    assert_eq!(record_ids(&embedded.new_signatures), vec![sig.clone()]);
-    let embedded_row = &embedded.new_signatures[0];
-    assert_eq!(embedded_row.occurrence_source, "occurrence_buckets");
-    assert_eq!(embedded_row.base_window_occurrences, Some(0));
-    assert_eq!(embedded_row.head_window_occurrences, Some(7));
-
-    // --graph: the identical rescan buckets share source-aware IDs and are deduped
-    // by record ID before summing → ALSO 7. Per-window counts CONVERGE.
-    let graph = log_deltas(&records, "c1", "c3", None, false).expect("graph range should resolve");
-    assert_eq!(record_ids(&graph.new_signatures), vec![sig]);
-    let graph_row = &graph.new_signatures[0];
-    assert_eq!(
-        graph_row.head_window_occurrences,
-        Some(7),
-        "identical rescan buckets collapse on --graph too (source-aware identity, #361)"
-    );
-    assert_eq!(
-        graph_row.head_window_occurrences, embedded_row.head_window_occurrences,
-        "per-window occurrence counts CONVERGE for a rescan"
-    );
-
-    // The ONLY residual: the byte-identical whole-output re-ingest doubles the
-    // signature aggregate occurrence_count on --graph (10) but not on --data-dir
-    // (5, idempotent-write dedup). This is idempotent-write behavior, not a
-    // bucket-identity gap — exactly what the caveat now discloses.
-    assert_eq!(graph_row.occurrence_count, 10);
-    assert_eq!(embedded_row.occurrence_count, 5);
-    assert!(embedded.embedded_log_retention_caveat.is_some());
-    let caveat = embedded.embedded_log_retention_caveat.as_ref().unwrap();
-    assert!(
-        caveat.message.contains("converge"),
-        "the caveat must now disclose that per-window counts converge, got: {}",
-        caveat.message
-    );
-    assert!(
-        caveat.message.contains("idempotent"),
-        "the caveat must attribute the residual to idempotent-write dedup, got: {}",
-        caveat.message
-    );
-
-    // Determinism.
-    let embedded_again = log_deltas(&embedded_records, "c1", "c3", None, true)
-        .expect("embedded range should resolve again");
-    assert_eq!(signature_rows(&embedded), signature_rows(&embedded_again));
-}
-
 /// Two DISTINCT sources observing the SAME signature in the SAME 12:00 hour, with
 /// DIFFERING signature content (distinct `last_seen`) so both are retained on
 /// `--data-dir`. Distinct sources mint DISTINCT source-aware bucket IDs.
@@ -1180,48 +1052,6 @@ fn distinct_source_same_hour_records() -> Vec<GraphRecord> {
     ]
 }
 
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn log_deltas_distinct_sources_sum_across_graph_and_data_dir() {
-    use aletheia_egregore::adapters::{EmbeddedAletheiaSink, GraphSink};
-
-    let records = distinct_source_same_hour_records();
-
-    let temp = tempfile::tempdir().expect("temp dir should be created");
-    let data_dir = temp.path().join("multi-source-store");
-    let mut sink = EmbeddedAletheiaSink::open(&data_dir).expect("embedded store should open");
-    for record in &records {
-        sink.write_record(record).expect("record should write");
-    }
-    let embedded_records = sink
-        .read_all_records_log_retained()
-        .expect("log-retained read");
-    drop(sink);
-
-    let sig = log_sig_id("multi-source");
-
-    // --data-dir: distinct source-aware bucket IDs both survive → 4 + 6 = 10.
-    let embedded = log_deltas(&embedded_records, "c1", "c3", None, true)
-        .expect("embedded range should resolve");
-    assert_eq!(record_ids(&embedded.new_signatures), vec![sig.clone()]);
-    let embedded_row = &embedded.new_signatures[0];
-    assert_eq!(embedded_row.head_window_occurrences, Some(10));
-
-    // --graph: distinct bucket IDs both sum → 10. CONVERGES with --data-dir.
-    let graph = log_deltas(&records, "c1", "c3", None, false).expect("graph range should resolve");
-    assert_eq!(record_ids(&graph.new_signatures), vec![sig]);
-    let graph_row = &graph.new_signatures[0];
-    assert_eq!(
-        graph_row.head_window_occurrences,
-        Some(10),
-        "distinct sources sum on --graph too (source-aware identity, #361)"
-    );
-    assert_eq!(
-        graph_row.head_window_occurrences, embedded_row.head_window_occurrences,
-        "distinct-source per-window occurrence counts CONVERGE"
-    );
-}
-
 /// Four signatures across the classes plus the new signature's bucket, with NO
 /// `FRAME_RESOLVES_TO` edge onto a multi-snapshot symbol (which the stricter
 /// embedded write path rejects). Exercises the single-scan embedded parity.
@@ -1240,141 +1070,6 @@ fn single_scan_records() -> Vec<GraphRecord> {
         bucket_node,
         bucket_edge,
     ]
-}
-
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn log_deltas_embedded_data_dir_single_scan_matches_graph() {
-    use aletheia_egregore::adapters::{EmbeddedAletheiaSink, GraphSink};
-
-    // Regression: a single-scan embedded store is unaffected by the retention
-    // change — its result equals the `--graph` result over the same records.
-    let records = single_scan_records();
-    let temp = tempfile::tempdir().expect("temp dir should be created");
-    let data_dir = temp.path().join("single-scan-store");
-    let mut sink = EmbeddedAletheiaSink::open(&data_dir).expect("embedded store should open");
-    for record in &records {
-        sink.write_record(record).expect("record should write");
-    }
-    let embedded_records = sink
-        .read_all_records_log_retained()
-        .expect("log-retained read");
-    drop(sink);
-
-    let graph = log_deltas(&records, "c1", "c3", None, false).expect("graph range should resolve");
-    let embedded = log_deltas(&embedded_records, "c1", "c3", None, true)
-        .expect("embedded range should resolve");
-    assert_eq!(
-        signature_rows(&embedded),
-        signature_rows(&graph),
-        "a single-scan embedded store must match the --graph result"
-    );
-}
-
-/// The same `ErrorSignature` re-emitted with evidence links added but an
-/// IDENTICAL log payload, exactly as `resolve-frames` / `link-logs` do (they
-/// re-emit the signature node enriched with `FRAME_RESOLVES_TO` /
-/// `EMITTED_DURING` / `REFERENCES_TASK` evidence links, leaving
-/// `first_seen`/`last_seen`/`occurrence_count` untouched).
-#[cfg(feature = "embedded-aletheiadb")]
-fn error_signature_enriched(
-    seed: &str,
-    severity: &str,
-    first_seen: &str,
-    last_seen: &str,
-    occurrence_count: u64,
-) -> GraphRecord {
-    error_signature(seed, severity, first_seen, last_seen, occurrence_count).with_evidence_links(
-        vec![EvidenceLink {
-            target_record_id: Some(symbol_id("tweaked", "src/lib.rs")),
-            target_domain: "codegraph".to_owned(),
-            relation: EdgeLabel::FrameResolvesTo.as_str().to_owned(),
-            confidence: "1.0".to_owned(),
-            as_of_commit: None,
-            target_repo_relative_path: Some("src/lib.rs".to_owned()),
-            target_span: None,
-            target_git_commit: None,
-        }],
-    )
-}
-
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn log_deltas_embedded_does_not_double_count_enrichment_rewrite() {
-    use aletheia_egregore::adapters::{EmbeddedAletheiaSink, GraphSink};
-
-    // Issue #363 regression: the STANDARD pipeline `scan-logs -> resolve-frames ->
-    // link-logs` ingests the SAME `ErrorSignature` node twice into one embedded
-    // store — first bare (scan-logs), then enriched with evidence links
-    // (resolve-frames / link-logs) but with an IDENTICAL log payload
-    // (`first_seen`/`last_seen`/`occurrence_count` unchanged). The enriched node's
-    // differing content appends a new physical version. The log-retained read must
-    // treat these as ONE scan observation and NOT re-count the occurrence total:
-    // an enrichment rewrite is not a distinct scan.
-    let (bucket_node, bucket_edge) = bucket_with_edge(&log_sig_id("enrich-boom"), NEW_BUCKET, 5);
-    let records: Vec<GraphRecord> = vec![
-        commit("c1sha0000", &[], T1),
-        commit("c2sha0000", &["c1sha0000"], T2),
-        commit("c3sha0000", &["c2sha0000"], T3),
-        // scan-logs: the bare signature.
-        error_signature("enrich-boom", "error", NEW_FIRST, NEW_LAST, 5),
-        // resolve-frames / link-logs: the SAME signature, identical payload, only
-        // evidence links added.
-        error_signature_enriched("enrich-boom", "error", NEW_FIRST, NEW_LAST, 5),
-        // The occurrence bucket for the new signature.
-        bucket_node,
-        bucket_edge,
-    ];
-
-    let temp = tempfile::tempdir().expect("temp dir should be created");
-    let data_dir = temp.path().join("enrichment-store");
-    let mut sink = EmbeddedAletheiaSink::open(&data_dir).expect("embedded store should open");
-    for record in &records {
-        sink.write_record(record).expect("record should write");
-    }
-    let embedded_records = sink
-        .read_all_records_log_retained()
-        .expect("log-retained read");
-    drop(sink);
-
-    let sig = log_sig_id("enrich-boom");
-
-    // Exactly ONE `ErrorSignature` for that ID: the enrichment rewrite is not a
-    // distinct scan observation, so it is not re-emitted.
-    let sig_count = embedded_records
-        .iter()
-        .filter(|r| r.id() == sig && r.node_kind_name() == Some("ErrorSignature"))
-        .count();
-    assert_eq!(
-        sig_count, 1,
-        "the enrichment rewrite must not surface a second signature version"
-    );
-
-    // And log-deltas reports the single-scan occurrence truth (5), NOT 10.
-    let embedded = log_deltas(&embedded_records, "c1", "c3", None, true)
-        .expect("embedded range should resolve");
-    assert_eq!(record_ids(&embedded.new_signatures), vec![sig.clone()]);
-    let row = &embedded.new_signatures[0];
-    assert_eq!(
-        row.occurrence_count, 5,
-        "the aggregate occurrence must not double-count the enrichment rewrite"
-    );
-    assert_eq!(
-        row.head_window_occurrences,
-        Some(5),
-        "the per-window bucket total must not double-count"
-    );
-
-    // The enriched (current) version's evidence link survives: the retained read
-    // keeps the enriched current node, not the bare one.
-    let current_sig = embedded_records
-        .iter()
-        .find(|r| r.id() == sig && r.node_kind_name() == Some("ErrorSignature"))
-        .expect("the signature must be present");
-    assert!(
-        current_sig.evidence_links().is_some_and(|l| !l.is_empty()),
-        "the retained signature must be the enriched (evidence-link-carrying) version"
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1774,19 +1469,13 @@ fn log_deltas_embedded_source_discloses_retention_when_log_records_present() {
         .embedded_log_retention_caveat
         .as_ref()
         .expect("embedded path with log records must disclose the retention caveat");
-    // #363 landed the adapter-level retention and #361 made bucket identity
-    // source-aware: the caveat now states coalescing is reconstructed, per-window
-    // counts converge, and the only residual is the idempotent-write dedup of a
-    // byte-identical whole-output re-ingest.
     assert!(
-        caveat
-            .message
-            .contains("retain every superseded non-temporal log observation"),
-        "the caveat must state embedded stores retain every superseded log observation"
+        caveat.message.contains("one record per kind of error"),
+        "the caveat must state that a store has one record per kind of error"
     );
     assert!(
-        caveat.message.contains("reconstructed here"),
-        "the caveat must state cross-scan coalescing is reconstructed on the embedded path"
+        caveat.message.contains("the sum over the hours"),
+        "the caveat must state that the counts of all logs are added"
     );
     assert!(
         caveat.message.contains("`--graph`"),
@@ -1797,8 +1486,8 @@ fn log_deltas_embedded_source_discloses_retention_when_log_records_present() {
         "the caveat must disclose that per-window counts now converge (issue #361)"
     );
     assert!(
-        caveat.message.contains("byte-identical re-ingest"),
-        "the caveat must disclose the residual idempotent-write re-ingest divergence"
+        caveat.message.contains("comes twice counts once"),
+        "the caveat must disclose the difference that stays"
     );
     assert!(
         caveat.message.contains("#363"),
@@ -1845,8 +1534,8 @@ fn log_deltas_embedded_source_without_log_records_omits_retention_caveat() {
     );
 }
 
-/// End-to-end embedded path (issue #363): ingesting the combined graph into an
-/// embedded store and querying it over `--data-dir` must carry the retention
+/// End-to-end embedded path (issue #363): querying a store with the same code
+/// and logs over `--data-dir` must carry the retention
 /// caveat, while the same query over `--graph` must not.
 #[cfg(feature = "embedded-aletheiadb")]
 #[test]
@@ -1892,14 +1581,10 @@ fn query_log_deltas_cli_embedded_data_dir_discloses_retention_caveat() {
     fs::write(&graph_path, out).expect("graph should write");
 
     let data_dir = temp.path().join("store");
-    CargoCommand::cargo_bin("egregore")
-        .expect("binary should run")
-        .arg("ingest")
-        .arg(&graph_path)
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success();
+    crate::stored::init(&repo, &data_dir, &[]);
+    let is_log = |record: &&GraphRecord| record.node_kind_name() == Some("ErrorSignature");
+    let logs: Vec<GraphRecord> = records.iter().filter(is_log).cloned().collect();
+    crate::stored::write(&data_dir, &logs);
 
     let base_prefix = &first[..12];
 
@@ -1916,7 +1601,7 @@ fn query_log_deltas_cli_embedded_data_dir_discloses_retention_caveat() {
     let message = body["embedded_log_retention_caveat"]["message"]
         .as_str()
         .expect("the embedded --data-dir path must carry the retention caveat");
-    assert!(message.contains("retain every superseded non-temporal log observation"));
+    assert!(message.contains("one record per kind of error"));
     assert!(message.contains("#363"));
 
     // `--graph`: the same query must NOT carry the caveat.
@@ -2006,14 +1691,10 @@ fn query_log_deltas_data_dir_is_strictly_read_only() {
     fs::write(&graph_path, out).expect("graph should write");
 
     let data_dir = temp.path().join("store");
-    CargoCommand::cargo_bin("egregore")
-        .expect("binary should run")
-        .arg("ingest")
-        .arg(&graph_path)
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success();
+    crate::stored::init(&repo, &data_dir, &[]);
+    let is_log = |record: &&GraphRecord| record.node_kind_name() == Some("ErrorSignature");
+    let logs: Vec<GraphRecord> = records.iter().filter(is_log).cloned().collect();
+    crate::stored::write(&data_dir, &logs);
 
     let base_prefix = &first[..12];
 
@@ -2223,4 +1904,100 @@ fn git_output<const N: usize>(repo: &Path, args: [&str; N]) -> String {
         .expect("git output should be utf-8")
         .trim()
         .to_owned()
+}
+
+/// The deltas of `scans`, each written to one store after the other. A store
+/// takes no code from a file, so the code joins the reports afterwards.
+#[cfg(feature = "embedded-aletheiadb")]
+fn stored_deltas(scans: &[&[GraphRecord]]) -> LogDeltas {
+    let temp = tempfile::tempdir().expect("temp dir should be created");
+    let store = temp.path().join("store");
+    let is_code = |record: &&GraphRecord| record.id().starts_with("codegraph:");
+    for scan in scans {
+        let reports = scan.iter().filter(|record| !is_code(record));
+        crate::stored::write(&store, &reports.cloned().collect::<Vec<_>>());
+    }
+    let mut records = crate::stored::records(&store);
+    let code = scans.iter().flat_map(|scan| scan.iter()).filter(is_code);
+    records.extend(code.cloned());
+    log_deltas(&records, "c1", "c3", None, true).expect("the range resolves")
+}
+
+/// The time of each occurrence, as `eg scan-logs` gives it. A store counts an
+/// error by these.
+#[cfg(feature = "embedded-aletheiadb")]
+fn with_times(mut records: Vec<GraphRecord>) -> Vec<GraphRecord> {
+    for record in &mut records {
+        if let GraphRecord::Node { log: Some(log), .. } = record
+            && let LogPayload::LogOccurrenceBucket(hour) = &mut **log
+        {
+            let count = usize::try_from(hour.occurrence_count).expect("a small count");
+            hour.occurrence_timestamps = vec![hour.bucket_start.clone(); count];
+        }
+    }
+    records
+}
+
+/// A store and a file give the same rows for scans with other hours and other
+/// logs. The store has the end of an error from its last occurrence.
+#[cfg(feature = "embedded-aletheiadb")]
+#[test]
+fn a_store_counts_the_scans_of_an_error_as_a_file_does() {
+    let split = split_signature_distinct_bucket_records();
+    let sources = distinct_source_same_hour_records();
+    let single = single_scan_records();
+    for records in [&split, &sources, &single] {
+        let records = with_times(records.clone());
+        let file = log_deltas(&records, "c1", "c3", None, false).expect("the range resolves");
+        let stored = stored_deltas(&[&records]);
+        let rows = |deltas: &LogDeltas| {
+            let rows = signature_rows(deltas).into_iter();
+            rows.map(|(id, class, first, _, count, base, head)| {
+                (id, class, first, count, base, head)
+            })
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(&stored), rows(&file));
+        assert!(stored.embedded_log_retention_caveat.is_some());
+        assert!(file.embedded_log_retention_caveat.is_none());
+    }
+}
+
+/// A log that comes again, and a signature that comes back with the frames
+/// that `resolve-frames` found, count once.
+#[cfg(feature = "embedded-aletheiadb")]
+#[test]
+fn a_scan_that_comes_again_counts_once_in_a_store() {
+    let again = with_times(rescan_identical_source_records());
+    let stored = stored_deltas(&[&again]);
+    let row = &stored.new_signatures[0];
+    assert_eq!(row.head_window_occurrences, Some(7));
+    assert_eq!(row.occurrence_count, 7);
+
+    let (bucket, edge) = bucket_with_edge(&log_sig_id("enrich-boom"), NEW_BUCKET, 5);
+    let bare = [
+        commit("c1sha0000", &[], T1),
+        commit("c2sha0000", &["c1sha0000"], T2),
+        commit("c3sha0000", &["c2sha0000"], T3),
+        error_signature("enrich-boom", "error", NEW_FIRST, NEW_LAST, 5),
+        bucket.clone(),
+        edge.clone(),
+    ];
+    let task = "project:v1:task:demo:fix".to_owned();
+    let link = EvidenceLink {
+        target_record_id: Some(task),
+        target_domain: "project".to_owned(),
+        relation: EdgeLabel::ReferencesTask.as_str().to_owned(),
+        confidence: "1.0".to_owned(),
+        as_of_commit: None,
+        target_repo_relative_path: None,
+        target_span: None,
+        target_git_commit: None,
+    };
+    let linked = error_signature("enrich-boom", "error", NEW_FIRST, NEW_LAST, 5);
+    let linked = [linked.with_evidence_links(vec![link]), bucket, edge];
+    let stored = stored_deltas(&[&bare, &linked]);
+    let row = &stored.new_signatures[0];
+    assert_eq!(row.occurrence_count, 5);
+    assert_eq!(row.head_window_occurrences, Some(5));
 }

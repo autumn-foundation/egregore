@@ -25,6 +25,13 @@ const CORRECTS: &str = "corrects";
 /// The labels of the nodes that files share.
 const SHARED: [NodeLabel; 3] = [NodeLabel::Candidates, NodeLabel::Outside, NodeLabel::Import];
 
+/// The labels of what a log says, each with the repository of the log.
+const LOGS: [NodeLabel; 3] = [
+    NodeLabel::ErrorSignature,
+    NodeLabel::SpanSignature,
+    NodeLabel::SpanHour,
+];
+
 /// What an extractor knows that the store holds. It is empty at first, and
 /// then the store itself says.
 #[derive(Debug, Default)]
@@ -247,7 +254,12 @@ impl<'a> Write<'a> {
         let before = live(self.store, &node)?;
         let last = match before.as_ref().and_then(|repo| repo.get("ingested")) {
             Some(Value::Integer(micros)) => Some(*micros),
-            _ => None,
+            // Somebody removed the repository, and what comes back is true
+            // from then on.
+            _ => match self.store.get(&node)? {
+                Some(Found::Deleted(version)) => Some(version.since.micros()),
+                _ => None,
+            },
         };
         // The store takes no time in the future, so a commit from there is true
         // from now.
@@ -286,7 +298,7 @@ impl<'a> Write<'a> {
             let link = |parent| EdgeRef::new(parent, EdgeLabel::ParentOf, point.node);
             let link = point.parent.map(link);
             steps.extend(link.map(|link| Step::Link(link, Properties::new())));
-        } else if let Some(last) = last {
+        } else if let Some(last) = last.filter(|_| before.is_some()) {
             repo.insert("ingested", Value::from(last));
             ingest.insert("time", Value::from(last));
             // A scan can see a new problem and no new code.
@@ -335,7 +347,7 @@ fn same_commit(before: &Properties, after: &Properties) -> bool {
 }
 
 fn is_clean(repo: &Properties) -> bool {
-    repo.get("dirty") == Some(&Value::from(false))
+    repo.get("dirty") == Some(&Value::from(false)) && !repo.contains_key("edited")
 }
 
 /// The node of the scan of a repository at a time.
@@ -343,6 +355,45 @@ fn ingest_node(repository: &Repository, micros: i64) -> NodeRef {
     let parts = [repository.node().key, micros.to_string()];
     let parts = parts.each_ref().map(String::as_str);
     NodeRef::new(NodeLabel::Ingest, key::of_parts(NodeLabel::Ingest, &parts))
+}
+
+/// Removes the code, the commits and the logs of a repository, and the
+/// repository last.
+/// When it stops half way, the next call removes the rest.
+pub fn remove(store: &Store, repository: &NodeRef) -> Result<Receipt, ExtractError> {
+    let mut steps = Vec::new();
+    for link in store.links(repository)? {
+        let inside = Stored::inside(store, link.target)?.nodes;
+        steps.extend(inside.into_iter().rev().map(Step::Remove));
+    }
+    let own = Value::from(repository.key.as_str());
+    for label in SHARED
+        .into_iter()
+        .chain([NodeLabel::Commit, NodeLabel::Ingest])
+    {
+        let nodes = store.with(label, "repo", &own)?;
+        steps.extend(nodes.into_iter().map(Step::Remove));
+    }
+    for label in LOGS {
+        for node in store.with(label, "repo", &own)? {
+            let inside = Stored::inside(store, node)?.nodes;
+            steps.extend(inside.into_iter().rev().map(Step::Remove));
+        }
+    }
+    // A log can come after its repository is gone.
+    let repo = live(store, repository)?;
+    if repo.is_some() {
+        steps.push(Step::Remove(repository.clone()));
+    }
+    let last = match repo.as_ref().and_then(|repo| repo.get("ingested")) {
+        Some(Value::Integer(micros)) => micros.saturating_add(1),
+        _ => 0,
+    };
+    let time = Time {
+        at: ValidTime::from_micros(ValidTime::now().micros().max(last)),
+        corrects: false,
+    };
+    apply_all(store, &steps, time)
 }
 
 /// What the last write of a repository left behind.

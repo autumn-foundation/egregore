@@ -5,7 +5,7 @@ use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::TcpListener;
 
 use aletheia_egregore::engine::extract::feeds::{self, FeedError};
-use aletheia_egregore::engine::extract::{Copied, Dangling, copy_reports, find, write_reports};
+use aletheia_egregore::engine::extract::{Dangling, find, write_reports};
 use aletheia_egregore::engine::store::pack::{Hour, unpack_moments, unpack_spans};
 use aletheia_egregore::engine::store::{
     Batch, EdgeLabel, EdgeRef, Found, NodeLabel, NodeRef, Properties, Store, Tally, ValidTime,
@@ -223,6 +223,129 @@ fn a_log_is_its_errors_and_their_hours() {
     ));
 }
 
+const PANIC: &str = "thread 'main' panicked at src/a.rs:2:5:\nboom\n";
+
+/// Each hour of errors in the store: its start, its count and its moments, in
+/// microseconds.
+fn error_hours(store: &Store) -> Vec<(i64, i64, Vec<i64>)> {
+    let errors = ["error", "fatal"].map(|severity| {
+        let severity = Value::from(severity);
+        store
+            .with(NodeLabel::ErrorSignature, "severity", &severity)
+            .unwrap()
+    });
+    let errors = errors.concat();
+    let edges = errors.iter().flat_map(|error| store.links(error).unwrap());
+    let hours = edges.filter(|edge| edge.label == EdgeLabel::Contains);
+    let mut hours: Vec<_> = hours
+        .map(|edge| {
+            let hour = live(store, &edge.target);
+            let (
+                Some(Value::Integer(start)),
+                Some(Value::Integer(count)),
+                Some(Value::Bytes(times)),
+            ) = (hour.get("time"), hour.get("count"), hour.get("times"))
+            else {
+                panic!("{hour:?}");
+            };
+            let times = unpack_moments(times).unwrap().into_iter();
+            let times = times.map(|after| start + i64::try_from(after).unwrap());
+            (*start, *count, times.collect())
+        })
+        .collect();
+    hours.sort();
+    hours
+}
+
+fn micros(text: &str) -> i64 {
+    time(text).micros()
+}
+
+#[test]
+fn an_error_without_a_time_came_when_its_log_came() {
+    let (_dir, store) = open();
+    let before = ValidTime::now().micros();
+    feeds::logs(&store, "vesper", PANIC).unwrap();
+    let hours = error_hours(&store);
+    let [(start, 1, times)] = &hours[..] else {
+        panic!("{hours:?}");
+    };
+    // It has the precision of a second.
+    assert!(times[0] > before - 1_000_000 && times[0] <= ValidTime::now().micros());
+    assert!((0..3_600_000_000).contains(&(times[0] - start)));
+    let (error, _) = one(&store, NodeLabel::ErrorSignature, "severity", "fatal");
+    let since = store
+        .get(&error)
+        .unwrap()
+        .and_then(Found::live)
+        .unwrap()
+        .since
+        .micros();
+    assert_eq!(since, times[0]);
+}
+
+#[test]
+fn a_log_without_times_counts_once() {
+    let (_dir, store) = open();
+    // The last error is the first one again, with a time.
+    let mixed = format!("{PANIC}2026-12-07T09:30:00Z ERROR late\n{PANIC}ERROR late\n");
+    let first = time("2026-12-07T10:59:59Z");
+    let later = time("2026-12-07T11:00:01Z");
+    for text in [PANIC, &mixed] {
+        feeds::logs_at(&store, "vesper", text, first).unwrap();
+        let hours = error_hours(&store);
+        let again = feeds::logs_at(&store, "vesper", text, later).unwrap();
+        assert_eq!(again.receipt.nodes.versions(), 0, "{text}");
+        assert_eq!(again.receipt.edges.versions(), 0, "{text}");
+        assert_eq!(error_hours(&store), hours);
+    }
+    // Another text is another log, and has its own time.
+    let other = format!("{PANIC}{PANIC}");
+    feeds::logs_at(&store, "vesper", &other, later).unwrap();
+    let eleven = micros("2026-12-07T11:00:00Z");
+    let came = later.micros();
+    assert_eq!(
+        error_hours(&store).last(),
+        Some(&(eleven, 2, vec![came, came]))
+    );
+}
+
+#[test]
+fn a_time_in_the_log_wins_over_the_time_when_it_came() {
+    let (_dir, store) = open();
+    let text = format!("2026-12-07T09:30:00Z ERROR late\n{PANIC}");
+    feeds::logs_at(&store, "vesper", &text, time("2026-12-07T10:20:00Z")).unwrap();
+    let hour = |start: &str, at: &str| (micros(start), 1, vec![micros(at)]);
+    assert_eq!(
+        error_hours(&store),
+        [
+            hour("2026-12-07T09:00:00Z", "2026-12-07T09:30:00Z"),
+            hour("2026-12-07T10:00:00Z", "2026-12-07T10:20:00Z"),
+        ]
+    );
+}
+
+#[test]
+fn a_log_that_was_stored_under_1970_gets_its_time_when_it_comes_again() {
+    let (_dir, store) = open();
+    let text = format!("2026-12-07T09:30:00Z ERROR late\n{PANIC}");
+    let before = ValidTime::now().micros();
+    // An earlier version gave this time to a line without one.
+    feeds::logs_at(&store, "vesper", &text, ValidTime::from_micros(0)).unwrap();
+    let wrong = error_hours(&store);
+    assert_eq!(wrong[0], (0, 1, vec![0]));
+    feeds::logs_at(&store, "vesper", &text, time("2026-12-08T10:00:00Z")).unwrap();
+    let hours = error_hours(&store);
+    assert_eq!(hours.len(), 2, "{hours:?}");
+    assert_eq!(hours[0], wrong[1]);
+    // The store knows when it learned of the error.
+    let came = hours[1].2[0];
+    assert!(came > before - 1_000_000 && came <= ValidTime::now().micros());
+    let again = feeds::logs(&store, "vesper", &text).unwrap();
+    assert_eq!(again.receipt.nodes.versions(), 0);
+    assert_eq!(error_hours(&store), hours);
+}
+
 #[test]
 fn an_error_names_the_places_of_its_backtrace() {
     let (_dir, store) = open();
@@ -261,6 +384,31 @@ fn an_error_names_the_places_of_its_backtrace() {
     let later = trace(9).replace("12-07", "12-08");
     feeds::logs(&store, "vesper", &later).unwrap();
     assert_eq!(places(), BTreeSet::from([main, run(9)]));
+}
+
+#[test]
+fn a_task_loses_the_link_that_it_no_longer_says() {
+    let (_dir, store) = open();
+    let time = "2026-09-16T05:30:00Z";
+    let other = task("open", time).replace("\"fix\"", "\"other\"");
+    let named = |status, time, others: &str| {
+        let task = task(status, time);
+        let start = task.strip_suffix('}').unwrap();
+        format!("{start},\"depends_on\":[{others}]}}")
+    };
+    let links = |lines: &[&str]| {
+        feeds::project(&store, &lines.join("\n")).unwrap();
+        let handle = ".egregore%2Ftasks%2Fdemo.jsonl:fix";
+        let (node, _) = one(&store, NodeLabel::Task, "handle", handle);
+        let links = store.links(&node).unwrap();
+        links.iter().map(|edge| edge.label).collect::<Vec<_>>()
+    };
+    let first = named("open", time, "\"other\"");
+    let both = [EdgeLabel::Contains, EdgeLabel::About];
+    assert_eq!(links(&[HEADER, &first, &other, CRITERION]), both);
+    let second = named("in_progress", "2026-09-17T05:30:00Z", "");
+    // The criterion says that it is in the task, so a task without it keeps it.
+    assert_eq!(links(&[HEADER, &second, &other]), [EdgeLabel::Contains]);
 }
 
 #[test]
@@ -338,78 +486,6 @@ fn a_project_file_that_comes_again_goes_through_no_old_state() {
         said,
         states.map(|(status, updated)| (status.to_owned(), time(updated)))
     );
-}
-
-#[test]
-fn a_copy_of_an_old_store_leaves_a_newer_state_alone() {
-    let (_dir, store) = open();
-    let old = task("open", "2026-09-16T05:30:00Z");
-    let new = task("closed_completed", "2026-09-19T05:30:00Z");
-    let records = project(&[HEADER, &old]);
-    let done = copy_reports(&store, &records, &Copied::All).unwrap();
-    assert!(done.receipt.nodes.created > 0);
-    let id = records.iter().find(|r| r.node_kind_name() == Some("Task"));
-    let node = find(&store, id.unwrap().id()).unwrap().unwrap();
-    assert_eq!(text(&live(&store, &node), "status"), "open");
-
-    // A feed knows more than the old store. A copy that goes on after a stop
-    // must not take that back.
-    write_reports(&store, &project(&[HEADER, &new]), None, Dangling::LeaveOut).unwrap();
-    for copied in [
-        Copied::All,
-        Copied::Only(BTreeSet::from([node.clone()])),
-        Copied::Only(BTreeSet::new()),
-    ] {
-        let done = copy_reports(&store, &records, &copied).unwrap();
-        assert_eq!(done.receipt.nodes.versions(), 0, "{copied:?}");
-        assert_eq!(text(&live(&store, &node), "status"), "closed_completed");
-    }
-}
-
-#[test]
-fn a_copied_hour_leaves_the_spans_that_a_feed_sent() {
-    let (_dir, store) = open();
-    let newer = SPAN
-        .replace("\"count\":51", "\"count\":60")
-        .replace("[10,40]", "[10,49]");
-    feeds::spans(&store, Some("acme/app"), &newer).unwrap();
-    let other = SPAN.replace("execute_tool {name}", "chat");
-    let old = [SPAN, &other].join("\n");
-    let old = import_span_rollups(&old, &pick_repository_id("acme/app")).unwrap();
-    copy_reports(&store, old.records(), &Copied::All).unwrap();
-    let (_, said) = one(&store, NodeLabel::SpanHour, "service", "littleguy");
-    let spans = hour_of(&said);
-    let counts: BTreeSet<u64> = spans.values().map(|hour| hour.count).collect();
-    // The feed has the last word on its span, and the old store adds the other.
-    assert_eq!(counts, BTreeSet::from([51, 60]));
-}
-
-#[test]
-fn a_copied_deletion_leaves_what_a_feed_said_later() {
-    let old = project(&[HEADER, &task("open", "2026-09-16T05:30:00Z")]);
-    let new = project(&[HEADER, &task("closed_completed", "2026-09-19T05:30:00Z")]);
-    let id = old.iter().find(|r| r.node_kind_name() == Some("Task"));
-    let id = id.unwrap().id().to_owned();
-    let gone = GraphRecord::from_json_str(&format!(
-        r#"{{"record_type":"tombstone","id":"project:v1:gone","schema_version":1,"deleted_id":"{id}","summary":"removed"}}"#
-    ))
-    .unwrap();
-    let mut both = old;
-    both.push(gone.clone());
-    let live_after = |fed: Option<&[GraphRecord]>, copied: &[GraphRecord]| {
-        let (_dir, store) = open();
-        if let Some(fed) = fed {
-            write_reports(&store, fed, None, Dangling::LeaveOut).unwrap();
-        }
-        copy_reports(&store, copied, &Copied::All).unwrap();
-        let node = find(&store, &id).unwrap().unwrap();
-        live_or_none(&store, &node).is_some()
-    };
-    // The old store can hold the report and its deletion, or the deletion only.
-    assert!(live_after(Some(&new), &both));
-    assert!(live_after(Some(&new), &[gone]));
-    // With no later word of a feed, the deletion counts.
-    assert!(!live_after(None, &both));
 }
 
 #[test]

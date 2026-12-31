@@ -5,6 +5,9 @@
 Accepted, 2026-12-10. Follow-up to upstream issue #519 (streamed replay and
 chunked ingest).
 
+> **Update:** a store no longer holds the deltas ([The Database Is the Engine](the-database-is-the-engine.md)). The JSONL file of
+> `eg scan-history` still does.
+
 ## Context
 
 `eg scan-history` replays every commit and used to write the whole tree at each

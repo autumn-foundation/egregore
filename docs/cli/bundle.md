@@ -74,7 +74,7 @@ eg bundle verify <path> [--format <json|text>]
 
 - **Integrity**: Parses the bundle JSON, recalculates the BLAKE3 hashes of every scrubbed record, and verifies they match the hashes in the bundle. Also checks that the records are in canonical sorting order.
 - **Coverage**: Audits that the selected roots and links meet the minimum citation thresholds (95% for code, 100% for non-code).
-- **Safety**: Verifies that no raw sensitive classes (e.g. secret keys or unredacted credentials) appear in the exported records or in the verifier output, and that every scrubbed field is in its scrubbed form. A bundle that an older `eg` exported with raw prose or log text in it fails here and names the field, never the text: export it again.
+- **Safety**: Verifies that no raw sensitive classes (e.g. secret keys or unredacted credentials) appear in the exported records or in the verifier output, and that every scrubbed field is in its scrubbed form. A bundle that an older `eg` exported with raw prose or log text in it fails here and names the field, never the text: export it again. Each string of a record is checked on its own, so a masked value (`GITHUB_TOKEN=«redacted:secret»`) passes, and one with text after the mask in the same string fails.
 
 If any verdict fails, the command exits with code `1`. If all pass, it exits with code `0`. If the verification process fails due to syntax errors (e.g. malformed JSON) or file load errors (e.g. file not found), the command exits with code `2`.
 

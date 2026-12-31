@@ -222,7 +222,7 @@ eg query failures '#63' --data-dir .egregore
 ## Scope
 
 This slice consumes existing agent-memory, verification, artifact, project,
-redaction, daemon-query, and evidence-link contracts. It introduces no new graph
+redaction, and evidence-link contracts. It introduces no new graph
 domain, importer, edge vocabulary, trust model, hosted service, LLM-generated
 answer, or language expansion (AC10).
 ## Corpus scope

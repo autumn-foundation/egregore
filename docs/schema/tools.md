@@ -1,12 +1,10 @@
-# The tools on the new store
+# The tools
 
-Steps 3 and 4 of ADR [the-database-is-the-engine](../adr/the-database-is-the-engine.md),
-in `src/engine/tools`. `eg serve --engine` answers with them
-([serve.md](../cli/serve.md#one-service---engine)). `eg mcp`, and `eg serve`
-without that flag, answer as [mcp.md](mcp.md) says.
+They are in `src/engine/tools`. [`eg serve`](../cli/serve.md) and [`eg mcp`](../cli/mcp.md)
+answer with them. [mcp.md](mcp.md) has the fields of each answer.
 
 `symbol_context`, `symbol_at`, `blast_radius`, `browse_nodes`, `node_neighbors`,
-`search_code` and `query` read the code in [the new store](store.md).
+`search_code` and `query` read the code in [the store](store.md).
 `failure_history`, `task_evidence` and `hot_paths` read the
 [reports](reports.md), and `record_observation`, `record_decision` and
 `record_failure` write them. `inspect_store` and `store_freshness` are about the
@@ -18,16 +16,13 @@ find. No tool loads the code to filter it.
 `questions::all()` lists every fixed query, with what it reads:
 
 - `Index(property)`: the nodes that an index gives.
-- `Few`: the repositories, all of them.
 - `WholeCode(why)`: a whole label. Only `browse_nodes` does this, to count the
   nodes or to find a text or a repository.
 
 A test runs `EXPLAIN` on each one. It fails when a query of the first kind does
 not read the index that it names.
 
-## What is different from today
-
-An answer keeps the fields of [mcp.md](mcp.md) §4. These are the differences:
+## How the tools answer
 
 **All tools**
 
@@ -44,8 +39,8 @@ An answer keeps the fields of [mcp.md](mcp.md) §4. These are the differences:
   resolver could not decide is in `possible_callers` or `possible_callees`, with
   `resolution: "ambiguous"` and `choices`, the number of symbols that it can
   mean. The walk does not go on from a guess. In
-  this repository, about 95% of the places in the old lists were guesses, and
-  they pushed proven callers out.
+  this repository, about 95% of the places are guesses, so one list would push
+  proven callers out.
 - A Rust call that only its text shows is a guess too, with `resolution:
   "text_match"`. It links a function to any `new` of its file. Python, TypeScript
   and Go have no resolver, so there the walk follows these calls.
@@ -59,25 +54,41 @@ An answer keeps the fields of [mcp.md](mcp.md) §4. These are the differences:
   guess at any place on the path, with `path_resolution: "ambiguous"`.
 - A list has at most 200 rows. `counts` has the totals.
 - A `range` reads the files that its commits list, at both ends, and no others.
-  A merge counts as one commit. Today its second parent counts too.
+  A merge counts as one commit.
+- The anchors of a `range` are live. A symbol or a file that the range removed is
+  in `range.removed_symbols` or `range.removed_files` only, because its links ended
+  with it.
 - Tasks, attempts, errors and spans come from the whole radius. A group has at
   most 200 rows, and `truncations` says when it has more. `counts` has the totals.
-- A task also comes in through a link that an observation itself gives. Today only
-  the links with a record of their own count.
+- A task also comes in through a link that an observation itself gives.
 - An error has its `severity` and `text`. Its code is found when somebody asks, so
   no `resolve-frames` has to run first.
 - Spans come with the busiest first. Their window ends with the last hour in the
   store. Spans also count when the code of their repository is not in the store.
 - `edge_record_id` of an error is its link to the place in the backtrace.
-- `drift_history` and `policy` are empty. Step 6 brings what they need.
+- `drift_history` and `policy` are empty. `eg query context` gives the policy of a symbol.
 
-**`symbol_context`**: the same source facts and the same sections, with the
-differences above.
+**Deleted code** (`error.deleted` of `symbol_context` and `failure_history`, and
+`source_facts` of `task_evidence`)
+
+- The row has the fields of [mcp.md](mcp.md) §5.8. `span` and `git_commit` are
+  those of the last change of its content or its place.
+- `deletion.basis` is `commit` when a commit that the current `HEAD` comes from
+  removed the code. The commits are the first parents of the default branch, so a
+  merge is one commit.
+  When a push replaced the commit that removed it, the row names the commit of the
+  new line that did.
+- It is `absent_at_head` when no such commit did: only another line had the code, or
+  a newer `eg` no longer extracts it. It then names no commit.
+- It is `refresh` only when the store took a working tree with changes that are not
+  committed. `eg serve` never does.
+- There is no `tombstone_record_id`, because this store has no tombstones.
+- `failure_history` answers `stale_handle` for deleted code.
 
 **`failure_history`, `task_evidence`**
 
 - A check has one source, its artifact. There is no `source_handle` next to it.
-- There is no `stdout_hash` and no `protected`. Step 6 brings protected artifacts.
+- There is no `stdout_hash` and no `protected`. `eg protected list` gives the protected artifacts.
 - A criterion is shown by its ID, without a name.
 - A link outside is shown as the ID of its task.
 - An old record ID of an agent or of a session finds nothing, because they are
@@ -85,23 +96,21 @@ differences above.
   another link.
 - An unknown `Label:key` answers `no_match`.
 
-**`hot_paths`**: the same rows and numbers.
-
 **`record_observation`, `record_decision`, `record_failure`**: the rules and the
 redaction are those of [write-decision](../cli/write-decision.md) and `eg write`.
 A claim names nodes that the store has. When one is not there, nothing is
 written.
 
-**`inspect_store`**: the counts are by the labels of the new store. A deleted
+**`inspect_store`**: the counts are by the labels of the store. A deleted
 node counts as a tombstone.
 
-**`store_freshness`**: the same verdict. A repository with no commit reads as
+**`store_freshness`**: a repository with no commit reads as
 `no_git`, and the verdict is still unknown.
 
 **`symbol_at`**: a `commit` is one of the default branch.
 
-**`browse_nodes`, `node_neighbors`**: risk marks, spans and candidates are not
-nodes of the old kinds, so the counts of kinds differ. Rows sort by label, then
+**`browse_nodes`, `node_neighbors`**: risk marks, spans and candidates have no
+node of a record kind, so the counts of kinds differ from those of a scan. Rows sort by label, then
 by key. Deleted code has `status: "deleted"`, also code that only a plain scan
 wrote. Its links are those that it had at its end. A live node shows its live
 links only: a call that was removed while both ends stayed is not there.
@@ -171,15 +180,26 @@ A new tool. An agent asks its own question in Cypher or AQL.
 - The rows of a page have at most 200,000 characters. A row that does not fit
   starts the next page. A row that is larger than a page is the error
   `row_too_large`, and the query ends.
+- A row has the columns that `RETURN` names, and no others: `s.path`, or `p` for
+  `s.path AS p`. A whole node or link is one column, such as `s`, with its
+  properties and its `id`. A property that a node does not have is null.
+- `DISTINCT` compares the columns, and `SKIP` and `LIMIT` count the rows that it
+  leaves.
+- `RETURN` holds variables, properties and aggregates. Another function, two
+  columns with one name, or a variable that the row does not hold is
+  `query_refused`. After `OPTIONAL MATCH` or `WITH`, a row holds only the last
+  node.
+- An AQL query without `RETURN` gives each node as the column `result`.
 - Rows hold deleted nodes too. Ask for `live = true` to leave them out.
-- AletheiaDB 0.6.0 does not aggregate over a pattern with two nodes, and
+- AletheiaDB does not aggregate over a pattern with two nodes, and
   compares text with its case. It says so in `query_refused`.
 
 ## The checks
 
 - `cargo xtask store` asks each tool about 200 symbols of
   this repository, next to 2,000 tasks, 6,000 claims, 500 kinds of error and
-  84,000 span hours. It fails past 600 MB or 2 s for an answer.
+  84,000 span hours. It fails past 650 MB or 2 s for an answer.
+  It takes 602 MB, of which 28 MB are the kept records of the reports.
 - A test compares each tool with a scan of a small repository. To compare
   another one:
 
@@ -195,14 +215,14 @@ On 2026-12-28 there was no difference but those above in 200 answers of
 `blast_radius` for each of egregore, littleguy and zerg and 184 for mercer, and
 in 60 names for each of the other tools.
 
-| This repository, with the reports | Mean | Slowest | Today |
-|---|---:|---:|---:|
-| `blast_radius` | 29 ms | 217 ms | 5 to 6 s |
-| `symbol_context`, `symbol_at`, `node_neighbors` | 1 ms | 30 ms | |
-| `browse_nodes` | 72 ms | 102 ms | |
-| `failure_history`, `task_evidence` | 1 ms | 20 ms | |
-| `hot_paths` | 362 ms | 455 ms | |
-| `inspect_store` | 61 ms | 61 ms | |
-| Memory after the questions | | 544 MB | 1,593 MB for the code alone |
+| This repository, with the reports | Mean | Slowest |
+|---|---:|---:|
+| `blast_radius` | 29 ms | 217 ms |
+| `symbol_context`, `symbol_at`, `node_neighbors` | 1 ms | 30 ms |
+| `browse_nodes` | 72 ms | 102 ms |
+| `failure_history`, `task_evidence` | 1 ms | 20 ms |
+| `hot_paths` | 362 ms | 455 ms |
+| `inspect_store` | 61 ms | 61 ms |
+| Memory after the questions | | 544 MB |
 
 The code alone takes 388 MB.

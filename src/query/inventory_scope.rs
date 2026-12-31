@@ -289,7 +289,7 @@ impl<'v> InventoryView<'v> {
     #[must_use]
     pub fn innermost_enclosing<'a>(
         &self,
-        symbols: &SymbolsByPath<'a>,
+        symbols: &NodesByPath<'a>,
         marker: &GraphRecord,
     ) -> Option<&'a GraphRecord> {
         let GraphRecord::Node {
@@ -334,31 +334,38 @@ impl<'v> InventoryView<'v> {
     }
 }
 
-/// The `Symbol` nodes that can enclose a marker, by repo-relative path.
-pub type SymbolsByPath<'a> = BTreeMap<&'a str, Vec<&'a GraphRecord>>;
+/// Nodes that have a path and a span, by repo-relative path.
+pub type NodesByPath<'a> = BTreeMap<&'a str, Vec<&'a GraphRecord>>;
 
-/// The latest write of every `Symbol` that has a path and a span, by path.
+/// The `Symbol` nodes that can enclose a marker, by path.
 #[must_use]
-pub fn symbols_by_path(records: &[GraphRecord]) -> SymbolsByPath<'_> {
+pub fn symbols_by_path(records: &[GraphRecord]) -> NodesByPath<'_> {
+    nodes_by_path(records, &[NodeKind::Symbol])
+}
+
+/// The latest write of every node of one of `kinds` that has a path and a
+/// span, by path.
+#[must_use]
+pub fn nodes_by_path<'a>(records: &'a [GraphRecord], kinds: &[NodeKind]) -> NodesByPath<'a> {
     let writes = records.iter().filter(|r| {
         matches!(
             r,
             GraphRecord::Node {
-                kind: NodeKind::Symbol,
+                kind,
                 repo_relative_path: Some(_),
                 span: Some(_),
                 ..
-            }
+            } if kinds.contains(kind)
         )
     });
-    let mut by_path = SymbolsByPath::new();
-    for symbol in latest_writes(writes) {
+    let mut by_path = NodesByPath::new();
+    for node in latest_writes(writes) {
         if let GraphRecord::Node {
             repo_relative_path: Some(path),
             ..
-        } = symbol
+        } = node
         {
-            by_path.entry(path.as_str()).or_default().push(symbol);
+            by_path.entry(path.as_str()).or_default().push(node);
         }
     }
     by_path

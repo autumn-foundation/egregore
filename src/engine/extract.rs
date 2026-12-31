@@ -28,7 +28,8 @@ mod error;
 pub mod feeds;
 mod git;
 mod history;
-mod key;
+pub(in crate::engine) mod key;
+mod log_time;
 mod parsed;
 mod reports;
 mod wants;
@@ -42,14 +43,17 @@ use std::path::Path;
 
 use crate::crate_attribution::{CrateAttributionIndex, ManifestPackageFact};
 use crate::engine::store::{
-    EdgeLabel, EdgeRef, NodeLabel, NodeRef, Properties, Receipt, Store, ValidTime, Value,
+    EdgeLabel, EdgeRef, Found, NodeLabel, NodeRef, Properties, Receipt, Store, ValidTime, Value,
 };
+use crate::engine::tools::questions;
 use crate::extract::{
     ReadSource, SYNTAX_ERROR, language_of, parser_versions, read_source, repository_name,
     settle_coverage,
 };
 use crate::fs::{ScanCoverageTally, discover_source_files_with_coverage};
-use crate::identity::{RepositoryIdentity, compute_repository_identity, working_tree_snapshot};
+use crate::identity::{
+    RepositoryIdentity, compute_repository_identity, working_tree_has_edits, working_tree_snapshot,
+};
 use crate::ir::{GraphRecord, NodeKind, RepositoryIdentityPayload, SnapshotHead};
 use crate::languages::cross_file::FileFacts;
 use crate::manifest_deps::{scan_dependency_records, scan_manifest_package_facts};
@@ -57,10 +61,20 @@ use crate::redaction::RedactionTally;
 
 pub use error::ExtractError;
 pub use history::Replayed;
-pub use reports::{Copied, Dangling, Reported, Unlinked, copy_reports, find, write_reports};
+pub use reports::{Dangling, Reported, Unlinked, find, write_reports};
 
 use parsed::Parsed;
 use wants::{Tree, Wants, package, whole};
+
+/// Removes the code, the commits and the logs of the repository with this
+/// record ID. A call for one that is not there does nothing.
+///
+/// # Errors
+///
+/// When the store refuses. The same call again removes the rest.
+pub fn remove_repository(store: &Store, id: &str) -> Result<Receipt, ExtractError> {
+    write::remove(store, &key::node(NodeLabel::Repo, id))
+}
 
 /// The name of this tool on an `Ingest` node.
 const TOOL: &str = "code";
@@ -122,7 +136,7 @@ impl Repository {
 impl From<RepositoryIdentity> for Repository {
     fn from(identity: RepositoryIdentity) -> Self {
         Self {
-            key: key::of_record(&identity.id).to_owned(),
+            key: key::of_record(&identity.id).into_owned(),
             id: identity.id,
             name: repository_name(&identity.payload),
             identity: identity.payload,
@@ -137,6 +151,10 @@ pub struct Snapshot {
     pub commit: Option<String>,
     /// Whether the files differ from the commit.
     pub dirty: bool,
+    /// Whether anything that a scan reads differs from the commit, also a
+    /// manifest. The next write of the commit then has
+    /// work to do.
+    pub edited: bool,
     /// The Cargo manifests of the tree.
     pub manifests: Vec<ManifestPackageFact>,
     /// The records of [`scan_dependency_records`].
@@ -188,6 +206,35 @@ impl<'s> Extractor<'s> {
             unread: BTreeMap::new(),
             written: write::Written::default(),
         }
+    }
+
+    /// The live files of the repository, and since when each one says what it
+    /// says.
+    ///
+    /// # Errors
+    ///
+    /// When the store cannot be read.
+    pub fn files(&self) -> Result<BTreeMap<String, ValidTime>, ExtractError> {
+        let inside = self.repository.path("");
+        let mut files = BTreeMap::new();
+        let every = questions::every(NodeLabel::File);
+        self.store.visit(every.text, &[], |file| {
+            let path = file.stored.text("path").unwrap_or_default();
+            if let Some(path) = path.strip_prefix(&inside).filter(|_| file.live) {
+                files.insert(path.to_owned(), file.since);
+            }
+        })?;
+        Ok(files)
+    }
+
+    /// Whether the store has the commit.
+    ///
+    /// # Errors
+    ///
+    /// When the store cannot be read.
+    pub fn has_commit(&self, sha: &str) -> Result<bool, ExtractError> {
+        let node = self.repository.commit(sha);
+        Ok(self.store.get(&node)?.and_then(Found::live).is_some())
     }
 
     /// The store that it writes to.
@@ -248,6 +295,22 @@ impl<'s> Extractor<'s> {
     /// When the tree cannot be read or the store refuses.
     pub fn scan(&mut self, root: &Path, at: ValidTime) -> Result<Report, ExtractError> {
         let (head, dirty) = working_tree_snapshot(root);
+        self.scan_as(root, &head, dirty, at)
+    }
+
+    /// [`Self::scan`] of a tree that the caller has compared with its commit.
+    /// `dirty` says that they differ.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::scan`].
+    pub fn scan_as(
+        &mut self,
+        root: &Path,
+        head: &SnapshotHead,
+        dirty: bool,
+        at: ValidTime,
+    ) -> Result<Report, ExtractError> {
         let (sources, walk) = discover_source_files_with_coverage(root)?;
         let paths: BTreeSet<&str> = sources
             .iter()
@@ -267,10 +330,12 @@ impl<'s> Extractor<'s> {
         }
         let snapshot = Snapshot {
             commit: match head {
-                SnapshotHead::Commit { sha } => Some(sha),
+                SnapshotHead::Commit { sha } => Some(sha.clone()),
                 _ => None,
             },
             dirty,
+            edited: dirty
+                || matches!(head, SnapshotHead::Commit { .. }) && working_tree_has_edits(root),
             manifests: scan_manifest_package_facts(root)?,
             dependencies: scan_dependency_records(root, &self.repository.id)?,
             walk: Some(walk),
@@ -355,7 +420,7 @@ impl<'s> Extractor<'s> {
         problems.extend(
             self.parsed
                 .iter()
-                .filter(|(_, parsed)| parsed.syntax_error)
+                .filter(|(_, parsed)| parsed.is_broken())
                 .map(|(path, _)| format!("{SYNTAX_ERROR} {path}")),
         );
         let manifests = self.manifests(snapshot, &attribution, &mut problems)?;
@@ -466,6 +531,9 @@ impl<'s> Extractor<'s> {
     ) -> (Properties, Properties) {
         let mut repo = self.repository.properties();
         repo.insert("dirty", Value::from(snapshot.dirty));
+        if snapshot.edited {
+            repo.insert("edited", Value::from(true));
+        }
         let commit = snapshot.commit.as_deref();
         repo.extend(commit.map(|sha| ("head", Value::from(sha))));
 

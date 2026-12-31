@@ -784,36 +784,3 @@ fn unsafe_sites_enclosing_symbol_never_bleeds_across_repositories() {
 // ---------------------------------------------------------------------------
 // Embedded store round-trip
 // ---------------------------------------------------------------------------
-
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn unsafe_sites_round_trips_through_embedded_store() {
-    let (temp, graph) = fixture_scanned();
-    let data_dir = temp.path().join("store");
-
-    egregore()
-        .arg("ingest")
-        .arg(&graph)
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success();
-
-    let output = egregore()
-        .args(["query", "unsafe-sites", "--data-dir"])
-        .arg(&data_dir)
-        .output()
-        .expect("query should execute");
-    assert!(
-        output.status.success(),
-        "embedded query failed\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let envelope: Value =
-        serde_json::from_slice(&output.stdout).expect("stdout should be one JSON envelope");
-    assert_eq!(envelope["counts"]["total"], 4);
-    assert_eq!(envelope["counts"]["block"], 1);
-    assert_eq!(envelope["counts"]["fn"], 2);
-    assert_eq!(envelope["counts"]["impl"], 1);
-}

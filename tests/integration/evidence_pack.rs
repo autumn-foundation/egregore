@@ -629,6 +629,33 @@ fn verify_raw_scan_catches_secret_in_unknown_field() {
     );
 }
 
+/// #834: a masked value ends where its JSON string ends, so eg's own mask in a
+/// field that is not the last one is no secret. A tail inside the string is.
+/// Both a known field and one that parsing drops are checked.
+#[test]
+fn verify_accepts_a_masked_assignment_and_refuses_a_tail() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("pack.json");
+    let (_code, pack) = assemble_over_graph();
+    for name in ["control_title", "an_unknown_field"] {
+        for (tail, passed) in [("", true), ("!tail", false)] {
+            let mut json = pack.clone();
+            json["manifest"][name] = Value::String(format!("API_TOKEN=«redacted:secret»{tail}"));
+            fs::write(&path, serde_json::to_string(&json).unwrap()).unwrap();
+            let out = egregore()
+                .args(["audit", "evidence-pack", "verify"])
+                .arg(&path)
+                .output()
+                .expect("run verify");
+            let report: Value = serde_json::from_slice(&out.stdout).expect("a JSON report");
+            assert_eq!(
+                report["safety"]["passed"], passed,
+                "{name} {tail}: {report}"
+            );
+        }
+    }
+}
+
 /// Codex round-12 P1 (Finding 2): a whole-artifact SAFETY failure means the
 /// assembled pack is unsafe to emit — its offending field still carries the raw
 /// secret. The handler must NOT serialize/print the pack. Instead it emits a
@@ -724,68 +751,5 @@ fn assemble_nonsafety_verdict_failure_still_prints_report() {
     assert!(
         !pack["sections"].as_array().unwrap().is_empty(),
         "the full report (with sections) was printed to stdout"
-    );
-}
-
-/// `--graph` and `--data-dir` must produce a byte-identical pack. Only built
-/// when the embedded store backend is compiled in.
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn graph_and_data_dir_are_byte_identical() {
-    let temp = tempfile::tempdir().unwrap();
-    let data_dir = temp.path().join("store");
-
-    let ingest = egregore()
-        .arg("ingest")
-        .arg(fixture_path())
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(&data_dir)
-        .output()
-        .expect("ingest");
-    assert!(
-        ingest.status.success(),
-        "ingest failed: {}",
-        String::from_utf8_lossy(&ingest.stderr)
-    );
-
-    let graph_out = egregore()
-        .args([
-            "audit",
-            "evidence-pack",
-            "assemble",
-            "--control",
-            "CC8.1",
-            "--from",
-            FROM,
-            "--to",
-            TO,
-            "--graph",
-        ])
-        .arg(fixture_path())
-        .output()
-        .expect("assemble graph")
-        .stdout;
-
-    let store_out = egregore()
-        .args([
-            "audit",
-            "evidence-pack",
-            "assemble",
-            "--control",
-            "CC8.1",
-            "--from",
-            FROM,
-            "--to",
-            TO,
-            "--data-dir",
-        ])
-        .arg(&data_dir)
-        .output()
-        .expect("assemble data-dir")
-        .stdout;
-
-    assert_eq!(
-        graph_out, store_out,
-        "--graph and --data-dir packs must be byte-identical"
     );
 }

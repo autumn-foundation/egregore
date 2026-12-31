@@ -1,20 +1,26 @@
 //! The store: one directory, one `AletheiaDB` database, one write function.
 
+mod columns;
 mod plan;
 pub mod question;
 pub mod read;
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use aletheiadb::config::durable_config_for_data_dir;
 use aletheiadb::{
     AletheiaDB, EdgeId, NodeId, PropertyMap, PropertyValue, QueryResults, StorageError, Timestamp,
 };
 
+use crate::encrypted_store::{
+    AUTHORITY_FILE, STORE_MARKER_FILE, classify_encrypted_open_error, resolve_encryption_config,
+};
 use crate::engine::store::batch::{Batch, EdgeRef, NodeRef};
 use crate::engine::store::error::StoreError;
 use crate::engine::store::schema::{EdgeLabel, Index, KEY, LIVE, NodeLabel, SINCE};
@@ -33,6 +39,14 @@ const MOST_WRITES: usize = 50_000;
 
 /// The most memory, in bytes, that the engine takes for the rows of one query.
 const MOST_QUERY_MEMORY: usize = 256 * 1024 * 1024;
+
+/// Above this many bytes of history, current versions included, each background flush moves all
+/// old versions to disk. A replay of many commits then stays small.
+const MOST_HISTORY_MEMORY: usize = 64 * 1024 * 1024;
+
+/// The time between two background flushes. One without work takes microseconds. A replay
+/// writes thousands of versions in the default of 60 s.
+const FLUSH_EVERY: Duration = Duration::from_secs(5);
 
 /// One version of a node.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,10 +176,28 @@ impl Store {
         dir.join(LAYOUT_FILE).is_file()
     }
 
+    /// Whether a store can begin in `dir`: it is not there, or it is empty.
+    #[must_use]
+    pub fn can_begin_in(dir: &Path) -> bool {
+        match fs::read_dir(dir) {
+            Ok(mut entries) => {
+                entries.all(|entry| entry.is_ok_and(|entry| is_of_a_start(&entry.file_name())))
+            }
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        }
+    }
+
     fn open_with(dir: &Path, save_on_close: bool) -> Result<Self, StoreError> {
         claim(dir)?;
         let mut config = durable_config_for_data_dir(dir);
         config.persistence.persist_on_shutdown = save_on_close;
+        // A save writes what changed and not the whole store.
+        config.persistence.incremental_saves = true;
+        // Old versions are on disk, and the current ones in memory.
+        config.historical.enable_cold_storage_in(dir);
+        config.historical.auto_flush = save_on_close;
+        config.historical.flush_interval = FLUSH_EVERY;
+        config.historical.max_hot_history_bytes = Some(MOST_HISTORY_MEMORY);
         // A read of a past moment stops at this many nodes and gives no error.
         // The default is 50,000.
         config.historical.max_schema_as_of_entities = usize::MAX;
@@ -173,7 +205,21 @@ impl Store {
         // that an agent reads page by page needs more than the default of 30 s.
         config.query_limits.default_timeout_ms = config.query_limits.max_timeout_ms;
         config.query_limits.default_max_memory_bytes = MOST_QUERY_MEMORY;
-        let db = AletheiaDB::with_unified_config(config)?;
+        let resolved = resolve_encryption_config(dir)?;
+        config.encryption = resolved.config;
+        let db = AletheiaDB::with_unified_config(config).map_err(|error| {
+            let locked = matches!(
+                error,
+                aletheiadb::Error::Storage(StorageError::DatabaseLocked { .. })
+            );
+            match &resolved.key_source {
+                // The key loaded, so it is another key.
+                Some(key) if !locked => {
+                    classify_encrypted_open_error(dir, key, &error.to_string()).into()
+                }
+                _ => StoreError::from(error),
+            }
+        })?;
         // Backups and replicas do not carry index definitions, so each start
         // asks for all of them. That does nothing when they are there.
         for label in NodeLabel::ALL {
@@ -390,8 +436,37 @@ impl Store {
         let Some(id) = self.id(source)? else {
             return Ok(Vec::new());
         };
+        self.edge_refs(source, self.db.get_outgoing_edges(id))
+    }
+
+    /// The edges out of a node now that have one of `labels`, sorted. It does
+    /// not read the others: an error has one to each hour of its past.
+    ///
+    /// # Errors
+    ///
+    /// When the store is damaged.
+    pub fn links_of(
+        &self,
+        source: &NodeRef,
+        labels: &[EdgeLabel],
+    ) -> Result<Vec<EdgeRef>, StoreError> {
+        let Some(id) = self.id(source)? else {
+            return Ok(Vec::new());
+        };
+        let edges = labels
+            .iter()
+            .flat_map(|label| self.db.get_outgoing_edges_with_label(id, label.name()));
+        self.edge_refs(source, edges)
+    }
+
+    /// The edges with these IDs, sorted. All of them are out of `source`.
+    fn edge_refs(
+        &self,
+        source: &NodeRef,
+        edges: impl IntoIterator<Item = EdgeId>,
+    ) -> Result<Vec<EdgeRef>, StoreError> {
         let mut links = Vec::new();
-        for id in self.db.get_outgoing_edges(id) {
+        for id in edges {
             let edge = self.db.get_edge(id)?;
             let target = self.db.get_node(edge.target)?;
             let unknown = |reason| StoreError::Damaged {
@@ -472,14 +547,17 @@ impl Store {
         }
     }
 
-    /// Saves the indexes, so the next open does not replay the log. A write is
-    /// safe on disk without this.
+    /// Moves the old versions to disk and saves the indexes. So the next open
+    /// neither loads the old versions nor replays the log. A write is safe on
+    /// disk without this.
     ///
     /// # Errors
     ///
     /// When the disk refuses.
     pub fn save(&self) -> Result<(), StoreError> {
-        Ok(self.db.persist_indexes()?)
+        self.db.flush_history()?;
+        self.db.persist_indexes()?;
+        Ok(())
     }
 
     /// Finds a node by its key.
@@ -539,14 +617,21 @@ fn claim(dir: &Path) -> Result<(), StoreError> {
         Err(error) => return Err(io(&file)(error)),
     }
     for entry in fs::read_dir(dir).map_err(io(dir))? {
-        // A start that stopped half way leaves only the draft.
-        if entry.map_err(io(dir))?.file_name() != LAYOUT_DRAFT {
+        if !is_of_a_start(&entry.map_err(io(dir))?.file_name()) {
             return Err(StoreError::NotAStore(dir.to_path_buf()));
         }
     }
     let draft = dir.join(LAYOUT_DRAFT);
     fs::write(&draft, format!("{LAYOUT}\n")).map_err(io(&draft))?;
     fs::rename(&draft, &file).map_err(io(&file))
+}
+
+/// Whether a store that nobody wrote to yet can have this file: the draft of a
+/// start that stopped half way, or what says that the store is encrypted.
+fn is_of_a_start(name: &OsStr) -> bool {
+    [LAYOUT_DRAFT, AUTHORITY_FILE, STORE_MARKER_FILE]
+        .iter()
+        .any(|file| name == *file)
 }
 
 fn damaged(node: &NodeRef, reason: &'static str) -> StoreError {

@@ -13,7 +13,7 @@ scope selector the `--repo` query lanes accept verbatim, a node count, and a
 recency hint.
 
 ```
-eg repos --data-dir <dir>   [--format json|text]   # embedded store, no daemon (issue #193)
+eg repos --data-dir <dir>   [--format json|text]   # a store (issue #193)
 eg repos <graph.jsonl>      [--format json|text]   # pre-ingest JSONL file
 ```
 
@@ -22,17 +22,15 @@ require the caller to name a repository, but nothing in the public surface
 told the caller which repositories a shared store contains. The catalog is
 that roster — the repository picker for the `repo:` scoping #67 shipped.
 
-## The daemon-free embedded workflow (issue #193)
+## Over a store (issue #193)
 
 ```
-eg scan . --out graph.jsonl
-eg ingest graph.jsonl --adapter embedded --data-dir .egregore
+eg init . --data-dir .egregore
 eg repos --data-dir .egregore
 ```
 
-`eg repos --data-dir` reads the embedded AletheiaDB store **directly** — no
-running daemon, no network, no embeddings required — through the same
-embedded read path the `eg query ... --data-dir` surface uses.
+`eg repos --data-dir` reads the embedded AletheiaDB store — no
+network, no embeddings required — through the same read path the `eg query ... --data-dir` surface uses.
 
 ### Read-only guarantee
 
@@ -98,7 +96,7 @@ distinct, stable diagnostic (exit 0 — this is a report, not silent success):
 Fails with an operator-facing diagnostic that names the path, e.g.:
 
 ```
-error: embedded store not found at ./nope - run `eg ingest --adapter embedded --data-dir <path>` first
+error: embedded store not found at ./nope - run `eg init <repository> --data-dir <path>` first
 error: . is not an embedded store (no `wal` or `indexes` folder) - the store is inside it: pass `--data-dir ./.egregore`
 ```
 

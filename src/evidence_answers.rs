@@ -40,13 +40,13 @@ pub struct HotPathsArgs {
 /// deterministic source truth), `project_state`
 /// (tasks/ACs), `artifacts`, `verification_evidence`, and `drift_history`
 /// (issue #108's `SemanticDrift` rows, resolved to the same citable
-/// `repo_relative_path`/`span` handle the CLI and daemon render).
+/// `repo_relative_path`/`span` handle the CLI and the tools render).
 ///
 /// The section a record lands in is its DOMAIN, which is not the same thing as
 /// how far it should be trusted — an `observations` row may be an unverified
 /// guess, one backed by a passing verification record, or one since
 /// contradicted. Every returned record therefore also carries a derived `trust`
-/// class (issue #114) from the same closed vocabulary the CLI and daemon use;
+/// class (issue #114) from the same closed vocabulary the CLI and the tools use;
 /// see `crate::query::TrustClass` and `docs/cli/query.md`.
 ///
 /// Returns `{"ok":false,"error":{"code":"no_match"}}` when the symbol is absent,
@@ -181,14 +181,6 @@ pub(crate) fn tell_deleted_code(
     let index = query::RepositoryIndex::build(stored);
     let deleted = query::deleted_code_of_handle(stored, retired, handle, scope, &index);
     query::add_deleted_code(payload, &deleted);
-}
-
-/// Whether `payload` refuses a handle and names no deleted code.
-#[cfg(feature = "embedded-aletheiadb")]
-pub(crate) fn is_bare_miss(payload: &Value) -> bool {
-    let error = &payload["error"];
-    matches!(error["code"].as_str(), Some("no_match" | "stale_handle"))
-        && error["deleted"].is_null()
 }
 
 /// Renders the `ok:true` symbol-context payload from a resolved
@@ -838,7 +830,7 @@ fn record_to_topology_edge(record: &GraphRecord, trust: &query::TrustIndex<'_>) 
 }
 
 /// Builds one `drift_history` row from a `SemanticDrift` record (issue #108),
-/// matching the field set the CLI's `ContextDrift` and the daemon's
+/// matching the field set the CLI's `ContextDrift` and the write path's
 /// `context_drift_to_json` both emit, given its already-resolved target
 /// `(repo_relative_path, name, span)` — the same shape
 /// `query::resolve_drift_target`/`resolve_drift_targets` return — so a row
@@ -848,7 +840,7 @@ fn record_to_topology_edge(record: &GraphRecord, trust: &query::TrustIndex<'_>) 
 /// at a time made serialization O(D×N) for D drift rows). Returns `None` for
 /// a non-drift record — `ctx.drift_history` only ever contains `SemanticDrift`
 /// nodes by construction, but a stub row would otherwise silently diverge from
-/// the CLI/daemon shape if that invariant were ever broken.
+/// the CLI shape if that invariant were ever broken.
 fn record_to_drift(
     record: &GraphRecord,
     resolved: (Option<&str>, Option<&str>, Option<crate::ir::SourceSpan>),
@@ -895,44 +887,6 @@ fn unresolved_to_json(u: &query::UnresolvedRef) -> Value {
         "target_domain": u.target_domain,
         "verification_status": "unresolved",
     })
-}
-
-/// The `hot_paths` answer over `records`: the `eg query hot-paths` answer
-/// with `ok: true`, or a stable error envelope. Pure: performs no I/O.
-#[must_use]
-pub fn tool_hot_paths_from_records(records: &[GraphRecord], args: &HotPathsArgs) -> Value {
-    let mut options = match hot_paths_options(args) {
-        Ok(options) => options,
-        Err(answer) => return answer,
-    };
-    // A pinned span resolves among the records of its own revision. A
-    // delta-encoded `scan-history` store holds only what changed at each
-    // commit, so rebuild every commit's full state first, as the CLI
-    // history loader does.
-    let records: std::borrow::Cow<'_, [GraphRecord]> = if records
-        .iter()
-        .any(|record| record.history_delta().is_some())
-    {
-        std::borrow::Cow::Owned(crate::history_delta::materialize_in_store_order(
-            records.to_vec(),
-        ))
-    } else {
-        std::borrow::Cow::Borrowed(records)
-    };
-    let records = records.as_ref();
-    let index = query::RepositoryIndex::build(records);
-    if let Some(selector) = args.repo.as_deref().filter(|repo| !repo.is_empty()) {
-        match index.resolve_selector(selector) {
-            Ok(id) => options.repo_scope = Some(id),
-            Err(err) => {
-                return json!({
-                    "ok": false,
-                    "error": { "code": err.code(), "selector": selector },
-                });
-            }
-        }
-    }
-    hot_paths_answer(query::hot_paths(records, &options))
 }
 
 /// The options that the arguments of `hot_paths` ask for, or the error

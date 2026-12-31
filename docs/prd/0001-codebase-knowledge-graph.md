@@ -148,7 +148,8 @@ Every edge emitted by the repo-wide pass carries a `resolution` field. Same-file
 `CALLS` edges backed by a Tree-sitter call site carry the same field, computed
 against the repo-wide definition index (issue #134): a same-file call whose simple
 name also matches definitions in other files is labeled `ambiguous`, unless it is a
-bare call of a function of the caller's own module (issue #716) or a path call
+bare call of a function of the caller's own module (issue #716) or of one that a
+glob import brings in from the same file (issue #847), or a path call
 that leads to a function of the same file (issue #739), and an
 `ambiguous` label clears the asserted `1.0` confidence. Per-file `CALLS` edges with
 no corresponding Tree-sitter call site (constructor-style textual matches,
@@ -179,6 +180,11 @@ The resolution scope is a documented contract, not folklore:
   alternatives of that function are `ambiguous` among themselves only.
 - A path call that leads to a function of the caller's own file (`super::f()`,
   `crate::a::f()`) means that function under the same rules (issue #739).
+- A bare call that nothing nearer binds means the function of the caller's own file
+  that a module-level glob import (`use super::*`) brings in (issue #847). A bare call
+  never means a method.
+- A method call on a receiver of unproven type means each method of that name, in the
+  caller's own file as in any other (issue #853). It never means a function.
 - **Out of scope:** cross-crate resolution into external dependency source, trait
   dynamic dispatch, macro-expanded call sites, generic monomorphization, and
   cross-language resolution. Method calls with no in-repo candidate and

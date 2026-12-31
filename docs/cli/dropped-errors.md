@@ -9,7 +9,7 @@ eg scan . --out graph.jsonl
 eg query dropped-errors --graph graph.jsonl --format text
 eg query dropped-errors --graph graph.jsonl --effect fs_write,process
 eg query dropped-errors --graph graph.jsonl --from cli::export::run --format text
-eg query dropped-errors --data-dir .egregore --repo my-repo --under src/daemon
+eg query dropped-errors --data-dir .egregore --repo my-repo --under src/serve
 ```
 
 ```text

@@ -23,7 +23,7 @@ ever disagree, fix the schemas — the doc owns *what* is exposed.
 Every `eg mcp` server advertises **`mcp_contract_version`** — currently
 **`1`** — in its MCP `initialize` response (`instructions` field), so a
 connected agent can read it without inspecting source, without calling a
-tool, and without a running daemon or store:
+tool, and without a store:
 
 ```
 mcp_contract_version=1 (frozen tool I/O contract, issue #194; see docs/schema/mcp.md)
@@ -92,8 +92,8 @@ The tier of every response field is recorded in the per-tool tables below.
 
 ## 4 — Tools
 
-Eleven tools are read-only, and one of them, `query` (§4.15), exists only under
-`eg serve --engine`. Three are write tools: `record_observation`
+Eleven tools are read-only, and one of them, `query` (§4.15), takes a
+question of your own. Three are write tools: `record_observation`
 (§4.6), `record_failure` (§4.10) and `record_decision` (§4.11). All tool *inputs* are JSON objects; every tool accepts `data_dir`
 (default `.egregore`) to locate the store. The read tools additionally accept
 `repo_path` for the working tree the freshness verdict is computed against
@@ -103,9 +103,8 @@ Eleven tools are read-only, and one of them, `query` (§4.15), exists only under
 ### 4.1 `inspect_store`
 
 Structured store-inspection summary: record counts by domain, schema
-versions, and repository identities. Requires a running local daemon when
-called over the wire (the `tool_inspect_store_from_records` helper used in
-tests takes records directly). `repositories` are in the order of their IDs.
+versions, and repository identities.
+`repositories` are in the order of their IDs.
 
 **Inputs**
 
@@ -113,22 +112,13 @@ tests takes records directly). `repositories` are in the order of their IDs.
 |---|---|---|---|
 | `data_dir` | string | no | AletheiaDB data directory (default `.egregore`) |
 | `repo_path` | string | no | Working tree for the freshness verdict (default `.`) |
-| `tx_as_of` | string | no | RFC 3339 instant (#59/#53): answer as the store knew it then on its own commit clock, as `eg query semantic --tx-as-of` does. Malformed → `invalid_timestamp` (field `tx_as_of`) before any daemon contact |
-
-The daemon applies the issue #104 vector-space gate to every call against the
-built-in model's identity; a refusal is the CLI's own refusal object, returned
-as the error envelope (`embedding_identity_unrecorded`,
-`embedding_identity_ambiguous`, `embedding_dimension_mismatch`,
-`embedding_model_mismatch`, `semantic_index_unreadable`,
-`temporal_index_coverage_exceeded`, each with `message`, `remedy`, and the
-allow-listed identity fields).
 
 **Success response**
 
 | Field | Type | Tier | Notes |
 |---|---|---|---|
 | `ok` | `true` | stable | |
-| `snapshot_timestamp` | string \| null | stable | RFC 3339, forwarded from the daemon |
+| `snapshot_timestamp` | string \| null | stable | RFC 3339, the time of the last write to the store |
 | `records` | integer | stable | Total records **including** unknown-schema rows |
 | `nodes` | integer | stable | |
 | `edges` | integer | stable | |
@@ -221,7 +211,7 @@ Empty result: unknown handle → `no_match`; handle matching several tasks →
 
 The store-freshness verdict for the whole store — the same verdict the
 per-tool `freshness` objects carry — without requiring a symbol or task
-argument. Requires a running local daemon when called over the wire.
+argument.
 
 **Inputs**
 
@@ -243,7 +233,6 @@ argument. Requires a running local daemon when called over the wire.
 
 Prior failed attempts for a symbol, file, or task handle (issue #188) —
 the same answer as `eg query failures`, trust-separated for agents.
-Requires a running local daemon when called over the wire.
 
 **Inputs**
 
@@ -288,14 +277,14 @@ symbol or file that was deleted or moved away is `no_match` (or
 `unsupported_handle` (malformed canonical ID), `ambiguous_handle`
 (cross-repository collision, with `candidates`), `no_match` (handle resolved
 to nothing live), `stale_handle` (handle named only tombstoned records), plus
-the daemon codes.
+the store codes.
 
 ### 4.6 `record_observation`
 
 Records an evidence-backed agent observation into the `agent_memory` domain
 (issue #183) — the first write tool on the MCP transport, closing the agent
 learning loop (query → learn → persist with provenance) without leaving the
-transport. Requires a running local daemon when called over the wire.
+transport.
 
 The tool enforces the same provenance contract as `eg write observation`:
 every required field must be present and non-empty, and at least one evidence
@@ -303,8 +292,7 @@ target with its evidence domain must be cited. The persisted records carry an
 MCP-origin producer envelope (`producer_kind: observation_writer`,
 `producer_components.transport: "mcp"`), distinct from CLI-originated writes
 (which stamp empty components). The write is ingested under the `agent_memory`
-domain only — the tool exposes no domain parameter and the daemon validates
-record IDs against the ingest domain, so agent-authored observations can never
+domain only — the tool exposes no domain parameter, so agent-authored observations can never
 land in the deterministic `codegraph` domain. A dangling evidence target
 rejects the whole batch atomically (`RejectBatch`): no partial record is ever
 persisted. An identical retry is idempotent: the observation's
@@ -331,10 +319,10 @@ returns the same `record_id` without duplicating records.
 |---|---|---|---|
 | `ok` | `true` | stable | |
 | `record_id` | string | stable | Stable content-addressed ID of the new `Observation` node (`agent_memory` domain); the citable evidence handle |
-| `records_written` | integer | stable | Records the daemon accepted in the batch (Agent, AgentSession, Observation nodes plus `SESSION_OF` and `AUTHORED_BY` edges) |
+| `records_written` | integer | stable | Records that were written (Agent, AgentSession, Observation nodes plus `SESSION_OF` and `AUTHORED_BY` edges) |
 
-**Multi-commit targets** (issue #560): a `scan-history` store holds one
-temporal observation per commit under each symbol's stable ID. An evidence item
+**Multi-commit targets** (issue #560): the store holds each
+version of a symbol. An evidence item
 without `as_of_commit` cites the target's **current** observation: the one with
 the greatest `(valid_time, observed_at, git_commit)`, the same observation that
 `eg query resolve` reports as the current view. A symbol the newest commit no
@@ -347,34 +335,24 @@ persisted `OBSERVES` edge carries the routed commit.
 offending field; a call missing any required provenance field or citing zero
 evidence targets is rejected and writes nothing), `write_rejected` (the store
 refused the batch, e.g. a dangling evidence target, an `as_of_commit` the target
-has no observation at, or any other daemon refusal answered with HTTP 400, 409
-or 422 — nothing was persisted, and a retry gets the same answer),
-`write_failed` (transport failure during the write: the daemon was unreachable,
-answered with another status, or sent an unparseable response), plus the daemon
-codes (`daemon_not_running` / `daemon_stale` when no usable daemon is
-discovered).
+has no observation at — nothing was persisted, and a retry gets the same answer),
+`write_failed` (the store failed during the write), plus the store codes.
 
 ---
 
 ### 4.7 `search_code`
 
-Semantic code search over the embedded vector index (issue #182) — the
-natural-language entry point the MCP surface was missing. The query is
-embedded with the default local model and ranked through the daemon's
-`semantic_search` verb, so the returned matches carry the same per-match
-fields and ranked order as `eg query semantic`. Requires a running local
-daemon, and either a daemon started with `--embed` (which answers with its
-`code_search` verb) or a store ingested with `--embed`, when called over the wire (the
-`tool_search_code_from_verb_result` helper used in tests shapes a verb result
-directly).
+Search by meaning (issue #182). It ranks functions and types with the small code
+model of `eg query semantic`, and gives the same per-match fields and order.
+[tools.md](tools.md) says how the vectors follow the store.
 
 **Inputs**
 
 | Parameter | Type | Required | Notes |
 |---|---|---|---|
-| `query` | string | yes | Natural-language query; must be non-empty. An empty query is rejected with the stable `missing_argument` envelope before any daemon is contacted |
+| `query` | string | yes | Natural-language query; must be non-empty. An empty query is rejected with the stable `missing_argument` envelope |
 | `data_dir` | string | no | AletheiaDB data directory (default `.egregore`) |
-| `limit` | integer | no | Maximum matches; defaults to 10 (the `eg query semantic` default), clamped to 100 (the daemon verb's ceiling) |
+| `limit` | integer | no | Maximum matches; defaults to 10 (the `eg query semantic` default), clamped to 100 |
 | `repo_path` | string | no | Working tree for the freshness verdict (default `.`) |
 | `repo` | string | no | Keep one repository, by name, remote or record ID |
 
@@ -385,21 +363,20 @@ directly).
 | `ok` | `true` | stable | |
 | `query` | string | stable | The query, echoed verbatim |
 | `limit` | integer | stable | The effective match limit after default/clamp |
-| `matches` | array | stable | Ranked semantic matches in daemon order (score-descending, ties by record ID). Items: the stable `eg query semantic` per-match fields — see the match-row schema below |
+| `matches` | array | stable | Ranked matches (score-descending, ties by record ID). Items: the stable `eg query semantic` per-match fields — see the match-row schema below |
 | `matches[].record_id` | string | stable | Byte-identical to `eg query semantic` |
-| `matches[].score` | number | stable | Cosine relevance score; agrees with the embedded CLI path within the documented 1e-4 daemon-vs-embedded tolerance |
-| `matches[].name` | string | stable | Absent when the daemon row omits it (same absent-when-`None` rule as the CLI) |
-| `matches[].repo_relative_path` | string | stable | Absent when the daemon row omits it |
-| `matches[].span` | object | stable | Source span handle; absent when the daemon row omits it |
+| `matches[].score` | number | stable | Cosine relevance score |
+| `matches[].name` | string | stable | Absent when the node has none |
+| `matches[].repo_relative_path` | string | stable | Absent when the node has none |
+| `matches[].span` | object | stable | Source span handle; absent when the node has none |
 | `matches[].repository_id` / `matches[].repository` | string | stable | Owning-repository handles; absent for unattributed records |
-| `matches[].confidence_band` | string | stable | `strong` (clears the calibrated floor) or `weak`; the same per-row rendering the CLI's `--daemon` path emits |
+| `matches[].confidence_band` | string | stable | `strong` (clears the calibrated floor) or `weak`; as the CLI has it |
 | `matches[].selection_threshold` | number | stable | The calibrated confident threshold the band was classified against |
 | `matches[].selection_basis` | string | stable | How the threshold was derived (`corpus_calibrated_confidence_floor`) |
 | `embedding_provenance` | object \| null | stable | The issue #243 envelope forwarded verbatim: query/index model identity, metric, index fingerprint, model-match verdict |
 | `confidence` | object \| null | stable | The issue #221 verdict forwarded verbatim (verdict, best score, thresholds, selection basis) |
-| `compatibility_note` | string | provisional | States that the daemon applied the issue #104 vector-space gate to this answer (#59/#53) |
-| `tx_as_of` | object | stable | Present only when the call named `tx_as_of` (#59/#53): `{tx_as_of, clock: "store_commit_clock", temporal_snapshots, disclaimer}` |
-| `coverage` | object | provisional | Present only when the daemon keeps the vectors (`--embed`): `{state, symbols, waiting, ranked}`. `state` is `building`, `ready` or `unavailable`; an answer while `building` can miss code |
+| `compatibility_note` | string | provisional | Says that the vectors and the question come from one model |
+| `coverage` | object | provisional | `{state, symbols, waiting, ranked}`. `state` is `building`, `ready` or `unavailable`; an answer while `building` can miss code |
 | `message` | string | stable | Present only on the explicit empty answer; names the stable `no_semantic_matches` marker |
 | `freshness` | object | stable | §6 |
 
@@ -412,15 +389,10 @@ a successful, explicitly-empty answer (`ok: true`, `matches: []`, the
 never an error.
 
 **Errors** — see §5.8: `missing_argument` (empty `query`),
-`missing_semantic_index` (structural-only store, never `--embed`ed, and a
-daemon started without `--embed`), `semantic_index_building` (the daemon has
-no vector yet; ask again in some seconds), `embedding_model_unavailable` (the
-daemon cannot use its model), `semantic_index_unreadable` (present but
-damaged index, refused as data loss, never misreported as "never embedded"),
-`embedding_dimension_mismatch` (the issue #104 refusal: the query embedding's
-width disagrees with the index), `embeddings_unavailable` (the build lacks
-the `embeddings` feature or the model failed to load), plus the daemon codes
-(`daemon_not_running` / `daemon_stale` when no usable daemon is discovered).
+`unsupported_combination` (with `tx_as_of`), `semantic_index_building` (no vector
+yet; ask again in some seconds), `embedding_model_unavailable` (the model cannot
+be used), `embeddings_unavailable` (the build lacks the `embeddings` feature, or
+`eg serve` runs without `--embed`), plus the store codes.
 
 ---
 
@@ -436,10 +408,10 @@ the citable row for that version.
 
 | Parameter | Type | Required | Notes |
 |---|---|---|---|
-| `symbol_name` | string | yes | Symbol name; must be non-empty. An empty name is rejected with the stable `missing_argument` envelope before any daemon is contacted |
+| `symbol_name` | string | yes | Symbol name; must be non-empty. An empty name is rejected with the stable `missing_argument` envelope |
 | `commit` | string | one of | A Git commit: full SHA or unique prefix, as with `--at`. Exactly one of `commit` / `as_of` is required — both, or neither, is a `bad_request` parameter error |
 | `as_of` | string | one of | An RFC 3339 valid-time instant, as with `--as-of`. Malformed instants are rejected with `invalid_timestamp`. With `tx_as_of`, the optional valid-time axis of the bitemporal view |
-| `tx_as_of` | string | no | An RFC 3339 transaction-time instant, as with `eg query symbol --tx-as-of`: the store's view of the symbol then. Alone, or with `as_of`; with `commit` → `unsupported_combination`. Malformed → `invalid_timestamp` (field `tx_as_of`) before any daemon contact |
+| `tx_as_of` | string | no | An RFC 3339 transaction-time instant, as with `eg query symbol --tx-as-of`: the store's view of the symbol then. Alone, or with `as_of`; with `commit` → `unsupported_combination`. Malformed → `invalid_timestamp` (field `tx_as_of`) |
 | `candidate` | string | no | Picks one symbol when the name is shared by two or more distinct symbols (ADR 0007): a candidate's `record_id` or `file_span_handle` (`path:start_line-end_line`) from an `ambiguous_symbol` error. A selector that names no symbol in view is `no_match` (carrying `candidate`) |
 | `data_dir` | string | no | AletheiaDB data directory (default `.egregore`) |
 | `repo_path` | string | no | Working tree for the freshness verdict (default `.`) |
@@ -489,8 +461,7 @@ more distinct symbols share the name in view; carries `symbol_name` and
 `candidates`, each `{record_id, symbol_name, repo_relative_path, span:
 {start_line, end_line}, valid_time, file_span_handle}`, ordered by path, start
 line, record ID — re-query with `candidate`), `no_match` (the symbol has
-no version at the requested commit/instant, or `candidate` names none), plus the daemon codes
-(`daemon_not_running` / `daemon_stale` when no usable daemon is discovered).
+no version at the requested commit/instant, or `candidate` names none), plus the store codes.
 
 ---
 
@@ -542,7 +513,7 @@ non-code handle), `unknown_repository_selector`,
 `history_read_over_budget` (a `range` whose commits rebuild more records than
 the default `--history-budget`; carries `emitted` and `budget`),
 `query_timeout` (a `handle` whose radius took longer than 60 seconds, the wait
-for another large radius included), plus the daemon codes.
+for another large radius included), plus the store codes.
 
 A `handle` is answered from the part of the store that the radius reaches. A
 `range` reads the whole store.
@@ -655,7 +626,7 @@ handle. Every string is
 control-sanitized; a record ID is never cut.
 
 **Errors**: `unknown_repository_selector`, `ambiguous_repository_selector`,
-plus the daemon codes.
+plus the store codes.
 
 ---
 
@@ -689,7 +660,7 @@ of zerg (`src/explore.rs`).
 | `freshness` | object | stable | §6 |
 
 **Errors**: `missing_argument` (no `id`), `no_match` (the store holds no node
-with the ID), plus the daemon codes.
+with the ID), plus the store codes.
 
 ---
 
@@ -730,14 +701,14 @@ Runtime tab of zerg. The answer is the JSON of `eg query hot-paths`
 
 **Errors**: `no_spans`, `unknown_revision`, `invalid_limit`, `invalid_hours`,
 `malformed_range`, `invalid_sort`, `unknown_repository_selector`,
-`ambiguous_repository_selector`, plus the daemon codes.
+`ambiguous_repository_selector`, plus the store codes.
 
 ---
 
 ### 4.15 `query`
 
-A question that the agent writes, in Cypher or AQL. Only `eg serve --engine`
-lists it. [tools.md](tools.md) has its limits and what the store holds.
+A question that the agent writes, in Cypher or AQL.
+[tools.md](tools.md) has its limits and what the store holds.
 
 **Inputs**
 
@@ -754,7 +725,7 @@ lists it. [tools.md](tools.md) has its limits and what the store holds.
 | Field | Type | Tier | Notes |
 |---|---|---|---|
 | `ok` | `true` | stable | |
-| `rows` | array | stable | One object per row, named after the columns |
+| `rows` | array | stable | One object per row, named after the columns of `RETURN`: `s.path`, its alias, or `s` for a whole node |
 | `cursor` | string or null | stable | Null on the last page |
 | `store_changed` | boolean | stable | A write came since the query started |
 | `disclaimer` | string | stable | |
@@ -769,8 +740,7 @@ lists it. [tools.md](tools.md) has its limits and what the store holds.
 
 It has no `freshness`: a row can be about anything in the store.
 
-**Errors**: `query_unavailable` (a server without `--engine`), and the codes of
-[tools.md](tools.md).
+**Errors**: the codes of [tools.md](tools.md).
 
 ---
 
@@ -782,7 +752,7 @@ It has no `freshness`: a row can be about anything in the store.
 stable — closed vocabulary: `source_derived`, `verification_evidence`,
 `agent_verified`, `agent_unverified`, `agent_contradicted`,
 `project_state`, `artifact`, `runtime_observation`, `other`; shared with the
-CLI and daemon), `name` (string|null, stable), `repo_relative_path`
+CLI), `name` (string|null, stable), `repo_relative_path`
 (string|null, stable), `span` (object|null, stable — `start_byte`,
 `end_byte`, `start_line`, `end_line`, optional `start_column`/`end_column`),
 `git_commit` (string|null, stable), `valid_time` (string|null, stable),
@@ -827,7 +797,7 @@ names; the section itself is provisional), `summary`, `git_commit`,
 `before_commit`/`after_commit`/`before_valid_time`/`after_valid_time`/
 `embedding_model` (strings, stable), `repo_relative_path` (string,
 provisional), `span` (object, provisional) — the same citable handle the
-CLI and daemon render.
+CLI renders.
 
 ### 5.6 Unresolved-reference row (provisional)
 
@@ -857,15 +827,13 @@ Every error shares one stable envelope:
 | `missing_argument` | Required argument empty | `field`, `message` | Caller bug |
 | `missing_field` | Required provenance field or evidence target absent (`record_observation`, `record_decision`, `record_failure`) | `field`, `message` (`<field> is required`) | Caller bug — supply the field |
 | `invalid_field` | Field present but malformed (`record_observation`, `record_decision`, `record_failure`) | `field`, `expected` (the accepted shape, never the rejected value), `message` (`<field> is invalid: expected <shape>`) | Caller bug — correct the value to `expected` |
-| `daemon_not_running` | No live daemon for the data dir | `message` | **Store missing or unreadable** — retry after `eg daemon` |
-| `query_timeout` | The daemon gave up after 60 seconds (`symbol_context`, `task_evidence`, `failure_history`, `store_freshness`, `search_code`, `blast_radius`) | `message` | Retry when fewer large reads run |
-| `daemon_stale` | Daemon metadata stale | `message` | **Store missing or unreadable** — restart the daemon |
+| `store_not_found` | No store in this directory | `message` | Run `eg init` for it |
+| `store_contended` | Another process keeps the store open | `message` | A write only — nothing was written; try again later, or send it to that `eg serve` |
 | `stale_handle` | Handle named only tombstoned records | `handle` | The entity was deleted — never silently treat as `no_match` |
 | `bad_request` | Parameter combination invalid | `message` | Caller bug — e.g. both/neither `commit` and `as_of` on `symbol_at` |
-| `unsupported_combination` | Selectors that cannot be combined | `message` | Caller bug — `commit` + `tx_as_of` on `symbol_at` (as on the CLI) |
-| `invalid_timestamp` | RFC 3339 instant malformed | `message` (`field` on `search_code` and on `symbol_at` with `tx_as_of`) | Caller bug — `symbol_at` rejects the `as_of` / `tx_as_of`, `search_code` the `tx_as_of`, before any daemon contact |
-| `embedding_identity_unrecorded` / `embedding_identity_ambiguous` / `embedding_model_mismatch` / `embedding_dimension_mismatch` | The issue #104 vector-space gate refused the store (#59/#53) | `message`, `remedy`, identity fields | `search_code` — the same refusal object `eg query semantic` prints |
-| `semantic_index_absent_as_of` / `temporal_index_coverage_exceeded` | Nothing embedded at the `tx_as_of` instant / the temporal index cannot reach it | `message` (+ `tx_as_of`, `temporal_snapshots`) | `search_code` with `tx_as_of` |
+| `unsupported_combination` | Selectors that cannot be combined | `message` | Caller bug — `commit` + `tx_as_of` on `symbol_at` (as on the CLI), `tx_as_of` on `search_code` |
+| `invalid_timestamp` | RFC 3339 instant malformed | `message` (`field` on `symbol_at` with `tx_as_of`) | Caller bug — `symbol_at` rejects the `as_of` / `tx_as_of` |
+| `semantic_index_building` / `embedding_model_unavailable` / `embeddings_unavailable` | No vectors to search | `message` | `search_code` |
 | `not_implemented` | Selector axis not exposed on this transport | `message` | Reserved; no shipped tool currently returns it (`symbol_at` gained `tx_as_of`) |
 | `ambiguous_commit_prefix` | Prefix matched >1 commit | `commit_prefix`, `matching_commits` | Caller must supply a longer prefix |
 | `ambiguous_repository` | Same-name collision across repositories | `repositories`, `includes_unattributed_rows` | Caller must query a single-repository store (issue #67) |
@@ -879,8 +847,8 @@ held (#756): one row per record, with `record_id`, `kind`, `name`,
 `deleted_in_commit`, …). Without `deleted`, the store has no record of such
 code.
 
-The agent rule: `no_match` ⇒ the entity does not exist now; `daemon_not_running`
-/ `daemon_stale` ⇒ the store cannot be read. The two are never conflated.
+The agent rule: `no_match` ⇒ the entity does not exist now; `store_not_found`
+⇒ there is no store to read. The two are never conflated.
 Error `code` identifiers are stable; adding a new code is additive.
 
 ### 5.9 Decision row (provisional)
@@ -993,5 +961,5 @@ change. Before a new tool ships, its author must, in the same commit:
    the break, and say so in the commit message.
 
 A tool that lands without its schema registered is a contract violation —
-reviewers should block it the way they would block an undocumented daemon
+reviewers should block it the way they would block an undocumented HTTP
 route.

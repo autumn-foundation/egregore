@@ -66,8 +66,7 @@ any uncommitted change in the working tree, with two refinements:
 
 ```sh
 # 1. Build a store.
-eg scan . --out graph.jsonl
-eg ingest graph.jsonl --adapter embedded --data-dir .egregore
+eg init . --data-dir .egregore
 
 # 2. … work, commit, rebase, or switch branches …
 
@@ -181,5 +180,5 @@ working-tree state the object is byte-identical across calls.
 ## Out of scope
 
 Auto-rescanning, file watching, incremental refresh (owned by `eg refresh`),
-per-symbol line-level re-resolution, daemon-specific surfaces, and remote/hosted
+per-symbol line-level re-resolution, and remote/hosted
 freshness services are out of scope for this command.

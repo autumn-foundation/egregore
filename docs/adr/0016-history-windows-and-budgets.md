@@ -6,6 +6,9 @@ Proposed, 2026-12-15. Follow-up to [ADR 0015](0015-head-view-history-reads.md),
 which moved current-state lanes to the head view but left every other read of a
 `scan-history` graph rebuilding every commit.
 
+> **Update:** this is about graph files now (`--graph`). A lane over a store needs no budget
+> ([The Database Is the Engine](the-database-is-the-engine.md)).
+
 ## Context
 
 After ADR 0015, three kinds of read still rebuilt every commit's full state

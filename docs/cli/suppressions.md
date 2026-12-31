@@ -59,6 +59,9 @@ deterministically from the attribute form:
   `#[allow(unused_imports)]` on a `use`), the row honestly reports
   `enclosing_symbol: null` rather than attributing the suppression to the
   wrong symbol. Crate-scope suppressions always report `null`.
+  Only the latest write of that node counts: in a graph that several scans
+  were appended to, a `use` or `mod` that has since moved does not veto from
+  its old position (issue #829), so `--graph` and `--data-dir` agree.
 
 ## Synopsis
 

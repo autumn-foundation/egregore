@@ -5,13 +5,12 @@
 Accepted, 2026-12-27. Mark asked for it: use the cursors and property indexes
 of AletheiaDB 0.6, and stop doing in Egregore what the database does.
 
-Steps 1 to 5 of the plan are built: [the new store](../schema/store.md),
-[its extractor](../schema/extractor.md), [the tools](../schema/tools.md) and
-[one service](../cli/serve.md#one-service---engine). Step 6 has its first group,
-[the structure lanes](../schema/lanes.md). When step 7 is
-done, this replaces ADRs 0009, 0013, 0015, 0016, 0020, 0024, 0025 and
-0026, and the daemon half of ADR 0003. Those ADRs make whole-store reads
-cheaper. This one removes the whole-store reads.
+All seven steps are built: [the store](../schema/store.md), [its extractor](../schema/extractor.md),
+[the tools](../schema/tools.md), [one service](../cli/serve.md) and
+[the lanes and audits](../schema/lanes.md). The old adapter, the daemon and the delta code of the
+store are gone. This replaces ADRs 0013, 0020, 0023, 0024, 0025 and 0026, and the daemon half of ADR
+0003. ADRs 0009, 0015 and 0016 still hold for the graph files of `eg scan-history`. Those ADRs make
+whole-store reads cheaper. This one removes the whole-store reads.
 
 ## Context
 
@@ -273,6 +272,13 @@ maps, deltas, head views, read plans, read copies and the sidecar index.
   packed property of the file. The `producer` block is one node per ingest, for
   `producer-drift`.
 
+**Three commands go with the old store** (added 2026-12-30, chosen by Mark).
+`query drift`, `query drift-reach` and `audit schema-constraints` are not brought to
+the new store. They work on a store of the old layout until step 7 deletes it. No
+`eg` command writes the records that the two drift lanes read. The new store checks
+each write against its own schema, which is what `schema-constraints` is for. The
+record of issues and pull requests shows no use of any of the three (#870).
+
 ## Invariants
 
 1. One key has one node. One source, label and target has one live edge.
@@ -297,6 +303,7 @@ Nothing here blocks the build. It starts on 0.6.0, with no new release.
 |---|---|
 | No public call to resume a query at a position. The iterator of `execute_query` pages inside one process only | Not needed. Only a `query` cursor that outlives a restart would use it |
 | `STARTS WITH` takes no parameter in Cypher, and `IN` reads the whole label | Worked around: a range on the ordered index, and one lookup per value |
+| `RETURN` of properties of one node gives the whole node, and `DISTINCT` compares nodes | Worked around: the store reads `RETURN` and makes the row (#869) |
 | Property indexes do not serve `AS OF` | Worked around: find by a fixed property, then read at the time |
 | No index on edges, and none on two properties | Not needed. An edge is found from its node, and `path` holds the repository |
 | Backups and replicas do not carry index definitions | `eg serve` enables its indexes at each start, which does nothing when they exist |
@@ -325,7 +332,8 @@ Each step is one pull request or a short series. The old path works until step 7
    memory and project, audits and evidence. Each group has the comparison of
    step 3. Until its group is done, a lane reads a store of the old layout, which
    local commands can still make.
-7. **Delete** the old adapter, the daemon and the delta code.
+7. **Delete** the old adapter, the daemon and the delta code, with the three commands
+   that section 6 names.
 
 **Stop rule:** if step 3 does not keep the memory under half of today's on the
 fleet's repositories, or an answer is worse for a reason that the layout cannot

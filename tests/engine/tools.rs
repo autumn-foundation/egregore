@@ -2,6 +2,7 @@
 
 mod compare;
 mod evidence;
+mod gone;
 mod known;
 mod memory;
 mod same;
