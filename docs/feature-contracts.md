@@ -2965,8 +2965,8 @@ import keeps the old verification-domain record until that session is forgotten
 
 `eg import github <owner>/<repo>` preserves review-state HISTORY so a dismissal
 never erases an approval (issue #336). For each PR whose `/pulls` list entry
-changed — the SAME `pulls_changed` trigger that drives the per-PR review
-summaries — the importer also fetches `GET /repos/{o}/{r}/issues/{n}/timeline`,
+changed since the last run — the same PRs whose review summaries it
+fetches, never every PR of the list — the importer also fetches `GET /repos/{o}/{r}/issues/{n}/timeline`,
 filtered to the closed transition kinds `{review_dismissed, review_requested,
 review_request_removed}` (every other timeline kind skipped), and mints one
 append-only `ReviewStateTransition` node per event. A `review_dismissed` event

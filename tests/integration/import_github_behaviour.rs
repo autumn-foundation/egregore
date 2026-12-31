@@ -1184,7 +1184,7 @@ fn unchanged_reimport_sends_only_conditional_probes() {
     let paths = server.request_paths();
     // 1 repo probe + one conditional probe per stored single-page endpoint.
     // Endpoints: issues, pulls, labels, issue comments, pr review comments.
-    // (Per-PR reviews fire only when the pulls list changed; here pulls=304.)
+    // (Per-PR reviews fire only for a changed PR; here pulls=304.)
     assert!(paths.iter().any(|p| p == "/repos/o/r"), "repo probe issued");
     assert!(
         paths
@@ -1396,6 +1396,83 @@ fn six_pr_routes() -> HashMap<String, Canned> {
         );
     }
     routes
+}
+
+/// The paths of the review and timeline requests of one import, sorted.
+fn detail_requests(server: &MockServer) -> Vec<String> {
+    let mut paths: Vec<String> = server
+        .request_paths()
+        .into_iter()
+        .filter(|path| path.contains("/timeline") || path.contains("/reviews"))
+        .collect();
+    paths.sort();
+    paths
+}
+
+#[test]
+fn one_changed_pr_fetches_the_details_of_that_pr_only() {
+    // The `/pulls` list answers 200 when any PR of the repository changed. An
+    // import that then reads the reviews and the timeline of every PR sends
+    // two requests per PR on each run, which took an hour for 3,300 PRs.
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state.json");
+    let server = MockServer::start(six_pr_routes());
+    let (_, _, ok) = run_import(&server.base_url, &tmp.path().join("1.jsonl"), &state, &[]);
+    assert!(ok);
+    assert_eq!(
+        detail_requests(&server).len(),
+        12,
+        "a fresh import reads the reviews and the timeline of all six PRs"
+    );
+
+    // PR 14 gets a review, so GitHub moves its `updated_at`. The list has a
+    // new `ETag` and still holds the five other PRs.
+    let mut routes = six_pr_routes();
+    routes.insert(
+        "/repos/o/r/pulls?state=all&per_page=100".to_owned(),
+        Canned::ok(
+            &six_pulls_json().replace("2026-01-02T04:00:00Z", "2026-01-03T00:00:00Z"),
+            "\"pulls-changed\"",
+        ),
+    );
+    routes.insert(
+        "/repos/o/r/pulls/14/reviews?per_page=100".to_owned(),
+        Canned::ok(&one_pr_review_json(), "\"prr-14-new\""),
+    );
+    server.set_routes(routes);
+    server.clear_requests();
+    let (jsonl, _, ok) = run_import(&server.base_url, &tmp.path().join("2.jsonl"), &state, &[]);
+    assert!(ok);
+    let details = detail_requests(&server);
+    assert_eq!(details.len(), 2, "only PR 14 changed: {details:?}");
+    assert!(
+        details[0].contains("/issues/14/timeline") && details[1].contains("/pulls/14/reviews"),
+        "{details:?}"
+    );
+    assert_eq!(nodes_of_kind(&jsonl, "Review").len(), 1, "{jsonl}");
+}
+
+#[test]
+fn a_new_etag_for_the_same_prs_fetches_no_details() {
+    // An `ETag` can change while no PR did, so the list answers 200 with the
+    // PRs that the state already holds.
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state.json");
+    let server = MockServer::start(six_pr_routes());
+    let (_, _, ok) = run_import(&server.base_url, &tmp.path().join("1.jsonl"), &state, &[]);
+    assert!(ok);
+
+    let mut routes = six_pr_routes();
+    routes.insert(
+        "/repos/o/r/pulls?state=all&per_page=100".to_owned(),
+        Canned::ok(&six_pulls_json(), "\"pulls-new-etag\""),
+    );
+    server.set_routes(routes);
+    server.clear_requests();
+    let (_, _, ok) = run_import(&server.base_url, &tmp.path().join("2.jsonl"), &state, &[]);
+    assert!(ok);
+    let details = detail_requests(&server);
+    assert!(details.is_empty(), "no PR changed: {details:?}");
 }
 
 /// Finds the single `github_pr` Task whose summary is `github_pr #<number>`.
