@@ -1,11 +1,11 @@
 //! `inspect_store` and `store_freshness`: what the store has, and whether the
 //! code in it is that of a working tree.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::engine::store::read::Entry;
-use crate::engine::store::{NodeLabel, Store, ValidTime};
+use crate::engine::store::{NodeLabel, NodeRef, Store, ValidTime};
 use crate::evidence_answers::domain_category;
 use crate::freshness::{Freshness, classify, probe};
 use crate::identity::{compute_repository_identity, index_hidden_absent_source_inputs};
@@ -19,6 +19,9 @@ use crate::engine::tools::{questions, row};
 
 /// The version of the layout of the nodes. This store has no older one.
 const LAYOUT: u32 = 1;
+
+/// The most code of an answer that is read to find its repositories.
+const MOST_CITED: usize = 50;
 
 /// Answers `inspect_store`: how much of each kind the store has.
 ///
@@ -95,9 +98,74 @@ pub fn stamp_freshness(
     repo_path: &Path,
 ) -> Result<(), ToolError> {
     if answer["ok"] == true {
-        answer["freshness"] = freshness(&View::new(store)?, repo_path)?;
+        let view = View::new(store)?;
+        let read = scans(&view, answer)?;
+        let mut freshness = freshness(&view, repo_path)?;
+        if freshness["verdict"] == Freshness::Unknown.code() && !read.is_empty() {
+            freshness["message"] = json!(NO_TREE);
+        }
+        freshness["repositories"] = json!(read);
+        answer["freshness"] = freshness;
     }
     Ok(())
+}
+
+/// The message when no working tree can be compared, which is always so for a
+/// served store of several repositories.
+const NO_TREE: &str = "no working tree to compare with; `repositories` names the commit of each \
+                       repository that the store has read, and when";
+
+/// The last scan of each repository that `answer` cites code of. An answer
+/// that cites no code is about each repository.
+///
+/// The verdict compares one working tree. A store that a server holds has
+/// several repositories and no working tree of any. A caller can then only
+/// compare the commits.
+fn scans(view: &View<'_>, answer: &Value) -> Result<Vec<Value>, ToolError> {
+    let mut ids = BTreeSet::new();
+    cited(answer, &mut ids);
+    let mut repos = BTreeSet::new();
+    for (label, key) in ids {
+        if let Some(entry) = view.store.entry(&NodeRef::new(label, key))?
+            && let Some(repo) = view.owner(&entry)?
+        {
+            repos.insert(repo.id());
+        }
+    }
+    Ok(view
+        .repos()
+        .iter()
+        .filter(|repo| repos.is_empty() || repos.contains(&repo.id()))
+        .filter_map(|repo| {
+            let mut scan = json!(stored(repo)?);
+            scan["name"] = json!(row::clean(repo_name(repo)));
+            Some(scan)
+        })
+        .collect())
+}
+
+/// Collects the first code that the rows of `answer` name.
+fn cited<'a>(answer: &'a Value, found: &mut BTreeSet<(NodeLabel, &'a str)>) {
+    match answer {
+        Value::Array(rows) => rows.iter().for_each(|row| cited(row, found)),
+        Value::Object(fields) => {
+            for (name, value) in fields {
+                if found.len() >= MOST_CITED {
+                    return;
+                }
+                if matches!(name.as_str(), "record_id" | "id")
+                    && let Some((label, key)) = value.as_str().and_then(|id| id.split_once(':'))
+                    && let Some(label @ (NodeLabel::Symbol | NodeLabel::File | NodeLabel::Repo)) =
+                        NodeLabel::from_name(label)
+                {
+                    found.insert((label, key));
+                } else {
+                    cited(value, found);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn freshness(view: &View<'_>, repo_path: &Path) -> Result<Value, ToolError> {

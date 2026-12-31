@@ -109,7 +109,8 @@ it with the other checks.
 node counts as a tombstone.
 
 **`store_freshness`**: a repository with no commit reads as
-`no_git`, and the verdict is still unknown.
+`no_git`, and the verdict is still unknown. `freshness.repositories` finds the
+repositories of an answer from the record IDs in it, 50 at most.
 
 **`symbol_at`**: a `commit` is one of the default branch.
 

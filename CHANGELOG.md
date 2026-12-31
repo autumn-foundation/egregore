@@ -13,6 +13,11 @@ The section of a version is also the text of its GitHub release.
 
 - `blast_radius` of a file with many possible callers takes 20 to 45% fewer instructions. The
   answer is the same.
+### Added
+
+- The `freshness` of each MCP answer has `repositories`: the commit of each repository that the
+  answer is about, and the time of its last scan. A served index has no working tree to compare
+  with, so its verdict is always `unknown`.
 
 ## [0.1.0] - 2026-12-31
 
