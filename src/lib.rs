@@ -442,6 +442,7 @@ fn scan_repository_at_with_override_inner(
         transaction_time,
         coverage_generation,
         producer_started_at,
+        |_| true,
     )
 }
 
@@ -453,6 +454,11 @@ fn scan_repository_at_with_override_inner(
 /// is not checked out, so the files are a private copy while the identity is
 /// the repository's own. For the same files the records are the same, IDs
 /// included, whichever directory holds them.
+///
+/// `keep` drops records as they are made, to save the memory of what the
+/// caller does not read. It sees the records of each file and the calls
+/// between files, before the later passes stamp them. The passes read `File`,
+/// `Module` and `Symbol` nodes, so `keep` must hold these.
 pub(crate) fn scan_tree(
     repo_root: &Path,
     repo_identity: &identity::RepositoryIdentity,
@@ -460,6 +466,7 @@ pub(crate) fn scan_tree(
     transaction_time: &str,
     coverage_generation: Option<&str>,
     producer_started_at: Option<&str>,
+    keep: fn(&GraphRecord) -> bool,
 ) -> Result<Graph> {
     LazyLock::force(&PROCESS_STARTED_AT);
     let mut graph = Graph::new();
@@ -486,7 +493,7 @@ pub(crate) fn scan_tree(
     for source_file in source_files {
         match scan_source_file_records(&source_file, &repository_id)? {
             SourceFileScanOutcome::Extracted { records, facts } => {
-                for record in records {
+                for record in records.into_iter().filter(keep) {
                     graph.push(record.with_valid_time_inferred(transaction_time));
                 }
                 if !facts.is_empty() {
@@ -514,7 +521,11 @@ pub(crate) fn scan_tree(
     // The same walk yields the same-file statuses stamped further down.
     let (call_records, same_file_resolutions) =
         languages::cross_file::lazy_call_records_with_same_file(&repository_id, &facts_by_file);
-    graph.extend(call_records.map(|record| record.with_valid_time_inferred(transaction_time)));
+    graph.extend(
+        call_records
+            .filter(keep)
+            .map(|record| record.with_valid_time_inferred(transaction_time)),
+    );
     // Repo-wide cross-file trait resolution (issue #344): an out-of-line impl
     // (`impl crate::T for Foo` in a `mod m;` file) whose trait is defined in
     // another file resolves against every file's exported trait/type
