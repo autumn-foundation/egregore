@@ -23,11 +23,9 @@ eg audit evidence-pack verify pack.json            # exit 0 clean, 1 defect, 2 l
 ## Shortest end-to-end workflow
 
 ```powershell
-eg scan . --out graph.jsonl                 # current structure (public API, docs, deltas source)
-eg scan-history . --out history.graph.jsonl # commit history: commits, valid times, authorship
+eg init . --data-dir .egregore              # the code and the commit history
 eg import github <owner/repo> --out gh.jsonl # PR Tasks (#333), Reviews, external links
-cat graph.jsonl history.graph.jsonl gh.jsonl > all.graph.jsonl
-eg ingest all.graph.jsonl --adapter embedded --data-dir .egregore
+eg ingest gh.jsonl --adapter embedded --data-dir .egregore
 eg audit evidence-pack assemble --control CC8.1 \
   --from <T0> --to <T1> --data-dir .egregore > pack.json
 ```
@@ -706,7 +704,10 @@ Re-verifies an assembled pack offline and read-only:
 - **Coverage** — recompute the #65 citation thresholds (>=95% code rows cited;
   100% non-code rows cited).
 - **Safety** — scans the **entire serialized pack artifact** for raw sensitive
-  classes (`redaction::detect_secret`), not just the section rows. Two things
+  classes (`redaction::detect_secret_in_json`), not just the section rows. Each
+  JSON string, object keys too, is checked on its own and decoded, and each member
+  also as `key: value`. So a masked `GITHUB_TOKEN=«redacted:secret»` ends with its
+  string and passes, and text after the mask in the same string fails. Two things
   must hold. First, every field that `scrub_record` clears is asserted absent on
   each record: the top-level prose (`text`, `validation_summary`,
   `arguments_summary`), the inline handle payloads, **and** the nested
@@ -753,8 +754,8 @@ independently of) deserialization. serde silently discards unknown object keys
 when parsing into the pack type, so a secret planted in an unknown field
 (top-level or nested) — or in a known-but-mistyped field — would be dropped
 before the whole-artifact Safety scan ever ran, letting a visibly secret-bearing
-file verify clean. Scanning the raw file text closes that gap: any secret present
-in the raw bytes fails the **Safety** verdict (exit 1) with a redaction-safe
+file verify clean. Scanning the raw file text closes that gap: any secret in any
+string of the file, a repeated key included, fails the **Safety** verdict (exit 1) with a redaction-safe
 detail naming the secret class plus a cheap byte-offset location hint, **never
 the secret value**, and neither stdout nor stderr echoes the raw secret. This is
 belt-and-suspenders with the per-field and whole-serialized-artifact scans, which

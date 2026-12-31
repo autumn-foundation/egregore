@@ -1,12 +1,10 @@
 //! A `scan-history` edge that disappears at one commit and comes back at a
-//! later one must read the same over `--data-dir` as over `--graph`.
+//! later one is live at the later one.
 //!
-//! The history graph carries one physical observation of the edge per commit
-//! that has it, all under one stable edge ID. The embedded current-state read
-//! used to collapse those observations to a single write-ordered survivor, so
-//! when that survivor was the pre-gap observation the HEAD-anchored and
-//! `--at <commit>` views treated the edge as removed: `eg query deps` over the
-//! store answered zero dependencies while the JSONL graph answered one.
+//! The history graph carries one observation of the edge per commit that has
+//! it, all under one stable edge ID. A reader that keeps only one of them can
+//! keep the one from before the gap, and then `eg query deps` misses a live
+//! dependency.
 #![allow(missing_docs)]
 
 use std::{
@@ -93,7 +91,7 @@ fn dependency_set(stdout: &[u8]) -> (u64, Vec<(String, String)>) {
 }
 
 #[test]
-fn edge_that_reappears_at_head_is_live_over_data_dir() {
+fn edge_that_reappears_at_head_is_live() {
     let temp = tempfile::tempdir().expect("temp dir");
     let repo = temp.path().join("repo");
     std::fs::create_dir(&repo).expect("repo dir");
@@ -102,7 +100,6 @@ fn edge_that_reappears_at_head_is_live_over_data_dir() {
     git(&repo, &["config", "user.email", "a@x"], None);
     let calls = "pub fn helper() -> u32 { 1 }\npub fn alpha() -> u32 { helper() }\n";
     commit(&repo, calls, "c1", "2026-01-01T00:00:00Z");
-    let first = head_sha(&repo);
     commit(
         &repo,
         "pub fn helper() -> u32 { 1 }\npub fn alpha() -> u32 { 2 }\n",
@@ -111,79 +108,29 @@ fn edge_that_reappears_at_head_is_live_over_data_dir() {
     );
     commit(&repo, calls, "c3", "2026-01-03T00:00:00Z");
     let head = head_sha(&repo);
-    // The store writes a graph's lines in sorted order, so the observation
-    // that used to survive the collapse was the one whose commit SHA sorts
-    // last. These fixed inputs give the pre-gap commit the larger SHA, which
-    // is the shape that hid the edge at HEAD.
-    assert!(
-        first > head,
-        "fixture precondition: c1 ({first}) must sort after c3 ({head})"
-    );
-
     let graph = temp.path().join("history.graph.jsonl");
-    let store = temp.path().join("store");
     let graph_arg = graph.to_str().expect("utf-8 path");
-    let store_arg = store.to_str().expect("utf-8 path");
-    eg(&[
-        "scan-history",
-        repo.to_str().expect("utf-8 path"),
-        "--out",
-        graph_arg,
-        "--no-index",
-    ]);
-    eg(&[
-        "ingest",
-        graph_arg,
-        "--adapter",
-        "embedded",
-        "--data-dir",
-        store_arg,
-        "--no-index",
-    ]);
+    let repo_arg = repo.to_str().expect("utf-8 path");
+    eg(&["scan-history", repo_arg, "--out", graph_arg, "--no-index"]);
 
     for selector in [vec![], vec!["--at", head.as_str()]] {
-        let mut over_graph = vec!["query", "deps", "alpha", "--graph", graph_arg];
-        over_graph.extend(&selector);
-        let mut over_store = vec!["query", "deps", "alpha", "--data-dir", store_arg];
-        over_store.extend(&selector);
-        let graph_set = dependency_set(&eg(&over_graph));
-        let store_set = dependency_set(&eg(&over_store));
-        assert_eq!(graph_set.0, 1, "alpha calls helper at HEAD ({selector:?})");
-        assert_eq!(
-            store_set, graph_set,
-            "--data-dir must answer like --graph ({selector:?})"
-        );
+        let mut deps = vec!["query", "deps", "alpha", "--graph", graph_arg];
+        deps.extend(&selector);
+        let (total, rows) = dependency_set(&eg(&deps));
+        assert_eq!(total, 1, "alpha calls helper at HEAD ({selector:?})");
+        assert_eq!(rows.len(), 1, "{selector:?}");
 
-        let mut callers_graph = vec![
-            "query",
-            "transitive-callers",
-            "helper",
-            "--graph",
-            graph_arg,
-        ];
-        callers_graph.extend(&selector);
-        let mut callers_store = vec![
-            "query",
-            "transitive-callers",
-            "helper",
-            "--data-dir",
-            store_arg,
-        ];
-        callers_store.extend(&selector);
-        for args in [callers_graph, callers_store] {
-            let stdout = eg(&args);
-            let envelope: Value = serde_json::from_slice(
-                stdout
-                    .split(|byte| *byte == b'\n')
-                    .next()
-                    .expect("summary line"),
-            )
-            .expect("summary envelope is JSON");
-            assert_eq!(
-                envelope["total_reachable"].as_u64(),
-                Some(1),
-                "alpha is helper's caller at HEAD ({args:?})"
-            );
-        }
+        let mut callers = vec!["query", "transitive-callers", "helper"];
+        callers.extend(["--graph", graph_arg]);
+        callers.extend(&selector);
+        let stdout = eg(&callers);
+        let summary = stdout.split(|byte| *byte == b'\n').next();
+        let envelope: Value =
+            serde_json::from_slice(summary.expect("summary line")).expect("summary is JSON");
+        assert_eq!(
+            envelope["total_reachable"].as_u64(),
+            Some(1),
+            "alpha is helper's caller at HEAD ({callers:?})"
+        );
     }
 }

@@ -4,32 +4,28 @@
 
 Use semantic search when you need to find code by **meaning** rather than by exact names — when you know the concept but not the symbol or file name.
 
-## Embedded vs. Daemon-Backed (`--daemon`)
+## What the command does
 
-`eg query semantic` has two transports over the **same** ranking behavior:
+`eg query semantic "<query>" --data-dir .egregore` makes the vectors of the code and of the query
+with one small code model, `minishlab/blink-code-16M-int8`. The first call downloads it (18 MB).
+Later calls use no network. The store holds no vectors, so there is nothing to build or to
+bring up to date ([lanes.md](../schema/lanes.md#search-by-meaning)).
 
-- **Embedded (default):** `eg query semantic "<query>" --data-dir .egregore` opens the store directly. Best for one-off, exclusive work where no daemon is running.
-- **Daemon-backed:** `eg query semantic "<query>" --daemon --data-dir .egregore` routes the query through the running Egregore daemon. Prefer this in **multi-agent** operation: the daemon is the one shared local owner of the store, so the query honors daemon discovery, token checks, and a consistent snapshot instead of bypassing them with a direct read.
+The rows are **retrieval leads, not proof**. Each one carries a `record_id`, `score`,
+`repo_relative_path` and `span`, and the fields of its confidence (`confidence_band`,
+`selection_threshold`, `selection_basis`).
 
-Both embed the query text locally with the same model and run the same vector search, so for a fixed store and query they return the **same top-k record IDs in the same order** (scores agree within a tight tolerance). The daemon path sends only the resulting query vector to the daemon — no embedding model is loaded daemon-side, no remote service is contacted, and there is no background indexing.
+Every non-empty answer has a top-level **confidence verdict** (`confident` | `weak` | `abstain`),
+from the score of the best row: `confident` at `>= 0.50`, `weak` in `[0.37, 0.50)`, `abstain` below
+`0.37`. `weak` means that the rows are unverified leads, and `abstain` that there is no signal to
+trust. The rows are still returned, and never silently dropped. See the "Confidence
+verdicts" section of [`query.md`](query.md).
 
-Daemon-backed results are still **retrieval leads, not proof**: each row carries a `record_id`, `score`, `repo_relative_path`, and `span` (omitted when the node has none), plus the calibrated per-row confidence fields (`confidence_band`, `selection_threshold`, `selection_basis`). They are not verification evidence, task completion, source truth beyond deterministic code facts, or agent memory.
+For many agents at the same time, [`eg serve --embed`](serve.md) keeps the vectors in memory and
+answers with the tool `search_code`.
 
-Every non-empty answer — on both transports — is stamped with a top-level **confidence verdict** (`confident` | `weak` | `abstain`), derived from the best row's score against the calibrated thresholds (`confident` at `>= 0.39`, `weak` in `[0.34, 0.39)`, `abstain` below `0.34`). The verdict is the runtime's answer to "good enough to trust": `weak` means the rows are unverified leads, `abstain` means no trustworthy signal — the rows are still returned, flagged per-row as weak, never silently dropped. See the "Confidence verdicts" section of [`query.md`](query.md).
-
-Stable diagnostics make failures actionable rather than silent: a missing daemon or stale runtime metadata is reported by daemon discovery before the query runs; an un-embedded store returns `missing_semantic_index` (over `--daemon`, before the query model loads: the client asks `GET /v1/semantic-index` first, unless `--repo` or `--tx-as-of` is set, and answers exit `2` as the embedded lane does); a store whose index exists on disk but was skipped at load as corrupted returns the distinct `semantic_index_unreadable` (issue #489 — a damaged index is never reported as a never-built one); a mismatched vector returns `incompatible_embedding_dimension`; an empty result is a clean no-match, never a fallback to a direct embedded read. The full verb contract is in [`docs/schema/daemon-query.md`](../schema/daemon-query.md).
-
-> **`--daemon` applies the same vector-space compatibility gate (issue #104).**
-> Since #59/#53 the CLI sends the query embedder's complete identity with the
-> vector, the daemon refuses a store built by a different model (even one of
-> the same dimension) with the same code, envelope, and exit code as the
-> embedded lane, and the MCP `search_code` tool returns the same refusal
-> object. `--embed-model` and `--tx-as-of` work over `--daemon` too. See
-> [`semantic-index-identity.md`](semantic-index-identity.md).
-
-### Relationship to issue #58 (relevance gate)
-
-This workflow makes daemon-backed semantic search **available and deterministic**. Whether the results are *good enough to trust* is decided at runtime by the calibrated confidence verdict (issue #221): `confident` means the answer cleared the bar, `weak`/`abstain` means treat the rows as unverified leads. Issue **#58** owns relevance calibration: the checked-in corpus and the `eg eval-semantic` top-3 recall gate measure retrieval quality. Use the corpus gate to judge accuracy; use the verdict to judge a single answer; use this guidance to choose the transport and to remember that a high score is a lead to confirm, not an answer.
+The checked-in corpus and the `eg eval-semantic` top-3 recall gate measure the quality of the
+retrieval (issue #58). The verdict judges one answer.
 
 ### Good use cases
 
@@ -37,7 +33,7 @@ This workflow makes daemon-backed semantic search **available and deterministic*
 - **Synonym-heavy queries**: "storage backend write path" finds the adapter module even though the code says "ingest" and "sink".
 - **File-level architecture questions**: "which module defines the graph intermediate representation" finds `src/ir.rs` without knowing to look for `GraphRecord`.
 - **Error-handling paths**: "what error is returned when the embedded store does not exist" finds the validation function without knowing its exact name.
-- **Persistence and query paths**: "how to open the embedded store without a daemon lease" finds `open_unleased` even when you don't know the method name.
+- **Persistence and query paths**: "how to read a store while another process writes to it" finds the private copy even when you do not know the method name.
 
 ### When `rg` or `eg query symbol` is the better tool
 
@@ -79,9 +75,8 @@ context sections produced by `eg query context` (`source_facts`,
 ### Shortest workflow
 
 ```sh
-# one-time: build an embedded store with embeddings
-eg scan . --out graph.jsonl
-eg ingest graph.jsonl --adapter embedded --data-dir .egregore --embed
+# one-time: build a store
+eg init . --data-dir .egregore
 
 # ask a question; get cited context for the top matches in one call
 eg query semantic-context "where does the tool measure similarity between code versions" --data-dir .egregore
@@ -143,12 +138,11 @@ contracts; it adds no new domain, schema, model, or LLM-generated answer.
 
 ### Prerequisites
 
-1. Build the embedded store with embeddings:
+1. Build the store:
    ```
-   cargo run -- scan . --out graph.jsonl
-   cargo run -- ingest graph.jsonl --adapter embedded --data-dir .egregore --embed
+   cargo run -- init . --data-dir .egregore
    ```
-   A pre-primed local model cache for `sentence-transformers/all-MiniLM-L6-v2` is required. The model is downloaded from Hugging Face on first use and cached locally. No remote repository crawling or background embedding workers are used during evaluation.
+   The model is downloaded from Hugging Face on first use and cached.
 
 2. Run the evaluation against the checked-in corpus:
    ```
@@ -192,12 +186,9 @@ Always confirm retrieved handles using `eg query context <symbol>` or by reading
 Row order is deterministic, not a ranking accident: every semantic answer is
 sorted by score descending, then `record_id` ascending — a total order, so no
 two distinct records ever swap positions across runs. The sort is applied to
-the full candidate pool *before* the `--limit` cut, which matters because the
-underlying HNSW vector index returns equal-score hits in an unstable raw
-order (float cosine scores tie constantly). Re-running the identical query
+the full candidate pool *before* the `--limit` cut. Re-running the identical query
 against an unchanged store yields byte-identical ordered rows
-(`record_id`, `score`, span) — on the embedded lane and the `--daemon` lane
-alike. This governs **order stability, not ranking quality** (calibrated
+(`record_id`, `score`, span). This governs **order stability, not ranking quality** (calibrated
 separately under #58/#106): a model change is still expected to change
 scores. Full contract: [Result ordering contract](query.md#result-ordering-contract-issue-199).
 

@@ -1,11 +1,11 @@
-# The new store
+# The store
 
 The store of ADR [the-database-is-the-engine](../adr/the-database-is-the-engine.md),
-in `src/engine/store`. `eg serve --engine` writes it, and [some lanes of `eg query`](lanes.md) read
-it. [The
-extractor](extractor.md) writes code to it, the feeds write
-[reports](reports.md), and [the tools](tools.md) read both. For the other commands `--data-dir` means a store
-of the old layout ([schema-versioning.md](schema-versioning.md)).
+in `src/engine/store`. [`eg init`](../cli/init.md), `eg refresh`, `eg watch` and `eg serve` make it
+in a new directory. [The extractor](extractor.md) writes code to it, the feeds and `eg ingest`
+write [reports](reports.md), and [the tools](tools.md) and [the lanes of `eg query`](lanes.md) read
+both. A directory that an `eg`
+from before this store made is refused ([store-upgrade.md](../cli/store-upgrade.md)).
 
 ## What it holds
 
@@ -23,7 +23,10 @@ The store adds three properties to each node:
 
 Properties marked `fixed` never change in the life of a node. Property indexes
 hold the current state only, so a question about the past finds the node by a
-fixed property and then reads it at the time.
+fixed property and then reads it at the time. A node that was deleted and comes
+back starts another life, and its fixed properties can differ. Then a lookup by
+the old value no longer finds the first life. Only a repository that somebody
+forgot and scanned again has such nodes: its commits.
 
 ## How a write works
 
@@ -72,26 +75,52 @@ This table is `rule::choose`, and Verus proves what follows from it
   `visit` does the same and gives them one at a time. `explain` returns the plan.
 - `Store::question` runs a text that a person or an agent wrote, in Cypher or
   AQL. It refuses each clause that writes, and returns an open iterator, so a
-  large answer takes no memory until somebody reads it.
+  large answer takes no memory until somebody reads it. `db/columns.rs` names the
+  columns and applies `DISTINCT` where AletheiaDB 0.6.0 does not.
 - Every query stops at 300 s or 256 MB of its own memory.
+
+## Old versions are on disk
+
+Memory holds the current version of each node and link. The versions before it are in the
+cold tier of AletheiaDB, sorted files under `cold.redb.sorted/` in the store directory. A
+read of the past finds a version in memory or on disk and answers the same.
+
+- While the store is open, a background flush moves old versions to disk. It runs often
+  enough for a long history: a feed of many commits does not keep them all in memory.
+- `Store::save` moves the rest, then saves the indexes. So the next open does not load them.
+- A save writes what changed since the last one, not the whole store.
+- With encryption, the cold tier is encrypted too.
+- A private copy for a read has the cold tier, and moves nothing.
 
 ## The directory
 
 The file `egregore-store` in the directory names the layout (`layout 1`). The
 store opens a new or empty directory, or one with this file. It refuses a store
-of the old layout, so the two never mix.
+of an older layout.
 
 ## The budget
 
 `cargo xtask store` [scans](extractor.md) this repository
 and opens the store in a new process. CI fails past these limits:
 
-| | Limit | Measured 2026-12-27, 4 cores | Old layout, same size |
-|---|---:|---:|---:|
-| Memory at rest | 520 MB | 369 MB | 1,593 MB |
-| Open | 5 s | 1.6 s | 17.3 s |
-| Most memory of a scan | 1,300 MB | 982 MB | 3,400 MB |
+| | Limit | Measured 2026-12-31, 4 cores |
+|---|---:|---:|
+| Memory at rest | 520 MB | 362 MB |
+| Open | 5 s | 1.5 s |
+| Most memory of a scan | 1,300 MB | 859 MB |
 
-The scan had 882 files, 31,768 nodes and 180,290 edges. The repository grows, so
-look at these counts first when a limit is passed. On 2026-12-30 it had 34,643 nodes
-and 204,980 edges, and took 449 MB at rest. The first limit was 450 MB.
+The scan had 926 files, 30,682 nodes and 168,095 edges. The repository grows, so
+look at these counts first when a limit is passed.
+
+A whole history, first commit to last, with `cargo run --release --example engine_replay -- <repo>`
+on 2026-12-31. The first number is AletheiaDB 0.6.0, which kept old versions in memory:
+
+| | zerg, 235 commits | egregore, 160 commits |
+|---|---:|---:|
+| Memory at rest | 358 → 313 MB | 586 → 536 MB |
+| Most memory of the replay | 572 → 588 MB | 1,197 → 1,035 MB |
+| Open | 1.4 → 1.2 s | 2.7 → 2.2 s |
+| Save with nothing new | 987 → 4 ms | 1,761 → 3 ms |
+
+Most of the memory at rest is the current code, so it follows the size of the code and not the
+length of the history.

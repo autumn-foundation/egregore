@@ -5,7 +5,7 @@
 //! repository's issues, pull requests, comments, and reviews over the REST API,
 //! redact sensitive text, and write project-graph JSONL plus an idempotency
 //! state file. The importer is local-first and explicit — it never runs inside
-//! the daemon, polls, subscribes to webhooks, or crawls beyond the named repo.
+//! the write path, polls, subscribes to webhooks, or crawls beyond the named repo.
 
 pub mod auth;
 pub mod client;

@@ -102,6 +102,10 @@ pub fn user() -> u32 {\n    let w = Widget { n: leaf() };\n    w.area() + leaf()
 
 const SHAPES_V1: &str = "use crate::{Area, Widget};\n\
 \n\
+pub enum Kind {\n    Round,\n    Flat,\n}\n\
+\n\
+pub fn is_round(k: &Kind) -> bool {\n    match k {\n        Kind::Round => true,\n        _ => false,\n    }\n}\n\
+\n\
 pub struct Square {\n    pub side: u32,\n}\n\
 \n\
 impl Area for Square {\n    fn area(&self) -> u32 {\n        self.side * self.side\n    }\n}\n\
@@ -109,6 +113,10 @@ impl Area for Square {\n    fn area(&self) -> u32 {\n        self.side * self.si
 pub fn total(w: &Widget, s: &Square) -> u32 {\n    w.area() + s.area()\n}\n";
 
 const SHAPES_V2: &str = "use crate::{leaf, Area, Widget};\n\
+\n\
+pub enum Kind {\n    Round,\n    Flat,\n    Tall,\n}\n\
+\n\
+pub fn is_round(k: &Kind) -> bool {\n    match k {\n        Kind::Round => true,\n        Kind::Flat | Kind::Tall => false,\n    }\n}\n\
 \n\
 pub struct Square {\n    pub side: u32,\n}\n\
 \n\
@@ -250,6 +258,7 @@ pub const LANES: &[&[&str]] = &[
     &["stability"],
     &["async-blocking"],
     &["lock-order"],
+    &["who-matches", "Kind"],
     &["dropped-errors"],
     &["effects"],
     &["call-habits", "--min-support", "2"],
@@ -345,48 +354,6 @@ fn deleted_code_stays_searchable_in_the_head_view() {
     assert!(
         out.contains("\"status\":\"deleted\"") && out.contains("\"basis\":\"commit\""),
         "old::legacy is answered as deleted:\n{out}"
-    );
-}
-
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn head_view_lanes_answer_exactly_as_the_full_rebuild_over_a_store() {
-    let fx = fixture();
-    let store = fx.root.join("store");
-    CargoCommand::cargo_bin("egregore")
-        .expect("binary builds")
-        .args([
-            "ingest",
-            fx.graph.to_str().expect("utf-8"),
-            "--adapter",
-            "embedded",
-        ])
-        .arg("--data-dir")
-        .arg(&store)
-        .assert()
-        .success();
-    let source = ["--data-dir", store.to_str().expect("utf-8")];
-    let live = run_on(&fx, &["symbol", "user"], &source, false);
-    assert!(
-        live.starts_with("exit: Some(0)"),
-        "the store answers:\n{live}"
-    );
-    let mut mismatches = Vec::new();
-    for lane in LANES {
-        let head = run_on(&fx, lane, &source, false);
-        let every = run_on(&fx, lane, &source, true);
-        if head != every {
-            mismatches.push(format!(
-                "eg query {}\n=== head view\n{head}\n=== full rebuild\n{every}",
-                lane.join(" ")
-            ));
-        }
-    }
-    assert!(
-        mismatches.is_empty(),
-        "{} lane(s) differ between views over a store:\n{}",
-        mismatches.len(),
-        mismatches.join("\n\n")
     );
 }
 

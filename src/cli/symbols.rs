@@ -1,183 +1,5 @@
 use super::*;
 
-#[cfg(feature = "embedded-aletheiadb")]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn query_symbol_via_daemon(
-    name: &str,
-    data_dir: &Path,
-    at: Option<&str>,
-    as_of: Option<&str>,
-    candidate: Option<&str>,
-    repo: Option<&str>,
-    corpus: DaemonCorpus,
-    format: OutputFormat,
-    role: RoleFilter,
-) -> Result<()> {
-    let client = DaemonClient::from_data_dir(data_dir)
-        .with_context(|| format!("failed to connect to daemon at {}", data_dir.display()))?;
-    let (verb, mut params) = at.map_or_else(
-        || ("symbol_by_name", serde_json::json!({ "name": name })),
-        |commit| {
-            (
-                "symbol_at_commit",
-                serde_json::json!({ "name": name, "commit": commit }),
-            )
-        },
-    );
-    if let Some(repo) = repo {
-        params["repo"] = serde_json::json!(repo);
-    }
-    if corpus == DaemonCorpus::AllHistory {
-        params["all_history"] = serde_json::json!(true);
-    }
-    let mut result = client
-        .query_verb_raw(verb, &params, as_of)
-        .map_err(|e| surface_daemon_selector_rejection(e, repo))?;
-    let pinned = at.is_some() || as_of.is_some();
-    if !pinned {
-        corpus.check_and_stamp(&mut result, false)?;
-    }
-    let records = match result["records"].take() {
-        serde_json::Value::Array(records) => records,
-        _ => Vec::new(),
-    };
-    if repo.is_none() && pinned {
-        fail_on_unscoped_daemon_repo_collision(&records);
-    }
-    // Role scope (issue #238) applies client-side: the daemon verbs return
-    // every matching record with its `role`, and the CLI narrows to the
-    // requested one. A record without a `role` field (store predates
-    // issue #238) matches only `RoleFilter::All`.
-    let records: Vec<serde_json::Value> = if pinned {
-        // `--at` / `--as-of` answer with ONE symbol: the daemon returns every
-        // same-named identity's version in view, and the CLI applies the
-        // same single-identity rule as the local lanes (ADR 0007) — two or
-        // more distinct symbols are `ambiguous_symbol`, never the first row.
-        if records.is_empty() {
-            eprintln!("error: no match found for symbol `{name}`");
-            std::process::exit(2);
-        }
-        match query::select_single_identity(records, candidate) {
-            query::SingleIdentity::One(rec) => vec![rec],
-            query::SingleIdentity::NoCandidate => {
-                exit_candidate_no_match(name, candidate.unwrap_or_default())
-            }
-            query::SingleIdentity::Ambiguous(rows) => {
-                let in_role: Vec<serde_json::Value> = rows
-                    .into_iter()
-                    .filter(|rec| role.matches(daemon_record_role(rec)))
-                    .collect();
-                if in_role.len() > 1 {
-                    exit_ambiguous_symbol(name, &in_role);
-                }
-                in_role
-            }
-        }
-    } else {
-        records
-    };
-    let records: Vec<&serde_json::Value> = records
-        .iter()
-        .filter(|rec| role.matches(daemon_record_role(rec)))
-        .collect();
-    if records.is_empty() {
-        eprintln!("error: no match found for symbol `{name}`");
-        std::process::exit(2);
-    }
-    for rec in records {
-        print_daemon_symbol_record(rec, format)?;
-    }
-    Ok(())
-}
-
-/// Reads the test-vs-production role from a daemon-returned record
-/// (`serde_json::Value`). `None` when the record carries no `role` field —
-/// the daemon's store predates issue #238 — or the value is unrecognized.
-#[cfg(feature = "embedded-aletheiadb")]
-pub(crate) fn daemon_record_role(rec: &serde_json::Value) -> Option<crate::ir::SymbolRole> {
-    match rec.get("role").and_then(|v| v.as_str()) {
-        Some("test") => Some(crate::ir::SymbolRole::Test),
-        Some("production") => Some(crate::ir::SymbolRole::Production),
-        _ => None,
-    }
-}
-
-/// Prints a daemon symbol/file record (`serde_json::Value`) in the requested format.
-#[cfg(feature = "embedded-aletheiadb")]
-pub(crate) fn print_daemon_symbol_record(
-    rec: &serde_json::Value,
-    format: OutputFormat,
-) -> Result<()> {
-    match format {
-        OutputFormat::Json => println!("{}", history_window::to_json(rec)?),
-        OutputFormat::Text => {
-            let name = rec["name"].as_str().unwrap_or("(unknown)");
-            let kind = rec["kind"].as_str().unwrap_or("Symbol");
-            let path = rec["repo_relative_path"].as_str().unwrap_or("(unknown)");
-            let line = rec["span"]["start_line"].as_u64().unwrap_or(0);
-            let commit = rec["git_commit"]
-                .as_str()
-                .map_or(String::new(), |c| format!(" [{c}]"));
-            // Test-vs-production role (issue #238); absent on records from a
-            // store that predates it, and then printed as nothing — never a
-            // fabricated value.
-            let role_suffix =
-                daemon_record_role(rec).map_or(String::new(), |r| format!(" [{}]", r.as_str()));
-            // Conditional-compilation gates (issue #190); absent on records
-            // from a store that predates it or on ungated items, and then
-            // printed as nothing — never a fabricated gate. The ` && ` join
-            // mirrors the conjunction semantics; the JSON array is
-            // authoritative.
-            let cfg_suffix =
-                rec.get("cfg")
-                    .and_then(|value| value.as_array())
-                    .map_or(String::new(), |gates| {
-                        let joined = gates
-                            .iter()
-                            .filter_map(|gate| gate.as_str())
-                            .collect::<Vec<_>>()
-                            .join(" && ");
-                        if joined.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" [cfg: {joined}]")
-                        }
-                    });
-            // Daemon-read values are store content: sanitize the line.
-            text_line!("{name} ({kind}) @ {path}:{line}{commit}{role_suffix}{cfg_suffix}");
-            for line in daemon_deletion_lines(rec) {
-                text_line!("  {line}");
-            }
-        }
-    }
-    Ok(())
-}
-
-/// The text marker of a `status: "deleted"` daemon row, in the wording of the
-/// local lane (`SymbolResult::as_text`); empty for a live row.
-#[cfg(feature = "embedded-aletheiadb")]
-fn daemon_deletion_lines(rec: &serde_json::Value) -> Vec<String> {
-    if rec["status"].as_str() != Some("deleted") {
-        return Vec::new();
-    }
-    let deletion = &rec["deletion"];
-    let basis = deletion["basis"].as_str().unwrap_or("unknown");
-    let mut lines = vec![format!("status: DELETED ({basis})")];
-    if let Some(sha) = deletion["deleted_in_commit"].as_str() {
-        let at = deletion["deleted_at"]
-            .as_str()
-            .map_or_else(String::new, |at| format!(" at {at}"));
-        lines.push(format!("deleted in commit: {sha}{at}"));
-    }
-    if let Some(sha) = deletion["scanned_head_commit"].as_str() {
-        lines.push(format!("retired by refresh of the tree on: {sha}"));
-    }
-    if let Some(tombstone) = deletion["tombstone_record_id"].as_str() {
-        lines.push(format!("tombstone: {tombstone}"));
-    }
-    lines
-}
-
 // ---------------------------------------------------------------------------
 // query symbol (all matching)
 // ---------------------------------------------------------------------------
@@ -394,10 +216,8 @@ fn push_deleted_symbol_rows_matching<'a>(
                     diagnostics.completeness(row.repo_relative_path, row.repository_id);
             }
             row.status = Some("deleted");
-            row.deletion = Some(match retired.commits.get(row.record_id) {
-                Some((commit, at)) => query::SymbolDeletion::by_commit(commit, at),
-                None => deleted.deletion,
-            });
+            let known = retired.deletions.get(row.record_id).cloned();
+            row.deletion = Some(known.unwrap_or(deleted.deletion));
             results.push(row);
         }
     }
@@ -407,8 +227,7 @@ fn push_deleted_symbol_rows_matching<'a>(
 /// each containment edge's (`CONTAINS`/`DEFINES`/`IMPORTS`) target maps to
 /// its source. A `--graph` file keeps its tombstoned containment edges on
 /// their own lines; an embedded store's serving read drops them, so
-/// `store_parents` (`EmbeddedAletheiaSink::tombstoned_record_parents`)
-/// supplies those. Every version of a stable edge ID shares its endpoints,
+/// `store_parents` supplies those. Every version of a stable edge ID shares its endpoints,
 /// so the map is the same whichever version is read.
 pub(crate) fn retired_attribution_parents<'a>(
     all_records: &'a [GraphRecord],

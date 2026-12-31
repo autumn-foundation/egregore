@@ -825,48 +825,6 @@ fn as_of_invalid_timestamp_exit1() {
 // AC1 — the embedded store path answers identically to the JSONL path
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn data_dir_roundtrip_matches_graph() {
-    let f = seed();
-    let temp_db = tempfile::tempdir().expect("temp dir");
-    let data_dir = temp_db.path().join("store");
-
-    egregore()
-        .arg("ingest")
-        .arg(&f.graph)
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success();
-
-    let stdout = egregore()
-        .args(["query", "implementors", "Renderable", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success()
-        .get_output()
-        .stdout
-        .clone();
-    let out = String::from_utf8(stdout).expect("utf8");
-    let rows: Vec<serde_json::Value> = out
-        .lines()
-        .map(|l| serde_json::from_str(l).expect("valid JSON"))
-        .collect();
-    assert_eq!(
-        rows.len(),
-        3,
-        "same 3 implementors via --data-dir: {rows:?}"
-    );
-    let ids: Vec<&str> = rows
-        .iter()
-        .filter_map(|r| r["record_id"].as_str())
-        .collect();
-    assert!(ids.contains(&f.impl_circle_id.as_str()));
-    assert!(ids.contains(&f.impl_square_id.as_str()));
-    assert!(ids.contains(&f.impl_widget_id.as_str()));
-}
-
 // ---------------------------------------------------------------------------
 // Real extraction end-to-end: scan a Rust source tree, then query.
 // The extractor records IMPLEMENTS edges only when the trait definition is
@@ -3387,63 +3345,6 @@ fn record_id_handle_works_with_temporal_selectors() {
 // on a throwaway copy and leave the store byte-for-byte untouched.
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "embedded-aletheiadb")]
-fn snapshot_tree(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
-    fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>) {
-        for entry in fs::read_dir(dir).expect("read dir") {
-            let entry = entry.expect("entry");
-            let path = entry.path();
-            if entry.file_type().expect("file type").is_dir() {
-                walk(&path, root, out);
-            } else {
-                let rel = path
-                    .strip_prefix(root)
-                    .expect("under root")
-                    .to_string_lossy()
-                    .into_owned();
-                out.push((rel, fs::read(&path).expect("read file")));
-            }
-        }
-    }
-    let mut out = Vec::new();
-    walk(root, root, &mut out);
-    out.sort();
-    out
-}
-
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn data_dir_query_is_read_only() {
-    let f = seed();
-    let temp_db = tempfile::tempdir().expect("temp dir");
-    let data_dir = temp_db.path().join("store");
-
-    egregore()
-        .arg("ingest")
-        .arg(&f.graph)
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success();
-
-    let before = snapshot_tree(&data_dir);
-    egregore()
-        .args(["query", "implementors", "Renderable", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success();
-    egregore()
-        .args(["query", "implementors", "Unimplemented", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success();
-    let after = snapshot_tree(&data_dir);
-    assert_eq!(
-        before, after,
-        "querying the embedded store must not create, modify, or delete any store file"
-    );
-}
-
 // ---------------------------------------------------------------------------
 // Implementing-type resolution must never cross the repository boundary
 // (PR #296 review): repo B's `Foo` must not be attributed to repo A's impl.
@@ -3851,60 +3752,6 @@ fn as_of_ambiguous_name_returns_all_candidates() {
 // view (PR #296 review): the embedded store keeps older commit versions only
 // in the history view, so a current-view read wrongly loses pinned answers.
 // ---------------------------------------------------------------------------
-
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn data_dir_at_commit_returns_pinned_implementors() {
-    let (_temp, graph, impl1_id, impl2_id, _trait_id) = seed_history();
-    let temp_db = tempfile::tempdir().expect("temp dir");
-    let data_dir = temp_db.path().join("store");
-
-    egregore()
-        .arg("ingest")
-        .arg(&graph)
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success();
-
-    let at = |commit: &str| -> Vec<serde_json::Value> {
-        let stdout = egregore()
-            .args([
-                "query",
-                "implementors",
-                "Pinned",
-                "--at",
-                commit,
-                "--data-dir",
-            ])
-            .arg(&data_dir)
-            .assert()
-            .success()
-            .get_output()
-            .stdout
-            .clone();
-        String::from_utf8(stdout)
-            .expect("utf8")
-            .lines()
-            .map(|l| serde_json::from_str(l).expect("valid JSON"))
-            .collect()
-    };
-
-    let rows_c1 = at("aaaa1111");
-    assert_eq!(
-        rows_c1.len(),
-        1,
-        "the older commit's implementor set must survive embedded ingest: {rows_c1:?}"
-    );
-    assert_eq!(rows_c1[0]["record_id"], impl1_id.as_str());
-
-    let rows_c2 = at("bbbb2222");
-    assert_eq!(rows_c2.len(), 2, "two implementors at c2: {rows_c2:?}");
-    assert!(
-        rows_c2.iter().any(|r| r["record_id"] == impl2_id.as_str()),
-        "impl2 must appear at c2: {rows_c2:?}"
-    );
-}
 
 // ---------------------------------------------------------------------------
 // Multi-repository current view (PR #296 review): the unscoped current view
@@ -4800,55 +4647,6 @@ fn crate_qualified_path_is_absolute() {
 // the row, its git_commit must be the PINNED commit — not the collapsed
 // edge's later commit.
 // ---------------------------------------------------------------------------
-
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn data_dir_pinned_rows_labeled_with_pinned_commit() {
-    let (_temp, graph, impl1_id, _impl2_id, _trait_id) = seed_history();
-    let temp_db = tempfile::tempdir().expect("temp dir");
-    let data_dir = temp_db.path().join("store");
-
-    egregore()
-        .arg("ingest")
-        .arg(&graph)
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success();
-
-    // The impl1 edge exists at c1 and c2 in the JSONL, but the embedded
-    // store keeps only the latest physical edge version (c2). Pinning to c1
-    // uses the impl-block fallback — and the row must still be labeled with
-    // the queried commit, never the collapsed edge's later commit.
-    let stdout = egregore()
-        .args([
-            "query",
-            "implementors",
-            "Pinned",
-            "--at",
-            "aaaa1111",
-            "--data-dir",
-        ])
-        .arg(&data_dir)
-        .assert()
-        .success()
-        .get_output()
-        .stdout
-        .clone();
-    let rows: Vec<serde_json::Value> = String::from_utf8(stdout)
-        .expect("utf8")
-        .lines()
-        .map(|l| serde_json::from_str(l).expect("valid JSON"))
-        .collect();
-    assert_eq!(rows.len(), 1, "one implementor at c1: {rows:?}");
-    assert_eq!(rows[0]["record_id"], impl1_id.as_str());
-    assert!(
-        rows[0]["git_commit"]
-            .as_str()
-            .is_some_and(|c| c.starts_with("aaaa")),
-        "pinned rows carry the queried commit as provenance: {rows:?}"
-    );
-}
 
 // ---------------------------------------------------------------------------
 // Identical as-of timestamps (PR #296 review): scan-history can emit two
@@ -5823,84 +5621,6 @@ fn tombstone_only_record_id_is_stale_handle() {
     assert_eq!(
         v["error"]["code"], "stale_handle",
         "a tombstone-only record ID is stale, not unknown: {v}"
-    );
-}
-
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn data_dir_deleted_trait_record_id_is_stale_handle() {
-    // End-to-end embedded shape: ingest a live trait, then ingest its
-    // tombstone; the current-view read keeps the tombstone but drops the
-    // node, and the saved record ID must answer stale_handle.
-    let temp = tempfile::tempdir().expect("temp dir");
-    let graph_path = temp.path().join("live.jsonl");
-    let tomb_path = temp.path().join("tomb.jsonl");
-    let data_dir = temp.path().join("store");
-
-    let mut graph = Graph::new();
-    let p = "src/deleted_store.rs";
-    let repo_id = stable_id(&["node", "Repository", "repo-del"]);
-    graph.push(GraphRecord::node(
-        repo_id.clone(),
-        NodeKind::Repository,
-        None,
-        None,
-        Some("repo-del".to_owned()),
-        "Repository repo-del".to_owned(),
-    ));
-    push_file(&mut graph, &repo_id, p);
-    let trait_id = push_symbol(&mut graph, p, "StoreGoneT", "trait", span(2, 5));
-    let impl_id = push_symbol(
-        &mut graph,
-        p,
-        "impl StoreGoneT for Thing",
-        "impl",
-        span(7, 11),
-    );
-    graph.push(GraphRecord::edge(
-        EdgeLabel::Implements,
-        impl_id,
-        trait_id.clone(),
-        None,
-        "impl StoreGoneT for Thing implementation relationship".to_owned(),
-    ));
-    fs::write(&graph_path, graph.to_jsonl().expect("serialize")).expect("write");
-
-    let mut tomb = Graph::new();
-    tomb.push(GraphRecord::Tombstone {
-        id: stable_id(&["tombstone", &trait_id]),
-        schema_version: aletheia_egregore::ir::SCHEMA_VERSION,
-        deleted_id: trait_id.clone(),
-        summary: "trait StoreGoneT was deleted".to_owned(),
-        producer: None,
-    });
-    fs::write(&tomb_path, tomb.to_jsonl().expect("serialize")).expect("write");
-
-    for source in [&graph_path, &tomb_path] {
-        egregore()
-            .arg("ingest")
-            .arg(source)
-            .args(["--adapter", "embedded", "--data-dir"])
-            .arg(&data_dir)
-            .assert()
-            .success();
-    }
-
-    let stdout = egregore()
-        .args(["query", "implementors", &trait_id, "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .code(2)
-        .get_output()
-        .stdout
-        .clone();
-    let v: serde_json::Value =
-        serde_json::from_str(String::from_utf8(stdout).expect("utf8").trim()).expect("valid JSON");
-    assert_eq!(v["ok"], false);
-    assert_eq!(
-        v["error"]["code"], "stale_handle",
-        "the deleted trait's saved record ID must answer stale_handle on \
-         the embedded current view: {v}"
     );
 }
 

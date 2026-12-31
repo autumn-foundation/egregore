@@ -99,30 +99,6 @@ fn lanes_over_a_window_behind_head_answer_as_at_the_window_tip() {
     );
 }
 
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn a_store_ingested_from_a_window_behind_head_reads_the_window_tip() {
-    let fx = fixture();
-    let window = replay(&fx, "window.jsonl", &["--to", "trunk~1"]);
-    let store = fx.root.join("store");
-    eg(&[
-        "ingest",
-        utf8(&window),
-        "--adapter",
-        "embedded",
-        "--data-dir",
-        utf8(&store),
-    ]);
-    let source = ["--data-dir", utf8(&store)];
-    let live = run_on(&fx, &["symbol", "old::legacy"], &source, false);
-    assert!(
-        live.starts_with("exit: Some(0)") && !live.contains("\"deleted\""),
-        "old::legacy is live at the window tip:\n{live}"
-    );
-    let file = run_on(&fx, &["file", "src/old.rs"], &source, false);
-    assert!(file.starts_with("exit: Some(0)"), "{file}");
-}
-
 /// The issue's reproduction: a symbol unchanged at every commit, and a window
 /// that ends one empty commit before HEAD.
 #[test]

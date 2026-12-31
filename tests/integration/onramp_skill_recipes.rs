@@ -6,7 +6,7 @@
 //! every `powershell` block** of `SKILL.md` and then of
 //! `references/query-patterns.md`, in document order, read from the documents
 //! themselves. The fixture crate defines the names the recipes use
-//! (`daemon::handle_query`, `my::module::target_fn`, …), so the commands run
+//! (`server::handle_query`, `my::module::target_fn`, …), so the commands run
 //! unedited. Every command is logged to stderr
 //! (`onramp skill <doc> / <section>: <command> -> <outcome>`).
 //!
@@ -26,9 +26,8 @@
 //!
 //! Deviations from the documents, recorded rather than hidden:
 //!
-//! - commands that need the embedding model (`pip`, `python`, and anything on
-//!   the `.egregore-semantic` store) are logged as `skipped`: the model is a
-//!   network download and this harness runs offline;
+//! - commands that need the embedding model (`query semantic`) are logged as
+//!   `skipped`: the model is a network download and this harness runs offline;
 //! - steps the documents mark optional are skipped, as a reader without the
 //!   model would, so no later recipe can lean on them unnoticed;
 //! - `<sha>` becomes the fixture's previous commit, `<hex>` the handle that
@@ -36,8 +35,7 @@
 //!   is the reader's own file.
 //!
 //! The run is unix-only because a recipe may be a shell pipeline, and needs the
-//! `embeddings` feature because the skill describes that build (`eg init` has
-//! no `--no-embed` flag without it). Check 3 runs everywhere.
+//! `embeddings` feature because the skill describes that build. Check 3 runs everywhere.
 
 #![allow(missing_docs)]
 // The journey ingests into an embedded store, which needs the embedded adapter.
@@ -177,12 +175,12 @@ mod journey {
             "Refactoring Safety Check",
             &[
                 ("the importing file", "src/client.rs"),
-                ("a defined symbol", "daemon::handle_query"),
+                ("a defined symbol", "server::handle_query"),
             ],
         ),
         (
             "Architecture Exploration",
-            &[("a module", "daemon"), ("the public trait", "Transport")],
+            &[("a module", "server"), ("the public trait", "Transport")],
         ),
         (
             "Token-Efficient Agent Context",
@@ -193,16 +191,16 @@ mod journey {
     /// The section that promises a current index.
     const FRESHNESS_SECTION: &str = "Keeping the Index Fresh";
 
-    const DAEMON: &str = "//! Query daemon.\n\n\
+    const SERVER: &str = "//! Query server.\n\n\
         /// Largest accepted query.\npub const MAX_QUERY_BYTES: usize = 64;\n\n\
         /// Rejects an oversized query.\npub fn check_query_budget(query: &str) -> bool {\n    \
         query.len() <= MAX_QUERY_BYTES\n}\n\n\
         /// Answers one query.\npub fn handle_query(query: &str) -> usize {\n    \
         if check_query_budget(query) { query.len() } else { MAX_QUERY_BYTES }\n}\n";
-    const CLIENT: &str = "//! Query client.\n\nuse crate::daemon;\n\n\
+    const CLIENT: &str = "//! Query client.\n\nuse crate::server;\n\n\
         /// Sends one query.\npub fn send_query(query: &str) -> usize {\n    \
-        daemon::handle_query(query)\n}\n";
-    const LIB: &str = "//! Widget.\n\npub mod client;\npub mod daemon;\npub mod my;\n\n\
+        server::handle_query(query)\n}\n";
+    const LIB: &str = "//! Widget.\n\npub mod client;\npub mod server;\npub mod my;\n\n\
         /// Carries queries.\npub trait Transport {\n    /// Sends bytes.\n    \
         fn send(&self, bytes: &[u8]);\n}\n\n\
         /// Scans a repository.\npub fn scan_repository(root: &str) -> usize {\n    root.len()\n}\n";
@@ -267,8 +265,8 @@ mod journey {
         }
         for size in 1..=7 {
             write(
-                "src/daemon.rs",
-                &DAEMON.replace("= 64;", &format!("= {};", size * 64)),
+                "src/server.rs",
+                &SERVER.replace("= 64;", &format!("= {};", size * 64)),
             );
             git(repo, &["add", "."]);
             git(
@@ -290,9 +288,7 @@ mod journey {
     }
 
     fn needs_model(command: &str) -> bool {
-        command.contains(".egregore-semantic")
-            || command.starts_with("pip ")
-            || command.starts_with("python ")
+        command.starts_with("egregore query semantic ")
     }
 
     /// Why this answer would mislead the reader, or `None` when it answers.

@@ -15,11 +15,10 @@ pub(crate) fn query_producer_drift_cmd(
     records: &[GraphRecord],
     index: &query::RepositoryIndex,
     repo_scope: Option<&str>,
-    store_record_parents: &BTreeMap<String, String>,
     format: OutputFormat,
 ) -> Result<()> {
     let current = query::CurrentProducerIdentity::of_running_binary();
-    let report = query::producer_drift(records, index, repo_scope, store_record_parents, &current);
+    let report = query::producer_drift(records, index, repo_scope, &current);
 
     match format {
         OutputFormat::Json => {

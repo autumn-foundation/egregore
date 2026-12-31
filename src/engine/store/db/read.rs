@@ -207,6 +207,41 @@ impl Store {
             .map(ValidTime::from_micros))
     }
 
+    /// The node as the store had it at the time `known`, by what it knew then.
+    /// `None` when it had none, or had a deleted one.
+    ///
+    /// # Errors
+    ///
+    /// When the store is damaged.
+    pub fn known(&self, node: &Entry, known: ValidTime) -> Result<Option<Entry>, StoreError> {
+        let history = self.db.get_node_history(node.id)?;
+        let of_then = history.versions.into_iter().rfind(|stored| {
+            stored.temporal.transaction_time().start().wallclock() <= known.micros()
+        });
+        let of_then = of_then.map(|stored| entry(node.id, node.label, stored.properties));
+        Ok(of_then.transpose()?.filter(|entry| entry.live))
+    }
+
+    /// Each version of a node, the oldest first. A deletion is one. A version
+    /// that a [correction](crate::engine::store::Batch::correcting) replaced
+    /// is not.
+    ///
+    /// # Errors
+    ///
+    /// When the store is damaged.
+    pub fn past(&self, id: EntryId) -> Result<Vec<Entry>, StoreError> {
+        let node = self.db.get_node(id.0)?;
+        let label = label_of(|name| node.has_label_str(name))?;
+        let mut past: Vec<Entry> = Vec::new();
+        for version in self.db.get_node_history(id.0)?.versions {
+            let version = entry(id.0, label, version.properties)?;
+            // Only a correction has the time of the version before it.
+            past.pop_if(|last| last.since == version.since);
+            past.push(version);
+        }
+        Ok(past)
+    }
+
     /// How many versions a node has, a deletion included.
     ///
     /// # Errors
@@ -249,16 +284,36 @@ impl Store {
         label: EdgeLabel,
         at: ValidTime,
     ) -> Result<Vec<Arrow>, StoreError> {
+        let arrows = self.all_arrows_at(id, way, at)?;
+        let own = arrows.into_iter().filter(|(own, _)| *own == label);
+        Ok(own.map(|(_, arrow)| arrow).collect())
+    }
+
+    /// Every link of a node as it was `at` a time, with its label. A caller
+    /// that wants several labels reads each link once.
+    ///
+    /// # Errors
+    ///
+    /// When the store is damaged.
+    pub fn all_arrows_at(
+        &self,
+        id: EntryId,
+        way: Way,
+        at: ValidTime,
+    ) -> Result<Vec<(EdgeLabel, Arrow)>, StoreError> {
         let (at, known) = (at.stamp(), all_known());
         let edges = match way {
             Way::In => self.db.get_incoming_edges_at_time(id.0, at, known),
             Way::Out => self.db.get_outgoing_edges_at_time(id.0, at, known),
         };
-        let mut arrows = Vec::new();
+        let mut arrows = Vec::with_capacity(edges.len());
         for edge in edges {
             let edge = self.db.get_edge_at_time(edge, at, known)?;
-            if edge.has_label_str(label.name()) {
-                arrows.push(arrow(edge, way));
+            let label = EdgeLabel::ALL
+                .into_iter()
+                .find(|label| edge.has_label_str(label.name()));
+            if let Some(label) = label {
+                arrows.push((label, arrow(edge, way)));
             }
         }
         Ok(arrows)

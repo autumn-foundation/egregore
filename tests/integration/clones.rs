@@ -322,42 +322,6 @@ fn clones_unknown_repo_selector_fails() {
         .failure();
 }
 
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn clones_embedded_data_dir_matches_graph() {
-    let fixture = tempfile::tempdir().expect("temp dir");
-    seed_clone_repo(fixture.path());
-    let (temp, graph) = scan_fixture_repo(fixture.path());
-
-    let data_dir = temp.path().join("store");
-    egregore()
-        .arg("ingest")
-        .arg(&graph)
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success();
-
-    let output = egregore()
-        .args(["query", "clones", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success()
-        .get_output()
-        .stdout
-        .clone();
-    let embedded: serde_json::Value =
-        serde_json::from_str(String::from_utf8(output).expect("utf-8").trim())
-            .expect("one JSON envelope");
-    let from_graph = run_clones_json(&graph, &[]);
-
-    assert_eq!(embedded["ok"], true);
-    assert_eq!(
-        embedded["result"]["classes"], from_graph["result"]["classes"],
-        "embedded store returns the same classes as the graph JSONL path"
-    );
-}
-
 #[test]
 fn clones_repo_selector_scopes_to_one_repository() {
     // Two repos, each with its own duplicate pair. Concatenated into one

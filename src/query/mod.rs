@@ -47,6 +47,7 @@ mod failure_history;
 mod failure_hotspots;
 mod file_at_point;
 mod hash_order;
+mod held;
 mod hidden_coupling;
 mod hotspots;
 mod implementors;
@@ -122,6 +123,7 @@ mod lint_suppressions;
 // Appended (issue #214); kept at the end to minimize cross-lane merge conflicts.
 mod brief;
 mod who_constructs;
+mod who_matches;
 // Appended (issue #112); kept at the end to minimize cross-lane merge conflicts.
 mod sessions;
 // Appended (issue #114); kept at the end to minimize cross-lane merge conflicts.
@@ -226,6 +228,7 @@ pub use path::*;
 pub use who_imports::*;
 // Appended (issue #471); kept at the end to minimize cross-lane merge conflicts.
 pub use who_constructs::*;
+pub use who_matches::*;
 // Appended (issue #112); kept at the end to minimize cross-lane merge conflicts.
 pub use sessions::*;
 // Appended (issue #227); kept at the end to minimize cross-lane merge conflicts.
@@ -242,13 +245,12 @@ pub use session_retrospective::*;
 // Appended (issue #214); kept at the end to minimize cross-lane merge conflicts.
 pub use brief::*;
 // The verification-outcome rule is shared with `crate::criteria_coverage` and
-// the daemon write path, but it is not public API: re-exported crate-internally
+// the write path, but it is not public API: re-exported crate-internally
 // so the shared rule cannot fork, without widening `egregore::query`.
 #[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
 pub(crate) use trust::{
-    CLOSURE_TARGET_KINDS, VERIFICATION_DOMAIN_KINDS, VerificationOutcome, has_evidence_handle,
-    is_closure_target_kind, is_verification_domain_kind, is_verification_domain_record,
-    verification_outcome,
+    VerificationOutcome, has_evidence_handle, is_closure_target_kind, is_verification_domain_kind,
+    is_verification_domain_record, verification_outcome,
 };
 // Appended (issue #236); kept at the end to minimize cross-lane merge conflicts.
 pub use trust_audit::*;
@@ -262,6 +264,7 @@ pub use call_habits::*;
 pub use clone_divergence::*;
 pub use complexity::*;
 pub use hash_order::*;
+pub use held::Held;
 pub use hidden_coupling::*;
 pub use hotspots::*;
 // Appended (issue #161); kept at the end to minimize cross-lane merge conflicts.

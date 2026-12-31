@@ -11,7 +11,7 @@ eg query effects --graph graph.jsonl --format text
 eg query effects --graph graph.jsonl --kind process,network
 eg query effects --graph graph.jsonl --from scan_repository --format text
 eg query effects --graph graph.jsonl --kind clock --also clock=chrono::Utc::now
-eg query effects --data-dir .egregore --repo my-repo --under src/daemon
+eg query effects --data-dir .egregore --repo my-repo --under src/serve
 ```
 
 ```text

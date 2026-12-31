@@ -94,6 +94,51 @@ fn a_batch_is_there_after_a_reopen() {
     assert_eq!(store.edge(&calls("b", "a")).unwrap(), None);
 }
 
+/// The old versions of the store in `dir` that its open brings into memory.
+fn old_versions_in_memory(dir: &TempDir) -> usize {
+    let mut config = durable_config_for_data_dir(dir.path());
+    config.persistence.incremental_saves = true;
+    config.historical.enable_cold_storage_in(dir.path());
+    config.historical.auto_flush = false;
+    let db = AletheiaDB::with_unified_config(config).unwrap();
+    // What this flush moves was in memory.
+    db.flush_history().unwrap().versions_moved()
+}
+
+#[test]
+fn old_versions_leave_memory_and_answer_the_same() {
+    let (dir, store) = pair();
+    let one = symbol("a");
+    for second in 1..=40 {
+        put(&store, second, "a", &format!("version {second}"));
+    }
+    remove(&store, 50, "b");
+    let said = |store: &Store| {
+        let at_ten = store.get_at(&one, at(10)).unwrap();
+        let edge = store.edge_at(&calls("a", "b"), at(49)).unwrap();
+        (store.history(&one).unwrap(), doc(at_ten), edge)
+    };
+    let before = said(&store);
+    assert_eq!(before.0.len(), 41);
+    assert_eq!(before.1.as_deref(), Some("version 10"));
+    assert!(before.2.is_some());
+
+    store.save().unwrap();
+    assert_eq!(said(&store), before);
+    drop(store);
+    assert_eq!(old_versions_in_memory(&dir), 0);
+
+    // A write after the move adds to the history on disk.
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(said(&store), before);
+    put(&store, 60, "a", "new");
+    assert_eq!(store.history(&one).unwrap().len(), 42);
+    store.save().unwrap();
+    drop(store);
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(store.history(&one).unwrap().len(), 42);
+}
+
 #[test]
 fn an_equal_write_adds_no_version() {
     let (_dir, store) = pair();
@@ -453,22 +498,30 @@ fn an_edge_needs_live_ends() {
 }
 
 #[test]
-fn a_fixed_property_never_changes() {
+fn a_fixed_property_never_changes_in_a_life() {
     let (_dir, store) = pair();
-    remove(&store, 5, "b");
-    for name in ["a", "b"] {
-        let mut moved = content(name, "one");
-        moved.insert("path", Value::from("repo/src/other.rs"));
+    let moved = |name| {
+        let mut content = content(name, "one");
+        content.insert("path", Value::from("repo/src/other.rs"));
         let mut batch = Batch::new(at(10));
-        batch.put(symbol(name), moved).unwrap();
-        assert!(matches!(
-            store.apply(&batch),
-            Err(StoreError::FixedProperty {
-                property: "path",
-                ..
-            })
-        ));
-    }
+        batch.put(symbol(name), content).unwrap();
+        batch
+    };
+    assert!(matches!(
+        store.apply(&moved("a")),
+        Err(StoreError::FixedProperty {
+            property: "path",
+            ..
+        })
+    ));
+    // A deleted node that comes back starts another life.
+    remove(&store, 5, "b");
+    store.apply(&moved("b")).unwrap();
+    let found = store.get(&symbol("b")).unwrap().unwrap().live().unwrap();
+    assert_eq!(
+        found.properties.get("path"),
+        Some(&Value::from("repo/src/other.rs"))
+    );
 }
 
 #[test]
@@ -682,6 +735,41 @@ fn the_links_of_a_node_are_those_that_are_there_now() {
     assert_eq!(store.links(&symbol("none")).unwrap(), []);
     remove(&store, 1, "b");
     assert_eq!(store.links(&symbol("a")).unwrap(), []);
+}
+
+#[test]
+fn the_links_of_some_labels_are_those_among_all() {
+    let (_dir, store) = pair();
+    let other = |label, to| EdgeRef::new(symbol("a"), label, symbol(to));
+    let mut batch = Batch::new(at(1));
+    batch.put(symbol("c"), content("c", "one")).unwrap();
+    for edge in [
+        calls("a", "c"),
+        other(EdgeLabel::References, "b"),
+        other(EdgeLabel::Constructs, "c"),
+    ] {
+        batch.link(edge, Properties::new()).unwrap();
+    }
+    store.apply(&batch).unwrap();
+
+    let of = |labels: &[EdgeLabel]| store.links_of(&symbol("a"), labels).unwrap();
+    let all = store.links(&symbol("a")).unwrap();
+    assert_eq!(all.len(), 4);
+    assert_eq!(of(&EdgeLabel::ALL), all);
+    assert_eq!(of(&[EdgeLabel::Calls]), [calls("a", "b"), calls("a", "c")]);
+    // In the order of `links`, whatever the order of the labels.
+    let two = [EdgeLabel::References, EdgeLabel::Calls];
+    let mut among = all;
+    among.retain(|edge| two.contains(&edge.label));
+    assert_eq!(of(&two), among);
+    assert_eq!(of(&[EdgeLabel::Implements]), []);
+    assert_eq!(of(&[]), []);
+    let none = store.links_of(&symbol("none"), &two).unwrap();
+    assert_eq!(none, []);
+
+    remove(&store, 2, "b");
+    let two = store.links_of(&symbol("a"), &two).unwrap();
+    assert_eq!(two, [calls("a", "c")]);
 }
 
 #[test]

@@ -128,9 +128,10 @@ impl Plan {
                 (stored, Some(since.micros()))
             }
         };
-        if let (Some(before), Some(wanted)) = (&before, wanted) {
+        if let (Some(before), Some(wanted), Stored::Live) = (&before, wanted, stored) {
             // A caller gives each fixed property, so a lookup by one finds the
-            // node at each time of its life.
+            // node at each time of its life. A node that comes back starts
+            // another life.
             for property in node.label.properties().iter().filter(|p| p.fixed) {
                 let same = match (
                     wanted.get(property.name),

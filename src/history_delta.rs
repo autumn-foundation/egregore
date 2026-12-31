@@ -122,17 +122,6 @@ enum ReplayRole {
     NotReplayed,
 }
 
-/// Whether a node of this kind and domain is code, which a commit can delete.
-pub(crate) fn is_code_node(kind: NodeKind, domain: Option<&str>) -> bool {
-    is_replay_owned_node(kind, domain) && node_role(kind) == ReplayRole::Code
-}
-
-/// Whether an edge with this label is a part of the code, which a commit can
-/// remove.
-pub(crate) fn is_code_edge(label: EdgeLabel) -> bool {
-    edge_role(label) == ReplayRole::Code
-}
-
 /// Node kinds a `scan-history` replay writes.
 fn is_replay_node_kind(kind: NodeKind) -> bool {
     node_role(kind) != ReplayRole::NotReplayed
@@ -361,30 +350,6 @@ fn owned_group_fingerprint(records: &mut [GraphRecord], indices: &[usize]) -> Fi
         hasher.update(b"\n");
     }
     *hasher.finalize().as_bytes()
-}
-
-/// A short hash of what the delta encoding compares: the record without its
-/// `temporal` and `producer` fields. The hashes of the records that share an ID
-/// are added up, so their order does not count.
-///
-/// Only hashes of one ID are ever compared with each other, so 64 bits are
-/// plenty.
-#[cfg(feature = "embedded-aletheiadb")]
-pub(crate) fn content_hash(record: &mut GraphRecord) -> u64 {
-    let fingerprint = owned_group_fingerprint(std::slice::from_mut(record), &[0]);
-    let mut head = [0; 8];
-    head.copy_from_slice(&fingerprint[..8]);
-    u64::from_le_bytes(head)
-}
-
-/// Sorts records of a graph into the order of a canonical graph file: by
-/// type, by ID, then by line.
-#[cfg(feature = "embedded-aletheiadb")]
-pub(crate) fn sort_in_file_order(records: &mut [GraphRecord]) {
-    let origins: Vec<usize> = (0..records.len()).collect();
-    let mut slots = origins.clone();
-    sort_by_line(records, &origins, &mut slots);
-    permute_in_place(records, &slots);
 }
 
 /// Fingerprint of a group of records that share one stable ID. Independent
@@ -1658,66 +1623,6 @@ impl HistoryReadPlanner {
     }
 }
 
-/// A stored record of a delta chain as a plan sees it, before it is decoded.
-#[cfg(feature = "embedded-aletheiadb")]
-pub(crate) struct UnreadRecord<'r> {
-    pub(crate) id: &'r str,
-    pub(crate) kind: RecordKind,
-    /// The commit that it is stamped with.
-    pub(crate) sha: &'r str,
-    /// The source and the target of a `CONTAINS` edge.
-    pub(crate) contains: Option<(&'r str, &'r str)>,
-}
-
-#[cfg(feature = "embedded-aletheiadb")]
-impl HistoryReadPlanner {
-    /// [`Self::push`] for a tree record of a replay that is not decoded yet.
-    pub(crate) fn push_unread(&mut self, record: &UnreadRecord<'_>) {
-        self.stubs.push(ChainStub {
-            id: record.id.into(),
-            commit_node: false,
-            replay_owned: true,
-            kind: record.kind,
-            kept_when_retired: match record.kind {
-                RecordKind::Node(_) | RecordKind::Tombstone => true,
-                RecordKind::Edge(label) => edge_label_kept(label),
-            },
-            commit: Some(self.shas.share(record.sha)),
-            head: None,
-            contains: record
-                .contains
-                .map(|(source, target)| Box::new((source.into(), target.into()))),
-            marker: None,
-        });
-    }
-
-    /// [`Self::plan`] for the records of a store, fed in store order.
-    pub(crate) fn store_plan(self, view: &HistoryView) -> Option<StoreReadPlan> {
-        let order = StoreOrder::of(&self.stubs)?;
-        Some(StoreReadPlan {
-            order,
-            plan: self.plan(view)?,
-        })
-    }
-}
-
-/// The plan of a store read whose records are not decoded yet.
-#[cfg(feature = "embedded-aletheiadb")]
-#[derive(Debug)]
-pub(crate) struct StoreReadPlan {
-    pub(crate) plan: HistoryReadPlan,
-    order: StoreOrder,
-}
-
-#[cfg(feature = "embedded-aletheiadb")]
-impl StoreReadPlan {
-    /// The placed records in store order, as
-    /// [`materialize_in_store_order_with`] returns them.
-    pub(crate) fn in_store_order(&self, placed: PlacedRecords) -> Vec<GraphRecord> {
-        self.order.arrange(Rebuilt::placed(placed))
-    }
-}
-
 /// What [`HistoryReadPlanner::resume_state`] found.
 #[derive(Debug)]
 pub enum ResumeStatePlan {
@@ -1905,6 +1810,14 @@ pub fn window_coverage(
         return None;
     }
     coverage_of(&Chains::build(records)?, view)
+}
+
+/// The commits that `window` keeps, each with the ID of its repository.
+#[must_use]
+pub fn window_commits(records: &[GraphRecord], window: &CommitFilter) -> HashSet<(String, String)> {
+    collect_chain_nodes(records)
+        .map(|chains| window::kept(window, &chains.nodes))
+        .unwrap_or_default()
 }
 
 fn coverage_of(chains: &Chains, view: &HistoryView) -> Option<Vec<RepositoryCoverage>> {
@@ -2256,38 +2169,6 @@ pub fn materialize_in_file_order(records: Vec<GraphRecord>) -> Vec<GraphRecord> 
     materialize_view_in_file_order(records, &HistoryView::EveryCommit)
 }
 
-/// [`materialize`] for a store read.
-///
-/// The store returns code nodes, then code edges, each in write order. The
-/// stored chain records form runs in each of the two streams, split where
-/// another version of a chain record's ID was written between them (a plain
-/// `eg scan` ingested between two history replays). Each rebuilt chain record goes to a run: the last run
-/// holding a stored record of its own commit, or else the run of the stored
-/// record it was rebuilt from. Each run is put in canonical graph-file order
-/// (sorted by serialized line) at its own place, and every other record
-/// keeps its place. So a lane that breaks ties by input order picks among a
-/// commit's copies exactly as it does over the `--graph` file, and a keep-last
-/// lane still sees a later replay after an earlier scan. A graph with no delta
-/// marker is returned as is.
-#[must_use]
-pub fn materialize_in_store_order(records: Vec<GraphRecord>) -> Vec<GraphRecord> {
-    materialize_in_store_order_with(records, &HistoryView::EveryCommit)
-}
-
-/// [`materialize_in_store_order`] under `view`: with
-/// [`HistoryView::Head`], the same records and order minus every copy the
-/// head view leaves out.
-#[must_use]
-pub fn materialize_in_store_order_with(
-    records: Vec<GraphRecord>,
-    view: &HistoryView,
-) -> Vec<GraphRecord> {
-    let Some(order) = StoreOrder::of(&records) else {
-        return records;
-    };
-    order.arrange(Rebuilt::of(records, view))
-}
-
 /// Where the rebuilt chain records of a store read go
 /// ([`materialize_in_store_order`]).
 #[derive(Debug)]
@@ -2590,248 +2471,6 @@ pub fn encode_resumed(
     kept
 }
 
-/// One chain node of a [`DeltaChainIndex`] (a commit SHA with the base it
-/// was encoded against): its parent, root, and depth.
-#[derive(Debug, Clone)]
-struct IndexNode {
-    parent: Option<usize>,
-    root: usize,
-    depth: usize,
-}
-
-/// The chain structure of a [`DeltaChainIndex`], rebuilt after a
-/// registration.
-#[derive(Debug, Default)]
-struct IndexGraph {
-    nodes: Vec<IndexNode>,
-    by_sha: HashMap<String, Vec<usize>>,
-    /// Record ID → chain nodes whose marker retired it.
-    retired_at: HashMap<String, Vec<usize>>,
-    /// Whether any node is the parent of two others.
-    branched: bool,
-}
-
-impl IndexGraph {
-    /// Builds the chain nodes from every registered marker.
-    ///
-    /// Markers are grouped by `(sha, base_commit)`. Two repositories that
-    /// replayed the same SHA against the same base share one chain node;
-    /// their retirement lists are unioned, which is safe because record IDs
-    /// are minted per repository, so neither list can name the other's
-    /// records. Two repositories that replayed one SHA against different
-    /// bases (different replay windows) get one node each. A node's parent
-    /// is the node at its base SHA with the longest ancestry: every shorter
-    /// window's chain is a suffix of it.
-    fn build(markers: &HashMap<String, (String, HistoryDeltaPayload)>) -> Self {
-        let mut groups: BTreeMap<(&str, Option<&str>), Vec<&HistoryDeltaPayload>> = BTreeMap::new();
-        for (sha, payload) in markers.values() {
-            groups
-                .entry((sha.as_str(), payload.base_commit.as_deref()))
-                .or_default()
-                .push(payload);
-        }
-        let mut graph = Self::default();
-        let mut bases: Vec<Option<&str>> = Vec::with_capacity(groups.len());
-        for (index, ((sha, base), payloads)) in groups.iter().enumerate() {
-            graph.nodes.push(IndexNode {
-                parent: None,
-                root: index,
-                depth: 0,
-            });
-            bases.push(*base);
-            graph
-                .by_sha
-                .entry((*sha).to_owned())
-                .or_default()
-                .push(index);
-            for payload in payloads {
-                for id in &payload.retired {
-                    let at = graph.retired_at.entry(id.clone()).or_default();
-                    if !at.contains(&index) {
-                        at.push(index);
-                    }
-                }
-            }
-        }
-        graph.link_parents(&bases);
-        graph
-    }
-
-    /// Picks every node's parent and computes depths and roots, without
-    /// recursion (a chain can be thousands of commits long). A base link
-    /// that loops back onto the walk is ignored, so the loop entry becomes
-    /// a root.
-    fn link_parents(&mut self, bases: &[Option<&str>]) {
-        const UNSEEN: u8 = 0;
-        const ACTIVE: u8 = 1;
-        const DONE: u8 = 2;
-        let count = self.nodes.len();
-        let mut state = vec![UNSEEN; count];
-        let candidates = |node: usize| -> Vec<usize> {
-            bases[node]
-                .and_then(|base| self.by_sha.get(base))
-                .map(|nodes| nodes.iter().copied().filter(|&n| n != node).collect())
-                .unwrap_or_default()
-        };
-        let mut parents: Vec<Option<usize>> = vec![None; count];
-        let mut depths = vec![0usize; count];
-        for start in 0..count {
-            if state[start] != UNSEEN {
-                continue;
-            }
-            let mut stack = vec![start];
-            state[start] = ACTIVE;
-            while let Some(&node) = stack.last() {
-                let options = candidates(node);
-                if let Some(&next) = options.iter().find(|&&n| state[n] == UNSEEN) {
-                    state[next] = ACTIVE;
-                    stack.push(next);
-                    continue;
-                }
-                // Deepest finished candidate; ties go to the lower index,
-                // which is the BTreeMap order of `(sha, base)`.
-                let parent = options
-                    .iter()
-                    .copied()
-                    .filter(|&n| state[n] == DONE)
-                    .max_by(|&a, &b| depths[a].cmp(&depths[b]).then(b.cmp(&a)));
-                parents[node] = parent;
-                depths[node] = parent.map_or(0, |p| depths[p] + 1);
-                state[node] = DONE;
-                stack.pop();
-            }
-        }
-        // Parents are strictly shallower, so a pass in depth order sees
-        // every parent's root before its children.
-        let mut order: Vec<usize> = (0..count).collect();
-        order.sort_by_key(|&node| depths[node]);
-        let mut children = vec![0usize; count];
-        for node in order {
-            let root = parents[node].map_or(node, |parent| self.nodes[parent].root);
-            if let Some(parent) = parents[node] {
-                children[parent] += 1;
-            }
-            let entry = &mut self.nodes[node];
-            entry.parent = parents[node];
-            entry.depth = depths[node];
-            entry.root = root;
-        }
-        self.branched = children.iter().any(|&count| count > 1);
-    }
-
-    /// Whether `ancestor` is `node` or one of its parents.
-    fn is_ancestor(&self, ancestor: usize, node: usize) -> bool {
-        let (ancestor_node, at) = (&self.nodes[ancestor], &self.nodes[node]);
-        if ancestor_node.root != at.root || ancestor_node.depth > at.depth {
-            return false;
-        }
-        if !self.branched {
-            return true;
-        }
-        let mut current = node;
-        while self.nodes[current].depth > ancestor_node.depth {
-            match self.nodes[current].parent {
-                Some(parent) => current = parent,
-                None => return false,
-            }
-        }
-        current == ancestor
-    }
-
-    /// The version live at chain node `at`, among `versions`.
-    fn live_at<'a>(&self, record_id: &str, at: usize, versions: &[&'a str]) -> Option<&'a str> {
-        let (live, live_depth) = versions
-            .iter()
-            .filter_map(|&sha| {
-                self.by_sha.get(sha).and_then(|nodes| {
-                    nodes
-                        .iter()
-                        .copied()
-                        .filter(|&node| self.is_ancestor(node, at))
-                        .map(|node| self.nodes[node].depth)
-                        .max()
-                        .map(|depth| (sha, depth))
-                })
-            })
-            .max_by_key(|(_, depth)| *depth)?;
-        let retired_since = self.retired_at.get(record_id).is_some_and(|nodes| {
-            nodes
-                .iter()
-                .any(|&node| self.nodes[node].depth > live_depth && self.is_ancestor(node, at))
-        });
-        (!retired_since).then_some(live)
-    }
-}
-
-/// Delta-chain lookups for a store that ingests a delta-encoded graph.
-///
-/// An edge stamped with commit `C` links to its endpoints' versions live at
-/// `C`. In a delta-encoded graph an endpoint that did not change at `C` has
-/// no version stamped `C`; its live version is the one written at the
-/// nearest earlier commit of the chain, unless the endpoint was retired in
-/// between. [`Self::live_version_at`] finds it.
-///
-/// Markers are registered per `Commit` node, so two repositories that share
-/// a SHA (a fork and its upstream) keep their own markers; see
-/// [`IndexGraph::build`] for how their chains are combined.
-#[derive(Debug, Default)]
-pub struct DeltaChainIndex {
-    /// Each registered `Commit` node's SHA and marker, by node record ID.
-    markers: HashMap<String, (String, HistoryDeltaPayload)>,
-    /// Chain structure, rebuilt after a registration.
-    graph: std::sync::Mutex<Option<IndexGraph>>,
-}
-
-impl DeltaChainIndex {
-    /// Registers the marker of `Commit` node `commit_id` (stamped with
-    /// `sha`), replacing an earlier marker of the same node.
-    pub fn register(&mut self, commit_id: &str, sha: &str, payload: &HistoryDeltaPayload) {
-        self.markers
-            .insert(commit_id.to_owned(), (sha.to_owned(), payload.clone()));
-        *self
-            .graph
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    }
-
-    /// Whether no commit is registered.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.markers.is_empty()
-    }
-
-    /// The commit, among `version_shas` (the commits `record_id` has a
-    /// stored version at), whose version is live at `commit`: the nearest
-    /// one at or before `commit` on its chain, with no retirement of
-    /// `record_id` in between. `None` when `commit` is not a registered
-    /// chain commit, no version is live there, or two chains through
-    /// `commit` disagree on the live version.
-    pub fn live_version_at<'a>(
-        &self,
-        record_id: &str,
-        commit: &str,
-        version_shas: impl IntoIterator<Item = &'a str>,
-    ) -> Option<&'a str> {
-        let versions: Vec<&'a str> = version_shas.into_iter().collect();
-        let mut cache = self
-            .graph
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let graph = cache.get_or_insert_with(|| IndexGraph::build(&self.markers));
-        let mut live: Option<&'a str> = None;
-        for &at in graph.by_sha.get(commit)? {
-            if let Some(found) = graph.live_at(record_id, at, &versions) {
-                if live.is_some_and(|existing| existing != found) {
-                    return None;
-                }
-                live = Some(found);
-            }
-        }
-        drop(cache);
-        live
-    }
-}
-
 /// The IDs `materialize` would list as present at each delta-chain commit,
 /// keyed by commit SHA. Test and diagnostic helper.
 #[cfg(test)]
@@ -2848,8 +2487,6 @@ fn ids_by_commit(records: &[GraphRecord]) -> BTreeMap<String, std::collections::
     by_commit
 }
 
-#[cfg(feature = "embedded-aletheiadb")]
-pub(crate) mod file;
 mod stub;
 mod window;
 

@@ -1,5 +1,7 @@
 use super::*;
 use crate::current_view::{SpanPins, join_snapshots};
+#[cfg(feature = "embedded-aletheiadb")]
+use crate::engine::store::Store;
 use crate::history_delta::{CommitFilter, CommitSelector, HistoryView, RecordKind, WindowGap};
 
 pub(crate) fn load_query_records(
@@ -27,6 +29,16 @@ pub(crate) fn load_query_records(
     }
 }
 
+/// For which commits the snapshots that this command loaded stand. Only a read
+/// of the new store has one for several commits.
+pub(crate) fn held_snapshots() -> query::Held {
+    #[cfg(feature = "embedded-aletheiadb")]
+    let held = engine_read::held();
+    #[cfg(not(feature = "embedded-aletheiadb"))]
+    let held = query::Held::default();
+    held
+}
+
 /// Loads the head view of a history graph (ADR 0015) whatever read the
 /// command selected: for a lane that joins a narrow history rebuild with the
 /// code facts at `HEAD` (`hidden-coupling`). A snapshot store reads as is.
@@ -34,6 +46,12 @@ pub(crate) fn load_head_view_records(
     graph: Option<&Path>,
     data_dir: Option<&Path>,
 ) -> Result<Vec<GraphRecord>> {
+    #[cfg(feature = "embedded-aletheiadb")]
+    if let (None, Some(dir)) = (graph, data_dir)
+        && engine_read::selected(dir).is_some()
+    {
+        return Ok(engine_read::EngineRead::Whole.load(dir, false)?.0);
+    }
     load_records_with_view(graph, data_dir, HistoryView::Head, None)
 }
 
@@ -64,9 +82,6 @@ fn load_records_with_view(
 /// The records of `eg query blast-radius`: the head view, with the files and
 /// symbols of a `--range` and those that a span of an older build ran.
 /// `--all-history` reads every commit instead.
-///
-/// The served tool makes the same records from one read of the daemon
-/// ([`current_view`](crate::current_view)).
 pub(crate) fn load_blast_radius_records(
     graph: Option<&Path>,
     data_dir: Option<&Path>,
@@ -74,6 +89,11 @@ pub(crate) fn load_blast_radius_records(
     all_history: bool,
 ) -> Result<Vec<GraphRecord>> {
     let selected = load_query_records(graph, data_dir)?;
+    // The new store gives all of these records at once.
+    #[cfg(feature = "embedded-aletheiadb")]
+    if data_dir.is_some_and(|dir| engine_read::selected(dir).is_some()) {
+        return Ok(join_snapshots(selected, Vec::new()));
+    }
     if (all_history && !range) || selected_history_read().is_none() {
         return Ok(join_snapshots(selected, Vec::new()));
     }
@@ -292,6 +312,49 @@ fn command_history_read() -> Option<HistoryRead> {
         .and_then(|selected| selected.clone())
 }
 
+/// The most records that this command may rebuild.
+#[cfg(feature = "embedded-aletheiadb")]
+pub(super) fn history_budget() -> usize {
+    command_history_read().map_or(usize::MAX, |read| read.budget)
+}
+
+/// The commits that the window flag of this command keeps, among those that
+/// `commits` gives, each with its repository. `None` when there is no flag, or
+/// when the query reads only the commits that it names.
+#[cfg(feature = "embedded-aletheiadb")]
+pub(super) fn windowed_commits(
+    commits: impl FnOnce() -> Result<Vec<GraphRecord>>,
+) -> Result<Option<std::collections::HashSet<(String, String)>>> {
+    let Some(read) = command_history_read() else {
+        return Ok(None);
+    };
+    let Some(check) = &read.window else {
+        return Ok(None);
+    };
+    let commits = commits()?;
+    check_window(&commits, &read)?;
+    if check.targeted {
+        return Ok(None);
+    }
+    history_window::note_coverage(crate::history_delta::window_coverage(&commits, &read.view));
+    let kept = crate::history_delta::window_commits(&commits, &check.commits);
+    Ok(Some(kept))
+}
+
+/// The refusal of a read that stopped at the budget. It counted no further, so
+/// it says one more than the budget.
+#[cfg(feature = "embedded-aletheiadb")]
+pub(super) fn over_budget() -> anyhow::Error {
+    let budget = history_budget();
+    HistoryReadOverBudget {
+        emitted: budget.saturating_add(1),
+        budget,
+        advice: "ask about one symbol or file, pin a commit with --at <sha>, or raise \
+                 --history-budget",
+    }
+    .into()
+}
+
 /// Whether this command's query names a commit or an instant
 /// ([`HistoryRead::names_commits`]).
 fn names_commits() -> bool {
@@ -343,14 +406,6 @@ fn check_window(records: &[GraphRecord], read: &HistoryRead) -> Result<()> {
             crate::history_delta::window_gap(records, window, selector, targeted, repository)
         })
     })
-}
-
-/// The window check of this command's read, for the store reads that load
-/// every stored version whatever the window: they refuse the windows a
-/// `--graph` read refuses.
-#[cfg(feature = "embedded-aletheiadb")]
-fn check_selected_window(records: &[GraphRecord]) -> Result<()> {
-    selected_history_read().map_or(Ok(()), |read| check_window(records, &read))
 }
 
 pub(crate) fn load_records_from_jsonl(graph: &Path) -> Result<Vec<GraphRecord>> {
@@ -532,85 +587,6 @@ fn load_view_from_jsonl(graph: &Path, read: &HistoryRead) -> Result<Vec<GraphRec
         );
     }
     Ok(HistoryReadPlan::into_file_order(placed))
-}
-
-/// Reads a store that keeps its history as versions (ADR 0025): the checks of
-/// [`load_view_from_jsonl`], then only the versions that the view shows.
-/// `None` when the read cannot be planned.
-#[cfg(feature = "embedded-aletheiadb")]
-fn read_planned(
-    planned: crate::adapters::PlannedRead<'_>,
-    read: &HistoryRead,
-) -> Result<Option<Vec<GraphRecord>>> {
-    if let Some(check) = read.window.as_ref().filter(|_| read.pins.is_none()) {
-        let repositories = if check.repo.is_some() {
-            planned.repositories()
-        } else {
-            Vec::new()
-        };
-        check.run(&repositories, |window, selector, targeted, repository| {
-            planned.window_gap(window, selector, targeted, repository)
-        })?;
-    }
-    let Some(view) = planned.plan() else {
-        return Ok(None);
-    };
-    if read.pins.is_none() {
-        check_budget(view.emitted(), read)?;
-        history_window::note_coverage(view.window_coverage().map(<[_]>::to_vec));
-    }
-    let records = match &read.pins {
-        Some(pins) => view.read_wanted(|record| pins.wants(record)),
-        None => view.read(),
-    };
-    records
-        .map(Some)
-        .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))
-}
-
-/// The records of an embedded store that this command may answer from.
-///
-/// Every lane, audit and export that reads a store comes through here, so
-/// this is where an eviction (`eg forget-repo`) holds. A store re-emits the
-/// commit snapshots of an evicted repository for the reads that name a
-/// commit ([`HistoryRead::names_commits`]); every other read drops them.
-#[cfg(feature = "embedded-aletheiadb")]
-fn read_store_records(sink: &EmbeddedAletheiaSink) -> Result<Vec<GraphRecord>> {
-    let records = read_stored_records(sink)?;
-    Ok(if names_commits() {
-        records
-    } else {
-        crate::repo_evict::without_evicted_snapshots(records)
-    })
-}
-
-/// Reads every record of an embedded store under this command's
-/// [`HistoryRead`] (budget-checked before the rebuild), with the commit
-/// snapshots of evicted repositories.
-#[cfg(feature = "embedded-aletheiadb")]
-fn read_stored_records(sink: &EmbeddedAletheiaSink) -> Result<Vec<GraphRecord>> {
-    let read_err = |e| anyhow::anyhow!("failed to read from embedded store: {e}");
-    let Some(read) = selected_history_read() else {
-        return sink.read_all_records().map_err(read_err);
-    };
-    if let Some(planned) = sink.plan_read(&read.view).map_err(read_err)?
-        && let Some(records) = read_planned(planned, &read)?
-    {
-        return Ok(records);
-    }
-    let physical = sink.read_all_records_physical().map_err(read_err)?;
-    if let Some(pins) = &read.pins {
-        return Ok(pins.versions(physical));
-    }
-    check_window(&physical, &read)?;
-    check_budget(
-        crate::history_delta::planned_emission(&physical, &read.view),
-        &read,
-    )?;
-    history_window::note_coverage(crate::history_delta::window_coverage(&physical, &read.view));
-    Ok(crate::history_delta::materialize_in_store_order_with(
-        physical, &read.view,
-    ))
 }
 
 /// Loads query records for a targeted lane, using the sidecar index (issue #447)
@@ -972,80 +948,101 @@ pub(crate) fn load_drift_records(graph: &Path, limit: usize) -> Result<Vec<Graph
     indexed().map_or_else(|| load_records_from_jsonl(graph), Ok)
 }
 
-/// Refuses a `--data-dir` that is missing, empty or not a store, before a read
-/// copies and opens it.
+/// Why `data_dir` is not a store that this version reads: the code of a script,
+/// and the words for a person with the way out.
 #[cfg(feature = "embedded-aletheiadb")]
-pub(crate) fn validate_existing_embedded_store(data_dir: &Path) -> Result<()> {
-    match fs::read_dir(data_dir) {
+pub(crate) fn no_store(data_dir: &Path) -> (&'static str, String) {
+    let dir = data_dir.display();
+    let first = format!("run `eg init <repository> --data-dir {dir}` first");
+    let entry = fs::read_dir(data_dir).map(|mut entries| entries.next().is_some());
+    match entry {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            anyhow::bail!(
-                "error: embedded store not found at {} - \
-                 run `eg ingest --adapter embedded --data-dir <path>` first",
-                data_dir.display()
-            );
+            let message = format!("embedded store not found at {dir} - {first}");
+            return ("store_not_found", message);
         }
-        Ok(mut entries) => {
-            if entries.next().is_none() {
-                anyhow::bail!(
-                    "error: embedded store at {} is empty - \
-                     run `eg ingest --adapter embedded --data-dir <path>` first",
-                    data_dir.display()
-                );
-            }
-            if crate::engine::store::Store::is_in(data_dir) {
-                anyhow::bail!(
-                    "error: {} {}",
-                    data_dir.display(),
-                    crate::adapters::aletheiadb::ENGINE_STORE_ADVICE
-                );
-            }
-            if !holds_embedded_store(data_dir) {
-                anyhow::bail!("{}", not_a_store_message(data_dir));
-            }
+        Err(error) => {
+            let message = format!("the store at {dir} cannot be read: {error}");
+            return ("store_unreadable", message);
         }
-        Err(_) => {}
+        Ok(false) => {
+            let message = format!("embedded store at {dir} is empty - {first}");
+            return ("store_not_found", message);
+        }
+        Ok(true) => {}
     }
-    Ok(())
-}
-
-/// Whether `data_dir` has a folder that every `AletheiaDB` open creates. One is
-/// enough: a store that lost the other is damaged, and the engine reports that.
-#[cfg(feature = "embedded-aletheiadb")]
-fn holds_embedded_store(data_dir: &Path) -> bool {
-    ["wal", "indexes"]
-        .iter()
-        .any(|name| data_dir.join(name).is_dir())
-}
-
-/// The engine opens any folder as a store without records, so without this
-/// refusal a wrong `--data-dir` reads as "no such symbol".
-#[cfg(feature = "embedded-aletheiadb")]
-fn not_a_store_message(data_dir: &Path) -> String {
+    if has_old_layout(data_dir) {
+        let message = format!(
+            "{dir} is a store of an older eg, which this version does not read: \
+             run `eg init <repository> --data-dir <new directory>`. docs/cli/store-upgrade.md \
+             says what comes over"
+        );
+        return ("old_store_layout", message);
+    }
     let inner = data_dir.join(crate::project_config::default_data_dir());
-    let remedy = if holds_embedded_store(&inner) {
+    let remedy = if Store::is_in(&inner) {
         format!(
             "the store is inside it: pass `--data-dir {}`",
             inner.display()
         )
     } else {
-        "run `eg ingest --adapter embedded --data-dir <path>` first".to_owned()
+        first
     };
-    format!(
-        "error: {} is not an embedded store (no `wal` or `indexes` folder) - {remedy}",
-        data_dir.display()
-    )
+    let message = format!("{dir} is not an embedded store - {remedy}");
+    ("store_not_found", message)
 }
 
+/// Whether `data_dir` has a folder that `AletheiaDB` made there. The store of
+/// this version has those one level down.
+#[cfg(feature = "embedded-aletheiadb")]
+fn has_old_layout(data_dir: &Path) -> bool {
+    ["wal", "indexes"]
+        .iter()
+        .any(|name| data_dir.join(name).is_dir())
+}
+
+/// Refuses a `--data-dir` that is missing, empty or not a store, before a read
+/// copies and opens it.
+#[cfg(feature = "embedded-aletheiadb")]
+pub(crate) fn validate_existing_embedded_store(data_dir: &Path) -> Result<()> {
+    if Store::is_in(data_dir) {
+        return Ok(());
+    }
+    anyhow::bail!("error: {}", no_store(data_dir).1)
+}
+
+/// Refuses a `--data-dir` where a command cannot open or make a store.
+#[cfg(feature = "embedded-aletheiadb")]
+pub(crate) fn check_new_or_empty(data_dir: &Path) -> Result<()> {
+    store_refusal(data_dir).map_or(Ok(()), |why| Err(anyhow::anyhow!("error: {why}")))
+}
+
+/// Why a command cannot open or make a store in `data_dir`.
+#[cfg(feature = "embedded-aletheiadb")]
+pub(crate) fn store_refusal(data_dir: &Path) -> Option<String> {
+    (!engine_write::is_or_becomes_new(data_dir)).then(|| no_store(data_dir).1)
+}
+
+/// The records of the store in `data_dir` that this command reads
+/// ([`engine_read`]), and what it deleted when `want_retired`.
+#[cfg(feature = "embedded-aletheiadb")]
+fn read_store(data_dir: &Path, want_retired: bool) -> Result<(Vec<GraphRecord>, RetiredCode)> {
+    validate_existing_embedded_store(data_dir)?;
+    let read = engine_read::selected(data_dir).with_context(|| {
+        format!(
+            "error: this command reads a graph file and not the store at {}: \
+             pass --graph <path>",
+            data_dir.display()
+        )
+    })?;
+    read.load(data_dir, want_retired)
+}
+
+/// The records of the store in `data_dir` that this command reads. It reads a
+/// private copy, so the store does not change.
 pub(crate) fn load_records_from_db(data_dir: &Path) -> Result<Vec<GraphRecord>> {
     #[cfg(feature = "embedded-aletheiadb")]
     {
-        if let Some(read) = engine_read::selected(data_dir) {
-            return Ok(read.load(data_dir, false)?.0);
-        }
-        validate_existing_embedded_store(data_dir)?;
-        let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
-            .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
-        read_store_records(&sink)
+        Ok(read_store(data_dir, false)?.0)
     }
     #[cfg(not(feature = "embedded-aletheiadb"))]
     {
@@ -1054,30 +1051,19 @@ pub(crate) fn load_records_from_db(data_dir: &Path) -> Result<Vec<GraphRecord>> 
     }
 }
 
-/// [`load_records_from_db`] with the commit snapshots of evicted
-/// repositories: for `eg forget-repo` itself, whose plan discloses them, and
-/// for `eg init`, which must not take an evicted history for a missing one.
-#[cfg(feature = "embedded-aletheiadb")]
-pub(crate) fn load_records_with_evicted_history(data_dir: &Path) -> Result<Vec<GraphRecord>> {
-    validate_existing_embedded_store(data_dir)?;
-    let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
-        .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
-    read_stored_records(&sink)
-}
-
 /// What a working-tree refresh retired from an embedded store, which the
 /// serving read drops: the last version of each retired code node, and the
 /// attribution parents of tombstoned records (issue #585), so a deleted row
 /// can still be attributed to its repository for `--repo` scoping.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct RetiredCode {
-    /// See `EmbeddedAletheiaSink::read_retired_code_nodes`.
+    /// The last version of each code node that is gone.
     pub nodes: Vec<GraphRecord>,
-    /// See `EmbeddedAletheiaSink::tombstoned_record_parents`.
+    /// What contained each record that is gone, by record ID.
     pub parents: BTreeMap<String, String>,
-    /// The commit that deleted a node, and its time, by record ID. Only the
-    /// new store knows it without the history of the node.
-    pub commits: BTreeMap<String, (String, String)>,
+    /// What deleted a node, by record ID. Only the new store knows it without
+    /// the history of the node.
+    pub deletions: BTreeMap<String, crate::query::SymbolDeletion>,
 }
 
 /// [`load_records_selected`] plus, when `want_retired`, the [`RetiredCode`]
@@ -1120,55 +1106,11 @@ fn load_records_with_retired_from_db(
 ) -> Result<(Vec<GraphRecord>, RetiredCode)> {
     #[cfg(feature = "embedded-aletheiadb")]
     {
-        if let Some(read) = engine_read::selected(data_dir) {
-            return read.load(data_dir, want_retired);
-        }
-        validate_existing_embedded_store(data_dir)?;
-        let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
-            .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
-        let records = read_store_records(&sink)?;
-        let retired = if want_retired {
-            let read_err = |e| anyhow::anyhow!("failed to read from embedded store: {e}");
-            RetiredCode {
-                nodes: sink.read_retired_code_nodes().map_err(read_err)?,
-                parents: sink.tombstoned_record_parents().map_err(read_err)?,
-                commits: BTreeMap::new(),
-            }
-        } else {
-            RetiredCode::default()
-        };
-        Ok((records, retired))
+        read_store(data_dir, want_retired)
     }
     #[cfg(not(feature = "embedded-aletheiadb"))]
     {
         let _ = (data_dir, want_retired);
-        anyhow::bail!("--data-dir requires the embedded-aletheiadb feature")
-    }
-}
-
-/// Reads the tombstoned-record → attribution-parent map from an embedded
-/// store (issue #234 `--repo` scoping).
-///
-/// The current-state read suppresses tombstoned edge and node records, so a
-/// scoped producer-drift run cannot resolve a deletion tombstone's
-/// `deleted_id` from the record slice alone; this recovers the edge sources
-/// and containment parents the append-only store still holds. Callers
-/// honouring the read-only guarantee must pass the same throwaway store copy
-/// they load records from.
-pub(crate) fn load_tombstoned_record_parents_from_db(
-    data_dir: &Path,
-) -> Result<BTreeMap<String, String>> {
-    #[cfg(feature = "embedded-aletheiadb")]
-    {
-        validate_existing_embedded_store(data_dir)?;
-        let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
-            .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
-        sink.tombstoned_record_parents()
-            .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))
-    }
-    #[cfg(not(feature = "embedded-aletheiadb"))]
-    {
-        let _ = data_dir;
         anyhow::bail!("--data-dir requires the embedded-aletheiadb feature")
     }
 }
@@ -1209,352 +1151,6 @@ pub(crate) fn readonly_audit_store(
     #[cfg(not(feature = "embedded-aletheiadb"))]
     {
         Ok((data_dir.to_path_buf(), None))
-    }
-}
-
-/// Loads records from an embedded `--data-dir` store without mutating it (issue #82).
-///
-/// The embedded engine re-persists its index files on open, so a freshness check
-/// that opened the live store directly would modify it — violating the read-only
-/// guarantee. The base loader reads a private copy, leaving the original
-/// byte-for-byte untouched.
-pub(crate) fn load_records_from_data_dir_readonly(data_dir: &Path) -> Result<Vec<GraphRecord>> {
-    #[cfg(feature = "embedded-aletheiadb")]
-    {
-        // The base loader already reads a private copy (`open_read_snapshot`).
-        load_records_from_db(data_dir)
-    }
-    #[cfg(not(feature = "embedded-aletheiadb"))]
-    {
-        let _ = data_dir;
-        anyhow::bail!("--data-dir requires the embedded-aletheiadb feature")
-    }
-}
-
-/// Loads records from an embedded store, additionally retaining every
-/// superseded non-temporal log observation (issue #363).
-///
-/// Mirrors [`load_records_from_db`] but calls
-/// [`EmbeddedAletheiaSink::read_all_records_log_retained`], so the `--data-dir`
-/// log-signature coalescers (#326 `log-deltas`, #324 `error-context`) see the
-/// duplicate `ErrorSignature` / `LogOccurrenceBucket` versions that differing
-/// `scan-logs` ingests append, exactly as the `--graph` path does over
-/// concatenated JSONL. Non-log kinds keep their single current-state record.
-#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(dead_code))]
-pub(crate) fn load_records_from_db_log_retained(data_dir: &Path) -> Result<Vec<GraphRecord>> {
-    #[cfg(feature = "embedded-aletheiadb")]
-    {
-        validate_existing_embedded_store(data_dir)?;
-        let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
-            .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
-        let records = sink
-            .read_all_records_log_retained()
-            .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))?;
-        check_selected_window(&records)?;
-        Ok(records)
-    }
-    #[cfg(not(feature = "embedded-aletheiadb"))]
-    {
-        let _ = data_dir;
-        anyhow::bail!("--data-dir requires the embedded-aletheiadb feature")
-    }
-}
-
-/// Log-retained record load that leaves the store byte-for-byte untouched (issue
-/// #363), for the strictly read-only `log-deltas` / `error-context` lanes.
-///
-/// Opening the embedded engine in place re-persists its on-disk index files, so
-/// this copies the store to a throwaway temporary directory and reads the
-/// log-retained view from the copy (mirrors [`load_records_from_data_dir_readonly`]).
-pub(crate) fn load_records_from_data_dir_log_retained_readonly(
-    data_dir: &Path,
-) -> Result<Vec<GraphRecord>> {
-    #[cfg(feature = "embedded-aletheiadb")]
-    {
-        validate_existing_embedded_store(data_dir)?;
-        // The base loader already reads a private copy (`open_read_snapshot`).
-        load_records_from_db_log_retained(data_dir)
-    }
-    #[cfg(not(feature = "embedded-aletheiadb"))]
-    {
-        let _ = data_dir;
-        anyhow::bail!("--data-dir requires the embedded-aletheiadb feature")
-    }
-}
-
-/// Loads query records for a transaction-time query (issue #66).
-///
-/// The `--graph` JSONL path already preserves every written line, so it is used
-/// unchanged. The embedded `--data-dir` path additionally surfaces superseded
-/// non-temporal versions so a prior store view can be reconstructed.
-pub(crate) fn load_query_records_history(
-    graph: Option<&Path>,
-    data_dir: Option<&Path>,
-) -> Result<Vec<GraphRecord>> {
-    // Config fallback (issue #261): explicit `--data-dir` > `egregore.toml`
-    // `data_dir`, and the config value applies only when the caller passed
-    // neither `--graph` nor `--data-dir` — a `--graph` file read plus a
-    // pinned store must not read as "both provided". Purely additive — only
-    // turns the `(None, None)` error into a success when a config pins a store.
-    let config_dir = config_data_dir();
-    let data_dir = match (graph, data_dir) {
-        (None, None) => config_dir.as_deref(),
-        (_, data_dir) => data_dir,
-    };
-    match (graph, data_dir) {
-        (Some(path), None) => load_records_from_jsonl(path),
-        (None, Some(dir)) => load_records_from_db_history(dir),
-        (Some(_), Some(_)) => {
-            anyhow::bail!("provide only one of --graph or --data-dir, not both")
-        }
-        (None, None) => anyhow::bail!("provide --graph <path> or --data-dir <path>"),
-    }
-}
-
-pub(crate) fn load_records_from_db_history(data_dir: &Path) -> Result<Vec<GraphRecord>> {
-    #[cfg(feature = "embedded-aletheiadb")]
-    {
-        validate_existing_embedded_store(data_dir)?;
-        let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
-            .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
-        let records = sink
-            .read_all_records_including_superseded()
-            .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))?;
-        check_selected_window(&records)?;
-        Ok(records)
-    }
-    #[cfg(not(feature = "embedded-aletheiadb"))]
-    {
-        let _ = data_dir;
-        anyhow::bail!("--data-dir requires the embedded-aletheiadb feature")
-    }
-}
-
-/// Loads the history-inclusive view from a store without mutating it (issue #85).
-///
-/// `eg evidence_freshness` is strictly read-only, but opening the embedded engine
-/// re-persists its on-disk index files. This copies the store to a throwaway
-/// temporary directory and reads the history-inclusive view from the copy, leaving
-/// the original byte-for-byte untouched (mirrors `load_records_from_data_dir_readonly`).
-pub(crate) fn load_records_from_db_history_readonly(data_dir: &Path) -> Result<Vec<GraphRecord>> {
-    #[cfg(feature = "embedded-aletheiadb")]
-    {
-        validate_existing_embedded_store(data_dir)?;
-        // The base loader already reads a private copy (`open_read_snapshot`).
-        load_records_from_db_history(data_dir)
-    }
-    #[cfg(not(feature = "embedded-aletheiadb"))]
-    {
-        let _ = data_dir;
-        anyhow::bail!("--data-dir requires the embedded-aletheiadb feature")
-    }
-}
-
-/// Like [`load_records_from_db_history`], but additionally collapses
-/// enrichment-only rewrites of a non-temporal log observation (issue #363).
-///
-/// Mirrors [`load_records_from_db_history`] but calls
-/// [`EmbeddedAletheiaSink::read_all_records_including_superseded_log_retained`],
-/// so the `--at`/`--as-of` `error-context` (#324) lane sees enrichment-only
-/// `ErrorSignature` rewrites collapsed to a single observation (never
-/// double-counted) while every non-log superseded/temporal version stays intact
-/// for valid-time reconstruction.
-#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(dead_code))]
-pub(crate) fn load_records_from_db_history_log_retained(
-    data_dir: &Path,
-) -> Result<Vec<GraphRecord>> {
-    #[cfg(feature = "embedded-aletheiadb")]
-    {
-        validate_existing_embedded_store(data_dir)?;
-        let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
-            .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
-        let records = sink
-            .read_all_records_including_superseded_log_retained()
-            .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))?;
-        check_selected_window(&records)?;
-        Ok(records)
-    }
-    #[cfg(not(feature = "embedded-aletheiadb"))]
-    {
-        let _ = data_dir;
-        anyhow::bail!("--data-dir requires the embedded-aletheiadb feature")
-    }
-}
-
-/// History-inclusive, log-retained record load that leaves the store
-/// byte-for-byte untouched (issue #363), for the strictly read-only
-/// `error-context --at`/`--as-of` lane.
-///
-/// Opening the embedded engine in place re-persists its on-disk index files, so
-/// this copies the store to a throwaway temporary directory and reads the
-/// log-retained history-inclusive view from the copy (mirrors
-/// [`load_records_from_db_history_readonly`]). The only difference from that
-/// function is the underlying read: enrichment-only log rewrites are collapsed
-/// (see [`load_records_from_db_history_log_retained`]).
-pub(crate) fn load_records_from_db_history_log_retained_readonly(
-    data_dir: &Path,
-) -> Result<Vec<GraphRecord>> {
-    #[cfg(feature = "embedded-aletheiadb")]
-    {
-        validate_existing_embedded_store(data_dir)?;
-        // The base loader already reads a private copy (`open_read_snapshot`).
-        load_records_from_db_history_log_retained(data_dir)
-    }
-    #[cfg(not(feature = "embedded-aletheiadb"))]
-    {
-        let _ = data_dir;
-        anyhow::bail!("--data-dir requires the embedded-aletheiadb feature")
-    }
-}
-
-/// History-inclusive record load for the strictly read-only evidence-freshness
-/// command. `--graph` is already read-only; `--data-dir` reads a throwaway copy.
-pub(crate) fn load_evidence_freshness_records(
-    graph: Option<&Path>,
-    data_dir: Option<&Path>,
-) -> Result<Vec<GraphRecord>> {
-    // Config fallback (issue #261): explicit `--data-dir` > `egregore.toml`
-    // `data_dir`, and the config value applies only when the caller passed
-    // neither `--graph` nor `--data-dir` — a `--graph` file read plus a
-    // pinned store must not read as "both provided". Purely additive — only
-    // turns the `(None, None)` error into a success when a config pins a store.
-    let config_dir = config_data_dir();
-    let data_dir = match (graph, data_dir) {
-        (None, None) => config_dir.as_deref(),
-        (_, data_dir) => data_dir,
-    };
-    match (graph, data_dir) {
-        (Some(path), None) => load_records_from_jsonl(path),
-        (None, Some(dir)) => load_records_from_db_history_readonly(dir),
-        (Some(_), Some(_)) => {
-            anyhow::bail!("provide only one of --graph or --data-dir, not both")
-        }
-        (None, None) => anyhow::bail!("provide --graph <path> or --data-dir <path>"),
-    }
-}
-
-#[cfg(all(test, feature = "embedded-aletheiadb"))]
-mod tests {
-    use super::*;
-    use crate::adapters::GraphSink;
-    use crate::adapters::read_snapshot_opens_for_test;
-    use crate::graph_index::Selector;
-    use crate::ir::{SourceSpan, stable_id};
-
-    fn symbol(id: &str, name: &str) -> GraphRecord {
-        GraphRecord::symbol(
-            id.to_owned(),
-            "function",
-            "src/lib.rs".to_owned(),
-            SourceSpan {
-                start_byte: 0,
-                end_byte: 10,
-                start_line: 1,
-                end_line: 1,
-                start_column: None,
-                end_column: None,
-            },
-            name.to_owned(),
-            format!("fn {name}"),
-        )
-    }
-
-    /// A store holding one live symbol and one symbol a tombstone retired.
-    fn store_with_retired_symbol(data_dir: &Path) -> (String, String) {
-        let live = stable_id(&["node", "symbol", "src/lib.rs", "stays"]);
-        let retired = stable_id(&["node", "symbol", "src/lib.rs", "goes"]);
-        let mut sink = EmbeddedAletheiaSink::open(data_dir).expect("store opens");
-        sink.write_record(&symbol(&live, "stays"))
-            .expect("live symbol writes");
-        sink.write_record(&symbol(&retired, "goes"))
-            .expect("retired symbol writes");
-        sink.write_record(&GraphRecord::Tombstone {
-            id: stable_id(&["tombstone", &retired, "refresh"]),
-            schema_version: crate::ir::SCHEMA_VERSION,
-            deleted_id: retired.clone(),
-            summary: "retired by refresh".to_owned(),
-            producer: None,
-        })
-        .expect("tombstone writes");
-        (live, retired)
-    }
-
-    /// `query symbol --data-dir` reads its records AND the retired code
-    /// nodes from ONE private store snapshot: one copy, one engine open, per
-    /// answer — and both reads return exactly what two separate snapshots
-    /// of the same store returned.
-    #[test]
-    fn records_and_retired_nodes_come_from_one_snapshot() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let data_dir = temp.path().join("store");
-        let (live, retired) = store_with_retired_symbol(&data_dir);
-
-        let expected_records = load_records_from_db(&data_dir).expect("records load");
-        let expected_retired = EmbeddedAletheiaSink::open_read_snapshot(&data_dir)
-            .expect("snapshot opens")
-            .read_retired_code_nodes()
-            .expect("retired nodes read");
-        let expected_parents = EmbeddedAletheiaSink::open_read_snapshot(&data_dir)
-            .expect("snapshot opens")
-            .tombstoned_record_parents()
-            .expect("parents read");
-        assert!(expected_records.iter().any(|r| r.id() == live));
-        assert!(expected_retired.iter().any(|r| r.id() == retired));
-
-        let before = read_snapshot_opens_for_test();
-        let (records, retired_nodes) =
-            load_records_with_retired_selected(None, Some(&data_dir), &[Selector::Whole], true)
-                .expect("combined load");
-        assert_eq!(
-            read_snapshot_opens_for_test() - before,
-            1,
-            "one snapshot per answer"
-        );
-        assert_eq!(records, expected_records);
-        assert_eq!(retired_nodes.nodes, expected_retired);
-        // The tombstoned-record parents (issue #585 `--repo` attribution of
-        // deleted rows) come from the same snapshot read.
-        assert_eq!(retired_nodes.parents, expected_parents);
-    }
-
-    /// Lanes that never read retired nodes (`--at`, `--as-of`) skip that
-    /// read, and still open the store once.
-    #[test]
-    fn retired_read_is_skipped_when_not_wanted() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let data_dir = temp.path().join("store");
-        store_with_retired_symbol(&data_dir);
-
-        let expected_records = load_records_from_db(&data_dir).expect("records load");
-        let before = read_snapshot_opens_for_test();
-        let (records, retired_nodes) =
-            load_records_with_retired_selected(None, Some(&data_dir), &[Selector::Whole], false)
-                .expect("combined load");
-        assert_eq!(read_snapshot_opens_for_test() - before, 1);
-        assert_eq!(records, expected_records);
-        assert_eq!(retired_nodes, RetiredCode::default());
-    }
-
-    /// A `--graph` file already carries every retired node on its own
-    /// lines, so the combined load returns none and opens no store.
-    #[test]
-    fn graph_file_load_has_no_retired_nodes_and_opens_no_store() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let graph = temp.path().join("graph.jsonl");
-        let record = symbol(&stable_id(&["node", "symbol", "src/lib.rs", "f"]), "f");
-        fs::write(
-            &graph,
-            format!("{}\n", serde_json::to_string(&record).expect("serialize")),
-        )
-        .expect("graph writes");
-
-        let before = read_snapshot_opens_for_test();
-        let (records, retired_nodes) =
-            load_records_with_retired_selected(Some(&graph), None, &[Selector::Whole], true)
-                .expect("combined load");
-        assert_eq!(read_snapshot_opens_for_test(), before);
-        assert_eq!(records, vec![record]);
-        assert_eq!(retired_nodes, RetiredCode::default());
     }
 }
 

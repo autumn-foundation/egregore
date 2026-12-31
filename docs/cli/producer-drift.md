@@ -9,8 +9,8 @@ this verb reports exactly which records that has already happened to.
 
 > **Read-only reproducibility report, never a truth claim.** Drift means
 > re-extraction with this binary *could* produce different records; it is
-> never proof the recorded facts are wrong. Nothing is re-extracted,
-> re-embedded, or mutated (re-scan is `eg refresh`, issue #167), and no trust
+> never proof the recorded facts are wrong. Nothing is re-extracted
+> or mutated (re-scan is `eg refresh`, issue #167), and no trust
 > policy is enforced — whether a producer revision is trustworthy stays an
 > operator decision.
 

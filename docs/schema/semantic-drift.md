@@ -4,15 +4,13 @@
 `SEMANTIC_SCHEMA_VERSION = 1`; removing or renaming fields, changing stable ID
 inputs, or changing metric semantics requires `semantic:v2:` records.
 
-**Source of truth:** This document. `src/ir.rs`, `src/embeddings.rs`,
-`src/daemon.rs`, and `tests/integration/semantic_drift.rs` must conform to it.
+**Source of truth:** This document. `src/ir.rs`, `src/embeddings.rs`
+and `tests/integration/semantic_drift.rs` must conform to it.
 
 **Related documents:**
 - Vision PRD: [`docs/prd/0000-egregore-vision.md`](../prd/0000-egregore-vision.md)
 - Code graph PRD: [`docs/prd/0001-codebase-knowledge-graph.md`](../prd/0001-codebase-knowledge-graph.md)
 - Agent-memory edge registry: [`docs/schema/agent-memory.md`](agent-memory.md)
-- Daemon query contract: [`docs/schema/daemon-query.md`](daemon-query.md)
-- Daemon design: [`docs/plans/2026-05-17-egregore-daemon-design.md`](../plans/2026-05-17-egregore-daemon-design.md)
 
 ## 1 - Domain Identity
 
@@ -33,7 +31,7 @@ Semantic node kinds:
 | Kind | Status | Notes |
 |------|--------|-------|
 | `SemanticDrift` | active | Drift measurement between a prior code graph observation and a later target. No `eg` command writes these records (issue #675): `eg` validates, stores and queries them, but an external producer must supply them. |
-| `EmbeddingModel` | active | Persisted identity of the model that produced a store's queryable vector index (issue #104), carrying the full `EmbeddingModel` identity in an additive `embedding_model` node payload. Written by every `--embed` path (`eg ingest`, `eg refresh`, `eg watch`); read by the `eg query semantic` vector-space compatibility gate and reported by `eg inspect --data-dir`. The record ID is derived from the identity tuple, so the same model collapses onto one record while a different model leaves a second — which is what makes a mixed-space index detectable. Repo-agnostic, edge-less by design (not an orphan-checked kind), and refused by `eg forget` like every other semantic-domain record: the remedy for a wrong identity is re-ingest, never mutation. Still also reserved as the `MEASURED_BY` target. See [`docs/cli/semantic-index-identity.md`](../cli/semantic-index-identity.md). |
+| `EmbeddingModel` | reserved | The identity of an embedding model, as the target of `MEASURED_BY`. No `eg` command writes it: a store holds no vectors, so it has no model to name (issue #104). |
 | `EmbeddingVector` | reserved | Optional persisted vector record if vectors become first-class records. |
 
 ## 2 - Trust Class
@@ -125,8 +123,7 @@ Once written, the record body for a stable ID is immutable.
 
 ## 6 - Edge Contract
 
-Semantic drift edges live in the agent-memory edge registry and are enforced by
-the daemon write applier:
+Semantic drift edges live in the agent-memory edge registry:
 
 | Label | Source | Target | Required | Notes |
 |-------|--------|--------|----------|-------|
@@ -134,8 +131,7 @@ the daemon write applier:
 | `DRIFTS_PRIOR` | `SemanticDrift` | `codegraph:` File or Symbol | yes | Prior target matching `prior_record_id`. |
 | `MEASURED_BY` | `SemanticDrift` | `EmbeddingModel` | reserved | Optional once model records are materialized. |
 
-If `prior_record_id` or the `DRIFTS_PRIOR` target is not a code graph File or
-Symbol, the daemon returns `drift_prior_target_mismatch`.
+`prior_record_id` and the `DRIFTS_PRIOR` target are a code graph File or Symbol.
 
 ## 7 - Redaction
 
@@ -156,13 +152,7 @@ A deterministic replay fixture must prove:
 
 ## 9 - Coordination Notes
 
-- Issue #2: daemon query responses for `drift_top_n` expose the structured
-  semantic fields and score as a JSON number.
 - Issue #3: `semantic:v1:` is a separate domain namespace.
-- Issue #5: Problem Details include `drift_prior_target_mismatch` and
-  `drift_record_immutable`.
-- Issue #6: daemon ingestion validates the semantic edge registry.
-- Issue #10: the future `drift` query verb is reserved and should reuse the
-  same result shape as `drift_top_n`.
+- Issue #10: the future `drift` query verb is reserved.
 - Issue #12: redaction remains handle/policy-version based; drift records must
   not introduce raw unredacted payload fields.

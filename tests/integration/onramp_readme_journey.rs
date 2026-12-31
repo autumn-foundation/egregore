@@ -15,8 +15,7 @@
 //!
 //! Deviations from the README, recorded rather than hidden:
 //!
-//! - `cargo run --` becomes `egregore`, the binary under test, and `init` gets
-//!   `--no-embed`, because this harness runs offline;
+//! - `cargo run --` becomes `egregore`, the binary under test;
 //! - a placeholder is filled in when it stands for a name of the reader's own
 //!   code, or a commit. A command that still holds one is a form, not a command;
 //! - commands are skipped with a reason ([`skip_reason`]) when they need the
@@ -113,9 +112,9 @@ fn skip_reason(command: &str) -> Option<&'static str> {
         Some("needs the model")
     } else if has("import github") {
         Some("needs the network")
-    } else if has("--watch") || has("daemon start") || has("egregore mcp") {
+    } else if has("--watch") || has("egregore serve") || has("egregore mcp") {
         Some("runs until it is stopped")
-    } else if has("import-codex") || has("import-traj") || has("agent-memory.jsonl") {
+    } else if has("import-codex") || has("import-traj") || has(" ingest agent") {
         Some("the reader's own file")
     } else if has("evidence-freshness") {
         Some("asks about agent notes, and a new store has none")
@@ -143,7 +142,7 @@ fn every_readme_command_answers_on_a_fresh_repository() {
     let mut ran = 0;
     let mut documented = 0;
     for recipe in recipes_in(&[("README.md", README)]) {
-        let mut runnable = recipe
+        let runnable = recipe
             .command
             .replace("cargo run -- ", "egregore ")
             .replace("<commit-sha>", &head)
@@ -152,9 +151,6 @@ fn every_readme_command_answers_on_a_fresh_repository() {
             .replace("<name>", "scan_repository")
             .replace("<symbol>", "scan_repository")
             .replace("<path/to/file.rs>", "src/lib.rs");
-        if runnable.starts_with("egregore init ") {
-            runnable.push_str(" --no-embed");
-        }
         let log = |outcome: &str| {
             eprintln!(
                 "onramp readme / {}: {} -> {outcome}",

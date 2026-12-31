@@ -49,9 +49,6 @@ mod context_pack;
 mod cost;
 mod coupling;
 mod cycles;
-mod daemon;
-#[cfg(feature = "embedded-aletheiadb")]
-mod daemon_corpus;
 mod dead_code;
 mod debt_markers;
 mod decide;
@@ -70,7 +67,13 @@ mod drift_reach;
 mod dropped_errors;
 mod effects;
 #[cfg(feature = "embedded-aletheiadb")]
+mod engine_forget;
+#[cfg(feature = "embedded-aletheiadb")]
 mod engine_read;
+#[cfg(feature = "embedded-aletheiadb")]
+mod engine_refresh;
+#[cfg(feature = "embedded-aletheiadb")]
+pub(crate) mod engine_write;
 mod error_context;
 mod error_owners;
 mod eval;
@@ -123,14 +126,9 @@ mod recency;
 mod record_budget;
 mod records;
 mod redaction_audit;
-#[cfg(all(feature = "embedded-aletheiadb", feature = "embeddings"))]
-mod reembed_cmd;
-#[cfg(feature = "embedded-aletheiadb")]
-mod refresh_history;
 #[cfg(feature = "embedded-aletheiadb")]
 mod refresh_watch_cmd;
 mod rename_slips;
-mod repair_cmd;
 mod repos;
 mod resolve;
 mod resolve_frames;
@@ -140,7 +138,6 @@ mod risk_markers;
 mod scan;
 mod scan_logs;
 mod schema;
-mod schema_constraints;
 pub(crate) mod semantic;
 mod stability;
 mod stale_mentions;
@@ -179,6 +176,7 @@ mod path;
 mod who_imports;
 // Appended (issue #471); kept at the end to minimize cross-lane merge conflicts.
 mod who_constructs;
+mod who_matches;
 // Appended (issue #248); kept at the end to minimize cross-lane merge conflicts.
 mod forget_repo;
 // Appended (issue #112); kept at the end to minimize cross-lane merge conflicts.
@@ -199,6 +197,8 @@ mod diagram;
 mod suppressions;
 // Appended (issue #154); kept at the end to minimize cross-lane merge conflicts.
 mod similar;
+// Search by meaning over either kind of store.
+mod meaning;
 
 pub(crate) use advisories::*;
 pub(crate) use advisory_paths::*;
@@ -225,10 +225,6 @@ pub(crate) use context::*;
 pub(crate) use cost::*;
 pub(crate) use coupling::*;
 pub(crate) use cycles::*;
-#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
-pub(crate) use daemon::*;
-#[cfg(feature = "embedded-aletheiadb")]
-pub(crate) use daemon_corpus::*;
 pub(crate) use dead_code::*;
 pub(crate) use debt_markers::*;
 pub(crate) use decide::*;
@@ -292,8 +288,6 @@ pub(crate) use recency::*;
 pub(crate) use records::*;
 pub(crate) use redaction_audit::*;
 pub(crate) use rename_slips::*;
-#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
-pub(crate) use repair_cmd::*;
 pub(crate) use repos::*;
 pub(crate) use resolve::*;
 pub(crate) use resolve_frames::*;
@@ -303,7 +297,6 @@ pub(crate) use risk_markers::*;
 pub(crate) use scan::*;
 pub(crate) use scan_logs::*;
 pub(crate) use schema::*;
-pub(crate) use schema_constraints::*;
 #[cfg_attr(not(feature = "embeddings"), allow(unused_imports))]
 pub(crate) use semantic::*;
 pub(crate) use stability::*;
@@ -340,6 +333,7 @@ pub(crate) use path::*;
 pub(crate) use who_imports::*;
 // Appended (issue #471); kept at the end to minimize cross-lane merge conflicts.
 pub(crate) use who_constructs::*;
+pub(crate) use who_matches::*;
 // Appended (issue #248); kept at the end to minimize cross-lane merge conflicts.
 #[cfg(feature = "embedded-aletheiadb")]
 pub(crate) use forget_repo::*;
@@ -377,7 +371,7 @@ use serde::Serialize;
 
 use self::record_budget::BudgetedSection;
 #[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
-use crate::{adapters::ingest_records, scan_repository_history_with_override};
+use crate::scan_repository_history_with_override;
 use crate::{
     adapters::{
         DanglingCitationPolicy, DryRunSink, ingest_records_with_policy, records_from_jsonl,
@@ -401,19 +395,8 @@ use crate::{
     traj::{self, ImportOptions},
 };
 
-#[cfg(feature = "embedded-aletheiadb")]
-use crate::adapters::EmbeddedAletheiaSink;
 #[cfg(feature = "embeddings")]
-use crate::adapters::SemanticMatch;
-#[cfg(feature = "embedded-aletheiadb")]
-#[cfg(feature = "embedded-aletheiadb")]
-use crate::adapters::{AdapterError, STORE_CONTENDED_CODE};
-#[cfg(feature = "embedded-aletheiadb")]
-use crate::daemon::{DaemonClient, DaemonConfig};
-#[cfg(feature = "embedded-aletheiadb")]
-use crate::incremental::scan_repository_incremental_excluding;
-#[cfg(feature = "embedded-aletheiadb")]
-use crate::repair;
+pub(crate) use meaning::SemanticMatch;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -964,23 +947,18 @@ pub(crate) enum Commands {
         #[arg(long)]
         as_of: Option<String>,
     },
-    /// Incrementally refresh an ingested store from working-tree edits.
+    /// Bring a store up to date with the repository.
     ///
-    /// Reuses the incremental file-cache (BLAKE3 per-file hashes) and the
-    /// tombstone-aware embedded re-ingest to update only changed/added/removed
-    /// files, leaving all other graph records (agent-memory, project, artifact,
-    /// verification) completely untouched.
+    /// Reads the files that changed since the last run and leaves the reports
+    /// (agent memory, tasks, artifacts, checks) as they are. An empty
+    /// directory becomes a new store. A missing one ends the command with
+    /// exit code 2 and `no_prior_scan` on stderr: run `eg init` first.
     ///
     /// Shortest workflow (`docs/cli/refresh.md`):
     ///   1. `eg init <repo> --data-dir .egregore`
     ///   2. (edit source files …)
     ///   3. `eg refresh <repo> --data-dir .egregore`
     ///   4. `eg query symbol <name> --data-dir .egregore`
-    ///
-    /// Precondition failures (exit 2, machine-readable JSON to stderr):
-    ///   `{"code":"no_prior_scan"}` — `--data-dir` does not exist; run step 1 first.
-    ///   `{"code":"repository_identity_mismatch"}` — cache was built for a different
-    ///     repository; delete `<data-dir>/codegraph-cache.json` and re-run from step 1.
     ///
     /// When `HEAD` has moved past the store's history tip, the new commits are
     /// appended to the history too (`--no-history` turns that off).
@@ -996,30 +974,21 @@ pub(crate) enum Commands {
         /// Defaults to the `data_dir` pinned in `egregore.toml`, else `.egregore`.
         #[arg(long)]
         data_dir: Option<PathBuf>,
-        /// Incremental scan cache path.
-        /// Defaults to `<data-dir>/codegraph-cache.json`.
-        #[arg(long)]
+        /// Has no effect: a store says itself what changed. Older scripts pass
+        /// it.
+        #[arg(long, hide = true)]
         cache: Option<PathBuf>,
         /// Output format for the refresh report (rebuilt / reused / tombstoned counts).
         #[arg(long, default_value = "text")]
         format: OutputFormat,
-        /// Refresh semantic embeddings for changed file and symbol nodes.
-        ///
-        /// Without this flag, structural records are updated but the semantic index
-        /// retains embeddings for any nodes whose source has since changed.
-        /// See `docs/cli/refresh.md` for the documented embedding-refresh workflow.
+        /// Has no effect: a search by meaning makes its own vectors. Older
+        /// scripts pass it.
         #[cfg(feature = "embeddings")]
-        #[arg(long)]
+        #[arg(long, hide = true)]
         embed: bool,
-        /// Embedding model identifier for `--embed`.
-        ///
-        /// Precedence: `--embed-model` \> `[embeddings].model` in `egregore.toml`
-        /// \> built-in default. The resolved model is what the embedder loads
-        /// and what the store's vector-index identity records; writing into an
-        /// index built by a different model is refused rather than blending
-        /// two vector spaces (issue #104).
+        /// Has no effect, as `--embed`.
         #[cfg(feature = "embeddings")]
-        #[arg(long)]
+        #[arg(long, hide = true)]
         embed_model: Option<String>,
         /// Keep source-embedded secrets in raw form instead of redacting them.
         #[arg(long)]
@@ -1046,43 +1015,10 @@ pub(crate) enum Commands {
         #[arg(long, requires = "watch", value_parser = clap::value_parser!(u64).range(1..))]
         max_refreshes: Option<u64>,
     },
-    /// Re-embed an `--embed` store under a different local embedding model
-    /// without re-scanning sources (issue #167).
-    ///
-    /// Every node that already carries a persisted `embedding` vector is
-    /// re-embedded with the target model; the `#104` vector-index identity
-    /// record is superseded in the same transaction, and the vector index is
-    /// rebuilt when the dimension changes. No source scan, no graph
-    /// re-extraction, no remote embedding service: the target model must
-    /// already be available locally (a local directory, or a Hugging Face id
-    /// present in the local HF cache) — it is never downloaded.
-    ///
-    /// Machine-readable report on `--format json` (`candidates`,
-    /// `reembedded`, `skipped`, `failed` counts); exit `12` when the model is
-    /// not available locally, `13` for `--dry-run` with work remaining, `14`
-    /// when the store has nothing to migrate. See `docs/cli/re-embed.md`.
-    #[cfg(all(feature = "embedded-aletheiadb", feature = "embeddings"))]
-    #[command(name = "re-embed")]
-    Reembed {
-        /// Embedded `AletheiaDB` data directory holding the `--embed` store.
-        #[arg(long)]
-        data_dir: PathBuf,
-        /// Re-embed target model: a local model directory, or a Hugging Face
-        /// model id resolved from the local HF cache only (never downloaded).
-        #[arg(long)]
-        model: String,
-        /// Output format for the re-embed report.
-        #[arg(long, default_value = "json")]
-        format: OutputFormat,
-        /// Plan without mutating: prints the candidate count and target model,
-        /// exits `13` while work remains, leaves the store byte-identical.
-        #[arg(long)]
-        dry_run: bool,
-    },
-    /// Inspect a graph JSONL file, an embedded store, or a running daemon.
+    /// Inspect a graph JSONL file or a store.
     ///
     /// `--data-dir` alone reads an embedded `AletheiaDB` store directly — no
-    /// daemon, no network, no embeddings — and reports totals plus
+    /// network, no embeddings — and reports totals plus
     /// per-domain/per-kind/per-schema-version counts grouped by trust class
     /// (issue #125). The read is strictly read-only and the output is
     /// byte-identical across runs on an unchanged store. Unknown
@@ -1092,23 +1028,19 @@ pub(crate) enum Commands {
     Inspect {
         /// Graph JSONL path to inspect.
         graph: Option<PathBuf>,
-        /// Route the inspection through the running daemon (requires --data-dir, conflicts with graph).
-        #[cfg(feature = "embedded-aletheiadb")]
-        #[arg(long, requires = "data_dir", conflicts_with = "graph")]
-        daemon: bool,
         /// Embedded `AletheiaDB` data directory.
         #[arg(long, conflicts_with = "graph")]
         data_dir: Option<PathBuf>,
         /// Output format.
         ///
-        /// Defaults to `text` for graph JSONL and daemon inspection, and to
+        /// Defaults to `text` for graph JSONL, and to
         /// newline-delimited `json` for embedded `--data-dir` inspection.
         #[arg(long)]
         format: Option<OutputFormat>,
     },
     /// Catalog a store's repositories with the selectors that scope repository-scoped queries (issue #193).
     ///
-    /// Reads an embedded `--data-dir` store directly — no daemon, no network,
+    /// Reads an embedded `--data-dir` store directly — no network,
     /// no embeddings — and lists every live repository with its stable record
     /// ID, its `identity_source`, the human-usable scope selector the `--repo`
     /// query lanes accept verbatim, a node count, and a recency hint. The
@@ -1266,29 +1198,15 @@ pub(crate) enum Commands {
         /// Graph JSONL path to index.
         graph: PathBuf,
     },
-    /// Bootstrap a repository into an embedded store in one command (issue #229).
+    /// Make a store of a repository, or bring it up to date (issue #229).
     ///
-    /// Runs the current-tree scan, embedded ingest with semantic embeddings
-    /// (on by default; pass `--no-embed` to skip loudly), Git history replay,
-    /// and history ingest end-to-end into a single embedded `AletheiaDB` data
-    /// directory, then prints a machine-readable bootstrap report. This is
-    /// the one-command equivalent of the manual onboarding sequence:
-    /// `eg scan` → `eg ingest --embed` → `eg scan-history` → `eg ingest`.
-    /// Fully offline except for the one-time embedding-model download.
+    /// Writes the commits of the main line, the oldest first, and then what the
+    /// working tree has besides them. It only reads Git. Each `eg query` lane,
+    /// `eg mcp` and `eg serve` read the store. `--data-dir` names a new directory
+    /// or a store that `eg init` made.
     ///
-    /// History replay reads Git objects read-only and never mutates the
-    /// working tree or Git state. Intermediate graph JSONL lives in a system
-    /// temporary directory, never in the repository being bootstrapped.
-    ///
-    /// Idempotent: a second `init` on an unchanged repository converges to a
-    /// no-op, exits with code 3, and reports `status: "already_current"`.
-    /// Optional stages (embeddings, history) may be skipped or partially
-    /// fail — the report names every stage and the store stays non-corrupt —
-    /// while required-stage failures print the report before exiting 1.
-    /// A refusal before any write (embedding-index identity
-    /// conflict) exits 2 and leaves the store untouched.
-    ///
-    /// See `docs/cli/init.md`.
+    /// A second call writes what changed. When nothing did, it exits with code 3
+    /// and reports `status: "already_current"`. See `docs/cli/init.md`.
     Init {
         /// Working-tree path of the repository to bootstrap.
         #[arg(default_value = ".")]
@@ -1299,30 +1217,17 @@ pub(crate) enum Commands {
         /// Output format for the bootstrap report.
         #[arg(long, default_value = "json")]
         format: OutputFormat,
-        /// Skip semantic embedding generation (loudly reported in the report).
+        /// No effect: a search by meaning makes its own vectors. Older scripts
+        /// pass it.
         #[cfg(feature = "embeddings")]
-        #[arg(long)]
+        #[arg(long, hide = true)]
         no_embed: bool,
-        /// Embedding model identifier.
-        ///
-        /// Precedence: `--embed-model` \> `[embeddings].model` in
-        /// `egregore.toml` \> built-in default. The resolved model is recorded
-        /// in the store's vector-index identity; a store whose index was
-        /// built by a different model refuses the bootstrap (issue #104).
-        #[cfg(feature = "embeddings")]
-        #[arg(long)]
-        embed_model: Option<String>,
         /// Override the auto-detected repository identity.
         #[arg(long)]
         repo_id_override: Option<String>,
-        /// Include raw literal values in scanned records.
-        #[arg(long)]
+        /// Refused: the store never keeps a secret in the source.
+        #[arg(long, hide = true)]
         raw_literals: bool,
-        /// Keep one node per code record and branch, with a version for each
-        /// change, instead of a copy per change (ADR 0025). Opt-in, for a
-        /// new store only; `eg refresh` then goes on the same way.
-        #[arg(long)]
-        history_versions: bool,
         /// Replay only the N most-recent commits reachable from HEAD
         /// (issue #519; same flag as `eg scan-history`). Without any window
         /// flag `init` replays full history.
@@ -1337,6 +1242,17 @@ pub(crate) enum Commands {
         /// End of a `<from>..<to>` revision range (`to` included).
         #[arg(long)]
         to: Option<String>,
+        /// Make an encrypted store (issue #54), in a new directory only.
+        /// Later commands find the key by themselves.
+        #[arg(long)]
+        encrypted: bool,
+        /// The key file for `--encrypted`, from `eg keygen`.
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+        /// The environment variable with the passphrase of the key file, when
+        /// it has one.
+        #[arg(long)]
+        passphrase_env: Option<String>,
     },
     /// Ingest graph JSONL through a storage adapter.
     Ingest {
@@ -1348,82 +1264,10 @@ pub(crate) enum Commands {
         /// Embedded `AletheiaDB` data directory.
         #[arg(long)]
         data_dir: Option<PathBuf>,
-        /// Create the store with encrypted-at-rest mode (issue #54).
-        ///
-        /// Creation-time opt-in only: requires a fresh `--data-dir` and
-        /// `--key-file`. There is no live migration of an existing plaintext
-        /// store, and the flags are redundant (ignored) when the store is
-        /// already encrypted — the pinned store marker governs afterwards.
-        #[cfg(feature = "embedded-aletheiadb")]
-        #[arg(long)]
-        encrypted: bool,
-        /// Key file for `--encrypted` (created with `eg keygen`).
-        ///
-        /// Without `--passphrase-env` this must be a raw 32-byte key file;
-        /// with `--passphrase-env` it must be the passphrase-wrapped AEKF file
-        /// whose passphrase lives in the named env var.
-        #[cfg(feature = "embedded-aletheiadb")]
-        #[arg(long)]
-        key_file: Option<PathBuf>,
-        /// Env var holding the passphrase for a passphrase-wrapped key file.
-        ///
-        /// Only meaningful with `--encrypted --key-file`. The passphrase is
-        /// read from the environment, never from the command line.
-        #[cfg(feature = "embedded-aletheiadb")]
-        #[arg(long)]
-        passphrase_env: Option<String>,
-        /// Agent ID for daemon-backed writes.
-        #[arg(long, default_value = "egregore-cli")]
-        agent_id: String,
-        /// Session ID for daemon-backed writes.
-        #[arg(long, default_value = "egregore-cli")]
-        session_id: String,
-        /// Idempotency key for daemon-backed writes.
-        #[arg(long)]
-        idempotency_key: Option<String>,
-        /// Generate and store semantic embeddings for file and symbol nodes.
-        #[cfg(feature = "embeddings")]
-        #[arg(long)]
-        embed: bool,
-        /// Embedding model identifier for `--embed`.
-        ///
-        /// Precedence: `--embed-model` \> `[embeddings].model` in `egregore.toml`
-        /// \> built-in default. The resolved model is recorded in the store's
-        /// vector-index identity, so `eg query semantic` can prove the query
-        /// embedder shares the index's vector space (issue #261).
-        #[cfg(feature = "embeddings")]
-        #[arg(long)]
-        embed_model: Option<String>,
-        /// Do not use the bulk (batched-transaction) write path for
-        /// `--adapter embedded`. By default the embedded sink commits
-        /// records in multi-record transactions — the JSONL analog of
-        /// `AletheiaDB`'s bulk CSV import path — and classifies edges
-        /// against a single-pass index instead of one store scan per edge.
-        /// `--no-bulk` restores the historical one-transaction-per-record
-        /// path. The ingest report and the resulting store are identical
-        /// either way.
-        #[cfg(feature = "embedded-aletheiadb")]
-        #[arg(long)]
-        no_bulk: bool,
-        /// Records committed per bulk transaction for `--adapter embedded`
-        /// (default 1000, matching `AletheiaDB`'s bulk importer batch
-        /// size). Ignored with `--no-bulk`.
-        #[cfg(feature = "embedded-aletheiadb")]
-        #[arg(long, default_value_t = 1000)]
-        bulk_batch_size: usize,
-        /// Write the code history of a `scan-history` graph as versions: one
-        /// node per code record and branch, with a version for each change,
-        /// instead of a copy per change (ADR 0025). Opt-in, for
-        /// `--adapter embedded` and a store without history. Later ingests
-        /// into the store go on the same way without the flag.
-        #[cfg(feature = "embedded-aletheiadb")]
-        #[arg(long)]
-        history_versions: bool,
         /// Dangling cross-domain evidence citation policy (issue #241):
         /// `quarantine` (default) skips records whose evidence citations cite
         /// no live node and ingests the rest of the batch; `reject-batch`
-        /// writes nothing when any citation dangles. For `--adapter daemon`
-        /// the policy is forwarded to the daemon in the ingest request.
+        /// writes nothing when any citation dangles.
         #[arg(long, value_enum, default_value_t = DanglingCitationPolicy::Quarantine)]
         dangling_citation_policy: DanglingCitationPolicy,
         /// Do not (re)build the `<graph>.idx` sidecar index for the input
@@ -1433,16 +1277,11 @@ pub(crate) enum Commands {
         /// the graph sidecar, not the embedded store's own indexes.
         #[arg(long)]
         no_index: bool,
-        /// The most records per daemon request on the batched
-        /// `--adapter daemon` path. For tests.
-        #[cfg(feature = "embedded-aletheiadb")]
-        #[arg(long, hide = true, value_parser = clap::value_parser!(u32).range(1..))]
-        daemon_batch_records: Option<u32>,
     },
     /// Export every persisted record from an embedded store as canonical JSONL.
     ///
     /// The inverse of `eg ingest` (distinct from the issue #68 evidence
-    /// bundle): reads an embedded `AletheiaDB` store directly — no daemon, no
+    /// bundle): reads an embedded `AletheiaDB` store directly — no
     /// network, no embeddings — and writes every persisted graph record (nodes,
     /// edges, valid-time tombstones, diagnostics, superseded versions, and
     /// unknown-version records) across all domains, in the exact record shapes
@@ -1602,7 +1441,7 @@ pub(crate) enum Commands {
     },
     /// Run the semantic code search relevance evaluation against a corpus file.
     ///
-    /// Requires a pre-built embedded store (`eg ingest --adapter embedded`).
+    /// Requires a store (`eg init`).
     /// Exits 0 if top-3 recall meets the threshold, 1 with a diagnostic if missed.
     EvalSemantic {
         /// Path to the semantic relevance corpus JSON file.
@@ -1631,8 +1470,7 @@ pub(crate) enum Commands {
     },
     /// Run the agent-memory recall evaluation against a corpus file (issue #91).
     ///
-    /// Requires a pre-built embedded store seeded with imported memory and
-    /// ingested with `--embed`. Exits 0 if top-3 recall meets the threshold,
+    /// Requires a store with imported memory. Exits 0 if top-3 recall meets the threshold,
     /// 1 with a diagnostic if missed.
     #[cfg(feature = "embeddings")]
     EvalMemoryRecall {
@@ -1652,16 +1490,9 @@ pub(crate) enum Commands {
         #[arg(long)]
         verified_only: bool,
     },
-    /// Manage the local Egregore daemon.
-    #[cfg(feature = "embedded-aletheiadb")]
-    Daemon {
-        /// Daemon action.
-        #[command(subcommand)]
-        action: DaemonAction,
-    },
     /// Generate a key file for encrypted local store mode (issue #54).
     ///
-    /// Writes a raw 32-byte key file (0600) for `eg ingest --encrypted
+    /// Writes a raw 32-byte key file (0600) for `eg init --encrypted
     /// --key-file`, or — with `--passphrase-env` — a passphrase-wrapped AEKF
     /// file (Argon2id) whose passphrase is read from the named env var.
     /// Refuses to overwrite an existing file. Never prints key material.
@@ -1864,29 +1695,13 @@ pub(crate) enum Commands {
         #[arg(long)]
         transaction_time: Option<String>,
     },
-    /// Offline repair workflow for Egregore stores.
-    ///
-    /// Use `repair preflight` first to inspect ownership, then `repair run --confirm`
-    /// to perform the repair. Both commands emit machine-readable JSON to stdout.
-    ///
-    /// Documented workflow:
-    ///   1. eg repair preflight --data-dir .egregore
-    ///   2. eg daemon stop --data-dir .egregore   (if verdict is live)
-    ///   3. eg repair run --data-dir .egregore --confirm
-    ///   4. eg repair preflight --data-dir .egregore   (verify clean state)
-    ///   5. eg daemon start --data-dir .egregore
-    #[cfg(feature = "embedded-aletheiadb")]
-    Repair {
-        /// Repair action.
-        #[command(subcommand)]
-        action: RepairCliAction,
-    },
     /// Start an MCP stdio server exposing Egregore's agent tools.
     ///
     /// Processes JSON-RPC 2.0 messages from stdin (one per line) and writes
     /// responses to stdout. `tools/list` names every tool: evidence reads,
-    /// search, blast radius, and the `record_*` write tools. Requires a
-    /// running `eg daemon`. Documented in `docs/cli/mcp.md`.
+    /// search, blast radius, and the `record_*` write tools. It reads a copy
+    /// of the store, so several servers and an `eg serve` can use one store.
+    /// Documented in `docs/cli/mcp.md`.
     ///
     /// Agent hosts start the server from their own directory, so register it
     /// with absolute paths:
@@ -1909,25 +1724,19 @@ pub(crate) enum Commands {
     /// the token comes from `EGREGORE_SERVE_TOKEN` (32 characters or more).
     /// The store and working tree are pinned. A write needs the
     /// `Egregore-Author: agent=<name>; session=<id>` header. `/health`
-    /// answers without a token. Requires a running local daemon for the
-    /// store, or `--engine`. Documented in `docs/cli/serve.md`.
+    /// answers without a token. The process has the store open, so no
+    /// other process can write to it. Documented in `docs/cli/serve.md`.
     #[cfg(feature = "embedded-aletheiadb")]
     Serve {
-        /// Open the store in this process, in the new layout, and run without
-        /// a daemon. `--data-dir` names a new directory or one that `--engine`
-        /// made; a store of the daemon is refused.
-        #[arg(long)]
+        /// Has no effect: each server opens the store itself. Older scripts
+        /// pass it.
+        #[arg(long, hide = true)]
         engine: bool,
         /// Make a vector for each function and type, so that `search_code`
-        /// answers. With `--engine` only: a daemon has its own `--embed`.
+        /// answers.
         #[cfg(feature = "embeddings")]
-        #[arg(long, requires = "engine")]
+        #[arg(long)]
         embed: bool,
-        /// Copy the reports of an old store once: decisions, failures,
-        /// observations and all else that is not code. The old store is only
-        /// read. With `--engine` only.
-        #[arg(long, requires = "engine", value_name = "DATA_DIR")]
-        copy_from: Option<PathBuf>,
         /// `AletheiaDB` data directory (default: `.egregore`).
         #[arg(long, default_value = ".egregore")]
         data_dir: PathBuf,
@@ -1948,34 +1757,34 @@ pub(crate) enum Commands {
         /// route but `/health`.
         #[arg(long)]
         any_host: bool,
-        /// Folder for feed clones and replay outputs (default:
+        /// Folder for the clones and the state of feeds (default:
         /// `<data-dir>.feeds`, beside the store).
         #[arg(long)]
         feeds_dir: Option<PathBuf>,
         /// Accept `file://` feed remotes. For tests only.
         #[arg(long, hide = true)]
         allow_local_remotes: bool,
-        /// The most commits a code feed replays: a longer history replays
-        /// its newest N only. Default: the full history, as `eg init`. A
+        /// The most commits that the first code feed of a repository reads:
+        /// the newest N. Default: the full history, as `eg init`. A
         /// `/feed/code` request may ask for fewer, never more.
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         feed_max_commits: Option<u32>,
-        /// The resident memory, in MiB, at which a feed's `eg` child is
-        /// killed and its run fails with `feed_memory_exceeded`.
+        /// The resident memory of this process, in MiB, at which a feed
+        /// stops and fails with `feed_memory_exceeded`.
         #[arg(long, default_value_t = crate::serve_feed::DEFAULT_FEED_MAX_RSS_MIB,
               value_parser = clap::value_parser!(u64).range(1..))]
         feed_max_rss_mib: u64,
-        /// The seconds after which a feed's `eg` child is killed and its
-        /// run fails with `feed_timed_out`.
+        /// The seconds after which a feed reads no new commit. The next
+        /// one goes on from there.
         #[arg(long, default_value_t = crate::serve_feed::DEFAULT_FEED_TIMEOUT_SECS,
               value_parser = clap::value_parser!(u64).range(1..))]
         feed_timeout_secs: u64,
-        /// The commits one clone step fetches and one replay step adds. A
-        /// slow link or a long history then makes progress across runs.
+        /// The commits that one clone step fetches. A slow link then makes
+        /// progress across runs.
         #[arg(long, default_value_t = crate::serve_feed::DEFAULT_FEED_STEP_COMMITS,
               value_parser = clap::value_parser!(u32).range(1..))]
         feed_step_commits: u32,
-        /// The most replay steps one feed run takes. For tests.
+        /// The most commits one feed run reads, in steps. For tests.
         #[arg(long, hide = true, value_parser = clap::value_parser!(u32).range(1..))]
         feed_max_steps: Option<u32>,
     },
@@ -2012,14 +1821,14 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         subcommand: AuditSubcommand,
     },
-    /// Report local setup readiness for the scan → ingest → semantic-search workflow.
+    /// Report local setup readiness for a store and for a search by meaning.
     ///
     /// Read-only by default: does not download models, create graph records, mutate
-    /// `.egregore`, start or stop the daemon, or contact hosted services unless
+    /// `.egregore`, or contact hosted services unless
     /// `--network` is explicitly passed.
     ///
     /// Exits 0 when all required structural checks pass; exits 1 when a required
-    /// check fails. Optional and semantic failures (python, model cache) never
+    /// check fails. Optional and semantic failures (the model) never
     /// change the exit code.
     ///
     /// Both human-readable text (`--format text`) and machine-readable JSON
@@ -2070,9 +1879,10 @@ pub(crate) enum Commands {
         /// Polling interval in seconds.
         #[arg(long, default_value = "2")]
         poll_interval: u64,
-        /// Generate embeddings for ingested records.
+        /// Has no effect: a search by meaning makes its own vectors. Older
+        /// scripts pass it.
         #[cfg(feature = "embeddings")]
-        #[arg(long)]
+        #[arg(long, hide = true)]
         embed: bool,
     },
     /// Emit JSON Schemas for the persisted graph record contracts (issue #226).
@@ -2100,8 +1910,8 @@ pub(crate) enum ImportSource {
     /// Import one GitHub repository's issues, pull requests, comments, and reviews.
     ///
     /// Local-first and explicit: fetches over the REST API, writes a JSONL
-    /// handoff plus an idempotency state file, then exits. Never runs in the
-    /// daemon, polls, subscribes to webhooks, or crawls beyond `<owner>/<repo>`.
+    /// handoff plus an idempotency state file, then exits. Never polls,
+    /// subscribes to webhooks, or crawls beyond `<owner>/<repo>`.
     ///
     /// Auth (closed enumeration): `GH_TOKEN`, then `GITHUB_TOKEN`, then
     /// `--token-file`, then `gh auth token`. Failures exit non-zero with a
@@ -2340,16 +2150,12 @@ pub(crate) enum QuerySubcommand {
     Symbol {
         /// Symbol name to look up.
         name: String,
-        /// Graph JSONL path (mutually exclusive with --data-dir / --daemon).
+        /// Graph JSONL path (mutually exclusive with --data-dir).
         #[arg(long)]
         graph: Option<PathBuf>,
         /// Embedded `AletheiaDB` data directory (mutually exclusive with --graph).
         #[arg(long)]
         data_dir: Option<PathBuf>,
-        /// Route the query through the running daemon (requires --data-dir, conflicts with --graph).
-        #[cfg(feature = "embedded-aletheiadb")]
-        #[arg(long, requires = "data_dir", conflicts_with = "graph")]
-        daemon: bool,
         /// Restrict to the record at this commit SHA or unique prefix.
         /// Shorthand for --as-of keyed by a Git SHA. Mutually exclusive with --as-of.
         #[arg(long, conflicts_with = "as_of")]
@@ -2426,8 +2232,7 @@ pub(crate) enum QuerySubcommand {
     /// A pattern containing `*` is an anchored glob over the whole name
     /// (`handle_*` for a prefix, `*_sink` for a suffix); otherwise the
     /// pattern matches as a literal substring anywhere in the name.
-    /// Deterministic and structural-store only: no embedding model or
-    /// `--embed` store is required, and only `Symbol` node names are
+    /// Deterministic, and no embedding model is loaded: only `Symbol` node names are
     /// searched — comments, string literals, and doc text never match
     /// (issue #102).
     Symbols {
@@ -2484,16 +2289,12 @@ pub(crate) enum QuerySubcommand {
     Who {
         /// Symbol name to look up.
         name: String,
-        /// Graph JSONL path (mutually exclusive with --data-dir / --daemon).
+        /// Graph JSONL path (mutually exclusive with --data-dir).
         #[arg(long)]
         graph: Option<PathBuf>,
         /// Embedded `AletheiaDB` data directory (mutually exclusive with --graph).
         #[arg(long)]
         data_dir: Option<PathBuf>,
-        /// Route the query through the running daemon (requires --data-dir, conflicts with --graph).
-        #[cfg(feature = "embedded-aletheiadb")]
-        #[arg(long, requires = "data_dir", conflicts_with = "graph")]
-        daemon: bool,
         /// Restrict to the record at this commit SHA or unique prefix.
         /// Shorthand for --as-of keyed by a Git SHA. Mutually exclusive with --as-of.
         #[arg(long, conflicts_with = "as_of")]
@@ -2520,16 +2321,12 @@ pub(crate) enum QuerySubcommand {
     File {
         /// Repository-relative file path.
         path: String,
-        /// Graph JSONL path (mutually exclusive with --data-dir / --daemon).
+        /// Graph JSONL path (mutually exclusive with --data-dir).
         #[arg(long)]
         graph: Option<PathBuf>,
         /// Embedded `AletheiaDB` data directory (mutually exclusive with --graph).
         #[arg(long)]
         data_dir: Option<PathBuf>,
-        /// Route the query through the running daemon (requires --data-dir, conflicts with --graph).
-        #[cfg(feature = "embedded-aletheiadb")]
-        #[arg(long, requires = "data_dir", conflicts_with = "graph")]
-        daemon: bool,
         /// Pin the listing to the file's recorded state at this commit SHA or
         /// unique prefix (issue #158). Requires a `scan-history` store.
         /// Mutually exclusive with --as-of.
@@ -3178,16 +2975,12 @@ pub(crate) enum QuerySubcommand {
     /// No `eg` command writes `SemanticDrift` records: the lane answers only
     /// over records an external producer supplied (issue #675).
     Drift {
-        /// Graph JSONL path (mutually exclusive with --data-dir / --daemon).
+        /// Graph JSONL path (mutually exclusive with --data-dir).
         #[arg(long)]
         graph: Option<PathBuf>,
         /// Embedded `AletheiaDB` data directory (mutually exclusive with --graph).
         #[arg(long)]
         data_dir: Option<PathBuf>,
-        /// Route the query through the running daemon (requires --data-dir, conflicts with --graph).
-        #[cfg(feature = "embedded-aletheiadb")]
-        #[arg(long, requires = "data_dir", conflicts_with = "graph")]
-        daemon: bool,
         /// Restrict results to one repository (see `eg query symbol --help`).
         #[arg(long)]
         repo: Option<String>,
@@ -3214,16 +3007,12 @@ pub(crate) enum QuerySubcommand {
     ///
     /// Documented in `docs/cli/clones.md`.
     Clones {
-        /// Graph JSONL path (mutually exclusive with --data-dir / --daemon).
+        /// Graph JSONL path (mutually exclusive with --data-dir).
         #[arg(long)]
         graph: Option<PathBuf>,
         /// Embedded `AletheiaDB` data directory (mutually exclusive with --graph).
         #[arg(long)]
         data_dir: Option<PathBuf>,
-        /// Route the query through the running daemon (requires --data-dir, conflicts with --graph).
-        #[cfg(feature = "embedded-aletheiadb")]
-        #[arg(long, requires = "data_dir", conflicts_with = "graph")]
-        daemon: bool,
         /// Restrict results to one repository (see `eg query symbol --help`).
         #[arg(long)]
         repo: Option<String>,
@@ -3248,9 +3037,6 @@ pub(crate) enum QuerySubcommand {
         /// pinned in `egregore.toml`.
         #[arg(long)]
         data_dir: Option<PathBuf>,
-        /// Route the query through the running daemon instead of opening the store directly.
-        #[arg(long)]
-        daemon: bool,
         /// Restrict results to one repository (see `eg query symbol --help`).
         #[arg(long)]
         repo: Option<String>,
@@ -3259,9 +3045,8 @@ pub(crate) enum QuerySubcommand {
         /// Segment-aware: `--under src/alpha` matches `src/alpha/foo.rs` but
         /// never `src/alphabet/x.rs`; the trailing-slash and bare forms resolve
         /// identically. The scope is applied BEFORE `--limit`, so `--limit N`
-        /// returns the N best in-subsystem hits. Not supported with `--daemon`
-        /// (scoped retrieval is a local-CLI surface for this slice).
-        #[arg(long, conflicts_with = "daemon")]
+        /// returns the N best in-subsystem hits.
+        #[arg(long)]
         under: Option<String>,
         /// Maximum number of results (default 10).
         #[arg(long, default_value_t = 10)]
@@ -3273,28 +3058,17 @@ pub(crate) enum QuerySubcommand {
         /// directory, or a Hugging Face model id resolved from the local HF
         /// cache only (never downloaded; issue #167).
         ///
-        /// Defaults to the built-in model. The store's `#104` vector-index
-        /// identity must match the resolved model; otherwise the query is
-        /// refused — e.g. after `eg re-embed --model <m>`, query with
-        /// `--embed-model <m>`. With `--daemon` the model is resolved and run
-        /// locally and its identity is sent with the query vector, so the
-        /// daemon applies the same gate.
+        /// Defaults to the built-in model. The command makes the vectors of
+        /// the code and of the query with this model.
         #[cfg(feature = "embeddings")]
         #[arg(long)]
         embed_model: Option<String>,
         /// Answer as the store knew it at this RFC 3339 instant on its own
         /// commit clock (transaction time).
         ///
-        /// Ranks against `AletheiaDB`'s temporal vector index, rebuilt from the
-        /// store's history on a throwaway copy (`AletheiaDB` 0.3.0), and reads
-        /// every row, tombstone, repository attribution, and the recorded
-        /// embedding-model identity as of the instant. Exit 2
-        /// `semantic_index_absent_as_of` when the store held no embedded nodes
-        /// then; exit 15 `temporal_index_coverage_exceeded` when it did but the
-        /// temporal index cannot reach back that far; exit 1
-        /// `invalid_timestamp` for a malformed instant. With `--daemon` the
-        /// daemon answers from a private copy of the store it serves, with the
-        /// same outcomes and exit codes.
+        /// Ranks the code that the store held at the instant. Exit 2
+        /// `semantic_index_absent_as_of` when it held none then; exit 1
+        /// `invalid_timestamp` for a malformed instant.
         #[cfg(feature = "embeddings")]
         #[arg(long)]
         tx_as_of: Option<String>,
@@ -3302,10 +3076,9 @@ pub(crate) enum QuerySubcommand {
     /// Find symbols semantically similar to a given symbol (issue #154).
     ///
     /// Ranks the symbol/file nodes most similar to an existing symbol by
-    /// cosine similarity of stored embeddings — the "who else does this?"
-    /// lookup for surfacing reusable code. The anchor's already-stored
-    /// embedding is the query: no model is loaded, nothing is re-scanned,
-    /// and the anchor itself is never returned.
+    /// cosine similarity — the "who else does this?" lookup for surfacing
+    /// reusable code. The command makes the vectors itself, with the model of
+    /// `eg query semantic`. The anchor is never returned.
     ///
     /// Rows are `SemanticResult` records (`record_id`, `name`,
     /// `repo_relative_path`, `span`, `score`), ordered by score descending
@@ -3314,10 +3087,9 @@ pub(crate) enum QuerySubcommand {
     ///
     /// Exit codes:
     ///   0 — at least one similar node returned.
-    ///   1 — malformed/unresolvable/ambiguous handle, anchor without a stored
-    ///       embedding, or a store ingested without `--embed`.
-    ///   2 — the anchor resolved and is embedded, but no other node scored
-    ///       above the similarity floor.
+    ///   1 — malformed/unresolvable/ambiguous handle.
+    ///   2 — the anchor resolved, but no other node scored above the
+    ///       similarity floor.
     ///
     /// Documented in `docs/cli/query.md`.
     #[cfg(feature = "embeddings")]
@@ -3325,8 +3097,8 @@ pub(crate) enum QuerySubcommand {
         /// Anchor handle: a qualified symbol name (e.g. `nested::Widget::new`)
         /// or a `record_id` (`codegraph:v1:…`).
         handle: String,
-        /// Embedded `AletheiaDB` data directory (must be ingested with
-        /// `--embed`). Falls back to the `data_dir` pinned in `egregore.toml`.
+        /// Embedded `AletheiaDB` data directory. Falls back to the `data_dir`
+        /// pinned in `egregore.toml`.
         #[arg(long)]
         data_dir: Option<PathBuf>,
         /// Maximum number of similar nodes returned (default 10).
@@ -3354,7 +3126,7 @@ pub(crate) enum QuerySubcommand {
     SemanticContext {
         /// Natural-language query text.
         query: String,
-        /// Embedded `AletheiaDB` data directory (must be ingested with `--embed`).
+        /// Embedded `AletheiaDB` data directory.
         #[arg(long)]
         data_dir: Option<PathBuf>,
         /// Restrict results to one repository (see `eg query symbol --help`).
@@ -3565,10 +3337,6 @@ pub(crate) enum QuerySubcommand {
         /// Embedded `AletheiaDB` data directory (mutually exclusive with --graph).
         #[arg(long)]
         data_dir: Option<PathBuf>,
-        /// Route the query through the running daemon (requires --data-dir, conflicts with --graph).
-        #[cfg(feature = "embedded-aletheiadb")]
-        #[arg(long, requires = "data_dir", conflicts_with = "graph")]
-        daemon: bool,
         /// List each cited code record once, as it is at each repository's
         /// stamped HEAD, and mark deleted ones (`status: "deleted"`). This is
         /// the default over a scan-history store. Mutually exclusive with
@@ -4225,11 +3993,6 @@ pub(crate) enum QuerySubcommand {
         /// or before this RFC 3339 instant. Mutually exclusive with --at.
         #[arg(long, conflicts_with = "at")]
         as_of: Option<String>,
-        /// Route the query through the running daemon's `tests_for_symbol`
-        /// verb instead of reading the local store.
-        #[cfg(feature = "embedded-aletheiadb")]
-        #[arg(long, requires = "data_dir")]
-        daemon: bool,
         /// Output format.
         #[arg(long, default_value = "json")]
         format: OutputFormat,
@@ -5644,7 +5407,7 @@ pub(crate) enum QuerySubcommand {
     ///
     /// Edges are audited against their source node's kind and tombstones against
     /// their target record's kind (resolved in-batch, last-write-wins — the same
-    /// semantics as the daemon's `lookup_node_kind`); unresolvable endpoints are
+    /// semantics as the write path's `lookup_node_kind`); unresolvable endpoints are
     /// skipped, not flagged. `producer_kind: other` fails closed. Legacy records
     /// without a producer envelope are exempt.
     ///
@@ -5934,10 +5697,6 @@ pub(crate) enum QuerySubcommand {
         /// Embedded `AletheiaDB` data directory (mutually exclusive with --graph).
         #[arg(long)]
         data_dir: Option<PathBuf>,
-        /// Route the query through the running daemon (requires --data-dir, conflicts with --graph).
-        #[cfg(feature = "embedded-aletheiadb")]
-        #[arg(long, requires = "data_dir", conflicts_with = "graph")]
-        daemon: bool,
         /// Resolve against symbol spans as they existed at this commit SHA or
         /// unique prefix (requires a history-bearing store).
         #[arg(long, conflicts_with = "as_of")]
@@ -6604,6 +6363,24 @@ pub(crate) enum QuerySubcommand {
         #[arg(long, default_value = "json")]
         format: OutputFormat,
     },
+    /// List the places in Rust code that tell the values of one enum apart, and
+    /// what each would do with one more variant.
+    ///
+    /// The compiler finds every `match` without a catch-all arm. It says nothing
+    /// about the rest: `_ =>` takes the new variant (`absorbed`), and `if let`,
+    /// `matches!` and `==` say no (`unmatched`). Those come first, the ones that
+    /// name nearly every variant on top. `--names <variant>` keeps the places
+    /// that name an existing variant, to add one like it.
+    ///
+    /// Leads, not proof (`disclaimer`): many catch-all arms are meant. Read-only
+    /// and byte-identical across runs. Documented in `docs/cli/who-matches.md`.
+    ///
+    /// Exit codes: 0 answer; 1 out-of-range bound, a name that several enums
+    /// share (`ambiguous_symbol`) or that is no enum (`not_an_enum`), or a
+    /// `--names` it does not have (`unknown_variant`); 2 typed absence: no such
+    /// enum (`no_match`), no stored variants (`no_variants`), `--under` matches
+    /// nothing (`scope_not_found`), or no place to list (`no_match_sites`).
+    WhoMatches(WhoMatchesArgs),
     /// Digest the recent agent sessions recorded for one repository (issue #112).
     ///
     /// Answers "what did agents recently do in this repository?" from records
@@ -6731,7 +6508,7 @@ pub(crate) enum QuerySubcommand {
     /// Rows sort canonically by `agent_id`; the answer is byte-stable across
     /// repeated runs and platforms. JSON is the default; `--format text`
     /// gives a skimmable table. Respects `--repo` scoping like the other
-    /// lanes; requires no network and no `--embed` store.
+    /// lanes; requires no network and no embedding model.
     ///
     /// This slice reports — it never gates, weights, throttles, or disables
     /// agents, and it computes no learned reputation score: deterministic
@@ -6962,16 +6739,12 @@ pub(crate) enum QuerySubcommand {
     Resolve {
         /// The cited record id (e.g. `codegraph:v1:<suffix>`).
         record_id: String,
-        /// Graph JSONL path (mutually exclusive with --data-dir / --daemon).
+        /// Graph JSONL path (mutually exclusive with --data-dir).
         #[arg(long)]
         graph: Option<PathBuf>,
         /// Embedded `AletheiaDB` data directory (mutually exclusive with --graph).
         #[arg(long)]
         data_dir: Option<PathBuf>,
-        /// Route the query through the running daemon (requires --data-dir, conflicts with --graph).
-        #[cfg(feature = "embedded-aletheiadb")]
-        #[arg(long, requires = "data_dir", conflicts_with = "graph")]
-        daemon: bool,
         /// Resolve the record at this commit SHA or unique prefix, then
         /// compare against the current view for the drift verdict. Mutually
         /// exclusive with --as-of.
@@ -7025,151 +6798,6 @@ pub(crate) enum IngestAdapter {
     /// Write into an embedded `AletheiaDB` store.
     #[cfg(feature = "embedded-aletheiadb")]
     Embedded,
-    /// Write through a running local Egregore daemon.
-    #[cfg(feature = "embedded-aletheiadb")]
-    Daemon,
-}
-
-#[cfg(feature = "embedded-aletheiadb")]
-#[derive(Debug, Subcommand)]
-pub(crate) enum DaemonAction {
-    /// Start the daemon in the background.
-    Start {
-        /// Embedded `AletheiaDB` data directory.
-        #[arg(long, default_value = ".egregore")]
-        data_dir: PathBuf,
-        /// Loopback host to bind.
-        #[arg(long, default_value = "127.0.0.1")]
-        host: String,
-        /// TCP port. Use 0 to ask the OS to choose one. The default is inside
-        /// Linux's ephemeral port range, so an unrelated connection can hold it.
-        #[arg(long, default_value_t = 37_383)]
-        port: u16,
-        /// Bounded write queue capacity.
-        #[arg(long, default_value_t = 64)]
-        write_queue_capacity: usize,
-        /// Access-token lifetime in milliseconds (issue #70). When set, the
-        /// daemon rotates its bearer token every `token_ttl_ms`, publishes
-        /// the new token in `egregored.json`, and keeps each superseded token
-        /// valid for a cutover window of half the lifetime. Omit to disable
-        /// rotation (one token for the daemon lifetime).
-        #[arg(long)]
-        token_ttl_ms: Option<u64>,
-        /// Find code by meaning: keep a vector for each symbol in memory, made
-        /// in the background by a small local model. The first start downloads
-        /// the model (18 MB). Without it, `search_code` needs a store that was
-        /// ingested with `--embed`.
-        #[arg(long)]
-        embed: bool,
-    },
-    /// Run the daemon in the current process.
-    #[command(hide = true)]
-    Run {
-        /// Embedded `AletheiaDB` data directory.
-        #[arg(long, default_value = ".egregore")]
-        data_dir: PathBuf,
-        /// Loopback host to bind.
-        #[arg(long, default_value = "127.0.0.1")]
-        host: String,
-        /// TCP port. Use 0 to ask the OS to choose one. The default is inside
-        /// Linux's ephemeral port range, so an unrelated connection can hold it.
-        #[arg(long, default_value_t = 37_383)]
-        port: u16,
-        /// Bounded write queue capacity.
-        #[arg(long, default_value_t = 64)]
-        write_queue_capacity: usize,
-        /// Access-token lifetime in milliseconds (issue #70). See `Start`.
-        #[arg(long)]
-        token_ttl_ms: Option<u64>,
-        /// Find code by meaning: keep a vector for each symbol in memory, made
-        /// in the background by a small local model. The first start downloads
-        /// the model (18 MB). Without it, `search_code` needs a store that was
-        /// ingested with `--embed`.
-        #[arg(long)]
-        embed: bool,
-        /// Existing file that receives the error if the daemon fails.
-        /// `eg daemon start` passes it to learn why its child exited.
-        #[arg(long, hide = true)]
-        startup_error_file: Option<PathBuf>,
-    },
-    /// Report daemon status.
-    Status {
-        /// Embedded `AletheiaDB` data directory.
-        #[arg(long, default_value = ".egregore")]
-        data_dir: PathBuf,
-    },
-    /// Stop the daemon.
-    Stop {
-        /// Embedded `AletheiaDB` data directory.
-        #[arg(long, default_value = ".egregore")]
-        data_dir: PathBuf,
-    },
-}
-
-/// Subcommands for `repair`.
-#[cfg(feature = "embedded-aletheiadb")]
-#[derive(Debug, Subcommand)]
-pub(crate) enum RepairCliAction {
-    /// Inspect ownership verdict with zero mutations (the documented first step).
-    ///
-    /// Always safe to run: never creates, removes, or modifies any file.
-    /// Output is machine-readable JSON; pipe to `jq` for interactive inspection.
-    ///
-    /// Verdicts: `live` | `stopped` | `stale_no_owner` | `ambiguous`.
-    /// When `allow` is false, `refusal_reasons` contains stable codes explaining why.
-    Preflight {
-        /// Embedded `AletheiaDB` data directory.
-        #[arg(long, default_value = ".egregore")]
-        data_dir: PathBuf,
-        /// Output format: `json` (default, machine-readable) or `text`.
-        #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
-        format: OutputFormat,
-    },
-    /// Run an offline repair session (requires `--confirm` or `--dry-run`).
-    ///
-    /// Dry-run proves zero mutations while returning the same allow/refuse verdict
-    /// and a `planned` manifest preview. Confirmed repair removes (default) or
-    /// quarantines stale metadata, writes a redaction-safe manifest, and writes a
-    /// recovery report. A healthy stopped store reports `no_repair_needed` and is
-    /// never touched.
-    ///
-    /// Supported actions: `stale_metadata_cleanup`, `stale_metadata_quarantine`,
-    /// `recovery_report_generation`. Unsupported: graph-record deletion, store
-    /// rewrite, compaction, migration.
-    Run {
-        /// Embedded `AletheiaDB` data directory.
-        #[arg(long, default_value = ".egregore")]
-        data_dir: PathBuf,
-        /// Confirm the repair: actually perform filesystem changes.
-        /// Mutually exclusive with `--dry-run`.
-        #[arg(long, conflicts_with = "dry_run")]
-        confirm: bool,
-        /// Simulate the repair: return the verdict with zero mutations.
-        /// Mutually exclusive with `--confirm`.
-        #[arg(long, conflicts_with = "confirm")]
-        dry_run: bool,
-        /// Quarantine (move aside, recoverable) stale metadata instead of
-        /// deleting it.
-        #[arg(long)]
-        quarantine: bool,
-        /// Repair write-receipt (idempotency) anomalies instead of runtime
-        /// metadata (issue #460). Enumerates anomalies by default (read-only);
-        /// applies the provably-safe subset under `--confirm`.
-        #[arg(long)]
-        receipts: bool,
-        /// Find stored graph records that no longer decode, instead of runtime
-        /// metadata (issue #613). Lists them by default (read-only, from a
-        /// private copy); takes them out of the store under `--confirm`.
-        #[arg(long, conflicts_with_all = ["receipts", "quarantine"])]
-        records: bool,
-        /// Output format: `json` (default, machine-readable) or `text`.
-        #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
-        format: OutputFormat,
-        /// Fixed RFC 3339 action time for deterministic output (useful for
-        /// tests). Defaults to the current wall-clock instant.
-        #[arg(long)]
-        transaction_time: Option<String>,
-    },
 }
 
 /// Subcommands for `write`.
@@ -7859,7 +7487,7 @@ pub(crate) enum AuditSubcommand {
     },
     /// Gate semantic-search relevance against a labeled query corpus (issue #106).
     ///
-    /// Runs every corpus query against an `--embed` embedded store, computes
+    /// Runs every corpus query against a store, computes
     /// hit-rate@k (k = 1, 5, 10), MRR, and recall, and gates on hit-rate@5 and
     /// MRR floors. The store-backed path requires the `embeddings` feature; with
     /// it off the command emits an honest capability-unavailable report and never
@@ -7876,7 +7504,7 @@ pub(crate) enum AuditSubcommand {
         /// Path to the labeled relevance corpus JSON.
         #[arg(long, default_value = "corpus/semantic_relevance_corpus.json")]
         corpus: PathBuf,
-        /// Embedded `AletheiaDB` store directory built with `--embed`.
+        /// Embedded `AletheiaDB` store directory.
         #[arg(long)]
         data_dir: PathBuf,
         /// Minimum hit-rate@5 the corpus must clear. Defaults to the issue floor.
@@ -7917,60 +7545,6 @@ pub(crate) enum AuditSubcommand {
         #[arg(long, default_value = "json")]
         format: OutputFormat,
     },
-    /// Evaluate `AletheiaDB` schema constraints against an embedded store (issue #486).
-    ///
-    /// `eg validate` (#103) gates a graph JSONL file BETWEEN scan and ingest, so
-    /// it cannot see a bad write that reaches a store by another path. 0.2.0's
-    /// opt-in per-label schema constraints put a backstop at the write boundary
-    /// itself; this command is how you evaluate and (optionally) declare them.
-    ///
-    /// The DEFAULT action is a strictly read-only Phase 1 report: the inventory
-    /// of node labels and edge types the embedded adapter can write, reconciled
-    /// against what the store actually holds, plus an upstream `.dry_run()`
-    /// conformance scan of the chosen profile. It declares nothing.
-    ///
-    /// `--declare` is the opt-in Phase 2 action; `--drop` retracts it. Both take
-    /// the exclusive write lease. A declaration covers only the universal
-    /// identity/routing spine — never a per-kind payload field, because a
-    /// constraint that fires on a legitimate future write is worse than no
-    /// constraint.
-    ///
-    /// Exit codes:
-    ///   0 — report produced with no violation, or declare/drop succeeded.
-    ///   1 — non-conforming entities found, or `--declare` was refused (either
-    ///       up front by non-conforming current state, or part-way by the
-    ///       store). The FULL report is printed in every case, so a partial
-    ///       declaration is always visible.
-    ///   2 — usage/load error (missing or unreadable store, unreadable schema,
-    ///       both mode flags, unknown profile, build without the embedded
-    ///       adapter).
-    ///
-    /// See `docs/cli/schema-constraints.md`.
-    SchemaConstraints {
-        /// Embedded `AletheiaDB` store directory.
-        #[arg(long)]
-        data_dir: PathBuf,
-        /// Candidate constraint profile: `spine` (default) or `full-base`.
-        #[arg(long, default_value = "spine")]
-        profile: String,
-        /// Declare the profile on every writable label (opt-in, takes the write lease).
-        #[arg(long)]
-        declare: bool,
-        /// Retract the schema constraints declared on the store.
-        ///
-        /// Scoped by default to labels Egregore itself can write - the exact
-        /// inverse of `--declare`. A declaration on any other label was made by
-        /// something else and is retained and reported, not silently destroyed.
-        #[arg(long)]
-        drop: bool,
-        /// Widen `--drop` to retract declarations on labels outside Egregore's
-        /// writable inventory too.
-        #[arg(long)]
-        include_foreign: bool,
-        /// Output format.
-        #[arg(long, default_value = "json")]
-        format: OutputFormat,
-    },
     // Appended (issue #185); kept at the end to minimize cross-lane merge conflicts.
     /// Sweep agent-memory evidence health: classify every evidence link of every
     /// live observation-class node (`Observation`, `Decision`, `Failure`) into
@@ -7978,7 +7552,7 @@ pub(crate) enum AuditSubcommand {
     /// denormalized-array vs stored-edge integrity violations (issue #185).
     ///
     /// Reads a seeded record set from a JSONL graph (`--graph`) or an embedded
-    /// store (`--data-dir`); strictly read-only, no daemon required. Default
+    /// store (`--data-dir`); strictly read-only. Default
     /// output is newline-delimited JSON (one object per line: link rows, then
     /// integrity-violation rows, then a summary line); `--format text` renders
     /// the human view. Documented in `docs/cli/memory-evidence-health.md`.
@@ -8195,12 +7769,32 @@ pub fn run() -> Result<()> {
     run_cli(parse_args())
 }
 
+/// Whether a command reads a whole store and never writes to one. `write` makes
+/// a file, and reads the store to check what its record replaces.
+#[cfg(feature = "embedded-aletheiadb")]
+const fn reads_all(command: &Commands) -> bool {
+    matches!(
+        command,
+        Commands::Audit { .. }
+            | Commands::Brief { .. }
+            | Commands::Bundle { .. }
+            | Commands::Export { .. }
+            | Commands::Freshness { .. }
+            | Commands::Repos { .. }
+            | Commands::Write { .. }
+    )
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn run_cli(cli: Cli) -> Result<()> {
     // `eg risk` takes its scope and rules from the base commit, never from the
     // config in the working tree, which the reviewed change may have edited.
     if !matches!(cli.command, Commands::Risk { .. }) {
         apply_scan_scope()?;
+    }
+    #[cfg(feature = "embedded-aletheiadb")]
+    if reads_all(&cli.command) {
+        engine_read::select_all();
     }
     match cli.command {
         Commands::Scan {
@@ -8448,15 +8042,9 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
         ),
         Commands::Inspect {
             graph,
-            #[cfg(feature = "embedded-aletheiadb")]
-            daemon,
             data_dir,
             format,
-        } => {
-            #[cfg(not(feature = "embedded-aletheiadb"))]
-            let daemon = false;
-            inspect(graph.as_deref(), daemon, data_dir.as_deref(), format)
-        }
+        } => inspect(graph.as_deref(), data_dir.as_deref(), format),
         Commands::Repos {
             graph,
             data_dir,
@@ -8503,32 +8091,29 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             repo_path,
             data_dir,
             format,
-            #[cfg(feature = "embeddings")]
-            no_embed,
-            #[cfg(feature = "embeddings")]
-            embed_model,
             repo_id_override,
             raw_literals,
-            history_versions,
             max_commits,
             since,
             from,
             to,
+            encrypted,
+            key_file,
+            passphrase_env,
+            ..
         } => init_cmd(&InitArgs {
             repo_path,
             data_dir,
             format,
-            #[cfg(feature = "embeddings")]
-            no_embed,
-            #[cfg(feature = "embeddings")]
-            embed_model,
             repo_id_override,
             raw_literals,
-            history_versions,
             max_commits,
             since,
             from,
             to,
+            encrypted,
+            key_file,
+            passphrase_env,
         }),
         #[cfg(not(feature = "embedded-aletheiadb"))]
         Commands::Init { .. } => anyhow::bail!(
@@ -8538,54 +8123,12 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             graph,
             adapter,
             data_dir,
-            agent_id,
-            session_id,
-            idempotency_key,
-            #[cfg(feature = "embeddings")]
-            embed,
-            #[cfg(feature = "embeddings")]
-            embed_model,
-            #[cfg(feature = "embedded-aletheiadb")]
-            no_bulk,
-            #[cfg(feature = "embedded-aletheiadb")]
-            bulk_batch_size,
-            #[cfg(feature = "embedded-aletheiadb")]
-            history_versions,
-            #[cfg(feature = "embedded-aletheiadb")]
-            encrypted,
-            #[cfg(feature = "embedded-aletheiadb")]
-            key_file,
-            #[cfg(feature = "embedded-aletheiadb")]
-            passphrase_env,
             dangling_citation_policy,
             no_index,
-            #[cfg(feature = "embedded-aletheiadb")]
-            daemon_batch_records,
         } => ingest(
             &graph,
             adapter,
             data_dir.as_deref(),
-            &agent_id,
-            &session_id,
-            idempotency_key.as_deref(),
-            #[cfg(feature = "embeddings")]
-            embed,
-            #[cfg(feature = "embeddings")]
-            embed_model,
-            #[cfg(feature = "embedded-aletheiadb")]
-            no_bulk,
-            #[cfg(feature = "embedded-aletheiadb")]
-            bulk_batch_size,
-            #[cfg(feature = "embedded-aletheiadb")]
-            history_versions,
-            #[cfg(feature = "embedded-aletheiadb")]
-            encrypted,
-            #[cfg(feature = "embedded-aletheiadb")]
-            key_file.as_deref(),
-            #[cfg(feature = "embedded-aletheiadb")]
-            passphrase_env.as_deref(),
-            #[cfg(feature = "embedded-aletheiadb")]
-            daemon_batch_records.map_or(DAEMON_BATCH_RECORDS, |n| n as usize),
             dangling_citation_policy,
             no_index,
         ),
@@ -8719,8 +8262,6 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             verified_only,
         } => eval_memory_recall_cmd(&corpus, &data_dir, top_k, threshold, verified_only),
         #[cfg(feature = "embedded-aletheiadb")]
-        Commands::Daemon { action } => daemon(action),
-        #[cfg(feature = "embedded-aletheiadb")]
         Commands::Keygen {
             out,
             passphrase_env,
@@ -8809,18 +8350,15 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             transaction_time,
         }),
         #[cfg(feature = "embedded-aletheiadb")]
-        Commands::Repair { action } => repair_cmd(action),
-        #[cfg(feature = "embedded-aletheiadb")]
         Commands::Mcp {
             data_dir,
             repo_path,
         } => crate::mcp::run_stdio_with_repo_path(&data_dir, repo_path.as_deref()),
         #[cfg(feature = "embedded-aletheiadb")]
         Commands::Serve {
-            engine,
+            engine: _,
             #[cfg(feature = "embeddings")]
             embed,
-            copy_from,
             data_dir,
             listen,
             repo_path,
@@ -8834,13 +8372,8 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             feed_step_commits,
             feed_max_steps,
         } => crate::serve::run_serve(&crate::serve::ServeConfig {
-            owner: match engine {
-                false => crate::serve::StoreOwner::Daemon,
-                #[cfg(feature = "embeddings")]
-                true if embed => crate::serve::StoreOwner::EngineWithVectors,
-                true => crate::serve::StoreOwner::Engine,
-            },
-            copy_from,
+            #[cfg(feature = "embeddings")]
+            embed,
             feeds_dir: feeds_dir.unwrap_or_else(|| crate::serve::default_feeds_dir(&data_dir)),
             data_dir,
             repo_path: repo_path.unwrap_or_else(crate::serve::default_repo_path),
@@ -8871,12 +8404,12 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
         Commands::Refresh {
             repo_path,
             data_dir,
-            cache,
+            cache: _,
             format,
             #[cfg(feature = "embeddings")]
             embed,
             #[cfg(feature = "embeddings")]
-            embed_model,
+                embed_model: _,
             raw_literals,
             no_history,
             watch,
@@ -8887,13 +8420,12 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             let options = RefreshOptions {
                 repo_path,
                 data_dir: resolve_data_dir(data_dir.as_deref()),
-                cache,
                 #[cfg(feature = "embeddings")]
                 embed,
-                #[cfg(feature = "embeddings")]
-                embed_model,
                 raw_literals,
                 history: !no_history,
+                newest: None,
+                repo_id_override: None,
             };
             if watch {
                 refresh_watch_cmd::refresh_watch_cmd(
@@ -8909,13 +8441,6 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
                 scan_refresh_cmd(&options, format)
             }
         }
-        #[cfg(all(feature = "embedded-aletheiadb", feature = "embeddings"))]
-        Commands::Reembed {
-            data_dir,
-            model,
-            format,
-            dry_run,
-        } => reembed_cmd::reembed_cmd(&data_dir, &model, format, dry_run),
         #[cfg(feature = "embedded-aletheiadb")]
         Commands::Watch {
             data_dir,
@@ -8924,17 +8449,13 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             claude_dir,
             poll_interval,
             #[cfg(feature = "embeddings")]
-            embed,
+                embed: _,
         } => watch_cmd(
             &data_dir,
             antigravity_dir.as_deref(),
             codex_dir.as_deref(),
             claude_dir.as_deref(),
             poll_interval,
-            #[cfg(feature = "embeddings")]
-            embed,
-            #[cfg(not(feature = "embeddings"))]
-            false,
         ),
     }
 }
@@ -9338,6 +8859,14 @@ impl<'a> SemanticResult<'a> {
             completeness,
         }
     }
+
+    /// The same row, judged by the floors of the model that made the vectors.
+    pub(crate) const fn judged(mut self, floors: meaning::Floors) -> Self {
+        let is_strong = self.score >= floors.confident;
+        self.confidence_band = if is_strong { "strong" } else { "weak" };
+        self.selection_threshold = floors.confident;
+        self
+    }
 }
 
 /// The query outcome containing info on who last changed a given symbol.
@@ -9363,7 +8892,9 @@ pub(crate) struct WhoResult<'a> {
     freshness: Option<&'a str>,
     /// `at_or_before_window_start` when the commit changed the file but its
     /// parent is outside the indexed history, so the symbol itself may have
-    /// last changed earlier. Absent when the last change is known.
+    /// last changed earlier. `last_in_merge` when several commits of one merge
+    /// changed the file, and this is the last of them. Absent when the last
+    /// change is known.
     #[serde(skip_serializing_if = "Option::is_none")]
     last_change_basis: Option<&'static str>,
     /// Corpus this answer was read from (issue #427): `commit_pinned` under
@@ -10231,6 +9762,7 @@ fn head_view_eligible(subcommand: &QuerySubcommand) -> bool {
         | Q::BlindSpots { .. }
         | Q::AsyncBlocking(_)
         | Q::LockOrder(_)
+        | Q::WhoMatches(_)
         | Q::DroppedErrors(_)
         | Q::Effects { .. }
         | Q::CallHabits { .. }
@@ -10448,8 +9980,6 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             record_id,
             graph,
             data_dir,
-            #[cfg(feature = "embedded-aletheiadb")]
-            daemon,
             at,
             as_of,
             format,
@@ -10462,8 +9992,6 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 &record_id,
                 graph.as_deref(),
                 data_dir,
-                #[cfg(feature = "embedded-aletheiadb")]
-                daemon,
                 at.as_deref(),
                 as_of.as_deref(),
                 format,
@@ -10618,8 +10146,6 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             name,
             graph,
             data_dir,
-            #[cfg(feature = "embedded-aletheiadb")]
-            daemon,
             at,
             as_of,
             candidate,
@@ -10632,10 +10158,6 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             role,
             format,
         } => {
-            #[cfg(feature = "embedded-aletheiadb")]
-            if daemon {
-                reject_package_with_daemon(package.as_deref());
-            }
             // `--candidate` picks one identity for a single-answer time view;
             // the list lanes (plain name lookup, `--tx-as-of`) already print
             // every identity, so a selector there would answer a different
@@ -10657,8 +10179,8 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 // no crate attribution, so a scoped query here could only emit
                 // UNSCOPED rows — including records owned by other packages, and
                 // with no typo gate on the selector. Refuse the combination for
-                // the same reason `--daemon` is refused (issue #117): silently
-                // answering a different question is the one outcome ruled out.
+                // this reason: silently answering a different question is the
+                // one outcome ruled out.
                 if package.is_some() {
                     print_tx_error(
                         "unsupported_combination",
@@ -10690,25 +10212,9 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                     )?;
                     std::process::exit(1);
                 }
-                #[cfg(feature = "embedded-aletheiadb")]
-                if daemon {
-                    let dir = data_dir
-                        .as_deref()
-                        .expect("clap requires --data-dir with --daemon");
-                    return query_symbol_tx_via_daemon(
-                        &name,
-                        dir,
-                        tx,
-                        as_of.as_deref(),
-                        repo.as_deref(),
-                        format,
-                        role,
-                    );
-                }
                 // Validate the temporal selectors before touching the local store
                 // so a malformed instant returns the `invalid_timestamp` envelope
-                // without reading (or failing on) a large/missing/unhealthy store —
-                // matching the daemon path, which validates before connecting.
+                // without reading (or failing on) a large/missing/unhealthy store.
                 if let Err(e) = chrono::DateTime::parse_from_rfc3339(tx) {
                     print_tx_error(
                         "invalid_timestamp",
@@ -10725,7 +10231,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                     )?;
                     std::process::exit(1);
                 }
-                let records = load_query_records_history(graph.as_deref(), data_dir.as_deref())?;
+                let records = load_query_records(graph.as_deref(), data_dir.as_deref())?;
                 let index = query::RepositoryIndex::build(&records);
                 let selected = resolve_repo_scope(&index, repo.as_deref());
                 return query_symbol_tx_as_of(
@@ -10736,35 +10242,6 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                     format,
                     &index,
                     selected.as_deref(),
-                    role,
-                );
-            }
-            #[cfg(feature = "embedded-aletheiadb")]
-            if daemon {
-                if repo_path.is_some() {
-                    // Daemon-routed results bypass the local freshness probe entirely;
-                    // accepting --repo-path here would silently emit results without
-                    // the promised `freshness` field (PR #186 follow-up).
-                    eprintln!(
-                        "error: --repo-path cannot be used with --daemon; \
-                         run without --daemon to get freshness stamping"
-                    );
-                    std::process::exit(1);
-                }
-                let dir = data_dir
-                    .as_deref()
-                    .expect("clap requires --data-dir with --daemon");
-                let pinned = at.is_some() || as_of.is_some();
-                let corpus = DaemonCorpus::from_flags(pinned, at_head, all_history)?;
-                return query_symbol_via_daemon(
-                    &name,
-                    dir,
-                    at.as_deref(),
-                    as_of.as_deref(),
-                    candidate,
-                    repo.as_deref(),
-                    corpus,
-                    format,
                     role,
                 );
             }
@@ -10981,8 +10458,6 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             name,
             graph,
             data_dir,
-            #[cfg(feature = "embedded-aletheiadb")]
-            daemon,
             at,
             as_of,
             tx_as_of,
@@ -10992,11 +10467,6 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
         } => {
             if tx_as_of.is_some() {
                 eprintln!("error: --tx-as-of is not supported for query who");
-                std::process::exit(1);
-            }
-            #[cfg(feature = "embedded-aletheiadb")]
-            if daemon {
-                eprintln!("error: --daemon is not supported for query who");
                 std::process::exit(1);
             }
 
@@ -11074,6 +10544,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
 
                     let (corpus_mode, corpus_mode_source, corpus_disclaimer) =
                         disclose_head_anchored_corpus(&records, at.is_some() || as_of.is_some());
+                    let window_start = at_window_start.then_some(query::RECENCY_BASIS_WINDOW_START);
                     let result = WhoResult {
                         symbol_name: &name,
                         commit_sha,
@@ -11082,8 +10553,8 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                         valid_time,
                         repo_relative_path,
                         freshness,
-                        last_change_basis: at_window_start
-                            .then_some(query::RECENCY_BASIS_WINDOW_START),
+                        last_change_basis: window_start
+                            .or_else(|| held_snapshots().basis(commit_sha)),
                         corpus_mode,
                         corpus_mode_source,
                         corpus_disclaimer,
@@ -11106,8 +10577,6 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             path,
             graph,
             data_dir,
-            #[cfg(feature = "embedded-aletheiadb")]
-            daemon,
             at,
             as_of,
             tx_as_of,
@@ -11142,14 +10611,6 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 )?;
             }
             if at.is_some() || as_of.is_some() {
-                #[cfg(feature = "embedded-aletheiadb")]
-                if daemon {
-                    eprintln!(
-                        "error: --daemon is not supported with --at/--as-of for query file; \
-                         run without --daemon against the same store"
-                    );
-                    std::process::exit(1);
-                }
                 if repo_path.is_some() {
                     // Freshness stamps a current-tree answer; a point-in-time
                     // snapshot has no current-tree freshness to report.
@@ -11176,7 +10637,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 let data_dir = resolve_query_data_dir(graph.as_deref(), data_dir);
                 let records = match (graph.as_deref(), data_dir.as_deref()) {
                     (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
-                    (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+                    (None, Some(dir)) => load_records_from_db(dir)?,
                     (Some(_), Some(_)) => {
                         anyhow::bail!("provide only one of --graph or --data-dir, not both")
                     }
@@ -11193,22 +10654,6 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                     format,
                     role,
                 );
-            }
-            #[cfg(feature = "embedded-aletheiadb")]
-            if daemon {
-                if repo_path.is_some() {
-                    eprintln!(
-                        "error: --repo-path cannot be used with --daemon; \
-                         run without --daemon to get freshness stamping"
-                    );
-                    std::process::exit(1);
-                }
-                let dir = data_dir
-                    .as_deref()
-                    .expect("clap requires --data-dir with --daemon");
-                // `--at`/`--as-of` returned above.
-                let corpus = DaemonCorpus::from_flags(false, at_head, all_history)?;
-                return query_file_via_daemon(&path, dir, repo.as_deref(), corpus, format, role);
             }
             // Sidecar-index fast path (issue #447): a file's defined-symbol set
             // is a `ByPath` closure. `--repo` (scope) and `--repo-path`
@@ -11265,7 +10710,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
                 // Drift records anchor to past commit pairs, so read the
                 // history-inclusive view; the walk is HEAD-anchored below.
-                (None, Some(dir)) => load_records_from_db_history_readonly(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
@@ -11458,6 +10903,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
         }
         QuerySubcommand::AsyncBlocking(args) => query_async_blocking_cmd(&args),
         QuerySubcommand::LockOrder(args) => query_lock_order_cmd(&args),
+        QuerySubcommand::WhoMatches(args) => query_who_matches_cmd(&args),
         QuerySubcommand::DroppedErrors(args) => query_dropped_errors_cmd(&args),
         QuerySubcommand::TestHazards {
             graph,
@@ -11619,19 +11065,10 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
         QuerySubcommand::Drift {
             graph,
             data_dir,
-            #[cfg(feature = "embedded-aletheiadb")]
-            daemon,
             repo,
             limit,
             format,
         } => {
-            #[cfg(feature = "embedded-aletheiadb")]
-            if daemon {
-                let dir = data_dir
-                    .as_deref()
-                    .expect("clap requires --data-dir with --daemon");
-                return query_drift_via_daemon(dir, limit, repo.as_deref(), format);
-            }
             // Unscoped `--graph` reads take the sidecar-index fast path (issue
             // #120): the answer needs only the top drift rows and their
             // targets. `--repo` needs every repository to resolve its
@@ -11647,8 +11084,6 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
         QuerySubcommand::Clones {
             graph,
             data_dir,
-            #[cfg(feature = "embedded-aletheiadb")]
-            daemon,
             repo,
             min_size,
             limit,
@@ -11682,13 +11117,6 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 eprintln!("{diag}");
                 std::process::exit(1);
             }
-            #[cfg(feature = "embedded-aletheiadb")]
-            if daemon {
-                let dir = data_dir
-                    .as_deref()
-                    .expect("clap requires --data-dir with --daemon");
-                return query_clones_via_daemon(dir, min_size, limit, repo.as_deref(), format);
-            }
             // Over a `scan-history` store a clone class holds the code at HEAD:
             // a deleted or superseded body is not a live copy (issue #638).
             let records = head_anchor_snapshot_store(load_query_records(
@@ -11703,7 +11131,6 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
         QuerySubcommand::Semantic {
             query,
             data_dir,
-            daemon,
             repo,
             under,
             limit,
@@ -11712,31 +11139,16 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             tx_as_of,
         } => {
             let data_dir = require_query_data_dir("semantic", data_dir)?;
-            if daemon {
-                // `--under` conflicts with `--daemon` at the CLI layer (scoped
-                // retrieval is a local-CLI surface for this slice, issue #198),
-                // so the daemon path never receives a scope prefix.
-                query_semantic_via_daemon(
-                    &query,
-                    &data_dir,
-                    limit,
-                    repo.as_deref(),
-                    format,
-                    embed_model.as_deref(),
-                    tx_as_of.as_deref(),
-                )
-            } else {
-                query_semantic(
-                    &query,
-                    &data_dir,
-                    limit,
-                    repo.as_deref(),
-                    under.as_deref(),
-                    format,
-                    embed_model.as_deref(),
-                    tx_as_of.as_deref(),
-                )
-            }
+            query_semantic(
+                &query,
+                &data_dir,
+                limit,
+                repo.as_deref(),
+                under.as_deref(),
+                format,
+                embed_model.as_deref(),
+                tx_as_of.as_deref(),
+            )
         }
         #[cfg(feature = "embeddings")]
         QuerySubcommand::Similar {
@@ -11918,19 +11330,9 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             id_or_handle,
             graph,
             data_dir,
-            #[cfg(feature = "embedded-aletheiadb")]
-            daemon,
             at_head,
             all_history,
         } => {
-            #[cfg(feature = "embedded-aletheiadb")]
-            if daemon {
-                let dir = data_dir
-                    .as_deref()
-                    .expect("clap requires --data-dir with --daemon");
-                let corpus = DaemonCorpus::from_flags(false, at_head, all_history)?;
-                return query_task_via_daemon(&id_or_handle, dir, corpus);
-            }
             // The retired nodes come from the same store snapshot, as in
             // `query symbols`. The union marks no deletion.
             let (records, retired) = load_records_with_retired_selected(
@@ -12055,7 +11457,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             let data_dir = resolve_query_data_dir(graph.as_deref(), data_dir);
             let records = match (graph.as_deref(), data_dir.as_deref()) {
                 (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
-                (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
@@ -12143,7 +11545,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             // embedded `--data-dir` store is read through a throwaway copy (opening
             // the live engine re-persists its index files); the `--graph` path is
             // already read-only.
-            let records = load_evidence_freshness_records(graph.as_deref(), data_dir.as_deref())?;
+            let records = load_query_records(graph.as_deref(), data_dir.as_deref())?;
             query_freshness_cmd(&records, stale_only)
         }
         QuerySubcommand::Subsystem {
@@ -12323,10 +11725,8 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
-                (None, Some(dir)) if at.is_some() || as_of.is_some() => {
-                    load_records_from_db_history_readonly(dir)?
-                }
-                (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+                (None, Some(dir)) if at.is_some() || as_of.is_some() => load_records_from_db(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 // Sidecar-index fast path (issue #447) for the plain
                 // current-state, unscoped query, as `query deps` takes it;
                 // `--repo`/`--at`/`--as-of` need global topology / commit
@@ -12360,8 +11760,6 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             max_depth,
             at,
             as_of,
-            #[cfg(feature = "embedded-aletheiadb")]
-            daemon,
             format,
         } => {
             // Validate the bound before any store I/O: a zero-hop walk can
@@ -12375,21 +11773,6 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 eprintln!("{diag}");
                 std::process::exit(1);
             }
-            #[cfg(feature = "embedded-aletheiadb")]
-            if daemon {
-                let dir = data_dir
-                    .as_deref()
-                    .expect("clap requires --data-dir with --daemon");
-                return query_tests_via_daemon(
-                    &handle,
-                    dir,
-                    max_depth,
-                    at.as_deref(),
-                    as_of.as_deref(),
-                    repo.as_deref(),
-                    format,
-                );
-            }
             // Strictly read-only lane (issue #424): opening the embedded engine
             // in place re-persists its on-disk index files, so `--data-dir` reads
             // from a throwaway copy, never the live store (same contract as
@@ -12401,10 +11784,8 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
-                (None, Some(dir)) if at.is_some() || as_of.is_some() => {
-                    load_records_from_db_history_readonly(dir)?
-                }
-                (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+                (None, Some(dir)) if at.is_some() || as_of.is_some() => load_records_from_db(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 // Sidecar-index fast path (issue #447), as `transitive-callers`
                 // takes it: the plain current-state, unscoped query reads the
                 // handle's inbound reach; `--repo`/`--at`/`--as-of` stay cold.
@@ -12473,10 +11854,8 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
-                (None, Some(dir)) if at.is_some() || as_of.is_some() => {
-                    load_records_from_db_history_readonly(dir)?
-                }
-                (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+                (None, Some(dir)) if at.is_some() || as_of.is_some() => load_records_from_db(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
                 (None, None) => anyhow::bail!("provide --graph <path> or --data-dir <path>"),
             };
@@ -12532,10 +11911,8 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
-                (None, Some(dir)) if at.is_some() || as_of.is_some() => {
-                    load_records_from_db_history_readonly(dir)?
-                }
-                (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+                (None, Some(dir)) if at.is_some() || as_of.is_some() => load_records_from_db(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 // Sidecar-index fast path (issue #447) for the plain
                 // current-state, unscoped query, as `query transitive-callers`
                 // takes it; `--repo`/`--at`/`--as-of` stay cold.
@@ -12586,10 +11963,8 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
-                (None, Some(dir)) if at.is_some() || as_of.is_some() => {
-                    load_records_from_db_history_readonly(dir)?
-                }
-                (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+                (None, Some(dir)) if at.is_some() || as_of.is_some() => load_records_from_db(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 // Sidecar-index fast path (issue #447) for the plain
                 // current-state, unscoped query; `--repo`/`--at`/`--as-of` need
                 // global topology / commit timelines and stay cold.
@@ -12661,7 +12036,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             let data_dir = resolve_query_data_dir(graph.as_deref(), data_dir);
             let records = match (graph.as_deref(), data_dir.as_deref()) {
                 (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
-                (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
@@ -12696,10 +12071,8 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
-                (None, Some(dir)) if at.is_some() || as_of.is_some() => {
-                    load_records_from_db_history_readonly(dir)?
-                }
-                (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+                (None, Some(dir)) if at.is_some() || as_of.is_some() => load_records_from_db(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 (graph, None) => load_query_records(graph, None)?,
             };
             let index = query::RepositoryIndex::build(&records);
@@ -12732,23 +12105,9 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             let store_copy = data_dir.as_deref().map(readonly_audit_store).transpose()?;
             let effective_data_dir = store_copy.as_ref().map(|(path, _guard)| path.as_path());
             let records = load_query_records(graph.as_deref(), effective_data_dir)?;
-            // The embedded current-state view suppresses actively tombstoned
-            // edge records, so a scoped run needs the store's recorded edge
-            // sources to keep edge tombstones attributable; a JSONL graph
-            // keeps the superseded edge in the slice and needs no supplement.
-            let store_record_parents = effective_data_dir
-                .map(load_tombstoned_record_parents_from_db)
-                .transpose()?
-                .unwrap_or_default();
             let index = query::RepositoryIndex::build(&records);
             let selected = resolve_repo_scope(&index, repo.as_deref());
-            query_producer_drift_cmd(
-                &records,
-                &index,
-                selected.as_deref(),
-                &store_record_parents,
-                format,
-            )
+            query_producer_drift_cmd(&records, &index, selected.as_deref(), format)
         }
         QuerySubcommand::Cycles {
             scope,
@@ -12770,7 +12129,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             let data_dir = resolve_query_data_dir(graph.as_deref(), data_dir);
             let records = match (graph.as_deref(), data_dir.as_deref()) {
                 (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
-                (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
@@ -12823,7 +12182,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             let data_dir = resolve_query_data_dir(graph.as_deref(), data_dir);
             let records = match (graph.as_deref(), data_dir.as_deref()) {
                 (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
-                (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
@@ -12884,7 +12243,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             let data_dir = resolve_query_data_dir(graph.as_deref(), data_dir);
             let records = match (graph.as_deref(), data_dir.as_deref()) {
                 (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
-                (None, Some(dir)) => load_records_from_data_dir_log_retained_readonly(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
@@ -12908,7 +12267,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
                 // A pinned span resolves at its revision, so read every
                 // version of the code beside the span records.
-                (None, Some(dir)) => load_records_from_db_history_log_retained_readonly(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
@@ -12942,7 +12301,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
                 // Ownership needs the Commit timeline and every File/Change
                 // version, so read the history-inclusive, log-retained view.
-                (None, Some(dir)) => load_records_from_db_history_log_retained_readonly(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
@@ -13026,9 +12385,9 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                     // double-counts `occurrence_count` on this lane, while every
                     // non-log superseded/temporal version stays intact for
                     // valid-time reconstruction (issue #363).
-                    load_records_from_db_history_log_retained_readonly(dir)?
+                    load_records_from_db(dir)?
                 }
-                (None, Some(dir)) => load_records_from_data_dir_log_retained_readonly(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
@@ -13087,7 +12446,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             let data_dir = resolve_query_data_dir(graph.as_deref(), data_dir);
             let records = match (graph.as_deref(), data_dir.as_deref()) {
                 (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
-                (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
@@ -13169,7 +12528,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             let data_dir = resolve_query_data_dir(graph.as_deref(), data_dir);
             let records = match (graph.as_deref(), data_dir.as_deref()) {
                 (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
-                (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
@@ -13200,7 +12559,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             let data_dir = resolve_query_data_dir(graph.as_deref(), data_dir);
             let records = match (graph.as_deref(), data_dir.as_deref()) {
                 (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
-                (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
@@ -13236,7 +12595,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             let data_dir = resolve_query_data_dir(graph.as_deref(), data_dir);
             let records = match (graph.as_deref(), data_dir.as_deref()) {
                 (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
-                (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
@@ -13290,7 +12649,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             let data_dir = resolve_query_data_dir(graph.as_deref(), data_dir);
             let records = match (graph.as_deref(), data_dir.as_deref()) {
                 (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
-                (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
@@ -13328,7 +12687,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             let data_dir = resolve_query_data_dir(graph.as_deref(), data_dir);
             let records = match (graph.as_deref(), data_dir.as_deref()) {
                 (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
-                (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
@@ -13388,7 +12747,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             let data_dir = resolve_query_data_dir(graph.as_deref(), data_dir);
             let records = match (graph.as_deref(), data_dir.as_deref()) {
                 (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
-                (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
@@ -13425,7 +12784,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             let data_dir = resolve_query_data_dir(graph.as_deref(), data_dir);
             let records = match (graph.as_deref(), data_dir.as_deref()) {
                 (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
-                (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
@@ -13458,7 +12817,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             let data_dir = resolve_query_data_dir(graph.as_deref(), data_dir);
             let records = match (graph.as_deref(), data_dir.as_deref()) {
                 (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
-                (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
@@ -13484,7 +12843,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             let data_dir = resolve_query_data_dir(graph.as_deref(), data_dir);
             let records = match (graph.as_deref(), data_dir.as_deref()) {
                 (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
-                (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
@@ -13513,7 +12872,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             let data_dir = resolve_query_data_dir(graph.as_deref(), data_dir);
             let records = match (graph.as_deref(), data_dir.as_deref()) {
                 (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
-                (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
@@ -13635,7 +12994,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                     )?
                 }
                 (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
-                (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
@@ -13656,8 +13015,6 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             location,
             graph,
             data_dir,
-            #[cfg(feature = "embedded-aletheiadb")]
-            daemon,
             at,
             as_of,
             repo,
@@ -13682,22 +13039,6 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                     std::process::exit(1);
                 }
             };
-            #[cfg(feature = "embedded-aletheiadb")]
-            if daemon {
-                let dir = data_dir
-                    .as_deref()
-                    .expect("clap requires --data-dir with --daemon");
-                return query_locate_via_daemon(
-                    path,
-                    line,
-                    dir,
-                    at.as_deref(),
-                    as_of.as_deref(),
-                    repo.as_deref(),
-                    supersession,
-                    format,
-                );
-            }
             // Strictly read-only lookup: `--data-dir` reads from a throwaway
             // copy, never the live store (same contract as `query at`).
             // Config fallback (issue #261): explicit `--data-dir` wins; the
@@ -13717,7 +13058,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 // cold scan keeps an indexed answer byte-identical to the
                 // unindexed one.
                 (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
-                (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
@@ -13785,8 +13126,8 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
-                (None, Some(dir)) if at.is_some() => load_records_from_db_history_readonly(dir)?,
-                (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+                (None, Some(dir)) if at.is_some() => load_records_from_db(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
                 (None, None) => anyhow::bail!("provide --graph <path> or --data-dir <path>"),
             };
@@ -13856,7 +13197,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             // superseded pre-drift version must stay in scope to diff
             // against. `--data-dir` reads a throwaway copy (strictly
             // read-only, AC9).
-            let records = load_evidence_freshness_records(graph.as_deref(), data_dir.as_deref())?;
+            let records = load_query_records(graph.as_deref(), data_dir.as_deref())?;
             let index = query::RepositoryIndex::build(&records);
             let selected = resolve_repo_scope(&index, repo.as_deref());
             query_verification_freshness_cmd(
@@ -13897,10 +13238,8 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
-                (None, Some(dir)) if at.is_some() || as_of.is_some() => {
-                    load_records_from_db_history_readonly(dir)?
-                }
-                (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+                (None, Some(dir)) if at.is_some() || as_of.is_some() => load_records_from_db(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 (graph, None) => load_query_records(graph, None)?,
             };
             let index = query::RepositoryIndex::build(&records);
@@ -13942,7 +13281,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
-                (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 // Sidecar-index fast path (issue #447): who-imports scans the
                 // `Import` nodes, a `ByKind` closure. `--repo` needs global
                 // topology for owner attribution and stays cold.
@@ -13992,10 +13331,8 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
-                (None, Some(dir)) if at.is_some() || as_of.is_some() => {
-                    load_records_from_db_history_readonly(dir)?
-                }
-                (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+                (None, Some(dir)) if at.is_some() || as_of.is_some() => load_records_from_db(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
                 (None, None) => anyhow::bail!("provide --graph <path> or --data-dir <path>"),
             };
@@ -14037,10 +13374,8 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
-                (None, Some(dir)) if at.is_some() || as_of.is_some() => {
-                    load_records_from_db_history_readonly(dir)?
-                }
-                (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+                (None, Some(dir)) if at.is_some() || as_of.is_some() => load_records_from_db(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
                 (None, None) => anyhow::bail!("provide --graph <path> or --data-dir <path>"),
             };
@@ -14133,7 +13468,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             let data_dir = resolve_query_data_dir(graph.as_deref(), data_dir);
             let records = match (graph.as_deref(), data_dir.as_deref()) {
                 (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
-                (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
@@ -14166,7 +13501,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             let data_dir = resolve_query_data_dir(graph.as_deref(), data_dir);
             let records = match (graph.as_deref(), data_dir.as_deref()) {
                 (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
-                (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
@@ -14200,7 +13535,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             let data_dir = resolve_query_data_dir(graph.as_deref(), data_dir);
             let records = match (graph.as_deref(), data_dir.as_deref()) {
                 (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
-                (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
@@ -14241,7 +13576,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             let data_dir = resolve_query_data_dir(graph.as_deref(), data_dir);
             let records = match (graph.as_deref(), data_dir.as_deref()) {
                 (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
-                (None, Some(dir)) => load_records_from_data_dir_readonly(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
@@ -14280,7 +13615,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 (Some(_), Some(_)) => {
                     anyhow::bail!("provide only one of --graph or --data-dir, not both")
                 }
-                (None, Some(dir)) => load_records_from_db_history_readonly(dir)?,
+                (None, Some(dir)) => load_records_from_db(dir)?,
                 (Some(graph_path), None) => load_records_from_jsonl(graph_path)?,
                 (None, None) => anyhow::bail!("provide --graph <path> or --data-dir <path>"),
             };
@@ -14295,53 +13630,6 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 format,
             )
         }
-    }
-}
-
-/// Re-raises a daemon query error, except for repository-selector rejections,
-/// which are printed as the same stable machine-readable stderr JSON the
-/// non-daemon paths emit (`unknown_repository_selector` /
-/// `ambiguous_repository_selector`) before exiting 1.
-#[cfg(feature = "embedded-aletheiadb")]
-pub(crate) fn surface_daemon_selector_rejection(
-    error: anyhow::Error,
-    repo: Option<&str>,
-) -> anyhow::Error {
-    if let (Some(rejection), Some(selector)) = (
-        error.downcast_ref::<crate::daemon::DaemonQueryRejection>(),
-        repo,
-    ) && matches!(
-        rejection.code.as_str(),
-        "unknown_repository_selector" | "ambiguous_repository_selector"
-    ) {
-        let mut diag = serde_json::json!({
-            "code": rejection.code,
-            "selector": selector,
-            "message": rejection.message,
-        });
-        if let Some(candidates) = &rejection.candidates {
-            diag["candidates"] = serde_json::json!(candidates);
-        }
-        eprintln!("{diag}");
-        std::process::exit(1);
-    }
-    error
-}
-
-/// Fails closed when an unscoped daemon-backed single-answer time view
-/// (`--as-of` / `--at`) returns rows from more than one repository: the
-/// documented contract requires the `ambiguous_repository` diagnostic, not a
-/// silently widened multi-repository answer (issue #67).
-#[cfg(feature = "embedded-aletheiadb")]
-pub(crate) fn fail_on_unscoped_daemon_repo_collision(records: &[serde_json::Value]) {
-    // Rows without a `repository_id` (legacy/unattributed records) form their
-    // own candidate group; they still count toward the collision.
-    let groups: std::collections::BTreeSet<Option<&str>> = records
-        .iter()
-        .map(|r| r.get("repository_id").and_then(serde_json::Value::as_str))
-        .collect();
-    if groups.len() > 1 {
-        exit_ambiguous_repository(&groups);
     }
 }
 
@@ -14591,26 +13879,6 @@ pub(crate) fn resolve_package_scope(
     }
 }
 
-/// Refuses `--package` on the daemon lane (issue #117).
-///
-/// The daemon's symbol projection is an independent hand-built JSON map that
-/// carries no crate attribution (it already omits `visibility`, `signature`, and
-/// `doc`), so a scoped daemon query could only return UNSCOPED rows. Refusing is
-/// the honest outcome; silently ignoring the flag would answer a different
-/// question than the one asked.
-#[cfg(feature = "embedded-aletheiadb")]
-pub(crate) fn reject_package_with_daemon(package: Option<&str>) {
-    if package.is_some() {
-        let diag = serde_json::json!({
-            "code": "unsupported_combination",
-            "flags": ["--package", "--daemon"],
-            "message": "--package is a local-CLI scope; the daemon symbol projection carries no crate attribution",
-        });
-        eprintln!("{diag}");
-        std::process::exit(1);
-    }
-}
-
 pub(crate) fn resolve_repo_scope(
     index: &query::RepositoryIndex,
     repo: Option<&str>,
@@ -14800,175 +14068,6 @@ pub(crate) fn exit_ambiguous_repository(groups: &std::collections::BTreeSet<Opti
     }
     eprintln!("{diag}");
     std::process::exit(1);
-}
-
-// ---------------------------------------------------------------------------
-// Embedding helpers
-// ---------------------------------------------------------------------------
-
-/// Generates dense embeddings for all file and symbol candidates in `records`.
-///
-/// Returns a `(record_id → vector, dimension, model identity)` triple ready for
-/// `EmbeddedAletheiaSink::open_with_embeddings`. The identity is returned
-/// alongside the vectors — rather than recomputed at each call site — so a write
-/// path structurally cannot create a queryable vector index without also
-/// recording which model produced it (issue #104).
-///
-/// `model_spec` is the resolved `--embed-model` > `[embeddings].model` >
-/// built-in default (issue #261). It goes through
-/// [`crate::reembed::resolve_embedding_model`] — the SAME resolution
-/// `eg query semantic --embed-model` and `eg re-embed` use — so the identity a
-/// write records is exactly the one a query naming the same model declares. A
-/// non-default model must be available locally (never downloaded); a missing
-/// one fails with [`crate::reembed::ReembedError::ModelUnavailableLocally`],
-/// which [`refuse_unavailable_embed_model`] turns into the stable exit-12
-/// envelope.
-///
-/// # Errors
-///
-/// Returns an error when the model is unavailable, fails to load, or embeds
-/// nothing usable.
-#[cfg(feature = "embeddings")]
-pub(crate) fn generate_embeddings(
-    records: &[GraphRecord],
-    model_spec: &str,
-) -> Result<(
-    crate::embeddings::EmbeddingVectorMap,
-    usize,
-    crate::ir::EmbeddingModel,
-)> {
-    use crate::embeddings::{EmbeddingVectorKey, EmbeddingVectorMap, embedding_candidates};
-
-    let choice = crate::reembed::resolve_embedding_model(model_spec)?;
-
-    let candidates = embedding_candidates(records);
-    if candidates.is_empty() {
-        // Zero candidates still creates a queryable (empty) vector index, so it
-        // still needs an identity: the dimension is the model's DECLARED one,
-        // since nothing was embedded to measure — read from the resolved
-        // model's own `config.json`, never assumed to be the built-in's.
-        let dimensions = choice.declared_dim()?;
-        return Ok((
-            EmbeddingVectorMap::new(),
-            dimensions,
-            choice.identity(dimensions),
-        ));
-    }
-
-    eprintln!(
-        "Generating embeddings for {} file/symbol nodes…",
-        candidates.len()
-    );
-
-    let embedder = choice.load().context("failed to load embedding model")?;
-    let texts: Vec<&str> = candidates.iter().map(|c| c.text.as_str()).collect();
-    let dense =
-        crate::reembed::embed_texts(&embedder, &texts).context("embedding generation failed")?;
-
-    let dimensions = dense.first().map_or(0, Vec::len);
-    if dimensions == 0 {
-        anyhow::bail!("embedding model returned zero-dimension vectors");
-    }
-    let map = candidates
-        .into_iter()
-        .zip(dense)
-        .map(|(candidate, vector)| (EmbeddingVectorKey::from_candidate(&candidate), vector))
-        .collect();
-
-    // The identity records the MEASURED dimension the model actually produced,
-    // not the declared one, so a model whose real dimension drifts from its
-    // config is still described honestly.
-    Ok((map, dimensions, choice.identity(dimensions)))
-}
-
-/// Turns a non-default `--embed` model that is not available locally into the
-/// stable `embedding_model_unavailable_locally` envelope on stdout and exit
-/// code 12 — the same refusal `eg re-embed` and `eg query semantic
-/// --embed-model` give — and passes every other error through unchanged.
-///
-/// Use as `generate_embeddings(..).map_err(refuse_unavailable_embed_model)?`.
-#[cfg(feature = "embeddings")]
-pub(crate) fn refuse_unavailable_embed_model(error: anyhow::Error) -> anyhow::Error {
-    if let Some(crate::reembed::ReembedError::ModelUnavailableLocally {
-        spec,
-        checked,
-        missing,
-    }) = error.downcast_ref::<crate::reembed::ReembedError>()
-    {
-        let envelope = crate::reembed::model_unavailable_envelope(spec, checked, missing);
-        println!(
-            "{}",
-            serde_json::to_string(&envelope).unwrap_or_else(|_| "{}".to_owned())
-        );
-        eprintln!("--embed refused: {error}");
-        std::process::exit(crate::reembed::REEMBED_MODEL_UNAVAILABLE_EXIT_CODE);
-    }
-    error
-}
-
-/// Renders one embedding-model identity as the allow-listed, bounded JSON object
-/// used by the `--embed` write-path refusal (issue #104).
-#[cfg(feature = "embeddings")]
-fn identity_envelope_json(model: &crate::ir::EmbeddingModel) -> serde_json::Value {
-    use crate::embeddings::bounded_identity_field;
-    serde_json::json!({
-        "provider": bounded_identity_field(&model.provider),
-        "name": bounded_identity_field(&model.name),
-        "version": bounded_identity_field(&model.version),
-        "dim": model.dim,
-        "content_hash": bounded_identity_field(&model.content_hash),
-    })
-}
-
-/// Refuses an `--embed` write that would mix a second model's vectors into a
-/// store's existing vector index (issue #104).
-///
-/// `open_with_embeddings` already refuses a DIMENSION change on an existing
-/// index, but two different models can share a dimension — so without this check
-/// a second `--embed` write with a different model would silently leave the index
-/// holding vectors from BOTH in one un-rankable blend, while the identity record
-/// (fixed ID, latest-write-wins) claimed only the newest.
-///
-/// Refuse-and-instruct, never mutate: the remedy is a fresh `--data-dir`, because
-/// the prior model's vectors are already in the index and Egregore does not
-/// re-embed a store on mismatch. Refusing here is what keeps the store in the
-/// clean, actionable mismatch state instead of a silently blended one — and it is
-/// why the natural in-place "fix" after an `eg` upgrade (`eg refresh --embed`)
-/// reports a clear refusal rather than quietly making things worse.
-///
-/// # Errors
-///
-/// Returns an error when the store already records a different model identity.
-#[cfg(feature = "embeddings")]
-pub(crate) fn refuse_conflicting_index_identity(
-    sink: &EmbeddedAletheiaSink,
-    model: &crate::ir::EmbeddingModel,
-) -> Result<()> {
-    let records = sink
-        .read_all_records()
-        .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))?;
-    let existing = crate::embeddings::indexed_identities(&records);
-    if existing.is_empty() || (existing.len() == 1 && existing[0] == *model) {
-        return Ok(());
-    }
-    let envelope = serde_json::json!({
-        "ok": false,
-        "error": {
-            "code": "embedding_index_identity_conflict",
-            "message": "this store's semantic vector index was built by a different embedding \
-                        model; embedding into it again would leave the index holding vectors from \
-                        both models, which no ranking can compare",
-            "remedy": crate::embeddings::EMBEDDING_IDENTITY_REMEDY,
-            "indexed_models": existing.iter().map(identity_envelope_json).collect::<Vec<_>>(),
-            "producing_model": identity_envelope_json(model),
-        }
-    });
-    println!("{}", serde_json::to_string(&envelope)?);
-    anyhow::bail!(
-        "--embed refused: this store's semantic vector index was built by a different embedding \
-         model; {}",
-        crate::embeddings::EMBEDDING_IDENTITY_REMEDY
-    )
 }
 
 // ---------------------------------------------------------------------------

@@ -83,8 +83,7 @@ pub struct UnknownSchemaVersion {
     /// Canonical serialized JSON of the physical record, when it could be
     /// reconstructed from stored properties (issue #155 `eg export`).
     ///
-    /// Populated only by the physical-inventory read
-    /// (`EmbeddedAletheiaSink::inspect_all_records`) so `eg export` can re-emit
+    /// Populated only by a read of the whole inventory, so `eg export` can re-emit
     /// an unknown-version record verbatim. `None` when the record cannot be
     /// reconstructed (a required property such as `summary` is absent — only
     /// reachable by artificial raw injection, never by `eg ingest`). Every
@@ -101,14 +100,6 @@ impl UnknownSchemaVersion {
             version,
             raw_line: None,
         }
-    }
-
-    /// Attaches the reconstructed canonical record line (issue #155).
-    #[must_use]
-    #[cfg_attr(not(feature = "embedded-aletheiadb"), allow(dead_code))]
-    pub(crate) fn with_raw_line(mut self, raw_line: Option<String>) -> Self {
-        self.raw_line = raw_line;
-        self
     }
 }
 
@@ -254,7 +245,7 @@ pub fn validate_record_version(record: &GraphRecord) -> Result<(), UnknownSchema
 /// Returns true when this binary knows how to read the tuple.
 ///
 /// The accepted sets live in [`ACCEPTED_RECORD_VERSION_RANGES`]; this gate and
-/// [`accepted_record_tuples`] (the daemon capability manifest, issue #166)
+/// [`accepted_record_tuples`] (the write path capability manifest, issue #166)
 /// both derive from that table, so the manifest cannot drift from the gate.
 #[must_use]
 pub fn is_known_record_version(version: &RecordVersion) -> bool {
@@ -299,27 +290,6 @@ const ACCEPTED_RECORD_VERSION_RANGES: &[(&str, u32, u32)] = &[
     ),
     ("log", 2, LOG_SCHEMA_VERSION),
 ];
-
-/// Every `(domain, kind, schema_version)` tuple this binary accepts on
-/// ingest/read, sorted by `(domain, schema_version)` (issue #166).
-///
-/// `kind` is always the `*` wildcard: the acceptance gate
-/// ([`is_known_record_version`]) checks `domain` + `schema_version` only,
-/// never the record kind, so the wildcard is the honest contract — any kind
-/// under an accepted domain+version is accepted. Clients match their tuple
-/// against the list by `domain` + `schema_version`, treating `*` as any-kind.
-/// Documented in `docs/schema/daemon-query.md`.
-#[must_use]
-pub fn accepted_record_tuples() -> Vec<RecordVersion> {
-    let mut tuples = Vec::new();
-    for (domain, min_version, max_version) in ACCEPTED_RECORD_VERSION_RANGES {
-        for version in *min_version..=*max_version {
-            tuples.push(RecordVersion::new((*domain).to_owned(), "*", version));
-        }
-    }
-    tuples.sort_by(|a, b| (a.domain.as_str(), a.version).cmp(&(b.domain.as_str(), b.version)));
-    tuples
-}
 
 fn record_version_from_value(value: &Value) -> Result<RecordVersion, RecordReadError> {
     let record_type = required_str(value, "record_type")?;

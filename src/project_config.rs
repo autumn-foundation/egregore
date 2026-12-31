@@ -108,12 +108,11 @@ impl fmt::Display for ConfigLoadError {
 
 impl std::error::Error for ConfigLoadError {}
 
-/// `[embeddings]` table: which embedding model `--embed` runs produce.
+/// `[embeddings]` table. It has no effect: the search by meaning has one model.
+/// A file from an older `eg` can still have it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EmbeddingsConfig {
-    /// Embedding model identifier (Hugging Face model id), e.g.
-    /// `"sentence-transformers/all-MiniLM-L6-v2"`. Unset → the built-in
-    /// default ([`default_embedding_model`]).
+    /// A model identifier that an older `eg` used.
     pub model: Option<String>,
 }
 
@@ -231,11 +230,11 @@ pub fn default_data_dir() -> PathBuf {
     PathBuf::from(".egregore")
 }
 
-/// The built-in default embedding model identifier, shared with the CLI's
-/// default embedder so the two can never disagree.
+/// The model of the search by meaning, shared with the search so the two can
+/// never disagree.
 #[must_use]
 pub fn default_embedding_model() -> String {
-    crate::embeddings::DEFAULT_EMBEDDING_MODEL_NAME.to_owned()
+    crate::code_search::MODEL_NAME.to_owned()
 }
 
 /// The built-in default redaction policy: the documented

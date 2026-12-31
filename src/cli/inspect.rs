@@ -78,12 +78,6 @@ pub(crate) fn print_counts_text(counts: &InspectCounts) {
         }
         text_line!("  indexed languages: {}", cov.indexed_languages.join(", "));
     }
-    // Semantic vector-index identity (issue #104): the human-readable form of
-    // the `semantic_index` JSON block.
-    #[cfg(all(feature = "embedded-aletheiadb", feature = "embeddings"))]
-    if let Some(index) = &counts.semantic_index {
-        print_semantic_index_text(index);
-    }
     for (kind, count) in &counts.producer_kinds {
         text_line!("producer_kind {kind}: {count}");
     }
@@ -94,64 +88,16 @@ pub(crate) fn print_counts_text(counts: &InspectCounts) {
 
 pub(crate) fn inspect(
     graph: Option<&Path>,
-    daemon: bool,
     data_dir: Option<&Path>,
     format: Option<OutputFormat>,
 ) -> Result<()> {
-    #[cfg(feature = "embedded-aletheiadb")]
-    if daemon {
-        let format = format.unwrap_or(OutputFormat::Text);
-        let default_path = PathBuf::from(".egregore");
-        let data_dir = data_dir.unwrap_or(&default_path);
-        let client = DaemonClient::from_data_dir(data_dir).with_context(|| {
-            format!(
-                "failed to inspect data-dir {}: daemon metadata is missing or invalid",
-                data_dir.display()
-            )
-        })?;
-        client.health().with_context(|| {
-            format!(
-                "failed to inspect data-dir {}: daemon is not running or unresponsive",
-                data_dir.display()
-            )
-        })?;
-        let (records, unknown_versions, snapshot_timestamp) =
-            client.get_all_records().with_context(|| {
-                format!(
-                "failed to inspect data-dir {}: invalid authorization token or daemon read error",
-                data_dir.display()
-            )
-            })?;
-
-        let counts = InspectCounts::from_records(&records, &unknown_versions);
-
-        match format {
-            OutputFormat::Json => {
-                let json_val = counts.to_json(&snapshot_timestamp);
-                println!("{}", serde_json::to_string_pretty(&json_val)?);
-            }
-            OutputFormat::Text => {
-                print_counts_text(&counts);
-            }
-        }
-        return Ok(());
-    }
-
-    #[cfg(not(feature = "embedded-aletheiadb"))]
-    if daemon {
-        anyhow::bail!("daemon inspection requires 'embedded-aletheiadb' feature");
-    }
-
-    // Daemon-free embedded-store inspection (issue #125): `--data-dir` without
-    // `--daemon` reads the store through the same embedded read path the query
-    // surface uses, defaulting to newline-delimited JSON.
     if let Some(data_dir) = data_dir {
         return inspect_embedded_store(data_dir, format.unwrap_or(OutputFormat::Json));
     }
 
     let format = format.unwrap_or(OutputFormat::Text);
-    let graph = graph
-        .ok_or_else(|| anyhow::anyhow!("graph file path, --data-dir, or --daemon is required"))?;
+    let graph =
+        graph.ok_or_else(|| anyhow::anyhow!("a graph file path or --data-dir is required"))?;
     let jsonl = fs::read_to_string(graph)
         .with_context(|| format!("failed to read graph JSONL from {}", graph.display()))?;
     let counts = InspectCounts::from_jsonl(&jsonl)?;
@@ -169,204 +115,41 @@ pub(crate) fn inspect(
     Ok(())
 }
 
-/// Inspects an embedded `--data-dir` store directly, without a daemon (issue #125).
-///
-/// Reads through the same read-only embedded path the audit surfaces use (the
-/// store is copied to a throwaway temporary directory first, so the original is
-/// never re-persisted or otherwise mutated), then reports the same totals and
-/// per-domain/per-kind/per-schema-version trust-class counts as `eg inspect`
-/// over a graph JSONL file. Unknown `(domain, kind, schema_version)` tuples are
-/// counted under `unknown_schema_versions`, never folded into known versions.
-///
-/// JSON output is a single deterministic line (newline-delimited JSON) that is
-/// byte-identical across runs on an unchanged store; it carries no timestamp
-/// and no raw record payloads — counts, domains, kinds, schema versions,
-/// repository handles, scan-coverage tallies, and the semantic vector index's
-/// bounded embedding-model identity fields (issue #104) only. The shape is
-/// documented in `docs/cli/inspect.md`.
+/// What a command says of a store that has nothing.
+#[cfg(feature = "embedded-aletheiadb")]
+pub(crate) fn empty_store(data_dir: &Path) -> String {
+    format!(
+        "error: the store at {} is empty: run `eg refresh <repository> --data-dir <path>` first",
+        data_dir.display()
+    )
+}
+
+/// Counts what the store in `data_dir` holds: its nodes and links, and not the
+/// records of a scan (issue #125). It reads a private copy. The JSON has no
+/// time and no content of a record, and two runs on one store give the same
+/// bytes. `docs/cli/inspect.md` has the shape.
 #[cfg(feature = "embedded-aletheiadb")]
 pub(crate) fn inspect_embedded_store(data_dir: &Path, format: OutputFormat) -> Result<()> {
-    let (store_root, _readonly_guard) = readonly_audit_store(data_dir)?;
-    let sink = EmbeddedAletheiaSink::open_private_copy(&store_root)
-        .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
-    let report = sink.inspect_all_records().map_err(|error| {
-        anyhow::anyhow!(
-            "failed to inspect embedded store {}: {error}",
-            data_dir.display()
-        )
-    })?;
-
-    // A directory can hold engine index/runtime files while containing zero
-    // Egregore records (empty ingest, or a non-Egregore AletheiaDB dir). That
-    // is a wrong-store diagnostic naming the path, never successful zero
-    // counts (issue #125).
-    if report.records.is_empty() && report.unknown_schema_versions.is_empty() {
-        // Issue #54: for an encrypted store, zero readable records after a
-        // successful open means the key did not decrypt the data (wrong key,
-        // or the key file changed since creation). Refuse with the
-        // machine-readable key-error code rather than the generic
-        // wrong-store diagnostic.
-        #[cfg(feature = "embedded-aletheiadb")]
-        if let Ok(resolved) = crate::encrypted_store::resolve_encryption_config(data_dir)
-            && let (crate::encrypted_store::StorageMode::Encrypted, Some(descriptor)) =
-                (resolved.mode, resolved.key_source)
-        {
-            let err = crate::encrypted_store::classify_encrypted_open_error(
-                data_dir,
-                &descriptor,
-                "decryption produced no readable records",
-            );
-            anyhow::bail!("{err}");
-        }
-        anyhow::bail!(
-            "error: embedded store at {} contains no Egregore records - \
-             run `eg ingest --adapter embedded --data-dir <path>` first",
-            data_dir.display()
-        );
-    }
-
-    let mut counts = InspectCounts::from_records(&report.records, &report.unknown_schema_versions);
-    // Canonical ordering: repository summaries sort by stable record ID so the
-    // output is deterministic regardless of physical store iteration order.
+    validate_existing_embedded_store(data_dir)?;
+    let store = engine_read::open_to_read(data_dir)?;
+    let said = crate::engine::tools::inspect_store(&store)
+        .with_context(|| format!("failed to inspect store {}", data_dir.display()))?;
+    let mut counts = InspectCounts::of_store(&said);
+    let repositories =
+        crate::graph_index::Selector::ByKind(NodeKind::Repository.as_str().to_owned());
+    let repositories = crate::engine::records::read(&store, &[repositories])
+        .with_context(|| format!("failed to inspect store {}", data_dir.display()))?;
+    counts.repositories = InspectCounts::from_records(&repositories, &[]).repositories;
     counts.repositories.sort_by(|a, b| a.id.cmp(&b.id));
-
-    // Both detail blocks below must reflect the transaction-time-CURRENT version
-    // of each stable ID. `inspect_all_records` above returns EVERY physical
-    // version (including superseded ones) so the record/node totals stay
-    // accurate, but a re-ingested store then holds several equal-ID versions;
-    // resolving the blocks through the current serving view guarantees the
-    // latest is reported, never a stale earlier one. Read ONCE and shared, so
-    // adding the second block did not add a third full deserialization of the
-    // store (issues #135 / #104).
-    let current = sink.inspect_current_records().map_err(|error| {
-        anyhow::anyhow!(
-            "failed to read current records from embedded store {}: {error}",
-            data_dir.display()
-        )
-    })?;
-    counts.coverage = current_coverage_summaries(&current.records);
-
-    // Semantic-index identity block (issue #104): the documented `eg` workflow
-    // for reading which embedding model produced a store's queryable vector
-    // index, so an operator can see WHY a semantic query was refused and decide
-    // to re-ingest.
-    #[cfg(feature = "embeddings")]
-    {
-        counts.semantic_index = Some(SemanticIndexSummary {
-            index_state: sink.embedding_index_state(),
-            indexed_models: crate::embeddings::indexed_identities(&current.records),
-        });
-    }
-
+    anyhow::ensure!(counts.nodes > 0, empty_store(data_dir));
     match format {
         OutputFormat::Json => {
-            let json_val = counts.to_json_embedded(&data_dir.display().to_string());
-            println!("{}", serde_json::to_string(&json_val)?);
+            let json = counts.to_json_embedded(&data_dir.display().to_string());
+            println!("{}", serde_json::to_string(&json)?);
         }
         OutputFormat::Text => print_counts_text(&counts),
     }
     Ok(())
-}
-
-/// Prints the human-readable form of the `semantic_index` JSON block (issues
-/// #104 / #489).
-///
-/// The three index states are worded distinctly on purpose: an index that
-/// EXISTS on disk and failed to load is a data-loss condition, and calling it
-/// "absent" would report it as the benign never-embedded configuration one.
-#[cfg(all(feature = "embedded-aletheiadb", feature = "embeddings"))]
-fn print_semantic_index_text(index: &SemanticIndexSummary) {
-    use crate::embeddings::VectorIndexState;
-    match &index.index_state {
-        VectorIndexState::Absent => {
-            println!("semantic index: absent (store never ingested with --embed)");
-        }
-        VectorIndexState::Unreadable { artifacts } => {
-            println!(
-                "semantic index: PRESENT BUT UNREADABLE — persisted index files exist on disk but \
-                 the engine skipped them at load as corrupted or unreadable; this store WAS \
-                 embedded, so this is not the never-embedded case"
-            );
-            println!(
-                "  index files: {}",
-                if artifacts.is_empty() {
-                    "(index directory present, none of the expected files found)".to_owned()
-                } else {
-                    artifacts.join(", ")
-                }
-            );
-            println!(
-                "  remedy: {}",
-                crate::embeddings::SEMANTIC_INDEX_UNREADABLE_REMEDY
-            );
-            print_indexed_models(&index.indexed_models);
-        }
-        VectorIndexState::Loaded { dimensions } => {
-            println!("semantic index: {dimensions}-dimensional vectors");
-            if index.indexed_models.is_empty() {
-                println!(
-                    "  embedding model: NOT RECORDED — compatibility with a query embedder is \
-                     unverifiable; re-ingest with --embed to record it"
-                );
-            }
-            print_indexed_models(&index.indexed_models);
-        }
-    }
-}
-
-/// Prints one `embedding model:` line per recorded identity, in the order
-/// [`crate::embeddings::indexed_identities`] already deduplicated and sorted
-/// them, so the text block stays byte-identical across runs.
-#[cfg(all(feature = "embedded-aletheiadb", feature = "embeddings"))]
-fn print_indexed_models(models: &[crate::ir::EmbeddingModel]) {
-    for model in models {
-        text_line!(
-            "  embedding model: {}/{}@{} dim={} hash={}",
-            model.provider,
-            model.name,
-            model.version,
-            model.dim,
-            model.content_hash
-        );
-    }
-}
-
-/// Semantic vector-index identity block reported by `eg inspect --data-dir`
-/// (issue #104).
-///
-/// Allow-list only: the index status, dimensions, the fixed index-artifact
-/// filenames, the identity-recorded flag, and the bounded `EmbeddingModel`
-/// identity fields. Never vectors, model bytes, or payloads.
-#[cfg(all(feature = "embedded-aletheiadb", feature = "embeddings"))]
-#[derive(Debug, Clone)]
-pub(crate) struct SemanticIndexSummary {
-    /// What the store's vector index actually is: loaded, present-on-disk but
-    /// skipped at load (issue #489), or absent (never ingested with `--embed`).
-    index_state: crate::embeddings::VectorIndexState,
-    /// Distinct live embedding-model identities recorded for the index.
-    indexed_models: Vec<crate::ir::EmbeddingModel>,
-}
-
-/// Resolves the transaction-time-current `ScanCoverage` summary for each stable
-/// coverage ID in an embedded store (issue #135).
-///
-/// `inspect_current_records` collapses each non-temporal stable ID to its
-/// latest physical version (superseded prior versions are dropped), so a store
-/// re-ingested after files changed yields exactly one — the current — coverage
-/// summary per ID. Unlike `inspect_all_records` (which the totals need), it
-/// serves only the current serving view; unlike `read_all_records`, it
-/// tolerates unknown-schema-version physical records rather than erroring, so
-/// it is safe on any store the totals path can inspect. Ordering by record ID
-/// keeps the block byte-identical across runs.
-#[cfg(feature = "embedded-aletheiadb")]
-fn current_coverage_summaries(current_records: &[GraphRecord]) -> Vec<CoverageSummary> {
-    let mut latest: BTreeMap<String, CoverageSummary> = BTreeMap::new();
-    for record in current_records {
-        if let Some(summary) = coverage_summary_from_record(record) {
-            latest.insert(summary.id.clone(), summary);
-        }
-    }
-    latest.into_values().collect()
 }
 
 /// Feature-off stub: `--data-dir` inspection needs the embedded adapter.
@@ -495,11 +278,6 @@ pub(crate) struct InspectCounts {
     /// Scan-coverage summaries, one per `ScanCoverage` node (issue #135),
     /// sorted by record ID for deterministic output.
     coverage: Vec<CoverageSummary>,
-    /// Semantic vector-index identity block (issue #104). Only populated on the
-    /// `--data-dir` path, where the physical vector index is inspectable; a
-    /// `--graph` JSONL carries no index.
-    #[cfg(all(feature = "embedded-aletheiadb", feature = "embeddings"))]
-    semantic_index: Option<SemanticIndexSummary>,
     /// Per-`producer_kind` breakdown; legacy records use key `"legacy_pre_v1"`.
     producer_kinds: BTreeMap<String, usize>,
     /// Per-`egregore_version` breakdown; legacy records use key `"legacy_pre_v1"`.
@@ -507,6 +285,33 @@ pub(crate) struct InspectCounts {
 }
 
 impl InspectCounts {
+    /// The counts of an answer of `inspect_store`.
+    #[cfg(feature = "embedded-aletheiadb")]
+    fn of_store(said: &serde_json::Value) -> Self {
+        let count = |value: &serde_json::Value| {
+            let count = value.as_u64().unwrap_or_default();
+            usize::try_from(count).unwrap_or(usize::MAX)
+        };
+        let versions = said["schema_versions"].as_object().into_iter().flatten();
+        let version = |(name, n): (&String, &serde_json::Value)| {
+            let mut parts = name.split(':');
+            let version = RecordVersion {
+                domain: parts.next()?.to_owned(),
+                kind: parts.next()?.to_owned(),
+                version: parts.next()?.parse().ok()?,
+            };
+            Some((version, count(n)))
+        };
+        Self {
+            records: count(&said["records"]),
+            nodes: count(&said["nodes"]),
+            edges: count(&said["edges"]),
+            tombstones: count(&said["tombstones"]),
+            schema_versions: versions.filter_map(version).collect(),
+            ..Self::default()
+        }
+    }
+
     fn from_records(
         records: &[GraphRecord],
         unknown_schema_versions: &[crate::schema_version::UnknownSchemaVersion],
@@ -668,43 +473,6 @@ impl InspectCounts {
             "mode": "embedded",
             "data_dir": data_dir,
         });
-        // Semantic vector-index identity (issue #104). Allow-list only, and
-        // deterministic: identities arrive already deduplicated and sorted.
-        #[cfg(feature = "embeddings")]
-        if let Some(index) = &self.semantic_index {
-            // `index_present` stays "does this store have a semantic index",
-            // which an index skipped at load still does — the three-way
-            // `index_status` is what separates `loaded` from `unreadable`
-            // (issue #489). `index_dimensions` is null for a skipped index
-            // because a skipped index never reports one; it is NOT evidence of
-            // absence.
-            json_val["semantic_index"] = serde_json::json!({
-                "index_present": index.index_state.is_present(),
-                "index_status": index.index_state.status(),
-                // Spelled out rather than wildcarded, so a future index state
-                // must be classified here explicitly.
-                "index_artifacts": match &index.index_state {
-                    crate::embeddings::VectorIndexState::Unreadable { artifacts } => {
-                        serde_json::json!(artifacts)
-                    }
-                    crate::embeddings::VectorIndexState::Loaded { .. }
-                    | crate::embeddings::VectorIndexState::Absent => serde_json::Value::Null,
-                },
-                "index_dimensions": index.index_state.dimensions(),
-                "identity_recorded": !index.indexed_models.is_empty(),
-                "indexed_models": index
-                    .indexed_models
-                    .iter()
-                    .map(|m| serde_json::json!({
-                        "provider": m.provider,
-                        "name": m.name,
-                        "version": m.version,
-                        "dim": m.dim,
-                        "content_hash": m.content_hash,
-                    }))
-                    .collect::<Vec<_>>(),
-            });
-        }
         json_val
     }
 

@@ -1,7 +1,7 @@
 # `eg doctor` — Local Setup Preflight Report
 
-`eg doctor` reports whether this machine is ready for the documented `eg` scan →
-ingest → semantic-search workflow **before** agents rely on it. It is the first
+`eg doctor` reports whether this machine is ready for a store and for a search by
+meaning **before** agents rely on it. It is the first
 command to run on a fresh machine or after a toolchain change.
 
 ```
@@ -33,18 +33,11 @@ eg doctor . --network
 
 ---
 
-## Distinction from issue #71 (semantic index readiness)
+## What it does not read
 
-`eg doctor` is a **setup preflight**: it runs _before_ any `eg scan` or `eg ingest`
-command and diagnoses whether the local machine has the tools and permissions needed
-to start the workflow. It never reads a graph store and never contacts the semantic
-query engine.
-
-The semantic index readiness report (issue #71) is a **post-ingest diagnostic**: it
-runs after `eg ingest --embed` has populated a store and checks whether the
-embedding coverage, dimensions, and model identity in that store match expectations.
-Those two concerns are completely separate scopes and are intentionally kept in
-separate commands.
+`eg doctor` is a **setup preflight**: it says whether the local machine has the tools and
+permissions, and never reads a store. [`eg freshness`](freshness.md) and
+[`eg inspect`](inspect.md) are about a store that is there.
 
 ---
 
@@ -54,7 +47,7 @@ separate commands.
 |---|---|---|
 | `PATH` | `.` | Repository path to inspect |
 | `--out <path>` | `graph.jsonl` | Output JSONL path whose parent writability is probed |
-| `--data-dir <path>` | `.egregore` | Embedded data directory whose writability is probed |
+| `--data-dir <path>` | `.egregore` | Data directory whose writability is probed |
 | `--require-history` | off | Promote git-history readability from optional to required |
 | `--network` | off | Perform one optional Hugging Face TCP reachability check |
 | `--format json\|text` | `json` | Output format (JSON is the stable machine-readable contract) |
@@ -69,42 +62,28 @@ separate commands.
 | `git_available` | structural | required | `git --version` succeeds |
 | `git_history_readable` | structural | optional → **required** with `--require-history` | `git -C <PATH> log -1` succeeds |
 | `output_path_writable` | structural | required | `--out` is a writable file target (the path itself if it exists, else its parent) |
-| `data_dir_writable` | structural | required | `--data-dir` **and its parent** are writable (the embedded store creates a sibling runtime directory). **Skipped** when the `embedded-aletheiadb` adapter is not compiled in |
-| `embedded_store_openable` | structural | required | mirrors `EmbeddedAletheiaSink::open`: the runtime sidecar (`<data-dir>.egregore-runtime`) and its `egregored.lock` are not symlinks/non-directories, and no stale daemon metadata blocks the open. **Warn** (not fail) when a live daemon holds the lease — ingest via `--adapter daemon` instead. **Skipped** when the `embedded-aletheiadb` adapter is not compiled in |
+| `data_dir_writable` | structural | required | `--data-dir` and its parent are writable. **Skipped** when the `embedded-aletheiadb` adapter is not compiled in |
+| `embedded_store_openable` | structural | required | a command can open the store of `--data-dir` or make one there: the directory is a store, empty, or not there. A directory with other content fails, and so does one that an older `eg` made ([store-upgrade.md](store-upgrade.md)). **Skipped** as above |
 | `hf_cache_location` | none (info) | optional | always Pass — reports resolved cache path |
-| `embedding_model_identity` | none (info) | optional | always Pass — reports `sentence-transformers/all-MiniLM-L6-v2` |
-| `embedding_model_dimension` | none (info) | optional | always Pass — reports 384 |
+| `embedding_model_identity` | none (info) | optional | always Pass — names the model, `minishlab/blink-code-16M-int8` |
 | `embeddings_feature_enabled` | semantic | optional\* | this binary was built with the `embeddings` feature; **Warn** otherwise |
-| `model_cache_present` | semantic | optional\* | a non-empty model snapshot is found under the HF cache |
-| `python_available` | semantic | optional (advisory) | a **Python 3.8+** `python3`/`python` is on PATH (older interpreters are not accepted for priming) |
-| `python_priming_runnable` | semantic | optional (advisory) | `sentence_transformers` is installed (detected without importing); **Skipped** when python absent |
+| `model_cache_present` | semantic | optional\* | the model is in the HF cache. **Warn** when it is not: the first search by meaning downloads it (18 MB). **Fail** when it is not and offline mode is on (`HF_HUB_OFFLINE`, `TRANSFORMERS_OFFLINE`) |
 | `hf_cache_readable` | semantic | optional (warn) | HF cache directory is readable |
 | `windows_symlink_support` | semantic | optional (warn) | non-Windows → **Skipped**; Windows + Developer Mode → Pass; Windows + disabled → Warn |
 | `hf_reachable` | semantic | optional | TCP connect to `huggingface.co:443`; **only emitted with `--network`** |
 
 \* Optional in the sense that they do not affect the exit code. The `embeddings`
-  feature and the model cache make `semantic_ready: false` when missing.
+  feature makes `semantic_ready: false` when it is missing, and so does a failed
+  `model_cache_present`.
 
 ### Readiness gates
 
 - **`structural_ready`**: all `required` structural checks pass. This is the
-  minimum needed for `eg scan` and `eg ingest` to work. It includes
-  `embedded_store_openable`, which mirrors the embedded adapter's open-time
-  preconditions (runtime sidecar health and the stale-daemon repair gate from
-  `eg repair preflight`) so the report does not claim readiness when
-  `eg ingest --adapter embedded` would be rejected. This check is a **best-effort
-  fast preflight** — it catches the common blockers (stale metadata, a live
-  daemon lease, and symlinked/non-directory sidecar or lock paths). A few rare
-  conditions (symlinked ancestor components of the data dir, a sidecar owned by
-  another user, or a lock path that exists as a directory) are left to the
-  embedded adapter's own open-time validation, which reports them with a precise
-  error at ingest time.
+  minimum needed for `eg scan`, `eg init` and `eg ingest` to work. Another process can
+  still have the store open when a command writes to it: that is
+  [`store_contended`](embedded-concurrency.md), and no fault of the setup.
 - **`semantic_ready`**: `structural_ready` AND the `embeddings` feature is
-  compiled in AND `model_cache_present`. The embedding runtime loads the cached
-  model through AletheiaDB's **Rust** `from_pretrained_hf()`, so **Python is not a
-  runtime dependency** — `python_available` and `python_priming_runnable` are
-  advisory checks that only help you *prime a missing cache* and never gate
-  `semantic_ready`.
+  compiled in AND the model is there or can be downloaded.
 - **`overall_ready`**: equals `structural_ready`. Semantic is an enhancement,
   not required for overall readiness.
 
@@ -125,12 +104,12 @@ Warn, Skipped, and optional failures never affect the exit code.
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "repository_path": "/path/to/repo",
   "overall_ready": true,
   "structural_ready": true,
-  "semantic_ready": false,
-  "next_command": "eg scan /path/to/repo --out graph.jsonl",
+  "semantic_ready": true,
+  "next_command": "eg init /path/to/repo --data-dir .egregore",
   "checks": [
     {
       "id": "repository_path",
@@ -150,12 +129,11 @@ Warn, Skipped, and optional failures never affect the exit code.
     ...
     {
       "id": "model_cache_present",
-      "status": "fail",
+      "status": "warn",
       "requirement": "optional",
       "gate": "semantic",
-      "summary": "model cache not found under: /home/user/.cache/huggingface/hub",
-      "remediation": "prime the model cache: pip install -U sentence-transformers && python -c \"from sentence_transformers import SentenceTransformer; SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')\"",
-      "path": "/home/user/.cache/huggingface/hub"
+      "summary": "the first search by meaning downloads the model (18 MB)",
+      "path": "/home/user/.cache/huggingface/hub/models--minishlab--blink-code-16M-int8"
     }
   ]
 }
@@ -175,7 +153,7 @@ bumped if the field layout changes.
 ## Text output (human-readable, not a stable parsing contract)
 
 ```
-eg doctor — setup preflight (schema v1)
+eg doctor — setup preflight (schema v2)
 repository: /path/to/repo
 
 [ok]   repository path exists: /path/to/repo
@@ -184,18 +162,14 @@ repository: /path/to/repo
 [ok]   output path parent is writable: graph.jsonl
 [ok]   data directory is writable: .egregore
 [ok]   Hugging Face cache: /home/user/.cache/huggingface/hub
-[ok]   expected model: sentence-transformers/all-MiniLM-L6-v2 (provider: aletheiadb_re_export)
-[ok]   expected embedding dimension: 384 (all-MiniLM-L6-v2)
-[fail] model cache not found under: /home/user/.cache/huggingface/hub
-        → prime the model cache: pip install -U sentence-transformers && python -c "..."
-[fail] python3 and python not found on PATH
-        → install Python 3.8+ to enable model priming
-[--]   skipped — python not available
+[ok]   model of a search by meaning: minishlab/blink-code-16M-int8
+[ok]   built with the embeddings feature (eg query semantic is available)
+[warn] the first search by meaning downloads the model (18 MB)
 [ok]   Hugging Face cache directory is readable
 [--]   skipped — not running on Windows
 
-overall: ready  structural: ready  semantic: not ready
-next: eg scan /path/to/repo --out graph.jsonl
+overall: ready  structural: ready  semantic: ready
+next: eg init /path/to/repo --data-dir .egregore
 ```
 
 ---
@@ -203,7 +177,7 @@ next: eg scan /path/to/repo --out graph.jsonl
 ## Read-only guarantee
 
 `eg doctor` never downloads models, creates graph records, mutates `.egregore`,
-starts or stops the daemon, rewrites runtime metadata, or contacts hosted services
+or contacts hosted services
 unless `--network` is explicitly passed.
 
 The one pragmatic exception: writability probing creates a uniquely-named
@@ -220,8 +194,7 @@ variable values that look secret-bearing, raw transcript text, command output
 payloads, patch hunks, issue bodies, or graph record payloads.
 
 Allowed in the report: safe filesystem paths, stable check IDs, boolean-derived
-status strings, public compile-time embedding constants (model name, dimension,
-provider), and static remediation templates.
+status strings, the name of the model, and static remediation templates.
 
 This guarantee is structural: the `Observations` type that carries environment
 probe results has no field capable of holding a raw env value — every
@@ -245,9 +218,4 @@ report as the `hf_cache_location` check's `path` field.
 
 The `model_cache_present` check requires a non-empty `snapshots/` subdirectory
 under the model slug directory — a bare top-level `models--…` directory left
-behind by an interrupted priming run does not count as present.
-
-When `HF_HUB_OFFLINE=1` or `TRANSFORMERS_OFFLINE=1` is set and the model cache
-is absent, the remediation text for `model_cache_present` explains that offline
-mode is enabled and instructs you to disable it before running the Python priming
-command.
+behind by an interrupted download does not count as present.

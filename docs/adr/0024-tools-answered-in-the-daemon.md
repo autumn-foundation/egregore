@@ -6,6 +6,8 @@ Accepted, 2026-12-25. Takes the next step that ADR 0022 names. Extended the
 same day to every read tool but the explorer (points 6 to 8), and on
 2026-12-26 to the explorer (point 9).
 
+> **Update:** the daemon is gone. [The Database Is the Engine](the-database-is-the-engine.md) has the tools that ask the store.
+
 ## Context
 
 A read tool of `eg serve` asked the daemon for every record, rebuilt the state

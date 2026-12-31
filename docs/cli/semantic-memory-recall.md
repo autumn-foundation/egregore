@@ -3,7 +3,7 @@
 Recall **prior agent memory by meaning** — answer the question *"what did a past
 session learn that is relevant to what I am doing now?"* — from a
 natural-language query, without already knowing which symbol the lesson was
-attached to. Local-first; no network access.
+attached to. Local: only the first call of a machine downloads the small model.
 
 > **A recalled memory is not source truth and not verification.** Every hit is a
 > prior agent's subjective claim. A high semantic score means the lesson reads as
@@ -17,33 +17,26 @@ meaning, but observation-class memory was excluded from the vector index, so a
 lesson attached to no symbol was invisible to recall. This workflow embeds that
 memory and recalls it by meaning, with provenance.
 
-## How memory is indexed
+## How memory is found
 
-Memory is embedded **into the existing store**, not a parallel index. The
-`embedding_candidates` selection now includes agent-memory observation-class
-nodes (`Observation`, `Decision`, `Failure`) alongside `File`/`Symbol`, embedding
-each record's authored body text with the same local model cache. Trust
-separation happens **at query time** by node kind:
+The command makes the vectors of the memory itself, from the text of each `Observation`,
+`Decision` and `Failure`, with the small code model that code search uses
+([lanes.md](../schema/lanes.md#search-by-meaning)). The store holds no vectors. Trust separation is by the kind of the
+record:
 
 - `eg query semantic` returns only deterministic **code** hits (`File`/`Symbol`).
 - `eg query semantic-memory` returns only **agent-authored** memory hits.
 
-Neither surface ever blends the two. No new embedding provider, graph domain,
-daemon verb, or remote service is introduced.
-
-### Indexing workflow
+Neither one ever blends the two.
 
 ```sh
-# 1. Import agent memory (already supported): .traj or Codex JSONL → graph JSONL
-eg ingest trajectories.graph.jsonl --adapter embedded --data-dir .egregore --embed
+# 1. Write agent memory: an import of .traj or Codex JSONL makes the graph file
+eg ingest trajectories.graph.jsonl --adapter embedded --data-dir .egregore
 
 # 2. Recall by meaning
 eg query semantic-memory "what breaks when the input file is empty?" \
   --data-dir .egregore
 ```
-
-`--embed` is required: the store must carry the vector index. Re-run ingest with
-`--embed` if recall returns no results.
 
 ## Synopsis
 
@@ -56,14 +49,12 @@ eg query semantic-memory <QUERY> --data-dir <DIR> --collapse \
     [--similarity-threshold <F>] [--limit <N>] [--format json|text]
 ```
 
-Reads directly from an embedded AletheiaDB store (`--data-dir`). The query string
-is embedded locally with the default model; no remote embedding service is
-contacted.
+It reads a store (`--data-dir`). No remote embedding service is contacted.
 
 | Argument | Meaning |
 |----------|---------|
 | `<QUERY>` | Natural-language question to recall memory by meaning. |
-| `--data-dir <DIR>` | Embedded store ingested with `--embed`. |
+| `--data-dir <DIR>` | A store. |
 | `--repo <SELECTOR>` | Restrict results to one repository (issue #67). |
 | `--limit <N>` | Maximum memory hits to return (default 10). |
 | `--verified-only` | Exclude unverified observations (see below). |
@@ -78,15 +69,7 @@ contacted.
 | Condition | Exit |
 |-----------|------|
 | Results found | `0` |
-| No memory recalled (no embeddings, or all hits filtered) | `2` |
-| Query embedder does not match the indexed embedding model (issue #104) | `7` / `8` / `9` / `10` |
-
-Memory recall reads the **same shared vector index** code search does, so it
-carries the same cross-vector-space hazard and applies the same
-[vector-space compatibility gate](semantic-index-identity.md): a mismatched
-embedder is refused with a stable machine-readable envelope on stdout and a
-distinct nonzero exit code, before the query is embedded and before any row is
-returned.
+| No memory recalled (the store has none, or all hits filtered) | `2` |
 
 ## Response shape
 
@@ -128,8 +111,7 @@ Controls how superseded or contradicted observations are filtered or annotated. 
 ### `--include-retired` (issue #156)
 
 Records retired from recall ([`eg retire`](retire.md)) are excluded from
-default recall with an exclusion diagnostic — on the vector path, the
-`--collapse` path, and the normalized-text degraded collapse path.
+default recall with an exclusion diagnostic, also with `--collapse`.
 `--include-retired` keeps them and labels every returned row with its
 `retirement_state`:
 
@@ -239,7 +221,7 @@ eg eval-memory-recall \
 - `corpus/agent_memory_recall_corpus.json` — ≥ 20 questions, each labeling one or
   more reviewed expected memory record IDs.
 - `corpus/agent_memory_recall_seed.jsonl` — the memory records the corpus is
-  scored against; ingest it with `--embed` to build the eval store.
+  scored against; ingest it to build the eval store.
 
 The command embeds each question, recalls memory, and reports top-1 accuracy,
 top-3 recall, and mean reciprocal rank, exiting non-zero below the threshold
@@ -292,11 +274,8 @@ The answer is an envelope line followed by one JSON row per representative
   standalone edges; `as_of_commit` is part of the identity). Target-less
   records stay singletons; observations never merge with deterministic code
   facts.
-- **Modes**: `embedding-cosine` reuses stored vectors (missing vectors fail
-  closed to singletons); `normalized-text` clusters on normalized stored-text
-  equality without loading a model. `auto` picks `embedding-cosine` when the
-  store has a vector index and degrades to `normalized-text` on a store that
-  was never embedded; a damaged index is refused, not degraded over.
+- **Modes**: `embedding-cosine`, which is also `auto`, compares the vectors.
+  `normalized-text` clusters on equality of the normalized stored text, and loads no model.
 - **Representative**: highest confidence, then earliest `observed_at`, then
   smallest record ID — a real stored record, provenance intact.
 - **Read-only**: collapse never writes; the store is untouched. This is
@@ -312,6 +291,6 @@ The answer is an envelope line followed by one JSON row per representative
 
 This slice reuses the existing semantic ingest/query machinery, agent-memory
 schema, evidence-link contract, and redaction policy. It introduces no new
-embedding provider, graph domain, importer, daemon verb, MCP tool, or hosted
-service, and adds no network access. It is recall-only over already-ingested
+embedding provider, graph domain, importer, MCP tool, or hosted
+service. It is recall-only over already-ingested
 memory; appending observations in-session is a separate slice.

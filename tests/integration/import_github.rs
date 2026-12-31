@@ -59,8 +59,6 @@ fn import_github_schema_doc_locks_policy_contract() {
         "docs/schema/import-github.md",
         &[
             "eg import github <owner>/<repo>",
-            "MUST NOT run inside daemon",
-            "ADR 0003",
             "watch mode",
             "out of scope for v1",
         ],
@@ -232,17 +230,12 @@ fn import_github_schema_doc_locks_policy_contract() {
     );
 
     // AC 14: schema versioning
-    assert_contains_all(
-        "docs/schema/import-github.md",
-        &["schema_version` = `1`", "daemon-process exclusion"],
-    );
+    assert_contains_all("docs/schema/import-github.md", &["schema_version` = `1`"]);
 
     // Stale-contract guard
     assert_contains_none(
         "docs/schema/import-github.md",
         &[
-            // Guard against daemon-process network clients
-            "daemon polls",
             // Guard against v1 GraphQL endpoint use (the doc may mention
             // GraphQL to explain why it is excluded, but must not commit to
             // using a GraphQL endpoint in v1)

@@ -6,6 +6,7 @@ use crate::engine::store::pack::{Mark, Span};
 use crate::engine::store::{Properties, Value};
 use crate::extract::SYNTAX_ERROR;
 use crate::ir::{EdgeLabel as Said, EntryPointKind, GraphRecord, NodeKind, SourceSpan, SymbolRole};
+use crate::languages::common::syntax_error_places;
 use crate::redaction::{RedactionTally, redact_code_graph_nodes};
 
 use crate::engine::extract::error::ExtractError;
@@ -30,8 +31,6 @@ pub struct Parsed {
     pub links: Vec<(Link, String, String)>,
     pub imports: Vec<Import>,
     pub marks: Vec<(Span, Mark)>,
-    /// A place in the file did not parse, so symbols can be missing.
-    pub syntax_error: bool,
     /// The secrets that a marker replaced, in the texts of this file.
     pub redacted: RedactionTally,
     /// The records that the pass over the imports reads.
@@ -114,7 +113,6 @@ impl Parsed {
             links: Vec::new(),
             imports: Vec::new(),
             marks: Vec::new(),
-            syntax_error: false,
             redacted,
             import_records: Vec::new(),
         };
@@ -252,10 +250,19 @@ impl Parsed {
                     },
                 ));
             }
-            NodeKind::Diagnostic if name == SYNTAX_ERROR => self.syntax_error = true,
+            NodeKind::Diagnostic if name == SYNTAX_ERROR => {
+                let places = syntax_error_places(summary).unwrap_or(1) as u64;
+                self.marks.push((place, Mark::Broken { places }));
+            }
             other => return Err(no_place(path, other.as_str())),
         }
         Ok(())
+    }
+
+    /// Whether a place in the file did not parse, so symbols can be missing.
+    pub fn is_broken(&self) -> bool {
+        let is_broken = |mark: &Mark| matches!(mark, Mark::Broken { .. });
+        self.marks.iter().any(|(_, mark)| is_broken(mark))
     }
 
     /// The place of the file or of a symbol in it.

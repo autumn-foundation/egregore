@@ -250,7 +250,7 @@ impl<'a> CommitOrder<'a> {
 /// Computes the store-wide transaction-time range across every record carrying
 /// a parseable transaction handle, as `(earliest, latest)`.
 ///
-/// Daemon callers derive this from the *unfiltered* store and pass it into
+/// Callers derive this from the *unfiltered* store and pass it into
 /// [`symbol_as_of_transaction_time`] so the `before_first_transaction`
 /// diagnostic reflects the whole store rather than a domain-filtered slice
 /// (otherwise a mixed store with an earlier non-codegraph transaction and a
@@ -349,7 +349,7 @@ pub fn symbol_as_of_transaction_time<'r>(
 
     // Store-wide transaction lower bound, used to tell a truly out-of-range
     // instant apart from an in-range instant where the queried symbol simply did
-    // not exist yet. Caller-supplied bounds win (domain-filtered daemon reads);
+    // not exist yet. Caller-supplied bounds win (domain-filtered reads);
     // otherwise derive from `records` (the CLI holds the full graph).
     let store_min_tx = match store_tx_bounds {
         Some((min, _max)) => Some(min),
@@ -517,9 +517,9 @@ pub fn symbol_as_of_transaction_time<'r>(
         });
     }
 
-    // Sort by (span.start_line, record_id) to match the daemon `symbol_by_name`
+    // Sort by (span.start_line, record_id) to match the write path `symbol_by_name`
     // contract and the non-tx handler, so a `max_results` truncation on the
-    // daemon side keeps the documented prefix. Deterministic (AC7).
+    // tool side keeps the documented prefix. Deterministic (AC7).
     let span_start = |r: &GraphRecord| -> Option<usize> {
         if let GraphRecord::Node { span, .. } = r {
             span.map(|s| s.start_line)

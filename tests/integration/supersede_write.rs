@@ -864,19 +864,12 @@ fn mask_started_at(batch: &str) -> String {
 #[cfg(feature = "embedded-aletheiadb")]
 #[test]
 fn cli_write_supersede_with_data_dir() {
-    use aletheia_egregore::adapters::{EmbeddedAletheiaSink, GraphSink};
-
     let temp = tempfile::tempdir().expect("temp dir should be created");
     let data_dir = temp.path().join("store");
     let prior = prior_observation();
     let target = prior.record_id.clone();
 
-    let mut sink = EmbeddedAletheiaSink::open(&data_dir).expect("store should open");
-    for record in &prior.records {
-        sink.write_record(record).expect("record should write");
-    }
-    sink.persist_indexes().expect("indexes should persist");
-    drop(sink);
+    crate::stored::write(&data_dir, &prior.records);
 
     let out = temp.path().join("corrected.jsonl");
     let assert = Command::cargo_bin("eg")

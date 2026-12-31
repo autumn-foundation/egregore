@@ -153,14 +153,9 @@ By default, egregore scans detect and mask secrets in code facts (such as node s
 
 To run the workflow offline against a repository:
 
-1. Scan the repository:
-   ```powershell
-   eg scan <repo-path> --out graph.jsonl
-   ```
-2. Ingest the graph into the AletheiaDB store:
-   ```powershell
-   eg ingest graph.jsonl --adapter embedded --embed
-   ```
+```powershell
+eg init <repo-path> --data-dir .egregore
+```
 
 To retain raw literals and skip redaction, use the `--raw-literals` command-line flag during the scan:
 ```powershell

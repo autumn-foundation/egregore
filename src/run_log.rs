@@ -1,7 +1,7 @@
 //! How a long-running service started and stopped, in its own log.
 //!
-//! zerg runs `eg serve` and `eg daemon run` on a Sprite. Before this module
-//! neither one said why it stopped, so a Sprite that slept and a process
+//! zerg runs `eg serve` on a Sprite. Before this module it never said why
+//! it stopped, so a Sprite that slept and a process
 //! that was killed for its memory left the same log: one start line after
 //! another. Now each service writes one JSON line to stderr when it starts
 //! and one when it stops, and the start line says how the last run ended.
@@ -28,9 +28,6 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// The record of the daemon, in its runtime directory.
-pub const DAEMON_RUN_FILE: &str = "egregored.run.json";
-
 /// The record of `eg serve`, in its feeds folder.
 pub const SERVE_RUN_FILE: &str = "eg-serve.run.json";
 
@@ -45,8 +42,6 @@ pub enum StopReason {
     Sigterm,
     /// SIGINT, or Ctrl-C.
     Interrupt,
-    /// `eg daemon stop`, or `POST /v1/admin/shutdown`.
-    ShutdownRequest,
     /// The service returned a failure.
     Failed,
 }
@@ -58,7 +53,6 @@ impl StopReason {
         match self {
             Self::Sigterm => "sigterm",
             Self::Interrupt => "interrupt",
-            Self::ShutdownRequest => "shutdown_request",
             Self::Failed => "failed",
         }
     }
@@ -68,8 +62,7 @@ impl StopReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunPhase {
-    /// The service started and does not answer yet. The daemon restores its
-    /// store in this phase.
+    /// The service started and does not answer yet.
     Starting,
     /// The service answers.
     Serving,
@@ -381,66 +374,6 @@ impl StopSignals {
     }
 }
 
-/// The thread that waits for the stop signals of one service. A drop ends
-/// it, so a waiter never outlives its service: a later signal must not end a
-/// process that still runs another one.
-#[derive(Debug)]
-#[must_use = "the wait ends as soon as the guard drops"]
-pub struct StopWaiter {
-    cancel: Option<tokio::sync::oneshot::Sender<()>>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Drop for StopWaiter {
-    fn drop(&mut self) {
-        drop(self.cancel.take());
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-/// Runs `stop` on the first stop signal, on a thread of its own, for a
-/// service with no runtime. A second signal ends the process at once. Both
-/// hold until the answered guard drops.
-///
-/// It returns once the signals are taken over, so a stop right after the
-/// service says that it runs is a clean one.
-pub fn on_stop_signal(stop: impl FnOnce(StopReason) + Send + 'static) -> StopWaiter {
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
-    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
-    let thread = std::thread::spawn(move || {
-        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        else {
-            return;
-        };
-        runtime.block_on(async move {
-            let Ok(mut signals) = StopSignals::listen() else {
-                return;
-            };
-            drop(ready_tx);
-            let wait = async move {
-                stop(signals.next().await);
-                signals.next().await;
-                exit_now();
-            };
-            tokio::select! {
-                // The guard sends nothing: its drop closes the channel.
-                _ = cancel_rx => {}
-                () = wait => {}
-            }
-        });
-    });
-    // Every way out of the thread drops the sender, so this never hangs.
-    let _ = ready_rx.recv();
-    StopWaiter {
-        cancel: Some(cancel_tx),
-        thread: Some(thread),
-    }
-}
-
 /// Ends the process on a second stop signal: whoever sends two does not want
 /// to wait for the drain. The run stays unclean, as it is.
 pub fn exit_now() -> ! {
@@ -583,16 +516,6 @@ mod tests {
                 reason: StopReason::Sigterm
             }
         );
-    }
-
-    #[test]
-    fn a_waiter_ends_with_its_service() {
-        let held = std::sync::Arc::new(());
-        let inside = std::sync::Arc::clone(&held);
-        let waiter = on_stop_signal(move |_| drop(inside));
-        assert_eq!(std::sync::Arc::strong_count(&held), 2, "the thread waits");
-        drop(waiter);
-        assert_eq!(std::sync::Arc::strong_count(&held), 1, "the thread ended");
     }
 
     #[cfg(unix)]

@@ -181,7 +181,7 @@ mod tests {
         "mcp.rs",
         // A signal waiter on a thread of its own.
         "cli/refresh_watch_cmd.rs",
-        // The signal waiter of the daemon, on a thread of its own.
+        // A signal waiter, on a thread of its own.
         "run_log.rs",
     ];
 

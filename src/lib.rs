@@ -36,9 +36,6 @@ pub mod crate_attribution;
 pub mod criteria_coverage;
 /// The records of a history store that a question about the current code reads.
 pub mod current_view;
-/// Local daemon for shared multi-agent store access.
-#[cfg(feature = "embedded-aletheiadb")]
-pub mod daemon;
 /// Decision record generation for user-context candidates.
 pub mod decide;
 /// Design-doc (ADR/PRD/Plan) markdown importer (issue #149).
@@ -84,7 +81,6 @@ pub mod graph_index;
 /// Git history replay.
 pub mod history;
 pub mod history_delta;
-pub mod history_lines;
 /// Repository identity computation.
 pub mod identity;
 /// Drops the store copies a server keeps between calls once they are idle.
@@ -129,9 +125,12 @@ pub mod memory_health;
 pub mod memory_recall_eval;
 /// Agent-memory record retirement from recall (issue #156).
 pub mod memory_retire;
-/// The path that starts this program again as a child.
+/// The rules that a memory, a decision and a preference must keep.
 #[cfg(feature = "embedded-aletheiadb")]
-pub(crate) mod own_binary;
+mod memory_rules;
+/// Where the Hugging Face cache keeps the model files.
+#[cfg(feature = "embeddings")]
+pub mod model_cache;
 /// Order-preserving data parallelism for the history replay.
 pub(crate) mod parallel;
 /// Parser orchestration.
@@ -155,21 +154,12 @@ pub mod query_budget;
 pub mod query_latency;
 /// What a whole-store pass reads of a record.
 pub mod record_shape;
-/// A Tokio runtime that sync code may use inside or outside another runtime.
-#[cfg(feature = "embedded-aletheiadb")]
-pub mod records_cache;
 /// Redaction policy engine (`docs/schema/redaction.md` v1).
 pub mod redaction;
 /// At-import redaction report (issue #266).
 pub mod redaction_report;
-/// In-place re-embedding of an `--embed` store under a new local model (issue #167).
-#[cfg(feature = "embeddings")]
-pub mod reembed;
 /// Decision core of `eg refresh --watch` (auto-refresh).
 pub mod refresh_watch;
-/// Offline repair workflow for Egregore stores (issue #49).
-#[cfg(feature = "embedded-aletheiadb")]
-pub mod repair;
 /// Whole-repository logical eviction (issue #248).
 pub mod repo_evict;
 /// Standing citable review-coverage gate over merged PRs (issue #339).
@@ -182,8 +172,6 @@ pub mod run_log;
 pub mod runtime_bridge;
 /// Operator scan scope from `egregore.toml` `[scan] include`/`exclude`.
 pub mod scan_scope;
-/// Commit-time schema-constraint evaluation and declaration (issue #486).
-pub mod schema_constraints;
 /// JSON Schema (draft 2020-12) export for persisted record contracts (issue #226).
 pub mod schema_export;
 /// Record schema-version compatibility checks.
@@ -196,8 +184,6 @@ pub mod semantic_confidence;
 pub mod semantic_eval;
 #[cfg(feature = "embedded-aletheiadb")]
 pub mod serve;
-#[cfg(feature = "embedded-aletheiadb")]
-pub mod serve_copy;
 #[cfg(feature = "embedded-aletheiadb")]
 pub mod serve_data;
 #[cfg(feature = "embedded-aletheiadb")]
@@ -244,8 +230,7 @@ pub use history::{
     HistoryResumeOutcome, HistoryResumePoint, HistoryWalk, HistoryWindow, StreamedHistoryStats,
     history_replay_tip_id, history_replay_tip_repository_ids, history_resume_point,
     into_history_resume_point, scan_repository_history, scan_repository_history_resumed,
-    scan_repository_history_with_override, scan_repository_history_with_window,
-    write_repository_history_jsonl,
+    scan_repository_history_with_override, write_repository_history_jsonl,
 };
 pub use ir::{
     AGENT_MEMORY_SCHEMA_VERSION, ARTIFACT_SCHEMA_VERSION, CallResolution,

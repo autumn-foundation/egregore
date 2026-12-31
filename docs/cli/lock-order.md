@@ -9,7 +9,7 @@ eg scan . --out graph.jsonl
 eg query lock-order --graph graph.jsonl --format text
 eg query lock-order --graph graph.jsonl --verdict cycle,relock
 eg query lock-order --graph graph.jsonl --lock Store.index --format text
-eg query lock-order --data-dir .egregore --repo my-repo --under src/daemon
+eg query lock-order --data-dir .egregore --repo my-repo --under src/engine
 ```
 
 ```text
@@ -74,6 +74,7 @@ Each stored body is read in the order it runs, with Rust's own scopes:
 | The guard | Is held |
 | --- | --- |
 | `let g = m.lock().unwrap();` | to the end of the block, or until `drop(g)` or `g` is passed on by value |
+| `let x = &*m.lock().unwrap();` | to the end of the block, also when `x` is passed on or replaced: `x` is only a reference |
 | `m.lock().unwrap().len()` | to the end of the statement |
 | `let _ = m.lock();` | not at all |
 | `match m.lock().unwrap().len() { .. }` | in every arm |
@@ -83,6 +84,11 @@ Each stored body is read in the order it runs, with Rust's own scopes:
 | `g = condvar.wait(g).unwrap()` | still held after it |
 | `g = None` | until then |
 | `m.lock()` of an async lock (`tokio`, `async_lock`, `async_std`, `futures`) | only with an `.await` around it in the same expression |
+
+An assignment works out its right side first: `*a.lock().unwrap() =
+*b.lock().unwrap()` takes `b`, then `a`. So does `+=` on a number, unless the source
+shows something else than a number on its right (a reference counts). On another
+type, or one that the source does not state, `+=` is read left side first.
 
 Where branches meet, a guard counts as held only when every branch that goes on
 still holds it. After `if done { drop(g); return; }` it is held; after
@@ -105,9 +111,6 @@ function runs where it is awaited.
   the body asks for the writer. A program that puts a range, deletes or cuts the
   cached file and puts the range again waits forever. `hf-hub` 1.0.0 passes no
   such cache, so `eg` does not run into it.
-- This repository: the order `head`, then another slot, then the store lock,
-  which `src/daemon/snapshots.rs` states in a comment, comes back as
-  `consistent` rows, with no cycle.
 - `redb` 4.1.0: one cycle among `allocated_since_commit`, `unpersisted` and
   `state` of `TransactionalMemory`. Its functions do take them in different
   orders. Only one write transaction runs at a time, which is what keeps it from

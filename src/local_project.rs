@@ -14,7 +14,7 @@
 //!   byte-for-byte identical JSONL after canonical ordering.
 //! - Source handles are always repo-relative; absolute machine paths never
 //!   appear in stable IDs or source handles.
-//! - No network access or daemon is required.
+//! - No network access is required.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as FmtWrite;
@@ -383,7 +383,7 @@ fn push_diagnostic(
         message.to_owned(),
     );
     // Diagnostics are valid project records: entity_id == id, valid_time == transaction_time.
-    // This keeps partial-import JSONL ingestible; the daemon validator requires both fields.
+    // This keeps partial-import JSONL ingestible; the write path requires both fields.
     set_project_base_fields(
         &mut record,
         transaction_time,
@@ -875,7 +875,7 @@ fn import_file(
                 }
 
                 // Validate updated_at is a legal RFC 3339 timestamp; it becomes
-                // valid_time on the Task node and the daemon validator requires RFC 3339.
+                // valid_time on the Task node and the write path requires RFC 3339.
                 if chrono::DateTime::parse_from_rfc3339(&task.updated_at).is_err() {
                     let diag_id = per_line_diag_id(
                         &[
@@ -1108,7 +1108,7 @@ fn import_file(
                 // Verified ACs cannot have verification resolved by this importer.
                 // Per AC7: preserve the criterion but downgrade status to "unverified"
                 // so it is not treated as proven. The importer MUST NOT write a verified
-                // AC without a non-null verification_link_id (daemon validator rejects it).
+                // AC without a non-null verification_link_id (write path rejects it).
                 let ac_effective_status: Option<String> = if ac.status == "verified" {
                     let diag_id = per_line_diag_id(
                         &[
@@ -2046,9 +2046,9 @@ fn import_file(
 /// When `src_link_refinement` is `Some`, its `url`, `discovered_at`, and
 /// `updated_at` fields override the defaults for the materialized source link.
 ///
-/// The daemon synthesizes `EXTERNAL_HANDLE` (Task→ExternalLink) from
+/// The write path synthesizes `EXTERNAL_HANDLE` (Task→ExternalLink) from
 /// `Task.source_external_link_id`, so this function does NOT emit that edge —
-/// submitting it would conflict with daemon synthesis and cause ingest to fail.
+/// submitting it would conflict with that edge and cause ingest to fail.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn emit_task_records(
     graph: &mut Graph,
@@ -2154,7 +2154,7 @@ fn emit_task_records(
     // history for edits that did not change the source identity.
     //
     // The EXTERNAL_HANDLE edge is emitted here so that embedded-adapter stores
-    // (the primary documented workflow) are fully traversable. The daemon write
+    // (the primary documented workflow) are fully traversable. The write
     // path synthesizes the same edge from source_external_link_id and takes this
     // one as a restatement of it (issue #578), so the output ingests unfiltered.
     if emitted_src_links.insert(src_link_id.clone()) {
@@ -2239,7 +2239,7 @@ fn emit_task_records(
 /// `Some("unverified")` when verification could not be resolved so the
 /// criterion is preserved but not treated as proven (AC7).
 ///
-/// The edge is included for embedded-adapter completeness. The daemon write
+/// The edge is included for embedded-adapter completeness. The write
 /// path synthesizes the same edge from `parent_task_id` and takes this one as
 /// a restatement of it (issue #578).
 #[allow(clippy::too_many_arguments)]

@@ -802,3 +802,46 @@ fn test_verify_bundle_fails_on_unredacted_email_in_edge_summary() {
             .contains("unredacted secret class: email")
     );
 }
+
+/// #834: eg masks `os.environ["GITHUB_TOKEN"]` as `GITHUB_TOKEN=«redacted:secret»`.
+/// Safety read that value past the end of its JSON string and refused the
+/// bundle that eg itself had just written.
+#[test]
+fn verify_accepts_the_mask_that_scan_wrote() {
+    use assert_cmd::Command;
+
+    let temp = tempfile::tempdir().unwrap();
+    let app = temp.path().join("app");
+    std::fs::create_dir(&app).unwrap();
+    std::fs::write(
+        app.join("settings.py"),
+        "import os\n\nGITHUB_TOKEN = os.environ[\"GITHUB_TOKEN\"]\n\ndef run():\n    return GITHUB_TOKEN\n",
+    )
+    .unwrap();
+    let eg = |args: &[&str]| {
+        let out = Command::cargo_bin("egregore")
+            .unwrap()
+            .current_dir(temp.path())
+            .args(args)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        (out.status.code(), stdout)
+    };
+    assert_eq!(eg(&["scan", ".", "--out", "g.jsonl"]).0, Some(0));
+    let export = "bundle export --root-selector file:app/settings.py --graph g.jsonl --out b.json";
+    assert_eq!(eg(&export.split(' ').collect::<Vec<_>>()).0, Some(0));
+
+    let path = temp.path().join("b.json");
+    let bundle = std::fs::read_to_string(&path).unwrap();
+    let masked = "GITHUB_TOKEN=«redacted:secret»";
+    assert!(bundle.contains(masked), "{bundle}");
+    let (code, report) = eg(&["bundle", "verify", "b.json"]);
+    assert_eq!(code, Some(0), "{report}");
+
+    // A tail after the mask can be the rest of a secret.
+    std::fs::write(&path, bundle.replace(masked, &format!("{masked}!tail"))).unwrap();
+    let (code, report) = eg(&["bundle", "verify", "b.json"]);
+    assert_eq!(code, Some(1), "{report}");
+    assert!(report.contains("secret class: env_secret"), "{report}");
+}

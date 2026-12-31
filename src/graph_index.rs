@@ -16,10 +16,7 @@
 //! index in place, so its cost does not grow with the graph (issue #120).
 //! Writers are the producer commands — `eg scan`, `eg scan-history`, and
 //! `eg ingest` build the sidecar automatically (unless `--no-index`), and
-//! `eg index` rebuilds it explicitly; query lanes never write it. This is a
-//! SEPARATE mechanism from the scan-time incremental cache
-//! (`crate::incremental`); it shares that module's versioned self-invalidation
-//! discipline but none of its code.
+//! `eg index` rebuilds it explicitly; query lanes never write it.
 
 use std::{
     cell::{Cell, RefCell},

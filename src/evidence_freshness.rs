@@ -970,7 +970,7 @@ impl<'a> FreshnessIndex<'a> {
     /// `target_record_id` first, then a `(path, span)` triple resolved at the
     /// link's identity commit (falling back to the live frontier). Shared by
     /// classification and the edge-dedupe key so a triple-only inline link and a
-    /// daemon-materialized record-ID edge for the *same* citation resolve to the
+    /// materialized record-ID edge for the *same* citation resolve to the
     /// same ID and are not double-counted.
     fn resolve_cited_id<'l>(&'l self, link: &'l EvidenceLink) -> Option<&'l str> {
         let anchor_commit = link
@@ -1216,7 +1216,7 @@ pub fn evidence_link_freshness(records: &[GraphRecord]) -> Vec<FreshnessVerdictE
                 continue;
             }
             // Mark this citation covered by its *resolved* record ID — resolving a
-            // triple-only link too, so a daemon-materialized record-ID edge for the
+            // triple-only link too, so a materialized record-ID edge for the
             // same citation is recognized as a duplicate and not double-counted.
             if let Some(key) = index.covered_key(link) {
                 edge_covered.insert(key);

@@ -4,6 +4,8 @@
 
 Accepted, 2026-12-24.
 
+> **Update:** the daemon and its receipts are gone, replaced by [The Database Is the Engine](the-database-is-the-engine.md).
+
 ## Context
 
 The daemon keeps a receipt for each write, so that a retry with the same

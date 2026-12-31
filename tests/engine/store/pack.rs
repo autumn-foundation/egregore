@@ -35,6 +35,7 @@ fn mark() -> impl Strategy<Value = Mark> {
     prop_oneof![
         (text, any::<bool>()).prop_map(|(call, test)| Mark::Panic { call, test }),
         text.prop_map(|what| Mark::Unsafe { what }),
+        any::<u64>().prop_map(|places| Mark::Broken { places }),
         (text, text).prop_map(|(category, note)| Mark::Debt { category, note }),
         (
             text,

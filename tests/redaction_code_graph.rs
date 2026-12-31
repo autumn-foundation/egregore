@@ -335,119 +335,6 @@ fn test_detect_secret_span_private_key_missing_footer() {
     );
 }
 
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn test_refresh_redacts_secrets() {
-    use aletheia_egregore::adapters::EmbeddedAletheiaSink;
-
-    let temp = tempfile::tempdir().expect("temp dir should be created");
-    let repo = temp.path().join("repo");
-    fs::create_dir_all(&repo).expect("repo dir");
-
-    // Initialize git repo
-    git(&repo, ["init"]);
-    git(&repo, ["config", "user.email", "test@example.invalid"]);
-    git(&repo, ["config", "user.name", "Test User"]);
-    git(&repo, ["config", "core.autocrlf", "false"]);
-    git(&repo, ["config", "commit.gpgsign", "false"]);
-
-    // Write initial safe file
-    write(&repo, "src/lib.rs", "pub fn hello() {}");
-    commit(&repo, "initial commit", "2026-06-30T12:00:00Z");
-
-    // Initial scan and ingest
-    let scan_out = temp.path().join("scan.graph.jsonl");
-    let data_dir = temp.path().join(".egregore");
-
-    CargoCommand::cargo_bin("egregore")
-        .expect("binary should run")
-        .arg("scan")
-        .arg(&repo)
-        .arg("--out")
-        .arg(&scan_out)
-        .assert()
-        .success();
-
-    CargoCommand::cargo_bin("egregore")
-        .expect("binary should run")
-        .arg("ingest")
-        .arg(&scan_out)
-        .arg("--adapter")
-        .arg("embedded")
-        .arg("--data-dir")
-        .arg(&data_dir)
-        .assert()
-        .success();
-
-    // Now, write a secret into src/lib.rs
-    write(
-        &repo,
-        "src/lib.rs",
-        "pub const OPENAI_KEY: &str = \"sk-live-5555566666777778888899999000001111122222\";",
-    );
-
-    // Run refresh (by default, raw_literals is false)
-    CargoCommand::cargo_bin("egregore")
-        .expect("binary should run")
-        .arg("refresh")
-        .arg(&repo)
-        .arg("--data-dir")
-        .arg(&data_dir)
-        .assert()
-        .success();
-
-    // Verify cache file has redacted content (P1)
-    let cache_content =
-        fs::read_to_string(data_dir.join("codegraph-cache.json")).expect("read cache");
-    assert!(
-        !cache_content.contains("sk-live-55555"),
-        "cache must not contain raw secret"
-    );
-    assert!(
-        cache_content.contains("«redacted:secret»"),
-        "cache must contain redacted placeholder"
-    );
-
-    // Verify in database that the newly added secret is redacted
-    let reopened = EmbeddedAletheiaSink::open(&data_dir).expect("open store");
-    let records = reopened.read_all_records().expect("read all records");
-
-    let mut found_symbol = false;
-    let mut found_diag = false;
-    for record in &records {
-        if let GraphRecord::Node { name, summary, .. } = record
-            && name.as_deref() == Some("OPENAI_KEY")
-        {
-            found_symbol = true;
-            assert!(
-                !summary.contains("sk-live-55555"),
-                "refreshed symbol summary must be redacted"
-            );
-            assert!(
-                summary.contains("«redacted:secret»"),
-                "refreshed symbol summary must contain placeholder"
-            );
-        }
-
-        if let GraphRecord::Node { name, producer, .. } = record
-            && name.as_deref() == Some("redaction_evidence")
-        {
-            found_diag = true;
-            assert!(
-                producer.is_some(),
-                "redaction diagnostic must carry producer info"
-            );
-            let prod = producer.as_ref().unwrap();
-            assert_eq!(prod.producer_kind.as_str(), "incremental_cache");
-        }
-    }
-    assert!(found_symbol, "must have found refreshed symbol node");
-    assert!(
-        found_diag,
-        "must have emitted redaction_evidence diagnostic node"
-    );
-}
-
 fn write(repo: &Path, relative: &str, contents: &str) {
     let path = repo.join(relative);
     fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
@@ -495,116 +382,6 @@ fn test_detect_secret_span_ignores_already_redacted_env_var() {
     );
 }
 
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn test_refresh_redacts_reused_raw_cache_records() {
-    use aletheia_egregore::adapters::EmbeddedAletheiaSink;
-
-    let temp = tempfile::tempdir().expect("temp dir");
-    let repo = temp.path().join("repo");
-    fs::create_dir_all(&repo).expect("repo dir");
-
-    git(&repo, ["init"]);
-    git(&repo, ["config", "user.email", "test@example.invalid"]);
-    git(&repo, ["config", "user.name", "Test User"]);
-    git(&repo, ["config", "core.autocrlf", "false"]);
-    git(&repo, ["config", "commit.gpgsign", "false"]);
-
-    // Write initial safe file
-    write(&repo, "src/lib.rs", "pub fn hello() {}");
-    commit(&repo, "initial commit", "2026-06-30T12:00:00Z");
-
-    let scan_out = temp.path().join("scan.graph.jsonl");
-    let data_dir = temp.path().join(".egregore");
-
-    // Perform initial scan and ingest
-    CargoCommand::cargo_bin("egregore")
-        .expect("binary")
-        .arg("scan")
-        .arg(&repo)
-        .arg("--out")
-        .arg(&scan_out)
-        .assert()
-        .success();
-
-    CargoCommand::cargo_bin("egregore")
-        .expect("binary")
-        .arg("ingest")
-        .arg(&scan_out)
-        .arg("--adapter")
-        .arg("embedded")
-        .arg("--data-dir")
-        .arg(&data_dir)
-        .assert()
-        .success();
-
-    // Now write a secret
-    write(
-        &repo,
-        "src/lib.rs",
-        "pub const KEY: &str = \"sk-live-5555566666777778888899999000001111122222\";",
-    );
-
-    // Run refresh with --raw-literals to write raw secrets to the incremental cache file
-    CargoCommand::cargo_bin("egregore")
-        .expect("binary")
-        .arg("refresh")
-        .arg(&repo)
-        .arg("--data-dir")
-        .arg(&data_dir)
-        .arg("--raw-literals")
-        .assert()
-        .success();
-
-    // The cache file under .egregore contains raw secrets right now.
-    let cache_path = data_dir.join("codegraph-cache.json");
-    let raw_cache = fs::read_to_string(&cache_path).expect("read raw cache");
-    assert!(
-        raw_cache.contains("sk-live-55555"),
-        "raw cache must contain raw secret"
-    );
-
-    // Now run eg refresh WITHOUT raw_literals (default). The file is UNCHANGED,
-    // so it will hit the cache. We want refresh to redact it anyway!
-    CargoCommand::cargo_bin("egregore")
-        .expect("binary")
-        .arg("refresh")
-        .arg(&repo)
-        .arg("--data-dir")
-        .arg(&data_dir)
-        .assert()
-        .success();
-
-    // Verify cache file has now been redacted and saved (self-healing)
-    let redacted_cache = fs::read_to_string(&cache_path).expect("read redacted cache");
-    assert!(
-        !redacted_cache.contains("sk-live-55555"),
-        "cache must now be redacted"
-    );
-
-    // Verify in database that it is redacted
-    let reopened = EmbeddedAletheiaSink::open(&data_dir).expect("open store");
-    let records = reopened.read_all_records().expect("read all records");
-
-    let mut found_symbol = false;
-    for record in &records {
-        if let GraphRecord::Node { name, summary, .. } = record
-            && name.as_deref() == Some("KEY")
-        {
-            found_symbol = true;
-            assert!(
-                !summary.contains("sk-live-55555"),
-                "summary must be redacted"
-            );
-            assert!(
-                summary.contains("«redacted:secret»"),
-                "summary must contain placeholder"
-            );
-        }
-    }
-    assert!(found_symbol, "must have found refreshed symbol node");
-}
-
 #[test]
 fn test_detect_secret_span_cookie_with_multibyte_chars() {
     let text = "const COOKIE: &str = \"session=ééééééééa\";";
@@ -616,114 +393,6 @@ fn test_detect_secret_span_cookie_with_multibyte_chars() {
             .unwrap_or(&0),
         1
     );
-}
-
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn test_refresh_rebuilds_when_raw_literals_mode_toggled() {
-    use aletheia_egregore::adapters::EmbeddedAletheiaSink;
-
-    let temp = tempfile::tempdir().expect("temp dir");
-    let repo = temp.path().join("repo");
-    fs::create_dir_all(&repo).expect("repo dir");
-
-    git(&repo, ["init"]);
-    git(&repo, ["config", "user.email", "test@example.invalid"]);
-    git(&repo, ["config", "user.name", "Test User"]);
-    git(&repo, ["config", "core.autocrlf", "false"]);
-    git(&repo, ["config", "commit.gpgsign", "false"]);
-
-    // Write a file with a secret
-    write(
-        &repo,
-        "src/lib.rs",
-        "pub const KEY: &str = \"sk-live-5555566666777778888899999000001111122222\";",
-    );
-    commit(&repo, "initial commit", "2026-06-30T12:00:00Z");
-
-    let scan_out = temp.path().join("scan.graph.jsonl");
-    let data_dir = temp.path().join(".egregore");
-
-    // Perform initial scan & ingest with default redacted mode
-    CargoCommand::cargo_bin("egregore")
-        .expect("binary")
-        .arg("scan")
-        .arg(&repo)
-        .arg("--out")
-        .arg(&scan_out)
-        .assert()
-        .success();
-
-    CargoCommand::cargo_bin("egregore")
-        .expect("binary")
-        .arg("ingest")
-        .arg(&scan_out)
-        .arg("--adapter")
-        .arg("embedded")
-        .arg("--data-dir")
-        .arg(&data_dir)
-        .assert()
-        .success();
-
-    // Run refresh with default redacted mode (creates redacted cache)
-    CargoCommand::cargo_bin("egregore")
-        .expect("binary")
-        .arg("refresh")
-        .arg(&repo)
-        .arg("--data-dir")
-        .arg(&data_dir)
-        .assert()
-        .success();
-
-    // Verify cache file has redacted content (P1)
-    let cache_path = data_dir.join("codegraph-cache.json");
-    let cache_content = fs::read_to_string(&cache_path).expect("read cache");
-    assert!(
-        !cache_content.contains("sk-live-55555"),
-        "cache must be redacted"
-    );
-
-    // Now run eg refresh WITH raw_literals. The file is UNCHANGED,
-    // but because raw_literals mode is toggled, it must invalidate/rebuild the cached files
-    // and ingest raw literals!
-    CargoCommand::cargo_bin("egregore")
-        .expect("binary")
-        .arg("refresh")
-        .arg(&repo)
-        .arg("--data-dir")
-        .arg(&data_dir)
-        .arg("--raw-literals")
-        .assert()
-        .success();
-
-    // Verify cache file has now been saved with raw literals (P2)
-    let raw_cache = fs::read_to_string(&cache_path).expect("read cache");
-    assert!(
-        raw_cache.contains("sk-live-55555"),
-        "cache must now contain raw secrets"
-    );
-
-    // Verify in database that it is raw
-    let reopened = EmbeddedAletheiaSink::open(&data_dir).expect("open store");
-    let records = reopened.read_all_records().expect("read all records");
-
-    let mut found_symbol = false;
-    for record in &records {
-        if let GraphRecord::Node { name, summary, .. } = record
-            && name.as_deref() == Some("KEY")
-        {
-            found_symbol = true;
-            assert!(
-                summary.contains("sk-live-55555"),
-                "summary must contain raw secret"
-            );
-            assert!(
-                !summary.contains("«redacted:secret»"),
-                "summary must not be redacted"
-            );
-        }
-    }
-    assert!(found_symbol, "must have found refreshed symbol node");
 }
 
 #[test]
@@ -781,94 +450,78 @@ fn test_redact_code_graph_appends_diagnostic_with_valid_time() {
     );
 }
 
-/// Regression for Codex C9: a refresh-emitted `redaction_evidence` diagnostic
-/// must carry `valid_time` (inferred from this refresh's transaction time) just
-/// like the sibling Repository/File/Symbol nodes in the same batch, so temporal
-/// selectors and audits can place it consistently.
+/// The bytes of each file under `dir`.
+#[cfg(feature = "embedded-aletheiadb")]
+fn bytes_under(dir: &Path) -> Vec<Vec<u8>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).expect("directory") {
+        let path = entry.expect("entry").path();
+        if path.is_dir() {
+            found.extend(bytes_under(&path));
+        } else {
+            found.push(fs::read(&path).expect("file"));
+        }
+    }
+    found
+}
+
+/// A secret in the code reaches a store neither through `init` nor through `refresh`.
 #[cfg(feature = "embedded-aletheiadb")]
 #[test]
-fn test_refresh_redaction_diagnostic_carries_valid_time() {
-    use aletheia_egregore::adapters::EmbeddedAletheiaSink;
-
-    let temp = tempfile::tempdir().expect("temp dir should be created");
+fn a_store_never_holds_a_secret_of_the_code() {
+    const AT_INIT: &str = "sk-live-5555566666777778888899999000001111122222";
+    const AT_REFRESH: &str = "sk-live-1111122222333334444455555666667777788888";
+    let temp = tempfile::tempdir().expect("temp dir");
     let repo = temp.path().join("repo");
-    fs::create_dir_all(&repo).expect("repo dir");
+    let store = temp.path().join("store");
+    let run = |args: &[&str]| {
+        let output = CargoCommand::cargo_bin("egregore")
+            .expect("binary")
+            .args(args)
+            .arg("--data-dir")
+            .arg(&store)
+            .output()
+            .expect("run");
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let checked = |after: &str| {
+        let out = temp.path().join("export.jsonl");
+        run(&["export", "--out", out.to_str().expect("path")]);
+        let export = fs::read_to_string(&out).expect("export");
+        assert!(
+            export.contains("OPENAI_KEY"),
+            "{after}: the constant is there"
+        );
+        for secret in [AT_INIT, AT_REFRESH] {
+            assert!(!export.contains(secret), "{after}: the export has a secret");
+            for bytes in bytes_under(&store) {
+                assert!(
+                    !bytes
+                        .windows(secret.len())
+                        .any(|window| window == secret.as_bytes()),
+                    "{after}: a file of the store has a secret"
+                );
+            }
+        }
+    };
+    let code = |secret: &str| format!("pub const OPENAI_KEY: &str = \"{secret}\";\n");
 
+    fs::create_dir_all(&repo).expect("repo dir");
     git(&repo, ["init"]);
     git(&repo, ["config", "user.email", "test@example.invalid"]);
     git(&repo, ["config", "user.name", "Test User"]);
-    git(&repo, ["config", "core.autocrlf", "false"]);
     git(&repo, ["config", "commit.gpgsign", "false"]);
-
-    write(&repo, "src/lib.rs", "pub fn hello() {}");
+    write(&repo, "src/lib.rs", &code(AT_INIT));
     commit(&repo, "initial commit", "2026-06-30T12:00:00Z");
+    let root = repo.to_str().expect("path");
+    run(&["init", root]);
+    checked("init");
 
-    let scan_out = temp.path().join("scan.graph.jsonl");
-    let data_dir = temp.path().join(".egregore");
-
-    CargoCommand::cargo_bin("egregore")
-        .expect("binary should run")
-        .arg("scan")
-        .arg(&repo)
-        .arg("--out")
-        .arg(&scan_out)
-        .assert()
-        .success();
-
-    CargoCommand::cargo_bin("egregore")
-        .expect("binary should run")
-        .arg("ingest")
-        .arg(&scan_out)
-        .arg("--adapter")
-        .arg("embedded")
-        .arg("--data-dir")
-        .arg(&data_dir)
-        .assert()
-        .success();
-
-    // Introduce a secret and refresh (default redacting mode).
-    write(
-        &repo,
-        "src/lib.rs",
-        "pub const OPENAI_KEY: &str = \"sk-live-5555566666777778888899999000001111122222\";",
-    );
-
-    CargoCommand::cargo_bin("egregore")
-        .expect("binary should run")
-        .arg("refresh")
-        .arg(&repo)
-        .arg("--data-dir")
-        .arg(&data_dir)
-        .assert()
-        .success();
-
-    let reopened = EmbeddedAletheiaSink::open(&data_dir).expect("open store");
-    let records = reopened.read_all_records().expect("read all records");
-
-    let mut found_diag = false;
-    for record in &records {
-        if let GraphRecord::Node {
-            name,
-            valid_time,
-            valid_time_source,
-            ..
-        } = record
-            && name.as_deref() == Some("redaction_evidence")
-        {
-            found_diag = true;
-            assert!(
-                valid_time.is_some(),
-                "refresh redaction_evidence diagnostic must carry valid_time"
-            );
-            assert_eq!(
-                valid_time_source.as_deref(),
-                Some("inferred_from_transaction_time"),
-                "valid_time_source must mark it as inferred from transaction time"
-            );
-        }
-    }
-    assert!(
-        found_diag,
-        "must have emitted redaction_evidence diagnostic node"
-    );
+    write(&repo, "src/lib.rs", &code(AT_REFRESH));
+    run(&["refresh", root]);
+    checked("refresh");
 }

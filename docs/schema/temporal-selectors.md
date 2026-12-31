@@ -1,7 +1,7 @@
 # Temporal Selectors: Bi-Temporal Query Grammar
 
 This document is the **single source of truth** for temporal query semantics in Egregore
-and AletheiaDB-backed knowledge graphs.  CLI flags, daemon-API fields, and SDK query
+and AletheiaDB-backed knowledge graphs.  CLI flags, tool arguments, and SDK query
 builders must all derive their behaviour from this specification.
 
 ---
@@ -103,7 +103,7 @@ covers `query symbol` only.
 
 ### Transaction-time workflow (shortest local `eg` form)
 
-Seed or export a local store as JSONL (no daemon, no network), then ask what the
+Ask what the
 graph knew at a chosen transaction instant:
 
 ```sh
@@ -115,28 +115,14 @@ eg query symbol widget --graph store.jsonl \
   --tx-as-of 2026-01-04T00:00:00Z --as-of 2026-01-02T00:00:00Z
 ```
 
-The same query runs against a running daemon with `--daemon --data-dir <dir>`,
-and against the embedded store with `--data-dir <dir>`.
+The same query runs against a store with `--data-dir <dir>`.
 
-#### Which prior versions the embedded store / daemon can see
+#### Which prior versions a store can see
 
-A `--tx-as-of` query can only return versions the store actually **retained**:
-
-- **History-replay (`scan-history`) records** keep every commit snapshot, so the
-  embedded store and daemon return the full prior view across the commit
-  timeline. This is the supported path for code-graph corrections over time.
-- **Project/task records** are append-with-same-entity-id; every physical
-  mutation is retained and visible to `--tx-as-of`.
-- **Non-temporal records re-ingested under the same stable ID** (a corrected
-  `scan` symbol or agent-memory observation): each write creates a new physical
-  node and only the current-state index advances, so prior versions remain in the
-  store. Current-state reads return the latest version, while `--tx-as-of`
-  queries use a history-inclusive read that also surfaces the superseded prior
-  versions — so a between-instant query returns the version known at that
-  transaction time. (Distinguishing them requires distinct `transaction_time` /
-  `ingested_at` stamps on each version; versions without a transaction handle are
-  reported as `missing_transaction_metadata`.) The `--graph <jsonl>` path
-  likewise preserves every written line.
+A `--tx-as-of` query over a store reads the versions by the time of their write. The time
+of a row is the later one of the version and its commit ([lanes.md](lanes.md)).
+Over `--graph <jsonl>`, every line is a version. One without a transaction handle is
+reported as `missing_transaction_metadata`.
 
 #### History removal, commit ordering, and multi-repository stores
 
@@ -297,14 +283,3 @@ diagnostic — never treated as current state.
 This specification was introduced at **`SCHEMA_VERSION = 2`** (bumped from 1).  The
 `valid_time` and `valid_time_source` fields are new in v2.  Records produced by older
 scanners carry `SCHEMA_VERSION = 1` and may omit these fields.
-
----
-
-## Relationship to daemon-api.md
-
-The daemon query API (`POST /v1/query`) accepts an `as_of` selector object following
-this grammar. `as_of.valid_time` and `as_of.transaction_time` are implemented for the
-`symbol_by_name` verb (issue #66); `as_of.transaction_time` on any other verb, and
-`as_of.since` on every verb, still return a `not_implemented` (HTTP 501) response. See
-[daemon-query.md](daemon-query.md) for the verb table and [daemon-api.md](daemon-api.md)
-for the envelope format.

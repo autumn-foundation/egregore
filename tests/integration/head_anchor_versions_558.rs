@@ -1,4 +1,4 @@
-//! Issue #558: over a `scan-history` store, the HEAD-anchored corpus holds ONE
+//! Issue #558: over a `scan-history` graph, the HEAD-anchored corpus holds ONE
 //! observation per live record — the one current at the stamped HEAD — not
 //! every historical version of each record that survives to HEAD.
 //!
@@ -55,7 +55,6 @@ fn egregore() -> CargoCommand {
 struct Fixture {
     _dir: tempfile::TempDir,
     graph: PathBuf,
-    data_dir: PathBuf,
     head: String,
 }
 
@@ -88,28 +87,20 @@ fn fixture() -> Fixture {
         .arg("--no-index")
         .assert()
         .success();
-    let data_dir = dir.path().join("store");
-    egregore()
-        .args(["ingest"])
-        .arg(&graph)
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success();
     Fixture {
         _dir: dir,
         graph,
-        data_dir,
         head,
     }
 }
 
-/// Runs `eg query <args> <transport>` and parses the JSON answer.
-fn query(args: &[&str], transport: &[&std::ffi::OsStr]) -> Value {
+/// Runs `eg query <args> --graph` and parses the JSON answer.
+fn query(fx: &Fixture, args: &[&str]) -> Value {
     let out = egregore()
         .arg("query")
         .args(args)
-        .args(transport)
+        .arg("--graph")
+        .arg(&fx.graph)
         .assert()
         .success()
         .get_output()
@@ -136,96 +127,66 @@ fn fact_versions(answer: &Value, name: &str) -> Vec<(u64, String)> {
     versions
 }
 
-fn transports(fx: &Fixture) -> [[&std::ffi::OsStr; 2]; 2] {
-    [
-        ["--graph".as_ref(), fx.graph.as_os_str()],
-        ["--data-dir".as_ref(), fx.data_dir.as_os_str()],
-    ]
-}
-
 #[test]
 fn context_head_anchored_lists_only_the_head_version() {
     let fx = fixture();
-    for transport in transports(&fx) {
-        let answer = query(&["context", "alpha"], &transport);
-        assert_eq!(answer["corpus_mode"], "head_anchored", "{answer}");
-        assert_eq!(
-            fact_versions(&answer, "alpha"),
-            vec![(2, fx.head.clone())],
-            "one alpha fact, at its HEAD line ({transport:?})"
-        );
-        assert_eq!(
-            fact_versions(&answer, "lib.rs").len(),
-            1,
-            "one File fact ({transport:?})"
-        );
-    }
+    let answer = query(&fx, &["context", "alpha"]);
+    assert_eq!(answer["corpus_mode"], "head_anchored", "{answer}");
+    assert_eq!(
+        fact_versions(&answer, "alpha"),
+        vec![(2, fx.head)],
+        "one alpha fact, at its HEAD line"
+    );
+    assert_eq!(fact_versions(&answer, "lib.rs").len(), 1, "one File fact");
 }
 
 #[test]
 fn context_all_history_still_lists_every_version() {
     let fx = fixture();
-    for transport in transports(&fx) {
-        let answer = query(&["context", "alpha", "--all-history"], &transport);
-        assert_eq!(answer["corpus_mode"], "union", "{answer}");
-        let lines: Vec<u64> = fact_versions(&answer, "alpha")
-            .into_iter()
-            .map(|(line, _)| line)
-            .collect();
-        assert!(
-            lines.contains(&1) && lines.contains(&2),
-            "the union keeps the stale c1 span: {lines:?} ({transport:?})"
-        );
-    }
+    let answer = query(&fx, &["context", "alpha", "--all-history"]);
+    assert_eq!(answer["corpus_mode"], "union", "{answer}");
+    let lines: Vec<u64> = fact_versions(&answer, "alpha")
+        .into_iter()
+        .map(|(line, _)| line)
+        .collect();
+    assert!(
+        lines.contains(&1) && lines.contains(&2),
+        "the union keeps the stale c1 span: {lines:?}"
+    );
 }
 
 #[test]
 fn subsystem_head_anchored_lists_each_record_once() {
     let fx = fixture();
-    for transport in transports(&fx) {
-        let lib = query(&["subsystem", "lib.rs"], &transport);
-        assert_eq!(lib["corpus_mode"], "head_anchored", "{lib}");
-        assert_eq!(
-            fact_versions(&lib, "alpha"),
-            vec![(2, fx.head.clone())],
-            "moved symbol: HEAD span only ({transport:?})"
-        );
+    let lib = query(&fx, &["subsystem", "lib.rs"]);
+    assert_eq!(lib["corpus_mode"], "head_anchored", "{lib}");
+    assert_eq!(
+        fact_versions(&lib, "alpha"),
+        vec![(2, fx.head.clone())],
+        "moved symbol: HEAD span only"
+    );
 
-        // `gamma` never changed: one row, not one per commit.
-        let b = query(&["subsystem", "b.rs"], &transport);
-        assert_eq!(
-            fact_versions(&b, "gamma"),
-            vec![(1, fx.head.clone())],
-            "untouched symbol: one row ({transport:?})"
-        );
-        assert_eq!(
-            fact_versions(&b, "b.rs").len(),
-            1,
-            "untouched file: one row ({transport:?})"
-        );
-    }
+    // `gamma` never changed: one row, not one per commit.
+    let b = query(&fx, &["subsystem", "b.rs"]);
+    assert_eq!(
+        fact_versions(&b, "gamma"),
+        vec![(1, fx.head)],
+        "untouched symbol: one row"
+    );
+    assert_eq!(
+        fact_versions(&b, "b.rs").len(),
+        1,
+        "untouched file: one row"
+    );
 }
 
 #[test]
 fn subsystem_all_history_still_lists_every_version() {
     let fx = fixture();
-    for transport in transports(&fx) {
-        let b = query(&["subsystem", "b.rs", "--all-history"], &transport);
-        assert_eq!(b["corpus_mode"], "union", "{b}");
-        assert!(
-            fact_versions(&b, "gamma").len() > 1,
-            "the union keeps per-commit versions ({transport:?})"
-        );
-    }
-}
-
-#[test]
-fn head_anchored_answers_agree_across_transports() {
-    let fx = fixture();
-    for args in [&["context", "alpha"][..], &["subsystem", "lib.rs"][..]] {
-        let [graph, data_dir] = transports(&fx);
-        let a = query(args, &graph);
-        let b = query(args, &data_dir);
-        assert_eq!(a["source_facts"], b["source_facts"], "{args:?}");
-    }
+    let b = query(&fx, &["subsystem", "b.rs", "--all-history"]);
+    assert_eq!(b["corpus_mode"], "union", "{b}");
+    assert!(
+        fact_versions(&b, "gamma").len() > 1,
+        "the union keeps per-commit versions"
+    );
 }

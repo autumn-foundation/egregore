@@ -1,4 +1,4 @@
-//! History lanes over a store that holds two lines of one repository
+//! History lanes over a graph that holds two lines of one repository
 //! (issue #795): two replayed windows with a gap between them, or a history
 //! from before and after a force push. The lanes must answer about HEAD's
 //! line, exactly as they do over that line alone, and say how many commits
@@ -156,24 +156,12 @@ fn assert_reads_only_the_current_line(source: &[&str], current: &Path, off_line:
     }
 }
 
-/// Checks both sources a store can be read from: the concatenated graphs, and
-/// an embedded store that ingested them in turn.
-fn assert_store_of(repo: &Repo, before: &Path, current: &Path, off_line: u64) {
+/// Checks the two graphs in one file.
+fn assert_both(repo: &Repo, before: &Path, current: &Path, off_line: u64) {
     let both = repo.path("both.jsonl");
     let read = |path: &Path| fs::read_to_string(path).expect("graph");
     fs::write(&both, read(before) + &read(current)).expect("write");
     assert_reads_only_the_current_line(&["--graph", utf8(&both)], current, off_line);
-
-    #[cfg(feature = "embedded-aletheiadb")]
-    {
-        let store = repo.path("store");
-        for graph in [before, current] {
-            let mut args = vec!["ingest", utf8(graph), "--adapter", "embedded"];
-            args.extend(["--no-index", "--data-dir", utf8(&store)]);
-            eg_ok(&args);
-        }
-        assert_reads_only_the_current_line(&["--data-dir", utf8(&store)], current, off_line);
-    }
 }
 
 #[test]
@@ -185,7 +173,7 @@ fn a_window_after_a_gap_is_the_current_line_though_the_older_one_is_longer() {
     repo.git(&["commit", "-q", "-m", "remove"], 5);
     repo.new_line(6);
     let current = repo.replay("current.jsonl", &["--max-commits", "2"]);
-    assert_store_of(&repo, &before, &current, 3);
+    assert_both(&repo, &before, &current, 3);
 }
 
 #[test]
@@ -196,7 +184,7 @@ fn a_line_that_a_force_push_abandoned_is_not_read() {
     repo.git(&["reset", "-q", "--hard", "HEAD~3"], 5);
     repo.new_line(6);
     let current = repo.replay("current.jsonl", &[]);
-    assert_store_of(&repo, &before, &current, 3);
+    assert_both(&repo, &before, &current, 3);
 }
 
 #[test]
@@ -207,5 +195,5 @@ fn head_is_current_though_the_abandoned_line_has_newer_commits() {
     repo.git(&["reset", "-q", "--hard", "HEAD~3"], 5);
     repo.new_line(6);
     let current = repo.replay("current.jsonl", &[]);
-    assert_store_of(&repo, &before, &current, 3);
+    assert_both(&repo, &before, &current, 3);
 }

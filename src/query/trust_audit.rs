@@ -23,7 +23,7 @@
 //! - edges are audited against the trust class implied by their **source**
 //!   node's kind, resolved in-batch last-write-wins via
 //!   [`GraphRecord::resolve_node_kind_in_batch`] — the exact semantics of the
-//!   daemon's `lookup_node_kind`;
+//!   write path's `lookup_node_kind`;
 //! - tombstones are audited against the trust class implied by their
 //!   **target** record's kind (same in-batch resolution);
 //! - an edge or tombstone whose endpoint kind cannot be resolved in the batch
@@ -42,6 +42,8 @@
 //! byte-identical. A violation is a citable record (`record_id`, `kind`,
 //! `producer_kind`, the repo-relative handle/span where applicable, and the
 //! broken rule), never synthesized prose.
+
+use std::collections::HashMap;
 
 use serde::Serialize;
 
@@ -354,15 +356,37 @@ fn violation_for(
     }
 }
 
+/// The node kind of each ID in `records`, for the IDs that resolve to one.
+///
+/// The last record with an ID decides, as in
+/// [`GraphRecord::resolve_node_kind_in_batch`]: an edge or tombstone that
+/// reuses the ID of an earlier node leaves that ID without a kind. Each edge
+/// asks for the kind of its source, so a scan of the batch per question costs
+/// edges times records.
+fn node_kinds_by_id(records: &[GraphRecord]) -> HashMap<&str, NodeKind> {
+    let mut kinds = HashMap::new();
+    for record in records {
+        match record.node_kind_ref() {
+            Some(kind) => {
+                kinds.insert(record.id(), kind);
+            }
+            None => {
+                kinds.remove(record.id());
+            }
+        }
+    }
+    kinds
+}
+
 /// Audits every record in `records` for producer trust-class consistency.
 ///
 /// Nodes are audited against their own kind; edges against their source
 /// node's kind and tombstones against their target record's kind, resolved
-/// in-batch last-write-wins ([`GraphRecord::resolve_node_kind_in_batch`] —
-/// the exact semantics of the daemon's `lookup_node_kind`). Legacy records
-/// (`producer: None`) are exempt. Violations are returned in canonical
-/// `(record_id, rule)` byte-wise order, so repeated runs over an unchanged
-/// store are byte-identical.
+/// in-batch last-write-wins (the semantics of
+/// [`GraphRecord::resolve_node_kind_in_batch`] and so of the write path's
+/// `lookup_node_kind`). Legacy records (`producer: None`) are exempt.
+/// Violations are returned in canonical `(record_id, rule)` byte-wise order,
+/// so repeated runs over an unchanged store are byte-identical.
 #[must_use]
 pub fn trust_audit(records: &[GraphRecord]) -> TrustAuditReport {
     let mut report = TrustAuditReport {
@@ -373,6 +397,7 @@ pub fn trust_audit(records: &[GraphRecord]) -> TrustAuditReport {
         tombstones_scanned: 0,
         legacy_records_skipped: 0,
     };
+    let kinds = node_kinds_by_id(records);
     for record in records {
         report.records_scanned += 1;
         // Per-type totals count every record examined — including legacy
@@ -391,12 +416,8 @@ pub fn trust_audit(records: &[GraphRecord]) -> TrustAuditReport {
         // kind of the edge's source / tombstone's target.
         let implied_kind: Option<NodeKind> = match record {
             GraphRecord::Node { kind, .. } => Some(*kind),
-            GraphRecord::Edge { source, .. } => {
-                GraphRecord::resolve_node_kind_in_batch(source, records).flatten()
-            }
-            GraphRecord::Tombstone { deleted_id, .. } => {
-                GraphRecord::resolve_node_kind_in_batch(deleted_id, records).flatten()
-            }
+            GraphRecord::Edge { source, .. } => kinds.get(source.as_str()).copied(),
+            GraphRecord::Tombstone { deleted_id, .. } => kinds.get(deleted_id.as_str()).copied(),
         };
         if let Some(violation) = audit_record(record, producer_kind, implied_kind) {
             report.violations.push(violation);
@@ -672,7 +693,7 @@ mod tests {
     #[test]
     fn edge_source_resolution_is_last_write_wins() {
         // Two records share the source id; the trailing one shadows — the
-        // same semantics as the daemon's `lookup_node_kind`.
+        // same semantics as the write path's `lookup_node_kind`.
         let records = [
             node(
                 "w:src",
@@ -740,6 +761,41 @@ mod tests {
         )];
         let report = trust_audit(&records);
         assert!(report.violations.is_empty());
+    }
+
+    #[test]
+    fn indexed_kinds_match_the_batch_scan_for_every_short_batch() {
+        // Every batch of up to four records over two IDs, where each record is
+        // a node of either trust class, an edge or a tombstone.
+        const IDS: [&str; 2] = ["k:1", "k:2"];
+        let mut choices = Vec::new();
+        for id in IDS {
+            choices.push(node(id, NodeKind::Symbol, None));
+            choices.push(node(id, NodeKind::Observation, None));
+            let mut shadow = edge("k:1", "k:2", EdgeLabel::Contains, ProducerKind::TaskWriter);
+            if let GraphRecord::Edge { id: edge_id, .. } = &mut shadow {
+                id.clone_into(edge_id);
+            }
+            choices.push(shadow);
+            choices.push(tombstone(id, "k:1", ProducerKind::TaskWriter));
+        }
+        for length in 0..=4_u32 {
+            for batch in 0..choices.len().pow(length) {
+                let picks: Vec<usize> = (0..length)
+                    .map(|place| batch / choices.len().pow(place) % choices.len())
+                    .collect();
+                let records: Vec<GraphRecord> =
+                    picks.iter().map(|&pick| choices[pick].clone()).collect();
+                let kinds = node_kinds_by_id(&records);
+                for id in IDS {
+                    assert_eq!(
+                        kinds.get(id).copied(),
+                        GraphRecord::resolve_node_kind_in_batch(id, &records).flatten(),
+                        "kind of {id} in the batch of choices {picks:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -278,27 +278,6 @@ fn scanned_with_index() -> Scanned {
     scanned
 }
 
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn mcp_blast_radius_tool_carries_the_same_suggestions() {
-    let scanned = scan_fixture();
-    let records: Vec<aletheia_egregore::GraphRecord> = fs::read_to_string(&scanned.graph)
-        .expect("read graph")
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| serde_json::from_str(line).expect("graph record"))
-        .collect();
-    let payload = aletheia_egregore::mcp::tool_blast_radius_from_records(
-        &records,
-        Some("leaf"),
-        None,
-        None,
-        None,
-    );
-    assert_eq!(payload["error"]["code"], "no_match", "{payload}");
-    assert_eq!(suggestion_names(&payload), vec!["a::leaf".to_owned()]);
-}
-
 #[test]
 fn a_same_named_repository_does_not_hide_suggestions_on_the_index_path() {
     // A repository directory named `leaf` mints a `Repository` node named

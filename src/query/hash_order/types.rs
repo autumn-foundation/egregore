@@ -106,6 +106,11 @@ const ASYNC_LOCKS: [&str; 8] = [
 ];
 
 impl Ty<'_> {
+    /// Whether it is an integer or a float.
+    pub(in crate::query) const fn is_number(&self) -> bool {
+        matches!(self.class, Class::Integer | Class::Float)
+    }
+
     /// Whether this is a lock that is taken with `.await`, itself or in a lazy
     /// cell.
     pub(in crate::query) fn is_async_lock(&self) -> bool {

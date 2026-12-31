@@ -393,7 +393,7 @@ type Bound<'a> = (chrono::DateTime<chrono::FixedOffset>, &'a str);
 
 /// `graph` with each record once. Two lines of one batch share records,
 /// such as the agent of two runs or the author of two posts. Each copy is
-/// the same record, and the daemon refuses a batch that repeats an ID.
+/// the same record, and the write path refuses a batch that repeats an ID.
 fn unique(graph: &Graph) -> Graph {
     let mut seen = BTreeSet::new();
     let mut out = Graph::new();
@@ -702,7 +702,7 @@ fn push_post(graph: &mut Graph, number: usize, post: &PostLine) -> Result<(), Fe
 mod spans;
 pub use spans::{
     MAX_HISTOGRAM_INDEX, SPAN_FORMAT, VALID_TIME_SOURCE_SPAN_HOUR, import_span_rollups,
-    pick_name_ok, pick_repository_id, span_bucket_id, span_signature_id,
+    pick_name_ok, pick_repository_id, span_bucket_id, span_bucket_records, span_signature_id,
 };
 
 #[cfg(test)]

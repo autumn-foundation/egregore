@@ -6,8 +6,6 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-#[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
-use anyhow::Context;
 use anyhow::Result;
 
 use crate::ir::agent_memory_stable_id;
@@ -88,51 +86,13 @@ fn derive_stable_session_id(path: &Path, agent_type: AgentType) -> String {
 }
 
 #[cfg(feature = "embedded-aletheiadb")]
-fn ingest_batch(data_dir: &Path, records: &[crate::ir::GraphRecord], embed: bool) -> Result<()> {
-    use crate::adapters::{EmbeddedAletheiaSink, ingest_records};
-
-    #[cfg_attr(not(feature = "embeddings"), allow(unused_mut))]
-    let mut records = records.to_vec();
-
-    #[cfg(feature = "embeddings")]
-    let mut sink = if embed {
-        // Resolve the embedding model (issue #261): the watch loop has no
-        // `--embed-model` flag, so the config pin (or built-in default) governs.
-        // The resolved name is what the embedder loads AND what the identity
-        // records.
-        let (embed_model, _) = crate::cli::resolve_embed_model(None);
-        let (vectors, dimensions, model) = crate::cli::generate_embeddings(&records, &embed_model)
-            .map_err(crate::cli::refuse_unavailable_embed_model)?;
-        let sink = EmbeddedAletheiaSink::open_with_embeddings(data_dir, vectors, dimensions)
-            .context("failed to open embedded store with embeddings")?;
-        // Refuse before writing when the index was built by a different model
-        // (issue #104) rather than blending two vector spaces.
-        crate::cli::refuse_conflicting_index_identity(&sink, &model)?;
-        // The watch loop maintains the same vector index the `--embed` ingest
-        // creates, so it maintains the same identity record too.
-        records.push(crate::embeddings::embedding_index_identity_record(&model));
-        sink
-    } else {
-        EmbeddedAletheiaSink::open(data_dir).context("failed to open embedded store")?
-    };
-
-    #[cfg(not(feature = "embeddings"))]
-    let mut sink = EmbeddedAletheiaSink::open(data_dir).context("failed to open embedded store")?;
-
-    let _ = embed; // silence unused warning if feature disabled
-
-    let report = ingest_records(&records, &mut sink);
-    if report.is_success() {
-        sink.persist_indexes()
-            .context("failed to persist indexes")?;
-    } else {
-        anyhow::bail!("ingestion failed: {report:?}");
-    }
-    Ok(())
+fn ingest_batch(data_dir: &Path, records: &[crate::ir::GraphRecord]) -> Result<()> {
+    crate::cli::check_new_or_empty(data_dir)?;
+    crate::cli::engine_write::write_new(data_dir, records)
 }
 
 #[cfg(not(feature = "embedded-aletheiadb"))]
-fn ingest_batch(_data_dir: &Path, _records: &[crate::ir::GraphRecord], _embed: bool) -> Result<()> {
+fn ingest_batch(_data_dir: &Path, _records: &[crate::ir::GraphRecord]) -> Result<()> {
     anyhow::bail!("embedded-aletheiadb feature is required for ingestion");
 }
 
@@ -148,7 +108,6 @@ pub fn watch(
     codex_dir: Option<&Path>,
     claude_dir: Option<&Path>,
     poll_interval: Duration,
-    embed: bool,
     on_iteration: Option<&(dyn Fn() -> bool + Send + Sync)>,
 ) -> Result<()> {
     println!(
@@ -307,7 +266,7 @@ pub fn watch(
                 "[Watcher] Ingesting batch of {} records into database...",
                 batch_records.len()
             );
-            if let Err(e) = ingest_batch(data_dir, &batch_records, embed) {
+            if let Err(e) = ingest_batch(data_dir, &batch_records) {
                 eprintln!("[Watcher] Error ingesting batch: {e:?}");
                 // Transient database ingestion failure: do NOT update the file state cache,
                 // so the next iteration will retry importing and ingesting.

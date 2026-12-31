@@ -15,7 +15,7 @@
 //!
 //! Each test drives the real binary: `eg scan` over a crafted Git repository,
 //! `eg import-local-tasks`, `eg write failure` / `eg write observation`,
-//! `eg ingest --adapter embedded` into a temporary store, and
+//! `eg init` and `eg ingest` into a temporary store, and
 //! `eg forget-repo --confirm`.
 
 #![allow(missing_docs)]
@@ -179,22 +179,14 @@ mod embedded {
         }
     }
 
-    /// Concatenates `parts`, ingests them into a fresh temporary store and
-    /// returns its path.
+    /// Makes a store of the repository and ingests the reports in `parts`.
     fn ingest(fixture: &Fixture, parts: &[PathBuf], name: &str) -> PathBuf {
-        let mut text = String::new();
-        for part in parts {
-            text.push_str(&fs::read_to_string(part).expect("part reads"));
-        }
-        let jsonl = fixture.dir.join(format!("{name}.jsonl"));
-        fs::write(&jsonl, text).expect("store jsonl");
         let store = fixture.dir.join(name);
-        eg().arg("ingest")
-            .arg(&jsonl)
-            .args(["--adapter", "embedded", "--data-dir"])
-            .arg(&store)
-            .assert()
-            .success();
+        crate::stored::init(&fixture.dir.join("alpha"), &store, &[]);
+        // The first part is the code.
+        for part in &parts[1..] {
+            crate::stored::write(&store, &read_records(part));
+        }
         store
     }
 
@@ -212,10 +204,7 @@ mod embedded {
     }
 
     fn current_ids(store: &Path) -> Vec<String> {
-        let sink =
-            aletheia_egregore::adapters::EmbeddedAletheiaSink::open(store).expect("store opens");
-        sink.read_all_records()
-            .expect("current view reads")
+        crate::stored::records(store)
             .iter()
             .map(|r| r.id().to_owned())
             .collect()

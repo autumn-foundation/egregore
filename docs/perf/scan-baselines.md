@@ -773,7 +773,9 @@ repository and `scan-history --max-commits 3` over it.
   around it again. `LocalScopes` now reads a block once.
 
 The two-file input keeps its peak on purpose: each pair is an edge of the graph,
-and no edge is dropped.
+and no edge is dropped. Since issue #853 a file with both the calls and the methods
+has those edges too, and costs the same: 1,000 × 1,000 in one file peaks at 2,541 MB
+(2,535 MB in two files).
 
 ## `eg scan`: same-named type check, baseline (2026-12-28, trunk `2b8eddb`)
 

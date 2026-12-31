@@ -55,7 +55,7 @@ Create a `graph.jsonl` containing a chain of observations and a contradiction ed
 
 Ingest this graph into your local egregore database:
 ```sh
-eg ingest graph.jsonl --adapter embedded --data-dir .egregore --embed
+eg ingest graph.jsonl --adapter embedded --data-dir .egregore
 ```
 
 ### 2. Query with Exclude Mode (Default)
@@ -140,21 +140,3 @@ Output:
 }
 ```
 
----
-
-## Daemon Integration
-
-The daemon endpoint support query parameter `"supersession": "exclude" | "include-but-flag"` for the `observations_for_symbol` verb.
-
-Example JSON request body to daemon:
-```json
-{
-  "request_id": "req-1",
-  "agent_id": "my-agent",
-  "verb": "observations_for_symbol",
-  "params": {
-    "name": "my_function",
-    "supersession": "include-but-flag"
-  }
-}
-```

@@ -10,8 +10,8 @@ acceptance criteria hold, or any verification passed.
 ## Shortest local workflow
 
 ```bash
-# 1. Import tasks into a project-graph JSONL file (no GitHub, no daemon,
-#    no embeddings required)
+# 1. Import tasks into a project-graph JSONL file (no GitHub and no
+#    embeddings required)
 eg import-local-tasks .egregore/tasks --out project.jsonl
 # 2. List the in-flight work
 eg query task-list --graph project.jsonl

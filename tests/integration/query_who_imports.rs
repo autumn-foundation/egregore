@@ -500,102 +500,6 @@ fn eg_alias_runs_who_imports() {
 // --data-dir parity + read-only store guarantee (embedded feature).
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "embedded-aletheiadb")]
-fn snapshot_tree(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
-    fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>) {
-        for entry in fs::read_dir(dir).expect("read dir") {
-            let entry = entry.expect("entry");
-            let path = entry.path();
-            if entry.file_type().expect("file type").is_dir() {
-                walk(&path, root, out);
-            } else {
-                let rel = path
-                    .strip_prefix(root)
-                    .expect("under root")
-                    .to_string_lossy()
-                    .into_owned();
-                out.push((rel, fs::read(&path).expect("read file")));
-            }
-        }
-    }
-    let mut out = Vec::new();
-    walk(root, root, &mut out);
-    out.sort();
-    out
-}
-
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn data_dir_parity_with_graph() {
-    let f = seed();
-    let temp_db = tempfile::tempdir().expect("temp dir");
-    let data_dir = temp_db.path().join("store");
-
-    egregore()
-        .arg("ingest")
-        .arg(&f.graph)
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success();
-
-    let graph_stdout = egregore()
-        .args([
-            "query",
-            "who-imports",
-            "foo::bar",
-            "--graph",
-            f.graph.to_str().unwrap(),
-        ])
-        .assert()
-        .success()
-        .get_output()
-        .stdout
-        .clone();
-
-    let store_stdout = egregore()
-        .args(["query", "who-imports", "foo::bar", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success()
-        .get_output()
-        .stdout
-        .clone();
-
-    assert_eq!(
-        graph_stdout, store_stdout,
-        "graph and store views must be byte-identical"
-    );
-}
-
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn data_dir_query_is_read_only() {
-    let f = seed();
-    let temp_db = tempfile::tempdir().expect("temp dir");
-    let data_dir = temp_db.path().join("store");
-
-    egregore()
-        .arg("ingest")
-        .arg(&f.graph)
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success();
-
-    let before = snapshot_tree(&data_dir);
-    egregore()
-        .args(["query", "who-imports", "foo::bar", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success();
-    let after = snapshot_tree(&data_dir);
-    assert_eq!(
-        before, after,
-        "querying the embedded store must not create, modify, or delete any store file"
-    );
-}
-
 // ---------------------------------------------------------------------------
 // Issue #444 — the inbound IMPORTS edge, end to end.
 //
@@ -1059,51 +963,37 @@ fn at_head_with_all_history_is_unsupported() {
 #[cfg(feature = "embedded-aletheiadb")]
 #[test]
 fn data_dir_and_graph_agree_on_head_anchored_default() {
-    let (_t, path) = seed_history_snapshot();
-    let temp_db = tempfile::tempdir().expect("temp dir");
-    let data_dir = temp_db.path().join("store");
-
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).expect("repo dir");
+    let git = |args: &[&str], date: &str| crate::stored::git(&repo, args, date);
+    git(&["init", "-q"], T1);
+    for (file, name, date) in [("old", "Legacy", T1), ("keep", "Kept", T2)] {
+        fs::remove_file(repo.join("old.rs")).ok();
+        let text = format!("use foo::bar::{name};\npub fn f(_: {name}) {{}}\n");
+        fs::write(repo.join(format!("{file}.rs")), text).expect("a source file");
+        git(&["add", "-A"], date);
+        git(&["commit", "-qm", name], date);
+    }
+    let graph = temp.path().join("history.jsonl");
     egregore()
-        .arg("ingest")
-        .arg(&path)
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(&data_dir)
+        .arg("scan-history")
+        .arg(&repo)
+        .arg("--out")
+        .arg(&graph)
         .assert()
         .success();
+    let store = temp.path().join("store");
+    crate::stored::init(&repo, &store, &[]);
 
-    let (graph_header, graph_rows) = run_ok(&[
-        "query",
-        "who-imports",
-        "foo::bar",
-        "--graph",
-        path.to_str().unwrap(),
-    ]);
-    let store_stdout = egregore()
-        .args(["query", "who-imports", "foo::bar", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success()
-        .get_output()
-        .stdout
-        .clone();
-    let (store_header, store_rows) = parse_ndjson(&store_stdout);
-
-    assert_eq!(graph_header["corpus_mode"], "head_anchored");
-    assert_eq!(store_header["corpus_mode"], "head_anchored");
-    let ids_of = |rows: &[serde_json::Value]| -> Vec<String> {
-        let mut v: Vec<String> = rows
+    for (flag, from) in [("--graph", &graph), ("--data-dir", &store)] {
+        let from = from.to_str().unwrap();
+        let (header, rows) = run_ok(&["query", "who-imports", "foo::bar", flag, from]);
+        assert_eq!(header["corpus_mode"], "head_anchored", "{flag}");
+        let paths: Vec<&str> = rows
             .iter()
-            .filter_map(|r| r["import_path"].as_str().map(str::to_owned))
+            .filter_map(|r| r["import_path"].as_str())
             .collect();
-        v.sort_unstable();
-        v
-    };
-    assert_eq!(
-        ids_of(&graph_rows),
-        ids_of(&store_rows),
-        "graph and store must agree on HEAD state"
-    );
-    let matched = ids_of(&graph_rows);
-    assert!(matched.contains(&"foo::bar::Kept".to_owned()));
-    assert!(!matched.contains(&"foo::bar::Legacy".to_owned()));
+        assert_eq!(paths, ["foo::bar::Kept"], "{flag}");
+    }
 }

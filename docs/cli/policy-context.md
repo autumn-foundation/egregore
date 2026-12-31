@@ -99,7 +99,7 @@ visible via `eg query policy`.
 
 ## Offline workflow: approve, then ask
 
-Everything below works against a local JSONL graph — no network, no daemon.
+Everything below works against a local JSONL graph — no network.
 
 1. A candidate exists in the store (written by `eg` candidate promotion or
    imported records). Inspect it:

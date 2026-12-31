@@ -32,7 +32,7 @@ pub const SOURCE_KIND_ISSUE: &str = "github_issue";
 pub const SOURCE_KIND_PR: &str = "github_pr";
 /// `source_kind` stamped on every GitHub-derived `Review` node (issue #334).
 ///
-/// Review nodes originate solely from this importer, so the daemon's
+/// Review nodes originate solely from this importer, so the write path's
 /// `REVIEWS_COMMIT` project-edge validator requires this exact value on the FROM
 /// node — the review-side analog of the `MERGED_AS` `github_pr` source-kind gate
 /// (#333). A `REVIEWS_COMMIT` edge can therefore never originate from any node
@@ -529,7 +529,7 @@ fn resolve_merge_commit(
             // MERGED_AS is a project-domain Task→Commit relationship (#333, Codex
             // P2). It must carry a `project:v1:` ID + PROJECT_SCHEMA_VERSION —
             // NOT the codegraph identity `GraphRecord::edge` would stamp — so the
-            // daemon project-edge validator sees it and `project:v1:` consumers
+            // project-edge check sees it and `project:v1:` consumers
             // find the merge link. The Commit target stays a codegraph node.
             let edge = GraphRecord::project_edge(
                 EdgeLabel::MergedAs,
@@ -705,7 +705,7 @@ fn task_and_link(
         *repository_remote = Some(format!("https://github.com/{}", ctx.source_repo).into());
     }
 
-    // A project edge (#578): the daemon refuses an evidence label on a
+    // A project edge (#578): the write path refuses an evidence label on a
     // code-graph edge, and makes this same edge from `source_external_link_id`.
     let edge = GraphRecord::project_edge(
         EdgeLabel::ExternalHandle,
@@ -996,7 +996,7 @@ fn review_node(
         *bh = body.as_deref().map(handle_for);
         *system_native_id = Some(native_id.to_owned().into());
         *pt = Some(parent_task_id.to_owned().into());
-        // Stamp the review source kind so the daemon `REVIEWS_COMMIT` validator
+        // Stamp the review source kind so the write path `REVIEWS_COMMIT` validator
         // can enforce a Review origin (issue #334, mirroring the `MERGED_AS`
         // `github_pr` source-kind gate).
         *sk = Some(SOURCE_KIND_REVIEW.to_owned().into());
@@ -1062,7 +1062,7 @@ fn edge_and_pack(
     touches_file: Option<GraphRecord>,
 ) -> Emitted {
     let review_id = review.id().to_owned();
-    // A project edge: the daemon takes an evidence label only on a project,
+    // A project edge: the write path takes an evidence label only on a project,
     // agent-memory or user-context edge (#514).
     let ref_edge = GraphRecord::project_edge(
         EdgeLabel::ReferencesTask,
@@ -1174,7 +1174,7 @@ fn resolve_review_commit(
         Some([commit_record_id]) => {
             // REVIEWS_COMMIT is a project-domain Review→Commit relationship
             // (#334). It must carry a `project:v1:` ID + PROJECT_SCHEMA_VERSION
-            // so the daemon project-edge validator sees it and `project:v1:`
+            // so the project-edge check sees it and `project:v1:`
             // consumers find the anchor. The Commit target stays a codegraph node.
             let edge = GraphRecord::project_edge(
                 EdgeLabel::ReviewsCommit,
@@ -1367,7 +1367,7 @@ fn external_identity_node(ctx: &Context<'_>, login: &str) -> GraphRecord {
 /// Returns an empty vec when the review payload carried no author login (rare):
 /// an identity is never fabricated from a missing login. The identity node is
 /// deduplicated to one-per-login across the run by the importer's seen-set, and
-/// carries a `project:v1:` id so the daemon project-edge validator honours the
+/// carries a `project:v1:` id so the project-edge check honours the
 /// edge. Emitted for every review kind (`issue_comment`, `pr_review`,
 /// `pr_review_comment`).
 fn reviewed_by_records(

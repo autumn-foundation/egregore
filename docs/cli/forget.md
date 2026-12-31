@@ -31,17 +31,17 @@ eg forget agent_memory:v1:doesnotexist --data-dir .egregore --reason "x"   # not
 | Option | Meaning |
 |--------|---------|
 | `<handle>` | Stable record ID of the record to retract. |
-| `--data-dir` | Embedded `AletheiaDB` data directory (default `.egregore`). |
+| `--data-dir` | The store (default `.egregore`). |
 | `--reason` | Required retraction reason, recorded on the event (redaction policy v1 applies). |
 | `--retracted-by` | Operator handle recorded as the actor (default `operator`). |
 | `--transaction-time` | Fixed RFC 3339 instant for deterministic output; defaults to now. |
 
-The command needs exclusive store access (the ordinary embedded write lease);
-stop a running daemon first.
+The command writes, so no other process may have the store open: stop a running `eg serve` first
+([embedded-concurrency.md](embedded-concurrency.md)).
 
 ## What a retraction writes
 
-Exactly two records, through the ordinary adapter boundary:
+Exactly two records:
 
 1. **A retraction event node** (`Retraction`, agent-memory domain) — the
    citable audit record. It carries who retracted the target (`agent_id`),
@@ -68,29 +68,14 @@ re-run repairs the retraction by re-issuing the tombstone
 After retraction, no transaction-time-current read surface returns the
 record's content: `query symbol`, `file`, `semantic`, `context`, `task`,
 `memory`, `audit`, `failures`, `changes`, `inspect`, and the MCP tools
-(`inspect_store`, `symbol_context`, `task_evidence`) all exclude it, including
-the semantic/vector index — a retracted record is filtered out of similarity
-results even though its embedding bytes remain at rest. The daemon's
-record-serving surfaces suppress it too: `GET /v1/records/{id}` and the
-`get_records` query verb resolve a retracted handle to no record, and the bulk
-`GET /v1/records` endpoint (which backs `DaemonClient::get_all_records`,
-`eg inspect --daemon`, and the MCP tools) never serializes the retracted
-record, so knowing the handle is not enough to fetch the content back. The
-retraction event and the tombstone themselves stay fetchable — they are the
-audit trail. The bulk endpoint serves a version-collapsed current view: one
-(latest) version per stable ID, so a superseded prior version is never
-serialized either. If a forgotten handle is later revived by a re-ingest,
-only the restored version is served — the pre-retraction version and the
-now-stale tombstone (which downstream `deleted_id` filters would use to
-re-suppress the revived record) stay unserved, while the retraction event
-remains visible.
+(`inspect_store`, `symbol_context`, `task_evidence`) all exclude it, and so does a
+search by meaning. Its bytes stay in the versions of
+the past in the database. A forgotten record that a later `eg ingest` or feed sends again stays
+hidden from `eg export`.
 
-One deliberate nuance: daemon-free `eg inspect --data-dir` reports a physical
-inventory, so its *counts* still include a retracted record's physical
-versions (content is never shown by inspect). Daemon-backed
-`eg inspect --daemon` counts the daemon's current serving view instead, which
-excludes actively retracted records while still counting their tombstones and
-retraction events.
+A report keeps some records in its own node, such as the session of a run. `eg forget` of one
+takes it out of each report that keeps it
+([lanes.md](../schema/lanes.md#forget)).
 
 `eg query memory <handle>` on a retracted handle reports `stale_handle`
 (exit 2) rather than the content.

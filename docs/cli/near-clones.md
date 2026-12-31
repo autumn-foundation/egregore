@@ -203,7 +203,7 @@ counts only, never body or token text.
   need a 128-bit BLAKE3 collision.
 - Nested functions are their own symbols, and an outer body contains the
   inner one's tokens.
-- Not exposed over MCP or the daemon.
+- Not exposed over MCP.
 
 ## On this repository
 

@@ -3,8 +3,7 @@
 `eg import github <owner>/<repo>` imports one GitHub repository's issues, pull
 requests, comments, and reviews into project-graph JSONL. It is the operator
 **pull-import** path: it fetches over the REST API, writes a local JSONL handoff
-plus an idempotency state file, and exits. It never runs inside the daemon,
-polls, subscribes to webhooks, or crawls beyond the named repository.
+plus an idempotency state file, and exits. It never polls, subscribes to webhooks, or crawls beyond the named repository.
 
 - Policy (single source of truth): [`docs/schema/import-github.md`](../schema/import-github.md)
 - Target record shapes: [`docs/schema/project-graph.md`](../schema/project-graph.md)
@@ -26,7 +25,7 @@ This CLI is also reachable as `egregore import github`.
 
 Every edge above is a project-domain edge: its ID carries the `project:v1:`
 prefix and `PROJECT_SCHEMA_VERSION`. Before issue #578 the `EXTERNAL_HANDLE`
-edge carried a code-graph ID, which `project:v1:` readers skip and the daemon
+edge carried a code-graph ID, which `project:v1:` readers skip and a store
 refuses (an evidence label on a code-graph edge); an import from before then
 still holds that edge, and a new import writes the project edge next to it.
 
@@ -97,7 +96,7 @@ eg inspect github.graph.jsonl
 #   schema_version project ExternalLink v1: 8
 #   ...
 
-# 3. Ingest into a temporary local store (dry-run needs no daemon/AletheiaDB).
+# 3. Ingest into a temporary local store (a dry run opens no store).
 eg ingest github.graph.jsonl --adapter dry-run
 #   attempted: 42
 #   succeeded: 42

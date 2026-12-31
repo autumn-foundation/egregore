@@ -5,9 +5,12 @@
 //! record gets its place in the store. A record that only joins two others,
 //! such as a session, is a property of what it joins.
 
+mod kept;
+
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::engine::store::pack::{Hour, pack_moments, pack_spans, unpack_spans};
+use crate::engine::store::pack::{Hour, pack_moments, pack_records, pack_spans, unpack_spans};
 use crate::engine::store::{
     Batch, EdgeLabel, EdgeRef, Found, NodeLabel, NodeRef, Properties, Receipt, Store, ValidTime,
     Value,
@@ -16,12 +19,14 @@ use crate::ir::{
     EdgeLabel as RecordLabel, EvidenceLink, GraphRecord, LogPayload, NodeKind, OutputHandle,
     SpanCode, SpanSignaturePayload, StackFrame,
 };
-use crate::log_resolve::{is_external, simple_name};
+use crate::log_resolve::{function_of, is_external};
 use chrono::DateTime;
 
 use crate::engine::extract::error::ExtractError;
 use crate::engine::extract::key;
 use crate::engine::extract::wants::whole;
+use crate::engine::tools::questions;
+use kept::Kept;
 
 /// The most nodes of one transaction, and the most links. Together they stay
 /// under the 50,000 writes that the store takes.
@@ -30,6 +35,9 @@ const MOST_LINKS: usize = 20_000;
 /// The most hours of services in one transaction. Each one holds all spans of
 /// its hour.
 const MOST_HOURS: usize = 500;
+
+/// The property with the records of a report.
+const RECORD: &str = "record";
 
 /// How the source of a post on a board starts.
 const BOARD: &str = "zerg-board:";
@@ -72,8 +80,9 @@ pub enum Dangling {
 ///
 /// # Errors
 ///
-/// When a record misses what its label needs, or the store refuses. Earlier
-/// transactions of a large feed stay. A feed that is sent again writes only
+/// When a link leads to nothing and `dangling` refuses that: then nothing is
+/// written. When a record misses what its label needs, or the store refuses.
+/// Then earlier transactions of a large feed stay. A feed that is sent again writes only
 /// what is not there.
 pub fn write_reports(
     store: &Store,
@@ -81,81 +90,31 @@ pub fn write_reports(
     repo: Option<&str>,
     dangling: Dangling,
 ) -> Result<Reported, ExtractError> {
-    write_records(store, records, repo, dangling, None)
-}
-
-/// Which records of an old store [`copy_reports`] writes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Copied {
-    /// All of them.
-    All,
-    /// Only these. They are the ones that missed a link.
-    Only(BTreeSet<NodeRef>),
-}
-
-/// Writes the reports of an export of an old store.
-///
-/// It leaves a report alone that a feed has given a later content, also when the
-/// old store deleted it. It counts a
-/// record that misses what its label needs with those that have no place,
-/// because nobody can send it again better.
-///
-/// # Errors
-///
-/// When the store refuses. Earlier transactions stay, and the same call again
-/// adds the rest.
-pub fn copy_reports(
-    store: &Store,
-    records: &[GraphRecord],
-    copied: &Copied,
-) -> Result<Reported, ExtractError> {
-    write_records(store, records, None, Dangling::LeaveOut, Some(copied))
-}
-
-fn write_records(
-    store: &Store,
-    records: &[GraphRecord],
-    repo: Option<&str>,
-    dangling: Dangling,
-    copied: Option<&Copied>,
-) -> Result<Reported, ExtractError> {
+    let kept = Kept::of(records);
     let mut writer = Writer {
         store,
-        around: Around::of(records, repo),
+        around: Around::of(records, repo, &kept),
         dangling,
-        copies: copied.is_some(),
         open: Group::default(),
         later: (Joined::new(), None),
         hours: BTreeMap::new(),
         done: Reported::default(),
     };
+    if dangling == Dangling::Refuse {
+        writer.check(records, &kept)?;
+    }
     let last = last_records(records);
-    // The nodes that have nothing newer than the copy. Only those can a copied
-    // deletion take away: it has no time to compare.
-    let mut ours = BTreeSet::new();
     for (position, record) in records.iter().enumerate() {
         match record {
-            GraphRecord::Node { id, kind, .. } => match place_of(record) {
+            GraphRecord::Node { id, kind, .. } => match place_with(record, &kept) {
                 Some(Place::Node(label)) => {
                     let node = key::node(label, id);
-                    if matches!(copied, Some(Copied::Only(only)) if !only.contains(&node)) {
-                        continue;
-                    }
-                    let (time, properties) = match writer.around.content(label, record) {
-                        Err(ExtractError::NoTime(_)) if copied.is_some() => {
-                            writer.no_place(*kind);
-                            continue;
-                        }
-                        content => content?,
-                    };
-                    if copied.is_some() {
-                        if says_more(store, &node, time, &properties)? {
-                            ours.remove(&node);
-                            continue;
-                        }
-                        ours.insert(node.clone());
-                    }
-                    let is_last = last.get(key::of_record(id)) == Some(&position);
+                    let (time, mut properties) = writer.around.content(label, record)?;
+                    properties.insert(
+                        RECORD,
+                        writer.kept(&kept, records, record, (&node, &properties))?,
+                    );
+                    let is_last = last.get(&*key::of_record(id)) == Some(&position);
                     if !is_last && was_so(store, &node, time, &properties)? {
                         continue;
                     }
@@ -173,19 +132,10 @@ fn write_records(
                     writer.no_place(*kind);
                 }
                 // The batch says something else about it later, or deletes it.
-                Some(Place::Hour) if last.get(key::of_record(id)) != Some(&position) => {}
-                // An hour misses no link, and a feed can have newer numbers of it.
-                Some(Place::Hour) if matches!(copied, Some(Copied::Only(_))) => {}
-                Some(Place::Hour) => match writer.hour(record) {
-                    Err(ExtractError::NoTime(_) | ExtractError::NoSpan(_)) if copied.is_some() => {
-                        writer.no_place(*kind);
-                    }
-                    done => done?,
-                },
+                Some(Place::Hour) if last.get(&*key::of_record(id)) != Some(&position) => {}
+                Some(Place::Hour) => writer.hour(record)?,
                 Some(Place::Part) | None => {}
             },
-            // They were written with all the others.
-            GraphRecord::Tombstone { .. } if matches!(copied, Some(Copied::Only(_))) => {}
             GraphRecord::Tombstone { deleted_id, .. } => {
                 let labels = report_labels(deleted_id);
                 if labels.iter().any(|label| {
@@ -196,7 +146,6 @@ fn write_records(
                 }
                 if let Some(node) = find(store, deleted_id)?
                     && labels.contains(&node.label)
-                    && (copied.is_none() || ours.contains(&node))
                 {
                     let gone = (ValidTime::now(), None);
                     writer.open.nodes.insert(node, gone);
@@ -205,11 +154,129 @@ fn write_records(
             GraphRecord::Edge { .. } => {}
         }
     }
-    writer.finish()
+    writer.loose_links(records, &kept)?;
+    let mut done = writer.finish()?;
+    let receipt = remove_parts(store, &gone_parts(records, &last))?;
+    done.receipt.nodes.add(receipt.nodes);
+    done.receipt.edges.add(receipt.edges);
+    Ok(done)
+}
+
+/// The records that the batch deletes last, and that a report can keep in its
+/// own node.
+fn gone_parts<'r>(
+    records: &'r [GraphRecord],
+    last: &BTreeMap<Cow<'_, str>, usize>,
+) -> BTreeSet<&'r str> {
+    let gone = records.iter().enumerate();
+    let gone = gone.filter_map(|(position, record)| match record {
+        GraphRecord::Tombstone { deleted_id, .. } if !deleted_id.starts_with("codegraph:") => {
+            let newer = last.get(&*key::of_record(deleted_id));
+            newer
+                .is_none_or(|newer| *newer <= position)
+                .then_some(deleted_id.as_str())
+        }
+        _ => None,
+    });
+    gone.collect()
+}
+
+/// Takes records out of the reports that keep them, such as a session out of
+/// its runs. No index has them, so this reads each report.
+fn remove_parts(store: &Store, gone: &BTreeSet<&str>) -> Result<Receipt, ExtractError> {
+    let mut receipt = Receipt::default();
+    if gone.is_empty() {
+        return Ok(receipt);
+    }
+    let mut changed = Vec::new();
+    for label in NodeLabel::ALL {
+        if !label.properties().iter().any(|own| own.name == RECORD) || label == NodeLabel::Repo {
+            continue;
+        }
+        let mut failed = None;
+        store.visit(questions::every(label).text, &[], |entry| {
+            let Some(packed) = entry.stored.bytes(RECORD).filter(|_| entry.live) else {
+                return;
+            };
+            let left = kept::without(packed, gone).and_then(|left| {
+                left.map(|left| match &left[..] {
+                    [] => Ok(None),
+                    left => pack_records(left).map(Some),
+                })
+                .transpose()
+            });
+            match left {
+                Ok(left) => changed.extend(left.map(|left| (entry.node(), left))),
+                Err(source) => failed = Some((entry.node(), source)),
+            }
+        })?;
+        if let Some((node, source)) = failed {
+            return Err(ExtractError::Pack {
+                path: node.to_string(),
+                source,
+            });
+        }
+    }
+    for part in changed.chunks(MOST_NODES) {
+        // The report says the same, so its time stays.
+        let mut batch = Batch::new(ValidTime::now()).correcting();
+        for (node, left) in part {
+            let Some(version) = store.get(node)?.and_then(Found::live) else {
+                continue;
+            };
+            let Some(left) = left else {
+                // A link of its own.
+                batch.remove(node.clone())?;
+                continue;
+            };
+            let mut properties = version.properties;
+            properties.insert(RECORD, Value::Bytes(left.clone()));
+            batch.put(node.clone(), properties)?;
+        }
+        let done = store.apply(&batch)?;
+        receipt.nodes.add(done.nodes);
+        receipt.edges.add(done.edges);
+    }
+    Ok(receipt)
+}
+
+/// Whether two versions say the same. What goes with a report can differ from
+/// batch to batch.
+fn same(one: &Properties, other: &Properties) -> bool {
+    let said = |of: &Properties| {
+        let mut of = of.clone();
+        of.remove(RECORD);
+        of
+    };
+    said(one) == said(other)
+}
+
+/// The records that the store has of a report, when the new ones say nothing
+/// else. A feed stamps a record with the time of the import, and that alone
+/// makes no version.
+fn still_kept(
+    store: &Store,
+    node: &NodeRef,
+    properties: &Properties,
+    packed: &[u8],
+) -> Result<Option<Vec<u8>>, ExtractError> {
+    let Some(version) = store.get(node)?.and_then(Found::live) else {
+        return Ok(None);
+    };
+    let Some(Value::Bytes(known)) = version.properties.get(RECORD) else {
+        return Ok(None);
+    };
+    // A signature moves with each hour of it, and its hours say how.
+    let moves = matches!(
+        node.label,
+        NodeLabel::ErrorSignature | NodeLabel::SpanSignature
+    );
+    let kept = same(&version.properties, properties) && (moves || kept::say_same(known, packed));
+    Ok(kept.then(|| known.clone()))
 }
 
 /// The position of the last record about each node, by the key of the node.
-fn last_records(records: &[GraphRecord]) -> BTreeMap<&str, usize> {
+fn last_records(records: &[GraphRecord]) -> BTreeMap<Cow<'_, str>, usize> {
     let places = records.iter().enumerate();
     places
         .filter_map(|(position, record)| {
@@ -237,22 +304,7 @@ fn was_so(
         return Ok(false);
     }
     let mut history = store.history(node)?.into_iter().filter_map(Found::live);
-    Ok(history.any(|version| version.since >= time && version.properties == *properties))
-}
-
-/// Whether the store has another content of the node from a later time.
-fn says_more(
-    store: &Store,
-    node: &NodeRef,
-    time: ValidTime,
-    properties: &Properties,
-) -> Result<bool, ExtractError> {
-    Ok(match store.get(node)? {
-        None => false,
-        Some(Found::Live(version)) => version.since > time && version.properties != *properties,
-        // It was taken back.
-        Some(_) => true,
-    })
+    Ok(history.any(|version| version.since >= time && same(&version.properties, properties)))
 }
 
 /// The node that a record ID of `eg`, or `Label:key`, names. It can be
@@ -287,8 +339,13 @@ pub fn find(store: &Store, id: &str) -> Result<Option<NodeRef>, ExtractError> {
 /// The labels of the reports that a record ID can name, by its domain.
 fn report_labels(id: &str) -> &'static [NodeLabel] {
     match id.split_once(':').map(|(domain, _)| domain) {
-        Some("project") => &[NodeLabel::Task, NodeLabel::Criterion, NodeLabel::Review],
-        Some("verification") => &[NodeLabel::Check],
+        Some("project") => &[
+            NodeLabel::Task,
+            NodeLabel::Criterion,
+            NodeLabel::Review,
+            NodeLabel::Note,
+        ],
+        Some("verification") => &[NodeLabel::Check, NodeLabel::Note],
         Some("agent_memory") => &[
             NodeLabel::Observation,
             NodeLabel::Decision,
@@ -296,9 +353,16 @@ fn report_labels(id: &str) -> &'static [NodeLabel] {
             NodeLabel::Run,
             NodeLabel::Post,
             NodeLabel::Check,
+            NodeLabel::Note,
         ],
-        Some("log") => &[NodeLabel::ErrorSignature, NodeLabel::SpanSignature],
-        _ => &[],
+        Some("log") => &[
+            NodeLabel::ErrorSignature,
+            NodeLabel::SpanSignature,
+            NodeLabel::Note,
+        ],
+        // Such as `artifact`.
+        Some(_) => &[NodeLabel::Note],
+        None => &[],
     }
 }
 
@@ -310,8 +374,7 @@ enum Place {
     Hour,
     /// Properties of another node.
     Part,
-    /// Nowhere yet. No feed sends one. Step 6 of the ADR brings the commands
-    /// that do.
+    /// Nowhere. The extractor writes the code.
     None,
 }
 
@@ -369,8 +432,8 @@ const fn place(kind: NodeKind) -> Place {
         | NodeKind::Change
         | NodeKind::SemanticDrift
         | NodeKind::EmbeddingModel
-        | NodeKind::EmbeddingVector
-        | NodeKind::Product
+        | NodeKind::EmbeddingVector => Place::None,
+        NodeKind::Product
         | NodeKind::Project
         | NodeKind::Plan
         | NodeKind::Artifact
@@ -389,7 +452,7 @@ const fn place(kind: NodeKind) -> Place {
         | NodeKind::CostUsage
         | NodeKind::Retraction
         | NodeKind::RetirementReceipt
-        | NodeKind::ReinstatementReceipt => Place::None,
+        | NodeKind::ReinstatementReceipt => Place::Node(NodeLabel::Note),
     }
 }
 
@@ -410,6 +473,15 @@ fn place_of(record: &GraphRecord) -> Option<Place> {
         (NodeKind::Artifact, true) => Place::Part,
         _ => place(*kind),
     })
+}
+
+/// The place of a node in its batch. A part that belongs to no report gets a
+/// node.
+fn place_with(record: &GraphRecord, kept: &Kept<'_>) -> Option<Place> {
+    match place_of(record) {
+        Some(Place::Part) if kept.alone.contains(record.id()) => Some(Place::Node(NodeLabel::Note)),
+        place => place,
+    }
 }
 
 /// One link of a report.
@@ -462,8 +534,6 @@ struct Writer<'a> {
     store: &'a Store,
     around: Around<'a>,
     dangling: Dangling,
-    /// Whether the records are those of an old store.
-    copies: bool,
     open: Group,
     /// The links to a node of a later transaction, and the latest time of a
     /// report that has one.
@@ -478,13 +548,78 @@ impl Writer<'_> {
         *self.done.no_place.entry(kind.as_str()).or_default() += 1;
     }
 
+    /// Refuses all the records when one link leads to nothing. A large feed
+    /// takes several transactions, so this comes before the first one.
+    fn check(&self, records: &[GraphRecord], kept: &Kept<'_>) -> Result<(), ExtractError> {
+        for record in records {
+            let GraphRecord::Node { id, .. } = record else {
+                continue;
+            };
+            let Some(Place::Node(label)) = place_with(record, kept) else {
+                continue;
+            };
+            for link in self.around.links(&key::node(label, id), record) {
+                if let To::Record(to) = &link.to
+                    && !self.around.nodes.contains_key(&*key::of_record(to))
+                    && find(self.store, to)?.is_none()
+                {
+                    return Err(ExtractError::Dangling(Unlinked {
+                        relation: link.relation.clone(),
+                        to: to.clone(),
+                        from: link.from,
+                    }));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The records that a report keeps.
+    fn kept(
+        &self,
+        kept: &Kept<'_>,
+        records: &[GraphRecord],
+        record: &GraphRecord,
+        (node, properties): (&NodeRef, &Properties),
+    ) -> Result<Value, ExtractError> {
+        let packed = kept.pack(records, record);
+        let packed = packed.map_err(|source| ExtractError::Pack {
+            path: node.to_string(),
+            source,
+        })?;
+        let known = still_kept(self.store, node, properties, &packed)?;
+        Ok(Value::Bytes(known.unwrap_or(packed)))
+    }
+
+    /// Adds the links between nodes of other batches.
+    fn loose_links(
+        &mut self,
+        records: &[GraphRecord],
+        kept: &Kept<'_>,
+    ) -> Result<(), ExtractError> {
+        for link in kept.links.iter().filter_map(|place| records.get(*place)) {
+            let node = key::node(NodeLabel::Note, link.id());
+            if self.open.is_full() {
+                self.write()?;
+            }
+            let mut properties = Properties::new();
+            properties.insert("kind", Value::from(kept::kind_of(link)));
+            let packed = self.kept(kept, records, link, (&node, &properties))?;
+            properties.insert(RECORD, packed);
+            let now = ValidTime::now();
+            self.open.nodes.insert(node, (now, Some(properties)));
+        }
+        Ok(())
+    }
+
     /// Adds the places in the code that an error names.
     fn frames(&mut self, error: &NodeRef, record: &GraphRecord, time: ValidTime) {
         for frame in frames_of(record).filter(|frame| !is_external(frame)) {
             let mut place = Properties::new();
             text(&mut place, "file", frame.file_path.as_deref());
             text(&mut place, "module", frame.module_path.as_deref());
-            text(&mut place, "function", simple_name(frame));
+            let function = frame.module_path.as_deref().and_then(function_of);
+            text(&mut place, "function", function.as_deref());
             place.extend(frame.line.map(|line| ("line", whole(u64::from(line)))));
             let node = NodeRef::new(
                 NodeLabel::Frame,
@@ -517,7 +652,7 @@ impl Writer<'_> {
         let repo = key::of_record(&span.repository_id);
         let revision = span.revision.as_deref();
         let at = time.micros().to_string();
-        let parts = [repo, &span.service, revision.unwrap_or_default(), &at];
+        let parts = [&*repo, &span.service, revision.unwrap_or_default(), &at];
         let node = NodeRef::new(
             NodeLabel::SpanHour,
             key::of_parts(NodeLabel::SpanHour, &parts),
@@ -525,7 +660,7 @@ impl Writer<'_> {
         let hour = self.hours.entry(node).or_insert_with(|| {
             let mut properties = Properties::new();
             properties.insert("time", Value::from(time.micros()));
-            properties.insert("repo", Value::from(repo));
+            properties.insert("repo", Value::from(&*repo));
             properties.insert("service", Value::from(span.service.as_str()));
             text(&mut properties, "revision", revision);
             ServiceHour {
@@ -534,7 +669,7 @@ impl Writer<'_> {
                 spans: BTreeMap::new(),
             }
         });
-        let key = key::of_record(&said.signature_id).to_owned();
+        let key = key::of_record(&said.signature_id).into_owned();
         let said = Hour {
             count: said.count,
             errors: said.errors,
@@ -551,8 +686,7 @@ impl Writer<'_> {
     }
 
     /// Writes the hours. A service can send an hour in several parts, so each
-    /// part adds to what the store has. A feed can have sent newer numbers than
-    /// an old store has, so a copy adds only the kinds of span that are not there.
+    /// part adds to what the store has.
     fn write_hours(&mut self) -> Result<(), ExtractError> {
         let mut hours = std::mem::take(&mut self.hours).into_iter().peekable();
         while let Some((_, first)) = hours.peek() {
@@ -571,9 +705,6 @@ impl Writer<'_> {
                         path: node.to_string(),
                         source,
                     })?;
-                    if self.copies {
-                        std::mem::swap(&mut spans, &mut hour.spans);
-                    }
                     // The second one wins.
                     spans.append(&mut hour.spans);
                     let sum = |of: fn(&Hour) -> u64| {
@@ -616,6 +747,10 @@ impl Writer<'_> {
             let Some((edge, here)) = self.edge(&nodes, &link)? else {
                 continue;
             };
+            // The links of a note are in its records only.
+            if !edge.label.joins(edge.source.label, edge.target.label) {
+                continue;
+            }
             let edges = if here {
                 &mut joined
             } else {
@@ -635,9 +770,10 @@ impl Writer<'_> {
         let mut batch = Batch::new(first);
         for (node, (time, properties)) in nodes {
             // A report says all of its links each time.
-            for edge in self.store.links(&node)? {
+            let labels = [EdgeLabel::About, EdgeLabel::Mentions];
+            for edge in self.store.links_of(&node, &labels)? {
                 let said = joined.contains_key(&edge) || self.later.0.contains_key(&edge);
-                if matches!(edge.label, EdgeLabel::About | EdgeLabel::Mentions) && !said {
+                if !said {
                     batch.unlink(edge)?;
                 }
             }
@@ -682,7 +818,7 @@ impl Writer<'_> {
             // A review can be on a file that no code feed has read.
             To::File(path) => (file_at(self.store, path)?, true),
             To::Record(id) => {
-                let fed = self.around.nodes.get(key::of_record(id));
+                let fed = self.around.nodes.get(&*key::of_record(id));
                 let here = fed.is_some_and(|node| nodes.contains_key(node));
                 match (here, find(self.store, id)?) {
                     (false, Some(node)) => (Some(node), true),
@@ -743,7 +879,9 @@ fn file_at(store: &Store, path: &str) -> Result<Option<NodeRef>, ExtractError> {
 struct Around<'r> {
     repo: Option<&'r str>,
     /// The node of each record that has one, by its key.
-    nodes: BTreeMap<&'r str, NodeRef>,
+    nodes: BTreeMap<Cow<'r, str>, NodeRef>,
+    /// The records that are kept with others.
+    parts: BTreeSet<&'r str>,
     /// The external links.
     links: BTreeMap<&'r str, &'r GraphRecord>,
     /// The name of each session.
@@ -758,10 +896,11 @@ struct Around<'r> {
 }
 
 impl<'r> Around<'r> {
-    fn of(records: &'r [GraphRecord], repo: Option<&'r str>) -> Self {
+    fn of(records: &'r [GraphRecord], repo: Option<&'r str>, kept: &Kept<'_>) -> Self {
         let mut around = Self {
             repo,
             nodes: BTreeMap::new(),
+            parts: BTreeSet::new(),
             links: BTreeMap::new(),
             sessions: BTreeMap::new(),
             tools: BTreeMap::new(),
@@ -771,12 +910,12 @@ impl<'r> Around<'r> {
             edges: BTreeMap::new(),
         };
         for record in records {
-            around.add(record);
+            around.add(record, kept);
         }
         around
     }
 
-    fn add(&mut self, record: &'r GraphRecord) {
+    fn add(&mut self, record: &'r GraphRecord, kept: &Kept<'_>) {
         match record {
             GraphRecord::Node {
                 id,
@@ -787,8 +926,14 @@ impl<'r> Around<'r> {
                 log,
                 ..
             } => {
-                if let Some(Place::Node(label)) = place_of(record) {
-                    self.nodes.insert(key::of_record(id), key::node(label, id));
+                match place_with(record, kept) {
+                    Some(Place::Node(label)) => {
+                        self.nodes.insert(key::of_record(id), key::node(label, id));
+                    }
+                    Some(Place::Part) => {
+                        self.parts.insert(id);
+                    }
+                    _ => {}
                 }
                 match kind {
                     NodeKind::ExternalLink => {
@@ -862,7 +1007,7 @@ impl<'r> Around<'r> {
             return links;
         }
         for (label, target) in self.edges(id) {
-            if joins(*label) {
+            if joins(*label) && !(from.label == NodeLabel::Note && self.parts.contains(target)) {
                 link(label.as_str(), target, None);
             }
         }
@@ -915,9 +1060,15 @@ impl<'r> Around<'r> {
             NodeLabel::Decision | NodeLabel::Failure | NodeLabel::Observation => {
                 claim(label, record, &mut to);
             }
+            NodeLabel::Note => note(record, &mut to),
             _ => self.log(record, &mut to),
         }
-        let time = time_of(record).ok_or_else(|| ExtractError::NoTime(record.id().to_owned()))?;
+        let time = match time_of(record) {
+            Some(time) => time,
+            // Some of these never say when.
+            None if label == NodeLabel::Note => return Ok((ValidTime::now(), to)),
+            None => return Err(ExtractError::NoTime(record.id().to_owned())),
+        };
         if label
             .properties()
             .iter()
@@ -1152,7 +1303,7 @@ impl<'r> Around<'r> {
         let GraphRecord::Node { log: Some(log), .. } = record else {
             return;
         };
-        let repo = |id: &str| Value::from(key::of_record(id));
+        let repo = |id: &str| Value::from(&*key::of_record(id));
         match &**log {
             LogPayload::ErrorSignature(error) => {
                 to.insert("repo", repo(&error.repository_id));
@@ -1184,7 +1335,7 @@ impl<'r> Around<'r> {
                     }
                     Some(SpanCode::Function { function }) => {
                         text(to, "module", Some(function));
-                        text(to, "function", function.rsplit("::").next());
+                        text(to, "function", function_of(function).as_deref());
                     }
                     None => {}
                 }
@@ -1309,6 +1460,18 @@ fn claim(label: NodeLabel, record: &GraphRecord, to: &mut Properties) {
     }
 }
 
+fn note(record: &GraphRecord, to: &mut Properties) {
+    let GraphRecord::Node {
+        agent_id, summary, ..
+    } = record
+    else {
+        return;
+    };
+    to.insert("kind", Value::from(kept::kind_of(record)));
+    text(to, "author", agent_id.as_deref());
+    text(to, "text", Some(summary));
+}
+
 /// What a decision is on. Its record has that only in its summary:
 /// `Decision by <agent> on <scope>: <start of the text>`.
 fn scope(record: &GraphRecord) -> Option<&str> {
@@ -1405,7 +1568,7 @@ fn time_of(record: &GraphRecord) -> Option<ValidTime> {
 }
 
 /// A moment in RFC 3339.
-fn moment(text: &str) -> Option<ValidTime> {
+pub(super) fn moment(text: &str) -> Option<ValidTime> {
     let time = DateTime::parse_from_rfc3339(text).ok()?;
     Some(ValidTime::from_micros(time.timestamp_micros()))
 }
