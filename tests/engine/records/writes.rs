@@ -656,9 +656,34 @@ fn an_indexed_graph_counts_the_claims_without_code() {
         None,
         "by link-evidence".to_owned(),
     );
+    // Two claims that a later write changed: both cited `b`, and now cite
+    // nothing that is there. An edge joins the second one to `b`.
+    let live = symbol(&pair.scan, "b");
+    let mut changed = Vec::new();
+    for text in ["changed", "changed and linked"] {
+        let args = format!("--text|{text}|--confidence|0.9|--evidence-target|{live}");
+        let batch = made.write("observation", AT, &args);
+        let id = id_of(&batch, NodeKind::Observation);
+        let mut claim = batch.into_iter().find(|record| record.id() == id).unwrap();
+        if let GraphRecord::Node {
+            evidence_links: Some(links),
+            ..
+        } = &mut claim
+        {
+            links[0].target_record_id = Some(gone.clone());
+        }
+        changed.push(claim);
+    }
+    changed.push(GraphRecord::project_edge(
+        EdgeLabel::MentionsSymbol,
+        changed[1].id().to_owned(),
+        live,
+        None,
+        "by link-evidence".to_owned(),
+    ));
     let graph = made.dir.path().join("graph.jsonl");
     let all = pair.scan.iter().chain(made.batches.iter().flatten());
-    let all = all.chain([&edge]);
+    let all = all.chain([&edge]).chain(&changed);
     std::fs::write(&graph, lines_of(all)).unwrap();
     let ask = || Both::ask("--graph", &graph, &["context", "a"]);
     let whole = ask();
@@ -670,5 +695,5 @@ fn an_indexed_graph_counts_the_claims_without_code() {
     assert!(index.status.success(), "{index:?}");
     assert_eq!(ask(), whole);
     let answer: Value = serde_json::from_str(&whole.1.concat()).unwrap();
-    assert_eq!(answer["unjoined_claims"]["count"], 1, "{answer}");
+    assert_eq!(answer["unjoined_claims"]["count"], 2, "{answer}");
 }
