@@ -7,6 +7,7 @@
 //! The argument lists are built by plain functions in [`plan`] and
 //! [`release`], which carry the unit tests. The functions here only run them.
 
+mod merge_trial;
 mod plan;
 mod release;
 mod rerun;
@@ -110,6 +111,12 @@ enum Task {
         #[arg(long)]
         eg: Option<PathBuf>,
     },
+    /// Say whether a pull request would merge by itself on green, and stamp it.
+    ///
+    /// littleguy and zerg run this for each pull request. It never merges:
+    /// ADR `low-risk-prs-merge-themselves` describes the trial. With
+    /// `--range` it judges a local change and only prints the answer.
+    MergeTrial(merge_trial::Args),
     /// Build the release `eg` into `dist/` with its SHA-256 file.
     Dist {
         /// The asset name. Defaults to `eg-<host triple>`.
@@ -178,6 +185,7 @@ fn run(task: Task, root: &Path) -> Result<()> {
             query_budget(root)
         }
         Task::Orient { eg } => orient(root, eg),
+        Task::MergeTrial(args) => merge_trial::run(&args),
         Task::Dist { asset } => dist(root, asset),
         Task::Publish { target } => publish(root, target),
     }
