@@ -272,6 +272,13 @@ maps, deltas, head views, read plans, read copies and the sidecar index.
   packed property of the file. The `producer` block is one node per ingest, for
   `producer-drift`.
 
+**Three commands go with the old store** (added 2026-12-30, chosen by Mark).
+`query drift`, `query drift-reach` and `audit schema-constraints` are not brought to
+the new store. They work on a store of the old layout until step 7 deletes it. No
+`eg` command writes the records that the two drift lanes read. The new store checks
+each write against its own schema, which is what `schema-constraints` is for. The
+record of issues and pull requests shows no use of any of the three (#870).
+
 ## Invariants
 
 1. One key has one node. One source, label and target has one live edge.
@@ -325,7 +332,8 @@ Each step is one pull request or a short series. The old path works until step 7
    memory and project, audits and evidence. Each group has the comparison of
    step 3. Until its group is done, a lane reads a store of the old layout, which
    local commands can still make.
-7. **Delete** the old adapter, the daemon and the delta code.
+7. **Delete** the old adapter, the daemon and the delta code, with the three commands
+   that section 6 names.
 
 **Stop rule:** if step 3 does not keep the memory under half of today's on the
 fleet's repositories, or an answer is worse for a reason that the layout cannot
