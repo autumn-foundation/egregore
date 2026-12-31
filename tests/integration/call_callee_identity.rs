@@ -1204,6 +1204,69 @@ fn method_call_means_the_named_types_own_method_within_one_file() {
     }
 }
 
+/// The issue #853 repro: a receiver of unknown type can have each method of the
+/// name, wherever the methods are. The file's last one is no better a guess.
+#[test]
+fn untyped_receiver_means_every_method_of_the_name() {
+    const TYPES: &str = "pub struct A;\n\nimpl A {\n    pub fn go(&self) {}\n}\n\npub struct B;\n\nimpl B {\n    pub fn go(&self) {}\n}\n\npub trait T {\n    fn go(&self) {}\n}\n\npub fn make() -> A {\n    A\n}\n";
+    const CALLER: &str = "pub fn caller() {\n    let x = make();\n    x.go();\n}\n";
+    let one_file = scan(&[("src/lib.rs", &format!("{TYPES}\n{CALLER}"))]);
+    let two_files = scan(&[
+        ("src/lib.rs", "mod types;\nmod user;\n"),
+        ("src/types.rs", TYPES),
+        (
+            "src/user.rs",
+            &format!("use crate::types::make;\n\n{CALLER}"),
+        ),
+    ]);
+    // The trait's method has the name `go`, without its trait.
+    for method in ["A::go", "B::go", "go"] {
+        assert_eq!(
+            one_file.call("caller", method),
+            Some("ambiguous"),
+            "{method}"
+        );
+        assert_eq!(
+            two_files.call("user::caller", &format!("types::{method}")),
+            Some("ambiguous"),
+            "{method}"
+        );
+    }
+}
+
+/// A known type still decides, and a body with both kinds of call has one edge
+/// per method, with the stronger label.
+#[test]
+fn untyped_receiver_does_not_weaken_a_typed_one() {
+    let scan = scan(&[(
+        "src/lib.rs",
+        "pub struct A;\n\nimpl A {\n    pub fn go(&self) {}\n}\n\npub struct B;\n\nimpl B {\n    pub fn go(&self) {}\n}\n\nfn first(a: &A) {\n    a.go();\n}\n\nfn last(b: &B) {\n    b.go();\n}\n\nfn both(a: &A) {\n    a.go();\n    make().go();\n}\n",
+    )]);
+    for (caller, a, b) in [
+        ("first", Some("resolved"), None),
+        ("last", None, Some("resolved")),
+        ("both", Some("resolved"), Some("ambiguous")),
+    ] {
+        assert_eq!(scan.call(caller, "A::go"), a, "{caller}");
+        assert_eq!(scan.call(caller, "B::go"), b, "{caller}");
+    }
+}
+
+/// `x.go()` never calls a function `go`, also when that is the file's last
+/// definition of the name.
+#[test]
+fn method_call_does_not_mean_a_function() {
+    let scan = scan(&[(
+        "src/lib.rs",
+        "pub struct A;\n\nimpl A {\n    pub fn go(&self) {}\n\n    pub fn on_self(&self) {\n        self.go();\n    }\n}\n\npub fn caller() {\n    make().go();\n}\n\npub fn go() {}\n",
+    )]);
+    assert_eq!(scan.call("caller", "A::go"), Some("ambiguous"));
+    assert_eq!(scan.call("A::on_self", "A::go"), Some("resolved"));
+    for caller in ["caller", "A::on_self"] {
+        assert_eq!(scan.call(caller, "go"), None, "{caller}");
+    }
+}
+
 /// A call form without a call-site fact keeps its textual edge next to a call
 /// that the repo-wide pass owns, and no edge is stored twice.
 #[test]
@@ -1372,6 +1435,244 @@ fn value_item_hides_the_globs_of_its_module() {
     ] {
         assert_ne!(scan.call(caller, "b::load"), Some("resolved"), "{caller}");
     }
+}
+
+/// A function under a `cfg` hides a glob of its module only while the `cfg` is
+/// on (issue #867): what the glob brings in is a candidate too.
+#[test]
+fn conditional_function_does_not_hide_the_globs_of_its_module() {
+    let scan = scan(&[
+        (
+            "src/lib.rs",
+            r#"
+mod far;
+mod fallback { pub fn load() {} pub fn both() {} pub fn gated() {} pub fn remote() {} }
+mod relay {
+    pub use crate::fallback::*;
+    #[cfg(feature = "local")]
+    pub fn load() {}
+    #[cfg(unix)]
+    pub fn both() {}
+    #[cfg(not(unix))]
+    pub fn both() {}
+    #[cfg(unix)]
+    pub fn gated() {}
+    #[cfg(unix)]
+    pub fn alone() {}
+    fn own() { load(); }
+    fn own_both() { both(); }
+    #[cfg(unix)]
+    fn own_gated() { gated(); }
+    #[cfg(all(unix, feature = "local"))]
+    fn own_gated_twice() { gated(); }
+    fn own_alone() { alone(); }
+}
+mod user {
+    use crate::relay::*;
+    fn go() { load(); }
+    fn go_both() { both(); }
+}
+mod outside {
+    use crate::far::*;
+    #[cfg(unix)]
+    fn remote() {}
+    fn go() { remote(); }
+}
+"#,
+        ),
+        (
+            "src/far.rs",
+            "pub fn load() {}\npub fn remote() {}\npub mod other { pub fn alone() {} }\n",
+        ),
+    ]);
+    for caller in ["user::go", "relay::own"] {
+        for callee in ["relay::load", "fallback::load"] {
+            assert_eq!(scan.call(caller, callee), Some("ambiguous"), "{caller}");
+        }
+        assert_eq!(scan.call(caller, "far::load"), None, "{caller}");
+    }
+    // One of two opposite `cfg` alternatives is always there.
+    for caller in ["user::go_both", "relay::own_both"] {
+        assert_eq!(scan.call(caller, "relay::both"), Some("ambiguous"));
+        assert_eq!(scan.call(caller, "fallback::both"), None, "{caller}");
+    }
+    // The caller exists only while the function does.
+    for caller in ["relay::own_gated", "relay::own_gated_twice"] {
+        assert_eq!(scan.call(caller, "relay::gated"), Some("resolved"));
+        assert_eq!(scan.call(caller, "fallback::gated"), None, "{caller}");
+    }
+    // The glob brings in no such function.
+    assert_eq!(
+        scan.call("relay::own_alone", "relay::alone"),
+        Some("resolved")
+    );
+    assert_eq!(scan.call("relay::own_alone", "far::other::alone"), None);
+    // The file does not show what the glob brings in.
+    for callee in ["outside::remote", "far::remote"] {
+        assert_eq!(
+            scan.call("outside::go", callee),
+            Some("ambiguous"),
+            "{callee}"
+        );
+    }
+}
+
+/// Two modules of one name are `cfg` alternatives (Codex on PR 879): an item of
+/// one does not hide the globs of the other.
+#[test]
+fn item_of_a_module_alternative_does_not_hide_the_globs_of_the_other() {
+    let scan = scan(&[
+        (
+            "src/lib.rs",
+            r"
+mod choice {
+    #[cfg(unix)]
+    mod sys {
+        pub struct Make();
+        pub fn load() {}
+        pub fn both() {}
+        fn own() { Make(); load(); }
+    }
+    #[cfg(not(unix))]
+    mod sys { pub use crate::fallback::*; pub fn both() {} }
+    use sys::*;
+    fn go() { Make(); load(); both(); }
+    #[cfg(unix)]
+    fn go_unix() { Make(); load(); }
+}
+mod inner {
+    mod sys { #![cfg(unix)] pub struct Make(); }
+    mod sys { #![cfg(not(unix))] pub use crate::fallback::*; }
+    use sys::*;
+    fn go() { Make(); }
+}
+mod filed {
+    #[cfg(unix)]
+    mod sys { pub fn load() {} }
+    #[cfg(not(unix))]
+    mod sys;
+    use sys::*;
+    fn go() { load(); }
+}
+mod alone {
+    #[cfg(unix)]
+    mod sys { pub use crate::fallback::*; pub struct Make(); pub fn load() {} }
+    use sys::*;
+    fn go() { Make(); load(); }
+}
+mod fallback { pub fn Make() {} pub fn load() {} pub fn both() {} }
+",
+        ),
+        ("src/filed/sys.rs", "pub fn load() {}\n"),
+    ]);
+    let function = "fallback::Make";
+    assert!(scan.call("choice::go", function).is_some());
+    assert!(scan.call("inner::go", function).is_some());
+    for (caller, make) in [
+        ("choice::go_unix", "choice::sys::Make"),
+        ("choice::sys::own", "choice::sys::Make"),
+        ("alone::go", "alone::sys::Make"),
+    ] {
+        assert!(scan.call(caller, make).is_some(), "{caller}");
+        assert_eq!(scan.call(caller, function), None, "{caller}");
+    }
+    for callee in ["choice::sys::load", "fallback::load"] {
+        assert_eq!(scan.call("choice::go", callee), Some("ambiguous"));
+    }
+    assert_eq!(scan.call("choice::go", "fallback::both"), None);
+    for (caller, load) in [
+        ("choice::go_unix", "choice::sys::load"),
+        ("choice::sys::own", "choice::sys::load"),
+        ("alone::go", "alone::sys::load"),
+    ] {
+        assert_eq!(scan.call(caller, load), Some("resolved"), "{caller}");
+        assert_eq!(scan.call(caller, "fallback::load"), None, "{caller}");
+    }
+    // The other alternative is in another file: every `load` is a candidate.
+    assert_eq!(scan.call("filed::go", "fallback::load"), Some("ambiguous"));
+}
+
+/// A `cfg_attr` takes an item away only when it adds a `cfg` (Codex on PR 879).
+/// Its own predicate is no condition for the item.
+#[test]
+fn cfg_attr_is_a_condition_only_when_it_adds_a_cfg() {
+    let scan = scan(&[(
+        "src/lib.rs",
+        r#"
+mod fallback { pub fn added() {} pub fn nested() {} pub fn harmless() {} pub fn gated() {} }
+#[cfg_attr(unix, allow(dead_code))]
+mod user {
+    use crate::fallback::*;
+    #[cfg_attr(unix, cfg(feature = "local"))]
+    fn added() {}
+    #[cfg_attr(unix, inline, cfg_attr(test, cfg(feature = "local")))]
+    fn nested() {}
+    #[cfg_attr(unix, inline)]
+    fn harmless() {}
+    #[cfg(unix)]
+    fn gated() {}
+    fn go() { added(); nested(); harmless(); gated(); }
+    #[cfg_attr(unix, inline)]
+    fn go_attributed() { gated(); }
+    #[cfg_attr(unix, cfg(feature = "local"))]
+    fn go_added() { added(); }
+}
+"#,
+    )]);
+    for (caller, name) in [
+        ("user::go", "added"),
+        ("user::go", "nested"),
+        ("user::go", "gated"),
+        ("user::go_attributed", "gated"),
+    ] {
+        for module in ["user", "fallback"] {
+            let callee = format!("{module}::{name}");
+            assert_eq!(scan.call(caller, &callee), Some("ambiguous"), "{callee}");
+        }
+    }
+    for (caller, name) in [("user::go", "harmless"), ("user::go_added", "added")] {
+        assert_eq!(
+            scan.call(caller, &format!("user::{name}")),
+            Some("resolved")
+        );
+        assert_eq!(scan.call(caller, &format!("fallback::{name}")), None);
+    }
+}
+
+/// The constructor of a tuple struct hides the globs of its module (issue
+/// #867). A struct with named fields has none.
+#[test]
+fn tuple_struct_hides_the_globs_of_its_module() {
+    let scan = scan(&[(
+        "src/lib.rs",
+        r"
+mod a {
+    pub use crate::b::*;
+    pub struct Load();
+    pub struct Named {}
+    pub const VALUE: fn() = crate::b::Load;
+    fn own() { Load(); }
+}
+mod user {
+    use crate::a::*;
+    fn go() { Load(); }
+    fn go_twice() { Load(); Load(); }
+    fn go_named() { Named(); }
+    fn go_value() { VALUE(); }
+    fn other() { struct Local(); }
+    fn go_local() { Local(); }
+}
+mod b { pub fn Load() {} pub fn Named() {} pub fn Local() {} pub fn VALUE() {} }
+",
+    )]);
+    for caller in ["a::own", "user::go", "user::go_twice"] {
+        assert!(scan.call(caller, "a::Load").is_some(), "{caller}");
+        assert_eq!(scan.call(caller, "b::Load"), None, "{caller}");
+    }
+    assert!(scan.call("user::go_value", "a::VALUE").is_some());
+    assert_eq!(scan.call("user::go_value", "b::VALUE"), None);
+    assert_eq!(scan.call("user::go_named", "b::Named"), Some("resolved"));
+    assert_eq!(scan.call("user::go_local", "b::Local"), Some("resolved"));
 }
 
 /// Where the globs of the file do not decide the callee, every function of the

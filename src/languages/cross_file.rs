@@ -277,9 +277,10 @@ pub struct CallSiteFact {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub self_form: Option<SelfForm>,
     /// True when a bare call names a parameter, `let` or pattern binding
-    /// (issue #656). Its callee is a value, never a graph symbol, so the site
-    /// is `unresolved`; the fact keeps both same-file passes from matching it
-    /// by name.
+    /// (issue #656), or a `const`, `static` or struct of its file (issue #867).
+    /// Its callee is a value, never a function of the graph, so the site is
+    /// `unresolved`; the fact keeps both same-file passes from matching it by
+    /// name. The extractor itself links the item of the second case.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub calls_local_binding: bool,
     /// Record IDs of the functions of the caller's file that the call certainly
@@ -670,7 +671,9 @@ impl FileFacts {
     /// the function that an import or a path names, or the method of the type
     /// that the call names (issue #739). When the file does not decide what a
     /// bare name means, each function of that name is a candidate and a method
-    /// is none (issue #847).
+    /// is none (issue #847). When it does not decide the type of a receiver,
+    /// each method of that name is a candidate and a function is none
+    /// (issue #853).
     pub(crate) fn textually_unmatchable_calls(&self) -> impl Iterator<Item = &CallSiteFact> {
         let last_by_name = self.last_definitions();
         // Definitions by owner and name, so that a call reads only those of the
@@ -681,16 +684,8 @@ impl FileFacts {
                 by_owner.entry([owner, name]).or_default().push(definition);
             }
         }
-        let mut function_counts: BTreeMap<&str, usize> = BTreeMap::new();
-        for definition in self
-            .definitions
-            .iter()
-            .filter(|fact| is_free_function(fact))
-        {
-            *function_counts
-                .entry(definition.simple_name.as_str())
-                .or_default() += 1;
-        }
+        let shared_functions = self.shared_names(is_free_function);
+        let shared_methods = self.shared_names(is_method);
         self.call_sites.iter().filter(move |call| {
             if call.defies_name_match() {
                 return true;
@@ -709,13 +704,22 @@ impl FileFacts {
                 return match &call.callee_path {
                     None => {
                         !is_free_function(target)
-                            || function_counts
-                                .get(target.simple_name.as_str())
-                                .is_some_and(|count| *count > 1)
+                            || shared_functions.contains(target.simple_name.as_str())
                     }
                     Some(PathBinding::InCrate(path)) => *path != target.qualified_name,
                     Some(PathBinding::Named(_) | PathBinding::External) => true,
                 };
+            }
+            let on_receiver = matches!(call.call_kind, CallKind::Method | CallKind::SelfMethod);
+            if on_receiver && !is_method(target) {
+                return true;
+            }
+            // A type that the call names can still be one that this file does
+            // not decide: a trait, or a type of another file.
+            if call.call_kind == CallKind::Method
+                && shared_methods.contains(target.simple_name.as_str())
+            {
+                return true;
             }
             // The type that the call names has the method, and it is not (only)
             // the last definition.
@@ -731,6 +735,17 @@ impl FileFacts {
                 })
             })
         })
+    }
+
+    /// The simple names that more than one definition of this kind has.
+    fn shared_names(&self, kind: fn(&DefinitionFact) -> bool) -> BTreeSet<&str> {
+        let mut seen = BTreeSet::new();
+        self.definitions
+            .iter()
+            .filter(|definition| kind(definition))
+            .map(|definition| definition.simple_name.as_str())
+            .filter(|name| !seen.insert(*name))
+            .collect()
     }
 
     /// The file's last definition of each simple name.
@@ -4816,9 +4831,7 @@ impl<'facts> DefinitionIndex<'facts> {
                 let methods: Vec<&DefinitionFact> = pool
                     .iter()
                     .copied()
-                    .filter(|definition| {
-                        definition.symbol_kind == "method" || definition.is_trait_method
-                    })
+                    .filter(|definition| is_method(definition))
                     .collect();
                 // Provable receiver-type narrowing (issue #441): when the
                 // receiver is a simple, unshadowed identifier whose type is
@@ -4853,9 +4866,7 @@ impl<'facts> DefinitionIndex<'facts> {
                 let methods: Vec<&DefinitionFact> = pool
                     .iter()
                     .copied()
-                    .filter(|definition| {
-                        definition.symbol_kind == "method" || definition.is_trait_method
-                    })
+                    .filter(|definition| is_method(definition))
                     .collect();
                 match &call.receiver_owner {
                     // A `self` call always carries its enclosing owner (the impl
@@ -4935,6 +4946,12 @@ impl<'facts> DefinitionIndex<'facts> {
             }
         }
     }
+}
+
+/// Whether `x.name()` can call it. A trait method has kind `function`
+/// (issue #390).
+fn is_method(definition: &DefinitionFact) -> bool {
+    definition.symbol_kind == "method" || definition.is_trait_method
 }
 
 pub(crate) fn is_free_function(definition: &DefinitionFact) -> bool {

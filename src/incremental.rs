@@ -222,10 +222,15 @@ use crate::{
 /// 52 -> 53: a bare call carries the functions of its own file that a glob
 /// import brings in (issue #847). A cache written before would keep the edge of
 /// `load()` under `use super::*` to a method; caches must rebuild.
+/// 53 -> 54: a method call on a receiver of unknown type links to every method
+/// of the name in its own file (issue #853). A cache written before would keep
+/// the edge to the last one only. The same version covers a bare call behind a
+/// glob import: a function under a `cfg` leaves other candidates, and a struct,
+/// `const` or `static` is the callee itself (issue #867). Caches must rebuild.
 /// Independent of this version, the cache records the writing binary's
 /// producer signature (issue #234): a signature mismatch invalidates reuse
 /// without a schema bump, and caches missing the signature always rebuild.
-pub(crate) const CACHE_SCHEMA_VERSION: u32 = 53;
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 54;
 
 /// Result of an incremental repository scan.
 #[derive(Debug, Clone, Eq, PartialEq)]

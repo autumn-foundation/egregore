@@ -183,6 +183,8 @@ The resolution scope is a documented contract, not folklore:
 - A bare call that nothing nearer binds means the function of the caller's own file
   that a module-level glob import (`use super::*`) brings in (issue #847). A bare call
   never means a method.
+- A method call on a receiver of unproven type means each method of that name, in the
+  caller's own file as in any other (issue #853). It never means a function.
 - **Out of scope:** cross-crate resolution into external dependency source, trait
   dynamic dispatch, macro-expanded call sites, generic monomorphization, and
   cross-language resolution. Method calls with no in-repo candidate and
