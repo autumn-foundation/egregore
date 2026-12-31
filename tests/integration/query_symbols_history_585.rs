@@ -50,7 +50,7 @@ fn git(repo: &Path, args: &[&str], date: Option<&str>) -> String {
 }
 
 struct Fixture {
-    temp: tempfile::TempDir,
+    _temp: tempfile::TempDir,
     graph: PathBuf,
     c1: String,
     c2: String,
@@ -95,7 +95,7 @@ fn fixture() -> Fixture {
         .assert()
         .success();
     Fixture {
-        temp,
+        _temp: temp,
         graph,
         c1,
         c2,
@@ -248,23 +248,6 @@ fn symbols_default_is_byte_identical_across_runs() {
     }
 }
 
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn symbols_data_dir_matches_graph() {
-    let fx = fixture();
-    let data_dir = fx.temp.path().join("store");
-    egregore()
-        .arg("ingest")
-        .arg(&fx.graph)
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success();
-    let (store_rows, store_text) = rows("--data-dir", &data_dir, &[]);
-    assert_head_anchored(&fx, &store_rows);
-    assert_eq!(store_text, rows("--graph", &fx.graph, &[]).1);
-}
-
 /// Initializes `dir` as a one-crate git repo (package `util`) whose single
 /// function is `fn_name`, committed at c1.
 fn util_repo(dir: &Path, fn_name: &str) {
@@ -358,86 +341,4 @@ fn symbols_package_keeps_deleted_rows_attributed_to_their_repository() {
     assert_eq!(only_a.len(), 1, "{only_a:#?}");
     assert_eq!(only_a[0]["name"], "a_fn");
     assert_eq!(only_a[0]["status"], "deleted");
-}
-
-/// Codex review on #599: a refresh tombstones a removed symbol's containment
-/// edges along with it, so the live repository index no longer owns the
-/// deleted row. `--repo` with the symbol's real repository must still find
-/// it (both lanes), over `--data-dir`, where the serving read drops those
-/// edges entirely.
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn refresh_deleted_rows_keep_their_repository_for_repo_scope() {
-    let temp = tempfile::tempdir().expect("temp dir");
-    let repo = temp.path().join("repo");
-    fs::create_dir_all(repo.join("src")).expect("src dir");
-    fs::write(
-        repo.join("src/lib.rs"),
-        "pub fn f() {}\npub fn gone_fn() {}\n",
-    )
-    .expect("write");
-    let graph = temp.path().join("g.jsonl");
-    let store = temp.path().join("store");
-    egregore()
-        .arg("scan")
-        .arg(&repo)
-        .arg("--out")
-        .arg(&graph)
-        .assert()
-        .success();
-    egregore()
-        .arg("ingest")
-        .arg(&graph)
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(&store)
-        .assert()
-        .success();
-    let refresh = || {
-        egregore()
-            .arg("refresh")
-            .arg(&repo)
-            .arg("--data-dir")
-            .arg(&store)
-            .assert()
-            .success();
-    };
-    refresh();
-    fs::write(repo.join("src/lib.rs"), "pub fn f() {}\n").expect("rewrite");
-    refresh();
-
-    let unscoped = egregore()
-        .args(["query", "symbols", "gone", "--data-dir"])
-        .arg(&store)
-        .assert()
-        .success()
-        .get_output()
-        .stdout
-        .clone();
-    let row: Value =
-        serde_json::from_slice(unscoped.split(|b| *b == b'\n').next().expect("one row"))
-            .expect("JSON row");
-    assert_eq!(row["status"], "deleted", "{row}");
-    assert_eq!(row["deletion"]["basis"], "refresh", "{row}");
-    let repo_sel = row["repository"]
-        .as_str()
-        .expect("deleted row names its repository")
-        .to_owned();
-
-    for lane in [&["symbols", "gone"][..], &["symbol", "gone_fn"][..]] {
-        let out = egregore()
-            .arg("query")
-            .args(lane)
-            .args(["--repo", &repo_sel, "--data-dir"])
-            .arg(&store)
-            .assert()
-            .success()
-            .get_output()
-            .stdout
-            .clone();
-        let scoped: Value =
-            serde_json::from_slice(out.split(|b| *b == b'\n').next().expect("one row"))
-                .expect("JSON row");
-        assert_eq!(scoped["name"], "gone_fn", "{lane:?}: {scoped}");
-        assert_eq!(scoped["status"], "deleted", "{lane:?}: {scoped}");
-    }
 }

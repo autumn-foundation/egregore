@@ -277,14 +277,6 @@ fn producer_drift_record_row(record: &GraphRecord) -> ProducerDriftRecord<'_> {
 /// node, and a deleted *node* ID through its recorded containment parents,
 /// since the repository index owns only IDs reachable in the live topology);
 /// unattributable records are excluded from a scoped run.
-/// `store_record_parents` supplies record-ID → attribution-parent links for
-/// records the slice no longer contains: an embedded store's current-state
-/// view suppresses actively tombstoned edges *and* nodes, so the
-/// slice-derived map alone would drop every deletion tombstone from a scoped
-/// `--data-dir` run. Each tombstoned edge maps to its source node, and each
-/// tombstoned containment edge's target maps to that source, so ownership
-/// resolves by chasing `deleted record → parent → … → live topology`. Pass
-/// an empty map for JSONL graphs (superseded records stay in the stream).
 /// Deterministic:
 /// output ordering depends only on record content and compile-time constants.
 #[must_use]
@@ -292,7 +284,6 @@ pub fn producer_drift<'a>(
     records: &'a [GraphRecord],
     index: &RepositoryIndex,
     repo_scope: Option<&str>,
-    store_record_parents: &BTreeMap<String, String>,
     current: &'a CurrentProducerIdentity,
 ) -> ProducerDriftReport<'a> {
     struct GroupAccum<'a> {
@@ -319,19 +310,15 @@ pub fn producer_drift<'a>(
     // drop every attributable deletion tombstone from a scoped run. Resolve
     // instead by chasing recorded attribution parents — an edge's source
     // node, a deleted node's containment parent — until a live owner is
-    // found. In a JSONL graph the superseded records stay in the slice of an
-    // ingested incremental stream; an embedded store's current-state view
-    // suppresses them, so the caller-supplied `store_record_parents` fills
-    // those gaps. Records that still resolve to no repository stay excluded,
+    // found. Records that still resolve to no repository stay excluded,
     // as documented.
     let deleted_record_parents: BTreeMap<&str, &str> = if repo_scope.is_some() {
-        store_record_parents
+        records
             .iter()
-            .map(|(id, parent)| (id.as_str(), parent.as_str()))
-            .chain(records.iter().filter_map(|record| match record {
+            .filter_map(|record| match record {
                 GraphRecord::Edge { id, source, .. } => Some((id.as_str(), source.as_str())),
                 GraphRecord::Node { .. } | GraphRecord::Tombstone { .. } => None,
-            }))
+            })
             .collect()
     } else {
         BTreeMap::new()

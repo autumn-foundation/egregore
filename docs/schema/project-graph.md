@@ -113,10 +113,8 @@ verification evidence.
 | `verification_link_id` | record ID or null | no | Verification record that closed it. The `CLOSES_ACCEPTANCE_CRITERION` edge target MUST match this value. |
 
 Rule: a status of `verified` MUST have a non-null `verification_link_id` whose
-target exists in the `verification` domain. The daemon write applier rejects a
-violation with `acceptance_criterion_missing_verification` (HTTP 422). If
-`parent_task_id` is unresolved, the applier rejects with
-`unresolved_evidence_target`.
+target exists in the `verification` domain. The importer of local tasks refuses a
+violation with `acceptance_criterion_missing_verification`.
 
 ## 5 - ExternalLink record shape
 
@@ -180,8 +178,7 @@ label, and this slice fills in `project.Task` as the target.
 cannot be dispatched until the target is `closed_completed`. The local
 project importer mints it from the `depends_on` array on task JSONL lines;
 each edge carries project-domain identity (`project:v1:` record IDs,
-`schema_version = PROJECT_SCHEMA_VERSION`) and is validated by the daemon
-project-edge validator like the other project labels. Resolution is
+`schema_version = PROJECT_SCHEMA_VERSION`). Resolution is
 file-wide (forward references allowed); duplicate declarations collapse to
 one edge; only the latest revision's declarations are emitted. An unknown
 target emits an `[unresolved_dependency]` project `Diagnostic` instead of an
@@ -189,22 +186,15 @@ edge — the declaring task stays importable and `eg query task-ready` reports
 it blocked. The edge declares a prerequisite, never a judgment: readiness is
 eligibility, and `closed_dropped` does not satisfy a dependency.
 
-The daemon applier synthesizes `OWNED_BY_TASK`, `EXTERNAL_HANDLE`, and
-`CLOSES_ACCEPTANCE_CRITERION` from the denormalized project fields. A submitted
-copy of a synthesized edge (same ID, label, endpoints and every other field but
-`summary` and `producer`) is a restatement: the daemon writes the submitted edge
-and drops its own copy (issue #578); a record that reuses the ID for anything else is refused. Directly
-submitted project edges (e.g. the importer's `TOUCHES_FILE` and `MERGED_AS`)
-must obey the same FROM/TO kind rules and MUST carry a project-domain identity —
-a `project:v<schema_version>:` record ID and `schema_version = PROJECT_SCHEMA_VERSION`
-— so the daemon project-edge validator applies to them and `project:v1:` readers
-find them. An edge that names a project-only label but carries a `codegraph:` ID
-serializes under the wrong domain and is skipped by the project-edge validator.
-`MERGED_AS` additionally requires the FROM `Task` to have
-`source_kind = github_pr`: the validator rejects a `MERGED_AS` whose source Task
-is a `github_issue`, `local_jsonl`, or otherwise-typed task (or carries no
-`source_kind`), so a non-PR task can never be persisted as merge evidence.
-`REVIEWS_COMMIT` (issue #334, the review-side mirror) is validated the same way:
+A write makes `OWNED_BY_TASK`, `EXTERNAL_HANDLE`, and `CLOSES_ACCEPTANCE_CRITERION` from
+the denormalized project fields, unless the batch has the edge already (issue #578).
+Every other project edge (such as the importer's `TOUCHES_FILE` and `MERGED_AS`)
+obeys the same FROM/TO kind rules and carries a project-domain identity:
+a `project:v<schema_version>:` record ID and `schema_version = PROJECT_SCHEMA_VERSION`,
+so `project:v1:` readers find it.
+`MERGED_AS` additionally needs a FROM `Task` with `source_kind = github_pr`, so a task that is
+no PR is never merge evidence.
+`REVIEWS_COMMIT` (issue #334, the review-side mirror) has the same rule:
 the FROM node must be a `Review` whose `source_kind = github_review` (Review nodes
 originate solely from the GitHub importer), the TO node a `codegraph.Commit`, so a
 non-Review node can never be persisted as having reviewed a commit. It anchors a
@@ -214,14 +204,12 @@ review to the exact commit it looked at — never a range-approval verdict.
 `source_kind = github_review`, TO an `ExternalIdentity`) records who authored a
 review; `REQUESTED_REVIEW_FROM` (FROM a PR `Task` whose `source_kind = github_pr`,
 TO an `ExternalIdentity`) records each reviewer whose review was requested. Both
-are directly-submitted project edges carrying `project:v1:` identity, validated
-by the daemon like `MERGED_AS`/`REVIEWS_COMMIT`: the FROM node's importer
-`source_kind` is required and both terminate at `ExternalIdentity` ONLY, so a
-forged or mistyped node can never mint a reviewer binding. The daemon also
-requires an `ExternalIdentity` node to carry a non-empty `author` (the login)
-and a non-empty `identity_system` before it is persisted, so a reviewer edge can
-never bind to a login-less anonymous identity. The offline `eg validate` gate
-mirrors this directionally: beyond the `ExternalIdentity`-only target rule, it
+are project edges carrying `project:v1:` identity, like
+`MERGED_AS`/`REVIEWS_COMMIT`, and both terminate at `ExternalIdentity` ONLY. An
+`ExternalIdentity` node carries a non-empty `author` (the login)
+and a non-empty `identity_system`, so a reviewer edge
+never binds to an anonymous identity. The offline `eg validate` gate
+checks this directionally: beyond the `ExternalIdentity`-only target rule, it
 constrains the reviewer edges' SOURCE kinds — `REVIEWED_BY` must originate from a
 `Review` and `REQUESTED_REVIEW_FROM` from a `Task` — so a wrong-source reviewer
 edge (e.g. `Task —REVIEWED_BY→ ExternalIdentity`) is a named
@@ -242,8 +230,8 @@ each `ReviewStateTransition` is an **append-only history** record keyed on the
 timeline event's own id — so the transition never participates in the review's
 identity. The edge is minted ONLY for a `review_dismissed` timeline event (which
 names the dismissed review); `review_requested` / `review_request_removed`
-transitions name no single review and stand alone with no edge. `eg validate` and
-the daemon both frame the edge directionally — source `ReviewStateTransition`,
+transitions name no single review and stand alone with no edge. `eg validate`
+frames the edge directionally — source `ReviewStateTransition`,
 target `Review` only. A `TRANSITIONS_REVIEW` binding proves WHICH review a
 transition acted on, never that the dismissal was correct. **A consumer that needs
 "review state as of time T" MUST join the transitions, not read the summary
@@ -335,7 +323,7 @@ This slice documents the parser contract but does not ship the parser.
 
 ## 12 - Conformance Tests
 
-`tests/integration/daemon.rs` enforces:
+`tests/integration/schema_docs.rs` enforces:
 
 - Every project-domain `NodeKind` variant in `src/ir.rs` has a documented row
   here or is annotated reserved.
@@ -376,8 +364,6 @@ Requires `project:v2:` and `PROJECT_SCHEMA_VERSION = 2`:
 - **Issue #4 (redaction):** The six redactable fields on
   `Task`/`AcceptanceCriterion`/`ExternalLink` are reserved by this schema. #4
   owns the policy; this doc owns the field list.
-- **Issue #5 (daemon wire):** `acceptance_criterion_missing_verification` is
-  added to the daemon error-code enum. HTTP 422, non-retryable.
 - **Issue #6 (agent memory):** `REFERENCES_TASK` is promoted from reserved to
   defined with `project.Task` as TO. A future `REFERENCES_TASK` edge whose
   target is a local-JSONL-sourced `Task` MUST resolve through the file path +

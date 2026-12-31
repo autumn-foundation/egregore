@@ -191,7 +191,7 @@ eg query unreferenced --graph graph.jsonl
 Sound dead-code analysis and reachability proofs, transitive
 entry-point reachability, public-surface exclusion (issue #240 sharpens the
 triage with the issue #213 reachability rule), automatic removal, semantic
-ranking, and daemon/MCP verbs (issues #59/#53).
+ranking, and MCP verbs (issues #59/#53).
 ## Corpus scope
 
 Over a `scan-history` store this lane is **HEAD-anchored** by default: it reports

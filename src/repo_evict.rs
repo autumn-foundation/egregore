@@ -360,7 +360,7 @@ pub fn is_eviction_tombstone(record: &GraphRecord) -> bool {
 /// the issue #231 temporal exemption.
 ///
 /// `records` must be in append (write) order, as produced by
-/// `EmbeddedAletheiaSink::read_all_records` and `--graph` JSONL inputs.
+/// the reads of a store and `--graph` JSONL inputs.
 #[must_use]
 pub fn active_eviction_tombstoned_ids(
     records: &[GraphRecord],
@@ -430,24 +430,6 @@ pub fn without_evicted_records(mut records: Vec<GraphRecord>) -> Vec<GraphRecord
         }
         GraphRecord::Tombstone { .. } => true,
     });
-    records
-}
-
-/// Drops the commit snapshots that an ACTIVE repository-eviction tombstone
-/// suppresses, so a history store reads as a plain one does after
-/// `eg forget-repo`.
-///
-/// Unlike [`without_evicted_records`] it keeps an edge of a surviving record
-/// that cites an evicted one: the memory lanes report that link as stale
-/// evidence. A store with no active eviction is returned as is.
-#[must_use]
-pub fn without_evicted_snapshots(mut records: Vec<GraphRecord>) -> Vec<GraphRecord> {
-    let evicted = active_eviction_tombstoned_ids(&records);
-    if !evicted.is_empty() {
-        records.retain(|record| {
-            matches!(record, GraphRecord::Tombstone { .. }) || !evicted.contains(record.id())
-        });
-    }
     records
 }
 
@@ -1441,46 +1423,6 @@ mod tests {
     }
 
     #[test]
-    fn without_evicted_snapshots_keeps_a_link_to_an_evicted_record() {
-        let gone = stable_id(&["node", "symbol", "gone"]);
-        let kept = stable_id(&["node", "symbol", "kept"]);
-        let citation = GraphRecord::edge(
-            crate::ir::EdgeLabel::HasEvidence,
-            kept.clone(),
-            gone.clone(),
-            Some("1.0".to_owned()),
-            "kept cites gone".to_owned(),
-        );
-        let tombstone = eviction_tombstone_for(&gone);
-        let records = vec![
-            temporal_symbol(&gone, "gone", "c1"),
-            temporal_symbol(&kept, "kept", "c1"),
-            citation.clone(),
-            tombstone.clone(),
-        ];
-
-        assert_eq!(
-            without_evicted_snapshots(records),
-            vec![temporal_symbol(&kept, "kept", "c1"), citation, tombstone]
-        );
-    }
-
-    #[test]
-    fn without_evicted_records_is_identity_without_an_active_eviction() {
-        let target = stable_id(&["node", "symbol", "revived"]);
-        // A re-ingest after the eviction tombstone revives the ID.
-        let records = vec![
-            temporal_symbol(&target, "revived", "c1"),
-            eviction_tombstone_for(&target),
-            temporal_symbol(&target, "revived", "c2"),
-        ];
-        assert_eq!(without_evicted_records(records.clone()), records);
-        assert_eq!(without_evicted_snapshots(records.clone()), records);
-        let plain = vec![temporal_symbol(&target, "plain", "c1")];
-        assert_eq!(without_evicted_records(plain.clone()), plain);
-    }
-
-    #[test]
     fn missing_reason_and_actor_are_rejected() {
         let mut req = EvictionRequest {
             selector: "acme/widget".to_owned(),
@@ -1511,5 +1453,19 @@ mod tests {
         let err = plan_eviction(&[], &[], &req).unwrap_err();
         assert_eq!(err.code(), "unknown_repository_selector");
         assert_eq!(err.exit_code(), 2);
+    }
+
+    #[test]
+    fn without_evicted_records_is_identity_without_an_active_eviction() {
+        let target = stable_id(&["node", "symbol", "revived"]);
+        // A re-ingest after the eviction tombstone revives the ID.
+        let records = vec![
+            temporal_symbol(&target, "revived", "c1"),
+            eviction_tombstone_for(&target),
+            temporal_symbol(&target, "revived", "c2"),
+        ];
+        assert_eq!(without_evicted_records(records.clone()), records);
+        let plain = vec![temporal_symbol(&target, "plain", "c1")];
+        assert_eq!(without_evicted_records(plain.clone()), plain);
     }
 }

@@ -148,6 +148,7 @@ impl FrameName {
     }
 
     /// Whether it is a method of a trait, which may have its body there.
+    #[cfg(feature = "embedded-aletheiadb")]
     pub const fn has_trait(&self) -> bool {
         matches!(
             self,

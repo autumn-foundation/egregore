@@ -21,9 +21,7 @@ pub(crate) fn forget_cmd(
 ) -> Result<()> {
     let mut store = WriteStore::open(data_dir)?;
     let records = store.records()?;
-    if let WriteStore::New(store) = &store {
-        store.can_forget(handle)?;
-    }
+    store.can_forget(handle)?;
 
     let req = crate::forget::ForgetRequest {
         handle: handle.to_owned(),

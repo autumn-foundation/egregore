@@ -273,8 +273,8 @@ pub fn check_supersession_conflict(
 /// The edge ID is content-addressed over the label, source, and target, so
 /// an identical re-run mints the identical edge and ingest converges to a
 /// no-op. The edge lives in the `agent_memory:` domain; it is authored by
-/// the agent (not the daemon) because only the agent knows its earlier note
-/// was wrong — the daemon never infers supersession.
+/// the agent (not the write path) because only the agent knows its earlier note
+/// was wrong — the write path never infers supersession.
 ///
 /// `confidence` is the new observation's confidence. The schema registry
 /// requires `confidence` on `CONTRADICTS` edges, so it is always set there;

@@ -48,18 +48,6 @@ fn snapshots_stand_in_front_and_no_version_comes_twice() {
 }
 
 #[test]
-fn a_store_without_history_keeps_its_records_and_order() {
-    let stored = vec![symbol("b", None), symbol("a", None)];
-    assert_eq!(current_view(stored.clone()), stored);
-    assert_eq!(
-        range_view(stored.clone(), "c1", "c2", 0),
-        Ok(stored.clone()),
-        "nothing is rebuilt, so nothing is over the budget"
-    );
-    assert_eq!(symbol_view(stored.clone(), "a", CommitFilter::All), stored);
-}
-
-#[test]
 fn a_store_without_spans_has_no_pins() {
     assert_eq!(SpanPins::of(&[symbol("a", Some("c1"))]), None);
 }

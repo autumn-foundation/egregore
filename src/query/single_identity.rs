@@ -8,7 +8,7 @@
 //! recall (`query context`): two or more distinct identities are ambiguous,
 //! never merged or picked. This module applies the same rule to the temporal
 //! single-answer lanes so every transport (local graph, embedded store,
-//! daemon rows, MCP) reaches the same verdict from the same inputs.
+//! MCP) reaches the same verdict from the same inputs.
 //!
 //! The input is one row per *version*; identity is the stable record ID
 //! (ADR 0004). The selection:
@@ -37,7 +37,7 @@ use crate::ir::GraphRecord;
 /// One version row a single-answer time view chooses from.
 ///
 /// Implemented for graph records (local and embedded reads) and for JSON
-/// rows (daemon verb results), so the CLI, daemon client, and MCP share one
+/// rows (MCP tool results), so the CLI and MCP share one
 /// selection rule.
 pub trait IdentityRow {
     /// Stable record ID: the symbol identity (ADR 0004).

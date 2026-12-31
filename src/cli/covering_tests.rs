@@ -143,7 +143,7 @@ fn unsupported_handle(handle: &str, message: String) -> CoveringTestsFailure {
 
 /// Serializes a [`query::FailureHandleError`] as a normalized typed payload:
 /// the `snake_case` `code` is always top-level so both the CLI's stderr
-/// diagnostics and the daemon's `error.code` extraction see the same code.
+/// diagnostics and the write path's `error.code` extraction see the same code.
 fn failure_handle_payload(err: &query::FailureHandleError) -> serde_json::Value {
     match err {
         query::FailureHandleError::Ambiguous { handle, candidates } => serde_json::json!({
@@ -160,7 +160,7 @@ fn failure_handle_payload(err: &query::FailureHandleError) -> serde_json::Value 
 }
 
 /// Builds the full covering-tests response value (header plus row values),
-/// shared by the CLI verb and the daemon verb (issue #126).
+/// shared by the CLI verb and the MCP tool (issue #126).
 ///
 /// Returns the typed failure (payload, CLI exit code, output stream) on
 /// every documented error path so both transports honor the same contract:
@@ -460,123 +460,6 @@ pub(crate) fn query_tests_cmd(
                     trunc["dropped_total"]
                 );
             }
-        }
-    }
-}
-
-/// Routes `eg query tests --daemon` through the running daemon's
-/// `tests_for_symbol` verb, re-emitting the daemon's typed errors as the
-/// machine-readable envelopes the `--graph` path prints.
-#[cfg(feature = "embedded-aletheiadb")]
-#[allow(clippy::too_many_lines)] // mirrors the --graph path's error taxonomy arm-for-arm
-pub(crate) fn query_tests_via_daemon(
-    handle: &str,
-    data_dir: &std::path::Path,
-    max_depth: usize,
-    at: Option<&str>,
-    as_of: Option<&str>,
-    repo: Option<&str>,
-    format: OutputFormat,
-) -> Result<()> {
-    let client = DaemonClient::from_data_dir(data_dir)
-        .with_context(|| format!("failed to connect to daemon at {}", data_dir.display()))?;
-    let mut params = serde_json::json!({
-        "handle": handle,
-        "max_depth": max_depth,
-    });
-    if let Some(repo) = repo {
-        params["repo"] = serde_json::json!(repo);
-    }
-    if let Some(at) = at {
-        params["at"] = serde_json::json!(at);
-    }
-    if let Some(as_of) = as_of {
-        params["as_of"] = serde_json::json!(as_of);
-    }
-    match client.query_verb_raw("tests_for_symbol", &params, None) {
-        Ok(result) => {
-            let tests = &result["tests"];
-            match format {
-                OutputFormat::Json => {
-                    let header = serde_json::json!({
-                        "ok": true,
-                        "handle": handle,
-                        "target": tests["target"],
-                        "direction": tests["direction"],
-                        "edge_labels": tests["edge_labels"],
-                        "max_depth": tests["max_depth"],
-                        "total_covering_tests": tests["total_covering_tests"],
-                        "direct_tests": tests["direct_tests"],
-                        "transitive_tests": tests["transitive_tests"],
-                        "disclaimer": tests["disclaimer"],
-                        "truncation": tests["truncation"],
-                        "diagnostics": tests["diagnostics"],
-                    });
-                    println!(
-                        "{}",
-                        history_window::to_json(&header)
-                            .context("failed to serialize tests_for_symbol header")?
-                    );
-                    let no_rows: &[serde_json::Value] = &[];
-                    for row in result["records"].as_array().map_or(no_rows, Vec::as_slice) {
-                        println!(
-                            "{}",
-                            serde_json::to_string(row)
-                                .context("failed to serialize tests_for_symbol row")?
-                        );
-                    }
-                }
-                OutputFormat::Text => {
-                    let total = tests["total_covering_tests"].as_u64().unwrap_or(0);
-                    let direct = tests["direct_tests"].as_u64().unwrap_or(0);
-                    let target_name = tests["target"]["name"].as_str().unwrap_or("?");
-                    text_line!(
-                        "covering tests of {target_name}: {total} ({direct} direct) — reachability leads, not proof of coverage"
-                    );
-                    let no_rows: &[serde_json::Value] = &[];
-                    for row in result["records"].as_array().map_or(no_rows, Vec::as_slice) {
-                        let name = row["name"].as_str().unwrap_or("?");
-                        let path = row["repo_relative_path"].as_str().unwrap_or("?");
-                        let line = row["span"]["start_line"].as_u64().unwrap_or(0);
-                        let coverage = row["coverage"].as_str().unwrap_or("?");
-                        let hop = row["hop"].as_u64().unwrap_or(0);
-                        text_line!("{name} {path}:{line} {coverage} hop={hop}");
-                    }
-                }
-            }
-            Ok(())
-        }
-        Err(e) => {
-            // Re-emit the daemon's typed error as the machine-readable
-            // envelope the `--graph` path prints, keeping the cold path's
-            // exit-code contract (2 = not found, 1 = ambiguous / malformed).
-            if let Some(rejection) = e.downcast_ref::<crate::daemon::DaemonQueryRejection>() {
-                let mut error = serde_json::json!({
-                    "code": rejection.code,
-                    "handle": handle,
-                    "message": rejection.message,
-                });
-                if let Some(candidates) = &rejection.candidates {
-                    error["candidates"] = serde_json::json!(candidates);
-                }
-                let exit_code = match rejection.code.as_str() {
-                    "no_match"
-                    | "stale_handle"
-                    | "missing_commit"
-                    | "no_commit_at_or_before"
-                    | "empty_history" => 2,
-                    _ => 1,
-                };
-                let text =
-                    history_window::to_json(&error).context("failed to serialize daemon error")?;
-                if exit_code == 2 {
-                    println!("{text}");
-                } else {
-                    eprintln!("{text}");
-                }
-                std::process::exit(exit_code);
-            }
-            Err(e)
         }
     }
 }

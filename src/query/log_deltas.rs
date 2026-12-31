@@ -41,20 +41,11 @@
 //! classes (an earlier scan → `ceased`, a later scan first-seen in-range →
 //! `new`) and double-count its occurrences.
 //!
-//! Coalescing works on BOTH read paths. The embedded (`--data-dir`) lane loads
-//! records through the log-retained read surface
-//! ([`EmbeddedAletheiaSink::read_all_records_log_retained`](crate::adapters)),
-//! which surfaces every superseded non-temporal `ErrorSignature` /
-//! `LogOccurrenceBucket` version that differing-content `scan-logs` ingests
-//! append — so the same duplicate slice the coalescer needs is present, and
-//! `first_seen` / `last_seen` / occurrence counts are reconstructed exactly as on
-//! the concatenated `--graph` JSONL (issue #363, which landed the adapter-level
-//! retention). `log_deltas`'s `embedded_source` argument still gates a
-//! [`LogEmbeddedRetentionCaveat`] disclosing the one residual divergence: a
-//! byte-identical re-ingest of the same `scan-logs` output is an idempotent no-op
-//! (deduped to one physical record) rather than multiplied, so identical rescans
-//! do not inflate `--data-dir` counts the way concatenating identical JSONL does
-//! on `--graph`. A single ingest is exact either way.
+//! A store (`--data-dir`) already has one record per signature. It keeps each
+//! hour of each source, and takes `first_seen`, `last_seen` and the count from
+//! them. The same `scan-logs` output again counts once there. In a file made
+//! of two copies it counts twice, and a [`LogEmbeddedRetentionCaveat`]
+//! discloses this difference.
 //!
 //! # Classification (closed, mutually exclusive, precedence-ordered)
 //!
@@ -240,57 +231,22 @@ pub struct LogRepoScopeCaveat {
     pub message: &'static str,
 }
 
-/// Envelope caveat emitted ONLY on the embedded (`--data-dir`) read path when
-/// the store holds at least one `ErrorSignature` record (issue #363).
+/// Advisory text of an answer that a store gives about logs (issue #363).
 ///
-/// `ErrorSignature` and `LogOccurrenceBucket` are NON-temporal nodes, so
-/// ingesting multiple `scan-logs` outputs of the SAME stable signature/bucket ID
-/// appends a superseded physical version per differing-content scan. The
-/// embedded log-retained read surface
-/// ([`EmbeddedAletheiaSink::read_all_records_log_retained`](crate::adapters))
-/// surfaces every one of those versions, so the cross-scan coalescing this query
-/// performs on the `--graph` path — grouping duplicate signatures by stable ID
-/// and merging earliest `first_seen` / latest `last_seen` / summed occurrence
-/// counts BEFORE classification — IS reconstructed on `--data-dir` for scans
-/// whose captured content differs.
-///
-/// Since issue #361 made `LogOccurrenceBucket` identity source-aware
-/// (repository/signature/hour/width/SOURCE), the former same-hour/same-count
-/// bucket divergence is GONE: distinct sources now mint DISTINCT bucket IDs
-/// (summed on both paths) and a genuine rescan mints the SAME bucket ID (deduped
-/// on both paths — `--graph` dedups by record ID before summing, `--data-dir`
-/// dedups at write time), so per-window occurrence counts CONVERGE.
-///
-/// The caveat remains a disclosure because ONE residual divergence persists,
-/// rooted purely in the idempotent-write dedup of byte-identical non-temporal
-/// records — NOT a bucket-identity gap: a byte-identical re-ingest of the SAME
-/// `scan-logs` output (the same signature record appended twice) is an idempotent
-/// no-op on `--data-dir` (deduped to one physical record) but is summed on
-/// `--graph` (which groups duplicate signatures by stable ID and sums their
-/// aggregate `occurrence_count`), so concatenating identical JSONL inflates the
-/// `--graph` aggregate count while an identical re-scan does not inflate
-/// `--data-dir`. A SINGLE `scan-logs` ingest is exact either way.
-pub const LOG_EMBEDDED_RETENTION_CAVEAT: &str = "Embedded (`--data-dir`) stores retain every \
-     superseded non-temporal log observation (`ErrorSignature` / `LogOccurrenceBucket`), so the \
-     cross-scan coalescing performed on the `--graph` path (earliest `first_seen`, latest \
-     `last_seen`, summed occurrence counts) is reconstructed here for scans whose captured content \
-     differs. Since bucket identity became source-aware (issue #361), distinct sources mint \
-     distinct bucket IDs (summed on both paths) and genuine rescans mint identical bucket IDs \
-     (deduped on both paths), so per-window occurrence counts converge. One residual divergence \
-     from `--graph` persists, rooted only in idempotent-write dedup (not bucket identity): a \
-     byte-identical re-ingest of the same `scan-logs` output is deduped to one physical record on \
-     `--data-dir` but summed on `--graph`, so concatenating identical JSONL inflates the `--graph` \
-     aggregate `occurrence_count` while an identical re-scan does not inflate `--data-dir`. Issue \
-     #363.";
+/// A store holds one record per kind of error, over the hours of all of its
+/// logs. A graph file has one record per scan.
+pub const LOG_EMBEDDED_RETENTION_CAVEAT: &str = "a store holds one record per kind of error, \
+     with the earliest first_seen, the latest last_seen and the sum over the hours of all of its \
+     logs, so the counts per window converge with those of `--graph`. One difference stays: the \
+     output of a scan that comes twice counts once in a store, and twice in the aggregate \
+     occurrence_count of a graph file. Issue #363.";
 
 /// Advisory disclosure attached to a [`LogDeltas`] response whenever the query
 /// runs over the embedded (`--data-dir`) read path AND the store holds at least
 /// one `ErrorSignature` record (issue #363).
 ///
-/// Discloses in the machine-readable envelope (not only the docs) that the
-/// embedded read path now retains superseded non-temporal log observations, so
-/// cross-scan coalescing is reconstructed to match `--graph` for differing-content
-/// scans, leaving only a residual byte-identical-reingest idempotency divergence.
+/// It says in the answer, not only in the docs, how the counts of a store
+/// differ from those of a graph file.
 /// Present only on the embedded path with log
 /// records; absent for `--graph` queries and for embedded stores with no log
 /// records (where single-ingest results are exact and no disclosure is warranted).
@@ -831,20 +787,8 @@ pub fn log_deltas(
         _ => None,
     };
 
-    // Embedded-store retention caveat (issue #363): the embedded `--data-dir`
-    // read path now retains superseded non-temporal log observations
-    // (`ErrorSignature` / `LogOccurrenceBucket`), so multiple `scan-logs` ingests
-    // of the same stable ID whose captured content differs are coalesced above
-    // exactly like the `--graph` path rather than collapsed to a single
-    // last-write-wins record. One residual divergence remains: byte-identical
-    // re-ingests are idempotent (deduped to one physical record) instead of
-    // multiplied, so identical re-scans do not inflate counts here the way
-    // concatenating identical JSONL does on `--graph`. DIAGNOSE rather than
-    // reject: a single-ingest store is exact, so the caveat is gated on log
-    // records actually being present (`sig_groups` holds every `ErrorSignature`
-    // node encountered, regardless of classification). The `--graph` path never
-    // carries this caveat. Fixed string, no wall clock — byte-stable. See issue
-    // #363 and docs/cli/log-deltas.md.
+    // The caveat needs a log record: without one there is no count that could
+    // differ. `sig_groups` holds each kind of error, whatever its class.
     let embedded_log_retention_caveat = if embedded_source && !sig_groups.is_empty() {
         Some(LogEmbeddedRetentionCaveat {
             message: LOG_EMBEDDED_RETENTION_CAVEAT,

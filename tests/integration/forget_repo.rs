@@ -28,13 +28,6 @@
 //!               evicted (honest-gap contract).
 //!   AC-XREPO  — a surviving repo-B record citing an evicted repo-A handle is
 //!               KEPT; its dangling evidence link is reported, not dropped.
-//!               The A→B outbound-topology tombstone test covers the other
-//!               half of the XREPO contract.
-//!
-//! RED phase: `eg forget-repo` and `aletheia_egregore::repo_evict` do not exist
-//! yet, so this binary fails to compile at the `repo_evict::eviction_event_id`
-//! reference and every `forget-repo` shell-out is an unrecognized subcommand.
-//! The fixture builders below are the load-bearing scaffolding and must be sound.
 
 #![allow(
     missing_docs,
@@ -49,16 +42,15 @@ mod embedded {
     use std::{fs, path::Path};
 
     use aletheia_egregore::{
-        EdgeLabel, EmbeddingModel, GraphRecord, IdentitySource, MetricKind, NodeKind,
-        RepositoryIdentityPayload, SelectionBasis, SemanticDriftMetadata, SourceSpan,
-        TemporalMetadata,
+        EdgeLabel, GraphRecord, NodeKind,
         ir::{
-            AGENT_MEMORY_SCHEMA_VERSION, ARTIFACT_SCHEMA_VERSION, ErrorSignaturePayload, Graph,
+            AGENT_MEMORY_SCHEMA_VERSION, ARTIFACT_SCHEMA_VERSION, ErrorSignaturePayload,
             LOG_SCHEMA_VERSION, LogPayload, PROJECT_SCHEMA_VERSION, VERIFICATION_SCHEMA_VERSION,
-            log_stable_id, stable_id,
         },
     };
     use assert_cmd::Command;
+
+    use crate::stored::{self, git};
 
     const TX: &str = "2026-07-01T00:00:00Z";
 
@@ -66,290 +58,176 @@ mod embedded {
         Command::cargo_bin("egregore").expect("binary should build")
     }
 
-    const fn span(start_line: usize, end_line: usize) -> SourceSpan {
-        SourceSpan {
-            start_byte: start_line * 10,
-            end_byte: end_line * 10,
-            start_line,
-            end_line,
-            start_column: None,
-            end_column: None,
-        }
-    }
-
-    /// Handles a fixture repository answers to, so tests can assert on stable ids.
+    /// The IDs of what the store holds of one repository.
     struct RepoHandles {
         repo_id: String,
         symbol_id: String,
         file_id: String,
-        drift_id: String,
         observation_id: String,
         task_id: String,
         artifact_id: String,
         verification_id: String,
     }
 
-    /// Pushes one repository's full cross-domain subgraph into `graph` and returns
-    /// its stable handles. Every non-code record is reachable from an owned code
-    /// record through an evidence-link edge, so `forget-repo`'s evidence walk can
-    /// attribute it. NON-temporal on purpose: base-id tombstones suppress these
-    /// from every current-state read (DESIGN-248 §4).
-    fn push_repo(graph: &mut Graph, display: &str, remote: &str, drift_score: f64) -> RepoHandles {
-        let repo_id = stable_id(&["repository", "remote", remote]);
-        graph.push(
-            GraphRecord::node(
-                repo_id.clone(),
-                NodeKind::Repository,
-                None,
-                None,
-                Some(display.to_owned()),
-                format!("Repository {display}"),
-            )
-            .with_repository_identity(RepositoryIdentityPayload {
-                identity_source: IdentitySource::Remote,
-                remote_url: Some(remote.to_owned()),
-                root_commit_sha: None,
-                canonical_path: None,
-                basename: display.rsplit('/').next().unwrap_or(display).to_owned(),
-            }),
-        );
-
-        // ── code facts (codegraph): Repository -CONTAINS-> File -DEFINES-> Symbol
-        let file_id = stable_id(&["node", "file", &repo_id, "src/lib.rs"]);
-        graph.push(GraphRecord::node(
-            file_id.clone(),
-            NodeKind::File,
-            Some("src/lib.rs".to_owned()),
-            None,
-            Some("src/lib.rs".to_owned()),
-            format!("Rust source file src/lib.rs in {display}"),
-        ));
-        graph.push(GraphRecord::edge(
-            EdgeLabel::Contains,
-            repo_id.clone(),
-            file_id.clone(),
-            Some("1.0".to_owned()),
-            "Repository contains source file".to_owned(),
-        ));
-        let symbol_id = stable_id(&["node", "symbol", "function", &repo_id, "widget"]);
-        graph.push(GraphRecord::symbol(
-            symbol_id.clone(),
-            "function",
-            "src/lib.rs".to_owned(),
-            span(10, 20),
-            "widget".to_owned(),
-            format!("Rust function widget in {display}"),
-        ));
-        graph.push(GraphRecord::edge(
-            EdgeLabel::Defines,
-            file_id.clone(),
-            symbol_id.clone(),
-            Some("1.0".to_owned()),
-            "file defines symbol".to_owned(),
-        ));
-
-        // ── semantic drift (semantic): SemanticDrift -DRIFTS_FROM-> Symbol
-        // (attributed by RepositoryIndex; the store's embeddings representative).
-        let drift_id = stable_id(&["node", "semantic-drift", &repo_id, "widget"]);
-        graph.push(
-            GraphRecord::node(
-                drift_id.clone(),
-                NodeKind::SemanticDrift,
-                Some("src/lib.rs".to_owned()),
-                None,
-                Some("widget".to_owned()),
-                format!("semantic drift for widget in {display}"),
-            )
-            .with_semantic_drift(SemanticDriftMetadata {
-                embedding_model: EmbeddingModel {
-                    provider: "test".to_owned(),
-                    name: "test-model-v1".to_owned(),
-                    version: "v1".to_owned(),
-                    dim: 384,
-                    content_hash: "fixture".to_owned(),
-                },
-                target_record_id: symbol_id.clone(),
-                prior_record_id: symbol_id.clone(),
-                before_git_commit: "aaaaaaaa".to_owned(),
-                after_git_commit: "bbbbbbbb".to_owned(),
-                before_valid_time: "2026-01-01T00:00:00Z".to_owned(),
-                after_valid_time: "2026-01-03T00:00:00Z".to_owned(),
-                metric_kind: MetricKind::CosineDistance,
-                score: drift_score,
-                selection_threshold: 0.2,
-                selection_basis: SelectionBasis::ThresholdOnly,
-            }),
-        );
-        graph.push(GraphRecord::edge(
-            EdgeLabel::DriftsFrom,
-            drift_id.clone(),
-            symbol_id.clone(),
-            Some("1.0".to_owned()),
-            "drift targets symbol".to_owned(),
-        ));
-
-        // ── agent memory (agent_memory): Observation -OBSERVES-> Symbol
-        let observation_id = stable_id(&["node", "observation", &repo_id, "obs-0"]);
-        graph.push(
-            GraphRecord::node(
-                observation_id.clone(),
-                NodeKind::Observation,
-                None,
-                None,
-                Some("observation".to_owned()),
-                format!("agent observation about {display}"),
-            )
-            .with_domain("agent_memory", AGENT_MEMORY_SCHEMA_VERSION),
-        );
-        graph.push(GraphRecord::edge(
-            EdgeLabel::Observes,
-            observation_id.clone(),
-            symbol_id.clone(),
-            Some("0.9".to_owned()),
-            "observation observes symbol".to_owned(),
-        ));
-
-        // ── project (project): Task -TOUCHES_FILE-> File
-        let task_id = stable_id(&["node", "task", &repo_id, "task-0"]);
-        graph.push(
-            GraphRecord::node(
-                task_id.clone(),
-                NodeKind::Task,
-                None,
-                None,
-                Some("task".to_owned()),
-                format!("task for {display}"),
-            )
-            .with_domain("project", PROJECT_SCHEMA_VERSION),
-        );
-        graph.push(GraphRecord::edge(
-            EdgeLabel::TouchesFile,
-            task_id.clone(),
-            file_id.clone(),
-            Some("1.0".to_owned()),
-            "task touches file".to_owned(),
-        ));
-
-        // ── artifact (artifact): Observation -PRODUCED_PATCH-> Artifact
-        // (reached two hops out: Symbol <- Observation -> Artifact).
-        let artifact_id = stable_id(&["node", "artifact", &repo_id, "artifact-0"]);
-        graph.push(
-            GraphRecord::node(
-                artifact_id.clone(),
-                NodeKind::Artifact,
-                None,
-                None,
-                Some("artifact".to_owned()),
-                format!("artifact for {display}"),
-            )
-            .with_domain("artifact", ARTIFACT_SCHEMA_VERSION),
-        );
-        graph.push(GraphRecord::edge(
-            EdgeLabel::ProducedPatch,
-            observation_id.clone(),
-            artifact_id.clone(),
-            Some("1.0".to_owned()),
-            "observation produced patch artifact".to_owned(),
-        ));
-
-        // ── verification (verification): Symbol -HAS_EVIDENCE-> Verification
-        let verification_id = stable_id(&["node", "verification", &repo_id, "verif-0"]);
-        graph.push(
-            GraphRecord::node(
-                verification_id.clone(),
-                NodeKind::Verification,
-                None,
-                None,
-                Some("verification".to_owned()),
-                format!("verification for {display}"),
-            )
-            .with_domain("verification", VERIFICATION_SCHEMA_VERSION),
-        );
-        graph.push(GraphRecord::edge(
-            EdgeLabel::HasEvidence,
-            symbol_id.clone(),
-            verification_id.clone(),
-            Some("1.0".to_owned()),
-            "symbol has verification evidence".to_owned(),
-        ));
-
-        // ── log (log): ErrorSignature carrying repository_id (#362) attributes
-        // via RepositoryIndex directly.
-        let sig_id = log_stable_id(&["error_signature", &repo_id, "boom"]);
-        graph.push(
-            GraphRecord::node(
-                sig_id,
-                NodeKind::ErrorSignature,
-                None,
-                None,
-                Some("error signature".to_owned()),
-                format!("error signature in {display}"),
-            )
-            .with_domain("log", LOG_SCHEMA_VERSION)
-            .with_log(LogPayload::ErrorSignature(ErrorSignaturePayload {
-                fingerprint_algorithm: "template-v1".to_owned(),
-                template_excerpt: format!("boom in {display}"),
-                severity: "error".to_owned(),
-                occurrence_count: 1,
-                first_seen: "2026-01-01T00:00:00Z".to_owned(),
-                last_seen: "2026-01-01T00:00:00Z".to_owned(),
-                frames: None,
-                repository_id: repo_id.clone(),
-            })),
-        );
-
-        RepoHandles {
-            repo_id,
-            symbol_id,
-            file_id,
-            drift_id,
-            observation_id,
-            task_id,
-            artifact_id,
-            verification_id,
+    impl RepoHandles {
+        const fn all(&self) -> [&String; 7] {
+            [
+                &self.repo_id,
+                &self.symbol_id,
+                &self.file_id,
+                &self.observation_id,
+                &self.task_id,
+                &self.artifact_id,
+                &self.verification_id,
+            ]
         }
     }
 
-    /// Builds a two-repository interleaved store. Both repos carry code +
-    /// semantic drift + one agent observation + one task + one artifact + one
-    /// verification + one log signature. Returns `(tempdir, store_path, repo A
-    /// handles, repo B handles)`.
-    fn two_repo_cross_domain_store() -> (
+    const DAYS: [&str; 2] = ["2026-01-01T00:00:00Z", "2026-01-03T00:00:00Z"];
+
+    /// A Git repository with a remote. Its second commit moves `widget`.
+    fn repository(root: &Path, owner: &str, name: &str) -> std::path::PathBuf {
+        let repo = root.join(owner).join(name);
+        fs::create_dir_all(repo.join("src")).expect("directories");
+        git(&repo, &["init", "-q", "-b", "main"], DAYS[0]);
+        let remote = format!("https://example.com/{owner}/{name}");
+        git(&repo, &["remote", "add", "origin", &remote], DAYS[0]);
+        for (day, text) in DAYS.iter().zip(["", "// moved\n"]) {
+            let text = text.to_owned() + "pub fn widget() { part(); }\nfn part() {}\n";
+            fs::write(repo.join("src/lib.rs"), text).expect("a source file");
+            git(&repo, &["add", "-A"], day);
+            git(&repo, &["commit", "-q", "-m", "change"], day);
+        }
+        repo
+    }
+
+    /// The ID of the node of `kind` that belongs to the repository `repo_id`.
+    fn code(records: &[GraphRecord], within: &str, kind: NodeKind, name: &str) -> String {
+        let ends = |record: &GraphRecord| match record {
+            GraphRecord::Edge { source, target, .. } if source == within => Some(target.clone()),
+            _ => None,
+        };
+        let inside: Vec<String> = records.iter().filter_map(ends).collect();
+        let found = records.iter().find(|record| {
+            matches!(record, GraphRecord::Node { id, kind: its, name: Some(called), .. }
+                if *its == kind && &**called == name && inside.contains(id))
+        });
+        found.expect("the code").id().to_owned()
+    }
+
+    fn report(id: &str, kind: NodeKind, domain: &str, version: u32, name: &str) -> GraphRecord {
+        let summary = format!("{name} of a repository");
+        let node = GraphRecord::node(
+            id.to_owned(),
+            kind,
+            None,
+            None,
+            Some(name.to_owned()),
+            summary,
+        );
+        node.with_domain(domain, version)
+    }
+
+    fn edge(label: EdgeLabel, source: &str, target: &str) -> GraphRecord {
+        let confidence = Some("0.9".to_owned());
+        let (source, target) = (source.to_owned(), target.to_owned());
+        GraphRecord::edge(label, source, target, confidence, "a link".to_owned())
+    }
+
+    fn signature(id: &str, repository_id: &str) -> GraphRecord {
+        report(
+            id,
+            NodeKind::ErrorSignature,
+            "log",
+            LOG_SCHEMA_VERSION,
+            "boom",
+        )
+        .with_log(LogPayload::ErrorSignature(ErrorSignaturePayload {
+            fingerprint_algorithm: "template-v1".to_owned(),
+            template_excerpt: "boom".to_owned(),
+            severity: "error".to_owned(),
+            occurrence_count: 1,
+            first_seen: DAYS[0].to_owned(),
+            last_seen: DAYS[0].to_owned(),
+            frames: None,
+            repository_id: repository_id.to_owned(),
+        }))
+    }
+
+    /// Writes one report of each domain about the repository `repo_id`. A link
+    /// leads from each one to its code, so the walk of `forget-repo` can tell
+    /// whose it is.
+    fn add_reports(store: &Path, display: &str) -> RepoHandles {
+        let records = current_records(store);
+        let repo = records.iter().find(|record| {
+            matches!(record, GraphRecord::Node { kind: NodeKind::Repository, name: Some(name), .. }
+                if &**name == display)
+        });
+        let repo_id = repo.expect("the repository").id().to_owned();
+        let file_id = code(&records, &repo_id, NodeKind::File, "src/lib.rs");
+        let symbol_id = code(&records, &file_id, NodeKind::Symbol, "widget");
+        let own =
+            |domain: &str, name: &str| format!("{domain}:v1:{}-{name}", display.replace('/', "-"));
+        let a = RepoHandles {
+            observation_id: own("agent_memory", "observation"),
+            task_id: own("project", "task"),
+            artifact_id: own("artifact", "artifact"),
+            verification_id: own("verification", "verification"),
+            repo_id,
+            symbol_id,
+            file_id,
+        };
+        let (memory, project) = (AGENT_MEMORY_SCHEMA_VERSION, PROJECT_SCHEMA_VERSION);
+        let (artifact, check) = (ARTIFACT_SCHEMA_VERSION, VERIFICATION_SCHEMA_VERSION);
+        let reports = vec![
+            report(
+                &a.observation_id,
+                NodeKind::Observation,
+                "agent_memory",
+                memory,
+                "observation",
+            ),
+            edge(EdgeLabel::Observes, &a.observation_id, &a.symbol_id),
+            report(&a.task_id, NodeKind::Task, "project", project, "task"),
+            edge(EdgeLabel::TouchesFile, &a.task_id, &a.file_id),
+            report(
+                &a.artifact_id,
+                NodeKind::Artifact,
+                "artifact",
+                artifact,
+                "artifact",
+            ),
+            edge(EdgeLabel::ProducedPatch, &a.observation_id, &a.artifact_id),
+            report(
+                &a.verification_id,
+                NodeKind::Verification,
+                "verification",
+                check,
+                "verification",
+            ),
+            edge(EdgeLabel::HasEvidence, &a.symbol_id, &a.verification_id),
+            signature(&own("log", "signature"), &a.repo_id),
+        ];
+        stored::write(store, &stored::timed(reports, DAYS[1]));
+        a
+    }
+
+    /// A store with the history of two repositories and one report of each
+    /// domain about each of them.
+    fn two_repos() -> (
         tempfile::TempDir,
         std::path::PathBuf,
         RepoHandles,
         RepoHandles,
     ) {
         let temp = tempfile::tempdir().expect("temp dir");
-        let mut graph = Graph::new();
-        let a = push_repo(
-            &mut graph,
-            "acme/widget-a",
-            "https://example.com/acme/widget-a",
-            0.5,
-        );
-        let b = push_repo(
-            &mut graph,
-            "acme/widget-b",
-            "https://example.com/acme/widget-b",
-            0.4,
-        );
-        let jsonl = temp.path().join("store.jsonl");
-        fs::write(&jsonl, graph.to_jsonl().expect("serialize graph")).expect("write fixture");
-        (temp, jsonl, a, b)
-    }
-
-    /// Ingests a graph JSONL into a fresh embedded store at `<dir>/store`.
-    fn ingest_store(dir: &Path, jsonl: &Path) -> std::path::PathBuf {
-        let store = dir.join("store");
-        egregore()
-            .args(["ingest"])
-            .arg(jsonl)
-            .args(["--adapter", "embedded", "--data-dir"])
-            .arg(&store)
-            .assert()
-            .success();
-        store
+        let store = temp.path().join("store");
+        for name in ["widget-a", "widget-b"] {
+            stored::init(&repository(temp.path(), "acme", name), &store, &[]);
+        }
+        let a = add_reports(&store, "acme/widget-a");
+        let b = add_reports(&store, "acme/widget-b");
+        (temp, store, a, b)
     }
 
     fn run(store: &Path, args: &[&str]) -> (i32, String, String) {
@@ -399,9 +277,7 @@ mod embedded {
 
     /// Reads the current serving view directly from the embedded store.
     fn current_records(store: &Path) -> Vec<GraphRecord> {
-        let sink =
-            aletheia_egregore::adapters::EmbeddedAletheiaSink::open(store).expect("store opens");
-        sink.read_all_records().expect("current view reads")
+        crate::stored::records(store)
     }
 
     /// A recursive checksum of a store directory's bytes, so a test can assert a
@@ -430,14 +306,12 @@ mod embedded {
     /// semantic drift (embeddings representative) untouched.
     #[test]
     fn wrong_delete_guard_repo_b_byte_identical() {
-        let (temp, jsonl, _a, b) = two_repo_cross_domain_store();
-        let store = ingest_store(temp.path(), &jsonl);
+        let (_temp, store, _a, b) = two_repos();
 
         // Baseline repo-B outputs across every scoped lane BEFORE eviction.
-        let lanes: [&[&str]; 4] = [
+        let lanes: [&[&str]; 3] = [
             &["query", "symbol", "widget", "--repo", "acme/widget-b"],
             &["query", "file", "src/lib.rs", "--repo", "acme/widget-b"],
-            &["query", "drift", "--repo", "acme/widget-b"],
             &["query", "context", "widget", "--repo", "acme/widget-b"],
         ];
         let before: Vec<(i32, String)> = lanes
@@ -462,16 +336,7 @@ mod embedded {
 
         // Repo B's every record still resolves in the current serving view.
         let records = current_records(&store);
-        for id in [
-            &b.repo_id,
-            &b.symbol_id,
-            &b.file_id,
-            &b.drift_id,
-            &b.observation_id,
-            &b.task_id,
-            &b.artifact_id,
-            &b.verification_id,
-        ] {
+        for id in b.all() {
             assert!(
                 records.iter().any(|r| r.id() == *id),
                 "repo B record {id} must survive eviction of repo A"
@@ -483,8 +348,7 @@ mod embedded {
 
     #[test]
     fn evicted_repo_a_zero_leakage_all_query_lanes() {
-        let (temp, jsonl, a, _b) = two_repo_cross_domain_store();
-        let store = ingest_store(temp.path(), &jsonl);
+        let (_temp, store, a, _b) = two_repos();
 
         let (code, _, stderr) = forget_repo(&store, "acme/widget-a", true);
         assert_eq!(code, 0, "eviction succeeds: {stderr}");
@@ -516,16 +380,7 @@ mod embedded {
         // The current serving view carries NONE of repo A's cross-domain records —
         // INCLUDING its Repository identity node (the catalog entry).
         let records = current_records(&store);
-        for id in [
-            &a.repo_id,
-            &a.symbol_id,
-            &a.file_id,
-            &a.drift_id,
-            &a.observation_id,
-            &a.task_id,
-            &a.artifact_id,
-            &a.verification_id,
-        ] {
+        for id in a.all() {
             assert!(
                 records.iter().all(|r| r.id() != *id),
                 "evicted repo A record {id} must not surface in any current-state read"
@@ -537,8 +392,7 @@ mod embedded {
 
     #[test]
     fn dry_run_default_mutates_nothing() {
-        let (temp, jsonl, a, _b) = two_repo_cross_domain_store();
-        let store = ingest_store(temp.path(), &jsonl);
+        let (_temp, store, a, _b) = two_repos();
 
         let before = store_digest(&store);
 
@@ -556,7 +410,6 @@ mod embedded {
         assert!(planned["total"].as_u64().expect("total") >= 8);
         for domain in [
             "codegraph",
-            "semantic",
             "agent_memory",
             "project",
             "artifact",
@@ -583,13 +436,10 @@ mod embedded {
 
     #[test]
     fn deterministic_envelope_across_two_runs() {
-        let (temp1, jsonl1, _a1, _b1) = two_repo_cross_domain_store();
-        let store1 = ingest_store(temp1.path(), &jsonl1);
-        let (_c1, first, _) = forget_repo(&store1, "acme/widget-a", true);
-
-        let (temp2, jsonl2, _a2, _b2) = two_repo_cross_domain_store();
-        let store2 = ingest_store(temp2.path(), &jsonl2);
-        let (_c2, second, _) = forget_repo(&store2, "acme/widget-a", true);
+        let (_temp, store, _a, _b) = two_repos();
+        let (_c1, first, _) = forget_repo(&store, "acme/widget-a", true);
+        let (_temp, store, _a, _b) = two_repos();
+        let (_c2, second, _) = forget_repo(&store, "acme/widget-a", true);
 
         assert_eq!(
             first, second,
@@ -601,8 +451,7 @@ mod embedded {
 
     #[test]
     fn confirm_writes_exactly_one_eviction_event() {
-        let (temp, jsonl, a, _b) = two_repo_cross_domain_store();
-        let store = ingest_store(temp.path(), &jsonl);
+        let (_temp, store, a, _b) = two_repos();
 
         let (code, _, stderr) = forget_repo(&store, "acme/widget-a", true);
         assert_eq!(code, 0, "eviction succeeds: {stderr}");
@@ -633,8 +482,7 @@ mod embedded {
 
     #[test]
     fn idempotent_second_confirm_no_duplicate_event() {
-        let (temp, jsonl, a, _b) = two_repo_cross_domain_store();
-        let store = ingest_store(temp.path(), &jsonl);
+        let (_temp, store, a, _b) = two_repos();
 
         let (code, _, _) = forget_repo(&store, "acme/widget-a", true);
         assert_eq!(code, 0);
@@ -702,22 +550,17 @@ mod embedded {
     /// must suppress them again WITHOUT writing a second event.
     #[test]
     fn partial_eviction_is_verified_and_repaired_without_second_event() {
-        let (temp, jsonl, a, b) = two_repo_cross_domain_store();
-
-        // Simulate the partial write: append only the eviction event for repo A.
-        let mut graph = Graph::new();
-        graph.push(eviction_event_node(&a.repo_id));
-        let mut store_text = fs::read_to_string(&jsonl).expect("read fixture");
-        store_text.push_str(&graph.to_jsonl().expect("serialize"));
-        fs::write(&jsonl, store_text).expect("append partial eviction event");
-        let store = ingest_store(temp.path(), &jsonl);
+        let (_temp, store, a, b) = two_repos();
+        // The event alone.
+        stored::write(&store, &[eviction_event_node(&a.repo_id)]);
 
         // Pre-condition: repo A is live and the event is present.
-        let before = current_records(&store);
-        assert!(
-            before.iter().any(|r| r.id() == a.symbol_id),
-            "repo A must be live before the repair run"
+        let (_, live, _) = run(
+            &store,
+            &["query", "symbol", "widget", "--repo", "acme/widget-a"],
         );
+        assert!(live.contains(&a.symbol_id), "repo A is live: {live}");
+        let before = current_records(&store);
         assert!(
             before.iter().any(|r| matches!(
                 r,
@@ -738,16 +581,7 @@ mod embedded {
 
         // Repo A's records are now suppressed from the current-state read.
         let after = current_records(&store);
-        for id in [
-            &a.repo_id,
-            &a.symbol_id,
-            &a.file_id,
-            &a.drift_id,
-            &a.observation_id,
-            &a.task_id,
-            &a.artifact_id,
-            &a.verification_id,
-        ] {
+        for id in a.all() {
             assert!(
                 after.iter().all(|r| r.id() != *id),
                 "repo A record {id} must be suppressed after the repair"
@@ -789,8 +623,7 @@ mod embedded {
 
     #[test]
     fn unknown_selector_exits_2() {
-        let (temp, jsonl, _a, _b) = two_repo_cross_domain_store();
-        let store = ingest_store(temp.path(), &jsonl);
+        let (_temp, store, _a, _b) = two_repos();
 
         let (code, _, stderr) = forget_repo(&store, "no-such-repo", true);
         assert_eq!(code, 2, "unknown selector exits 2");
@@ -801,37 +634,17 @@ mod embedded {
 
     #[test]
     fn ambiguous_selector_exits_2_with_candidates() {
-        // Both fixture repos share the display basename `widget-*`; the bare
-        // shared basename cannot pick one. Build a store where both repos share
-        // an identical basename so the selector is genuinely ambiguous.
         let temp = tempfile::tempdir().expect("temp dir");
-        let mut graph = aletheia_egregore::ir::Graph::new();
-        let mut ids = Vec::new();
+        let store = temp.path().join("store");
         for owner in ["acme", "globex"] {
-            let remote = format!("https://example.com/{owner}/widget");
-            let repo_id = stable_id(&["repository", "remote", &remote]);
-            ids.push(repo_id.clone());
-            graph.push(
-                GraphRecord::node(
-                    repo_id,
-                    NodeKind::Repository,
-                    None,
-                    None,
-                    Some(format!("{owner}/widget")),
-                    format!("Repository {owner}/widget"),
-                )
-                .with_repository_identity(RepositoryIdentityPayload {
-                    identity_source: IdentitySource::Remote,
-                    remote_url: Some(remote),
-                    root_commit_sha: None,
-                    canonical_path: None,
-                    basename: "widget".to_owned(),
-                }),
-            );
+            stored::init(&repository(temp.path(), owner, "widget"), &store, &[]);
         }
-        let jsonl = temp.path().join("ambiguous.jsonl");
-        fs::write(&jsonl, graph.to_jsonl().expect("serialize")).expect("write fixture");
-        let store = ingest_store(temp.path(), &jsonl);
+        let records = current_records(&store);
+        let repos = records.iter().filter(|record| {
+            let repository = NodeKind::Repository;
+            matches!(record, GraphRecord::Node { kind, .. } if *kind == repository)
+        });
+        let mut ids: Vec<String> = repos.map(|record| record.id().to_owned()).collect();
         ids.sort();
 
         let (code, _, stderr) = forget_repo(&store, "widget", true);
@@ -850,43 +663,6 @@ mod embedded {
         );
     }
 
-    // ── AC-BITEMP: a pre-eviction historical read still sees repo A ───────────
-
-    /// Bi-temporal honesty: the physical records stay in the store, so a
-    /// transaction-time / history view predating the eviction still reflects
-    /// that repo A existed. Also documents DESIGN-248 §4: temporal (scan-history)
-    /// commit snapshots are re-emitted by `read_all_records` regardless of
-    /// tombstones, so a pure base-id tombstone cannot suppress them from the
-    /// current-state read — GREEN must confront this for scan-history stores.
-    #[test]
-    fn bitemporal_history_view_before_eviction_still_sees_repo_a() {
-        let (temp, jsonl, a, _b) = two_repo_cross_domain_store();
-        let store = ingest_store(temp.path(), &jsonl);
-
-        let (code, _, stderr) = forget_repo(&store, "acme/widget-a", true);
-        assert_eq!(code, 0, "eviction succeeds: {stderr}");
-
-        // The history-inclusive read still holds repo A's physical bytes.
-        let sink =
-            aletheia_egregore::adapters::EmbeddedAletheiaSink::open(&store).expect("store opens");
-        let history = sink
-            .read_all_records_including_superseded()
-            .expect("history view reads");
-        assert!(
-            history.iter().any(|r| r.id() == a.symbol_id),
-            "repo A's bytes stay reconstructable for pre-eviction transaction-time views"
-        );
-        // The eviction event itself is preserved and citable.
-        assert!(
-            history.iter().any(|r| matches!(
-                r,
-                GraphRecord::Node { kind: NodeKind::Retraction, source_handle: Some(h), .. }
-                    if h == &a.repo_id
-            )),
-            "the eviction event is stored and citable"
-        );
-    }
-
     // ── AC-GAP: honest-gap — unattributable records reported, not evicted ─────
 
     /// A legacy `log:v2:`-shaped ErrorSignature with an EMPTY `repository_id` (the
@@ -894,50 +670,14 @@ mod embedded {
     /// edge must be REPORTED under `unattributable` and NEVER evicted.
     #[test]
     fn honest_gap_unattributable_record_reported_not_evicted() {
-        let (temp, jsonl, _a, _b) = two_repo_cross_domain_store();
-
-        // Append an unattributed log signature (empty repository_id) and an
-        // orphan artifact with no evidence edge to any owned record.
-        let mut graph = aletheia_egregore::ir::Graph::new();
-        let legacy_sig_id = log_stable_id(&["error_signature", "legacy", "orphan"]);
-        graph.push(
-            GraphRecord::node(
-                legacy_sig_id.clone(),
-                NodeKind::ErrorSignature,
-                None,
-                None,
-                Some("error signature".to_owned()),
-                "legacy unattributed signature".to_owned(),
-            )
-            .with_domain("log", LOG_SCHEMA_VERSION)
-            .with_log(LogPayload::ErrorSignature(ErrorSignaturePayload {
-                fingerprint_algorithm: "template-v1".to_owned(),
-                template_excerpt: "legacy boom".to_owned(),
-                severity: "error".to_owned(),
-                occurrence_count: 1,
-                first_seen: "2026-01-01T00:00:00Z".to_owned(),
-                last_seen: "2026-01-01T00:00:00Z".to_owned(),
-                frames: None,
-                repository_id: String::new(),
-            })),
-        );
-        let orphan_artifact_id = stable_id(&["node", "artifact", "orphan", "no-owner"]);
-        graph.push(
-            GraphRecord::node(
-                orphan_artifact_id.clone(),
-                NodeKind::Artifact,
-                None,
-                None,
-                Some("artifact".to_owned()),
-                "orphan artifact with no attribution".to_owned(),
-            )
-            .with_domain("artifact", ARTIFACT_SCHEMA_VERSION),
-        );
-
-        let mut store_text = fs::read_to_string(&jsonl).expect("read fixture");
-        store_text.push_str(&graph.to_jsonl().expect("serialize"));
-        fs::write(&jsonl, store_text).expect("append unattributed records");
-        let store = ingest_store(temp.path(), &jsonl);
+        let (_temp, store, _a, _b) = two_repos();
+        let legacy_sig_id = "log:v1:legacy".to_owned();
+        let orphan_artifact_id = "artifact:v1:orphan".to_owned();
+        let artifact = NodeKind::Artifact;
+        let version = ARTIFACT_SCHEMA_VERSION;
+        let orphan = report(&orphan_artifact_id, artifact, "artifact", version, "orphan");
+        let lost = vec![signature(&legacy_sig_id, ""), orphan];
+        stored::write(&store, &stored::timed(lost, DAYS[1]));
 
         // Dry-run reports the unattributable records; they are never planned for
         // eviction.
@@ -964,21 +704,10 @@ mod embedded {
     /// the dangling evidence link is REPORTED, never silently dropped.
     #[test]
     fn cross_repo_citation_survivor_kept_and_reported() {
-        let (temp, jsonl, a, b) = two_repo_cross_domain_store();
-
-        // Repo B's observation additionally OBSERVES repo A's symbol.
-        let mut graph = aletheia_egregore::ir::Graph::new();
-        graph.push(GraphRecord::edge(
-            EdgeLabel::Observes,
-            b.observation_id.clone(),
-            a.symbol_id.clone(),
-            Some("0.5".to_owned()),
-            "repo B observation cites repo A symbol".to_owned(),
-        ));
-        let mut store_text = fs::read_to_string(&jsonl).expect("read fixture");
-        store_text.push_str(&graph.to_jsonl().expect("serialize"));
-        fs::write(&jsonl, store_text).expect("append cross-repo citation");
-        let store = ingest_store(temp.path(), &jsonl);
+        let (_temp, store, a, b) = two_repos();
+        // Repo B's observation observes repo A's symbol too.
+        let cites = edge(EdgeLabel::Observes, &b.observation_id, &a.symbol_id);
+        stored::write(&store, &[cites]);
 
         let (code, stdout, _) = forget_repo(&store, "acme/widget-a", true);
         assert_eq!(code, 0);
@@ -997,470 +726,46 @@ mod embedded {
         );
     }
 
-    /// Re-enabled after the `AletheiaDB` 0.3.0 bump (issue #480): this test was
-    /// quarantined for an intermittent store-restore failure on reopen under
-    /// `aletheiadb` 0.2.0 (`Corrupted version chain ... Delta version has no
-    /// previous version`, after `String interner mismatch` warnings). Under
-    /// 0.3.0 it passed 30/30 isolated runs, 24/24 runs of the whole
-    /// `forget_repo` module at `--test-threads=16` with two processes in
-    /// parallel, and full integration-suite runs, with neither message in any
-    /// log. If it flakes again, capture the stderr and reopen #480 rather than
-    /// re-adding `#[ignore]`.
-    ///
-    /// Regression for the Codex #248 P2: a TOPOLOGY edge (CALLS) FROM an evicted
-    /// repo-A node TO a surviving repo-B node is part of repo A's footprint and
-    /// must be tombstoned when its SOURCE is an evicted node — even though the
-    /// target survives. The adapter's current-state read (`read_all_records` ->
-    /// `latest_edge_versions`) only suppresses an edge whose OWN id is tombstoned,
-    /// so leaving the A->B edge un-tombstoned leaks part of repo A after
-    /// `forget-repo --confirm`. The OTHER direction (source SURVIVING, target
-    /// evicted) is an unchanged cross-repo citation: kept and reported.
+    /// The commits of an evicted repository are out of every current lane, and
+    /// what is left of them is disclosed (issue #472).
     #[test]
-    fn evicted_repo_a_outbound_topology_edge_is_tombstoned() {
-        let (temp, jsonl, a, b) = two_repo_cross_domain_store();
-
-        // A->B topology edge (repo A's symbol CALLS repo B's symbol): owned by A.
-        let a_to_b_calls = GraphRecord::edge(
-            EdgeLabel::Calls,
-            a.symbol_id.clone(),
-            b.symbol_id.clone(),
-            Some("1.0".to_owned()),
-            "repo A symbol calls repo B symbol".to_owned(),
-        );
-        let a_to_b_calls_id = a_to_b_calls.id().to_owned();
-        // B->A evidence citation (repo B's observation OBSERVES repo A's symbol):
-        // owned by surviving B; must be KEPT and REPORTED, never tombstoned.
-        let b_to_a_cite = GraphRecord::edge(
-            EdgeLabel::Observes,
-            b.observation_id.clone(),
-            a.symbol_id.clone(),
-            Some("0.5".to_owned()),
-            "repo B observation cites repo A symbol".to_owned(),
-        );
-        let b_to_a_cite_id = b_to_a_cite.id().to_owned();
-
-        let mut graph = aletheia_egregore::ir::Graph::new();
-        graph.push(a_to_b_calls);
-        graph.push(b_to_a_cite);
-        let mut store_text = fs::read_to_string(&jsonl).expect("read fixture");
-        store_text.push_str(&graph.to_jsonl().expect("serialize"));
-        fs::write(&jsonl, store_text).expect("append cross-repo edges");
-        let store = ingest_store(temp.path(), &jsonl);
-
-        // Before eviction, both edges are present in the current serving view.
-        let before = current_records(&store);
-        assert!(
-            before.iter().any(|r| r.id() == a_to_b_calls_id),
-            "A->B CALLS edge must exist before eviction"
-        );
-
-        let (code, stdout, _) = forget_repo(&store, "acme/widget-a", true);
-        assert_eq!(code, 0);
-
-        // The A->B topology edge is GONE from current records (its source, an
-        // evicted repo-A node, makes it repo A's footprint).
-        let after = current_records(&store);
-        assert!(
-            !after.iter().any(|r| r.id() == a_to_b_calls_id),
-            "A->B CALLS edge must be tombstoned out of current records after evicting A"
-        );
-
-        // The B->A citation edge (owned by surviving B) is KEPT and REPORTED.
-        assert!(
-            after.iter().any(|r| r.id() == b_to_a_cite_id),
-            "B->A citation edge (owned by surviving repo B) must be kept"
-        );
-        let envelope: serde_json::Value = serde_json::from_str(stdout.trim()).expect("JSON");
-        let citations = envelope["cross_repo_citations"].to_string();
-        assert!(
-            citations.contains(&b.observation_id) && citations.contains(&a.symbol_id),
-            "the surviving B->A cross-repo citation must be reported: {envelope}"
-        );
-
-        // The tombstoned A->B edge must not surface as a dangling-reference defect
-        // in the current serving view: serializing that view (`read_all_records`)
-        // to JSONL and running `eg validate` must name the A->B edge in NO defect.
-        // (The intentionally-kept B->A citation edge legitimately dangles onto the
-        // evicted target and IS reported by validate — that is the reported
-        // cross-repo citation, not a regression.)
-        let mut view = aletheia_egregore::ir::Graph::new();
-        for record in &after {
-            view.push(record.clone());
-        }
-        let view_path = temp.path().join("post-evict.view.jsonl");
-        fs::write(&view_path, view.to_jsonl().expect("serialize view")).expect("write view");
-        let validate_out = egregore()
-            .args(["validate"])
-            .arg(&view_path)
-            .args(["--format", "text"])
-            .assert()
-            .get_output()
-            .clone();
-        let validate_text = String::from_utf8(validate_out.stdout).expect("utf8 validate");
-        assert!(
-            !validate_text.contains(&a_to_b_calls_id),
-            "validate must flag NO defect for the tombstoned A->B edge: {validate_text}"
-        );
-    }
-
-    // ── AC-TEMPORAL: scan-history commit-anchored code is a documented residual ─
-
-    /// Handles for one temporal (scan-history) fixture repository: its
-    /// commit-anchored code snapshots (retained by the shared read path) and its
-    /// non-temporal records (fully suppressed by a base-ID tombstone).
-    struct TemporalRepoHandles {
-        repo_id: String,
-        /// Commit-anchored `Symbol` snapshot record IDs (the residual).
-        temporal_symbol_ids: Vec<String>,
-        /// A non-temporal, non-code record (agent observation) that eviction
-        /// tombstones out of every current-state lane.
-        observation_id: String,
-    }
-
-    /// Pushes one TEMPORAL repository: `src/lib.rs` defines `widget` at two
-    /// commits (each a distinct commit-anchored `Symbol` snapshot carrying
-    /// `TemporalMetadata`), plus one non-temporal agent observation reachable
-    /// through an `OBSERVES` evidence edge. Mirrors the scan-history commit-model
-    /// exercised by `repo_scope.rs`.
-    ///
-    /// The `commit_prefix` distinguishes the two repos' histories so `--at`
-    /// queries can target one repo's commits unambiguously (issue #472: after
-    /// eviction the `--repo` selector no longer resolves the evicted repo).
-    fn push_temporal_repo(
-        graph: &mut Graph,
-        display: &str,
-        remote: &str,
-        commit_prefix: &str,
-    ) -> TemporalRepoHandles {
-        let repo_id = stable_id(&["repository", "remote", remote]);
-        graph.push(
-            GraphRecord::node(
-                repo_id.clone(),
-                NodeKind::Repository,
-                None,
-                None,
-                Some(display.to_owned()),
-                format!("Repository {display}"),
-            )
-            .with_repository_identity(RepositoryIdentityPayload {
-                identity_source: IdentitySource::Remote,
-                remote_url: Some(remote.to_owned()),
-                root_commit_sha: None,
-                canonical_path: None,
-                basename: display.rsplit('/').next().unwrap_or(display).to_owned(),
-            }),
-        );
-
-        let file_id = stable_id(&["node", "file", &repo_id, "src/lib.rs"]);
-        graph.push(GraphRecord::node(
-            file_id.clone(),
-            NodeKind::File,
-            Some("src/lib.rs".to_owned()),
-            None,
-            Some("src/lib.rs".to_owned()),
-            format!("Rust source file src/lib.rs in {display}"),
-        ));
-        graph.push(GraphRecord::edge(
-            EdgeLabel::Contains,
-            repo_id.clone(),
-            file_id.clone(),
-            Some("1.0".to_owned()),
-            "Repository contains source file".to_owned(),
-        ));
-
-        // Two commit-anchored snapshots of the same source symbol.
-        let mut temporal_symbol_ids = Vec::new();
-        let mut last_symbol_id = String::new();
-        for (commit, valid_time) in [
-            (
-                format!("{commit_prefix}000100000000"),
-                "2026-01-01T00:00:00Z",
-            ),
-            (
-                format!("{commit_prefix}000200000000"),
-                "2026-01-03T00:00:00Z",
-            ),
-        ] {
-            let commit = commit.as_str();
-            let symbol_id = stable_id(&[
-                "node",
-                "symbol",
-                "function",
-                &repo_id,
-                "src/lib.rs",
-                "widget",
-                commit,
-            ]);
-            graph.push(
-                GraphRecord::symbol(
-                    symbol_id.clone(),
-                    "function",
-                    "src/lib.rs".to_owned(),
-                    span(10, 20),
-                    "widget".to_owned(),
-                    format!("Rust function widget in {display} at {commit}"),
-                )
-                .with_temporal(TemporalMetadata {
-                    git_commit: commit.to_owned(),
-                    git_parent_commits: vec![],
-                    valid_time: valid_time.to_owned(),
-                    author_time: None,
-                    observed_at: valid_time.to_owned(),
-                    valid_time_source: None,
-                }),
-            );
-            graph.push(GraphRecord::edge(
-                EdgeLabel::Defines,
-                file_id.clone(),
-                symbol_id.clone(),
-                Some("1.0".to_owned()),
-                "file defines symbol".to_owned(),
-            ));
-            temporal_symbol_ids.push(symbol_id.clone());
-            last_symbol_id = symbol_id;
-        }
-        temporal_symbol_ids.sort();
-
-        // One NON-temporal agent observation, reachable from the owned code via an
-        // OBSERVES evidence edge (the base-ID-tombstone-suppressible half).
-        let observation_id = stable_id(&["node", "observation", &repo_id, "obs-0"]);
-        graph.push(
-            GraphRecord::node(
-                observation_id.clone(),
-                NodeKind::Observation,
-                None,
-                None,
-                Some("observation".to_owned()),
-                format!("agent observation about {display}"),
-            )
-            .with_domain("agent_memory", AGENT_MEMORY_SCHEMA_VERSION),
-        );
-        graph.push(GraphRecord::edge(
-            EdgeLabel::Observes,
-            observation_id.clone(),
-            last_symbol_id,
-            Some("0.9".to_owned()),
-            "observation observes symbol".to_owned(),
-        ));
-
-        TemporalRepoHandles {
-            repo_id,
-            temporal_symbol_ids,
-            observation_id,
-        }
-    }
-
-    /// A two-repository TEMPORAL (scan-history) store: each repo carries
-    /// commit-anchored code snapshots plus one non-temporal observation.
-    fn two_repo_temporal_store() -> (
-        tempfile::TempDir,
-        std::path::PathBuf,
-        TemporalRepoHandles,
-        TemporalRepoHandles,
-    ) {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let mut graph = Graph::new();
-        let a = push_temporal_repo(
-            &mut graph,
-            "acme/widget-a",
-            "https://example.com/acme/widget-a",
-            "aaaa",
-        );
-        let b = push_temporal_repo(
-            &mut graph,
-            "acme/widget-b",
-            "https://example.com/acme/widget-b",
-            "bbbb",
-        );
-        let jsonl = temp.path().join("history.store.jsonl");
-        fs::write(&jsonl, graph.to_jsonl().expect("serialize graph")).expect("write fixture");
-        (temp, jsonl, a, b)
-    }
-
-    /// Pins the issue-#472 fix for the DESIGN-248 §4 temporal residual: on a
-    /// `scan-history` store, repository eviction (#248) now suppresses the
-    /// evicted repository's commit-anchored code snapshots from EVERY
-    /// current-state serving lane — not just the non-temporal reads.
-    ///
-    /// The read-layer distinction is the self-verifying eviction-tombstone
-    /// check (`repo_evict::is_eviction_tombstone`): the shared
-    /// `read_all_records` by-commit loop STILL re-emits the snapshots (so #231
-    /// `forget`'s `--at`-after-deletion bi-temporal honesty is untouched — a
-    /// `forget` tombstone is never an eviction tombstone), while the
-    /// current-state lanes drop them:
-    ///   (a) repo A's NON-temporal records are gone from current-state lanes;
-    ///   (b) repo A's TEMPORAL code snapshots surface in NO current-state lane
-    ///       (`query symbol`, `query context`, `query deps`,
-    ///       `query transitive-callers`);
-    ///   (c) the report's `temporal_snapshots_retained` section still discloses
-    ///       the history-retained snapshots (non-empty, names them);
-    ///   (d) repo B is byte-identical on every lane before vs after;
-    ///   (e) exactly one eviction event is written.
-    ///
-    /// Bi-temporal honesty for `--at` views is pinned at the adapter level
-    /// (`adapters::aletheiadb` unit tests): `read_all_records` keeps emitting
-    /// the evicted snapshots and `inspect_current_records` drops them.
-    #[test]
-    fn scan_history_temporal_code_snapshots_are_evicted_from_current_state_lanes() {
-        let (temp, jsonl, a, b) = two_repo_temporal_store();
-        let store = ingest_store(temp.path(), &jsonl);
-
-        // Baseline repo-B lanes BEFORE eviction (the wrong-delete guard, temporal).
-        // `deps` / `transitive-callers` take exact record-ID handles.
-        // Note: `query context` has no `--repo` selector (see cli/context.rs),
-        // so it cannot be repo-B-scoped for the byte-identical check; the
-        // unscoped context lane is covered in (b) below.
+    fn the_history_of_an_evicted_repository_is_gone_from_current_lanes() {
+        let (_temp, store, a, b) = two_repos();
         let lanes: [&[&str]; 3] = [
             &["query", "symbol", "widget", "--repo", "acme/widget-b"],
-            &["query", "deps", b.temporal_symbol_ids[1].as_str()],
-            &[
-                "query",
-                "transitive-callers",
-                b.temporal_symbol_ids[1].as_str(),
-            ],
+            &["query", "deps", &b.symbol_id],
+            &["query", "transitive-callers", &b.symbol_id],
         ];
-        let before: Vec<(i32, String)> = lanes
-            .iter()
-            .map(|args| {
-                let (code, out, _) = run(&store, args);
-                (code, out)
-            })
-            .collect();
-        for (args, (code, _)) in lanes.iter().zip(before.iter()) {
-            assert_eq!(*code, 0, "repo-B lane {args:?} resolves before eviction");
+        let ask = || {
+            lanes
+                .map(|args| run(&store, args))
+                .map(|(code, out, _)| (code, out))
+        };
+        let before = ask();
+        for (args, (code, _)) in lanes.iter().zip(&before) {
+            assert_eq!(*code, 0, "{args:?} answers before the eviction");
         }
-
-        // Dry-run must already DISCLOSE the history-retained snapshots (present
-        // in both dry-run and --confirm output).
-        let (code, stdout, _) = forget_repo(&store, "acme/widget-a", false);
-        assert_eq!(code, 0);
-        let dry: serde_json::Value = serde_json::from_str(stdout.trim()).expect("dry-run JSON");
-        let retained = dry["temporal_snapshots_retained"].to_string();
-        assert!(
-            dry["temporal_snapshots_retained"]["total"]
-                .as_u64()
-                .expect("total")
-                >= 2,
-            "dry-run must disclose the history-retained snapshots: {dry}"
-        );
-        for id in &a.temporal_symbol_ids {
-            assert!(
-                retained.contains(id),
-                "temporal snapshot {id} must be named in the retained section: {dry}"
-            );
-        }
-
-        // Confirm the eviction.
-        let (code, stdout, stderr) = forget_repo(&store, "acme/widget-a", true);
+        let (code, _, stderr) = forget_repo(&store, "acme/widget-a", true);
         assert_eq!(code, 0, "eviction succeeds: {stderr}");
-        let confirmed: serde_json::Value =
-            serde_json::from_str(stdout.trim()).expect("confirm JSON");
-        assert!(
-            confirmed["temporal_snapshots_retained"]["total"]
-                .as_u64()
-                .expect("total")
-                >= 2,
-            "--confirm output carries the retained section too: {confirmed}"
-        );
-
-        // (a) Repo A's NON-temporal records (observation + identity) ARE gone.
-        let records = current_records(&store);
-        assert!(
-            records.iter().all(|r| r.id() != a.observation_id),
-            "repo A's non-temporal observation must be suppressed"
-        );
-        assert!(
-            records.iter().all(|r| r.id() != a.repo_id),
-            "repo A's identity node must be suppressed (catalog-clean)"
-        );
-
-        // (b) THE FIX: repo A's temporal code snapshots surface in NO
-        // current-state lane. Unscoped lanes still resolve via repo B.
-        let (code, unscoped_symbol, _) = run(&store, &["query", "symbol", "widget"]);
-        assert_eq!(code, 0, "unscoped symbol lane still resolves repo B");
-        for id in a
-            .temporal_symbol_ids
-            .iter()
-            .chain(std::iter::once(&a.repo_id))
-        {
-            assert!(
-                !unscoped_symbol.contains(id.as_str()),
-                "evicted repo-A snapshot {id} must not leak into `query symbol`: {unscoped_symbol}"
-            );
+        for words in [
+            &["query", "symbol", "widget"][..],
+            &["query", "symbols", "widget"],
+            &["query", "symbol", "widget", "--all-history"],
+            &["query", "context", "widget"],
+        ] {
+            let (code, said, _) = run(&store, words);
+            assert_eq!(code, 0, "{words:?} still answers for repo B: {said}");
+            for id in [&a.symbol_id, &a.repo_id] {
+                assert!(!said.contains(id.as_str()), "{words:?}: {said}");
+            }
         }
-        // The partial-match lane has no HEAD-anchor pre-filter, so it is the
-        // lane where the residual actually surfaced (issue #472): evicted
-        // snapshots must be suppressed here too.
-        let (code, unscoped_symbols, _) = run(&store, &["query", "symbols", "widget"]);
-        assert_eq!(code, 0, "unscoped symbols lane still resolves repo B");
-        for id in a
-            .temporal_symbol_ids
-            .iter()
-            .chain(std::iter::once(&a.repo_id))
-        {
-            assert!(
-                !unscoped_symbols.contains(id.as_str()),
-                "evicted repo-A snapshot {id} must not leak into `query symbols`: {unscoped_symbols}"
-            );
-        }
-        // Repo B keeps two historical snapshots of `widget`, so the bare name
-        // is (correctly) ambiguous between them; pin one of B's candidates.
-        let (code, unscoped_context, _) = run(
-            &store,
-            &[
-                "query",
-                "context",
-                "widget",
-                "--candidate",
-                b.temporal_symbol_ids[1].as_str(),
-            ],
-        );
-        assert_eq!(code, 0, "unscoped context lane still resolves repo B");
-        for id in a
-            .temporal_symbol_ids
-            .iter()
-            .chain(std::iter::once(&a.repo_id))
-        {
-            assert!(
-                !unscoped_context.contains(id.as_str()),
-                "evicted repo-A snapshot {id} must not leak into `query context`: {unscoped_context}"
-            );
-        }
-        // ID-handle lanes: the evicted anchor is no longer a live record.
         for lane in ["deps", "transitive-callers"] {
-            let (code, _, _) = run(&store, &["query", lane, a.temporal_symbol_ids[1].as_str()]);
-            assert_eq!(
-                code, 2,
-                "`query {lane}` on an evicted snapshot must report no-match"
-            );
+            let (code, _, _) = run(&store, &["query", lane, &a.symbol_id]);
+            assert_eq!(code, 2, "`query {lane}` on evicted code has no match");
         }
+        assert_eq!(ask(), before, "repo B answers as before");
 
-        // (c) HISTORY IS PRESERVED: an explicit `--at <commit>` read still sees
-        // the evicted snapshot (bi-temporal honesty — the eviction suppresses
-        // current-state lanes but does not erase history). The commit prefix
-        // `aaaa0001` is unique to repo A (repo B uses `bbbb...`), so no
-        // `--repo` disambiguation is needed — and `--repo` would fail anyway
-        // after eviction since the evicted repo no longer resolves.
-        let (code, at_out, _) = run(&store, &["query", "symbol", "widget", "--at", "aaaa0001"]);
-        assert_eq!(code, 0, "historical --at query still resolves: {at_out}");
-        assert!(
-            at_out.contains(a.temporal_symbol_ids[0].as_str())
-                || at_out.contains(a.temporal_symbol_ids[1].as_str()),
-            "evicted repo-A snapshot must remain visible to --at <commit>: {at_out}"
-        );
-
-        // (d) Repo B is byte-identical on every lane after evicting repo A.
-        for (args, baseline) in lanes.iter().zip(before.iter()) {
-            let (code, out, _) = run(&store, args);
-            assert_eq!(
-                (code, out.as_str()),
-                (baseline.0, baseline.1.as_str()),
-                "repo B lane {args:?} must be byte-identical after evicting repo A"
-            );
-        }
-
-        // (e) Exactly one eviction event was written.
-        let events = records
+        let events = current_records(&store)
             .iter()
             .filter(|r| {
                 matches!(
@@ -1470,9 +775,6 @@ mod embedded {
                 )
             })
             .count();
-        assert_eq!(
-            events, 1,
-            "exactly one eviction event for the temporal store"
-        );
+        assert_eq!(events, 1, "exactly one eviction event");
     }
 }

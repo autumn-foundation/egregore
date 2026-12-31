@@ -938,11 +938,23 @@ fn token_cost_corpus_ids_match_current_identity_epoch() {
 
 // ── eg refresh: attribution is recomputed, never cached ──────────────────────
 
-fn refresh_attribution(root: &Path, cache: &Path, at: &str) -> BTreeMap<String, BTreeSet<String>> {
-    let scan = aletheia_egregore::incremental::scan_repository_incremental_at(root, cache, at)
-        .expect("incremental scan should succeed");
-    let jsonl = scan.graph.to_jsonl().expect("graph should serialize");
-    attribution_by_path(&parse_jsonl(&jsonl))
+#[cfg(feature = "embedded-aletheiadb")]
+/// Attribution after `eg init` into the directory `store`, or after
+/// `eg refresh` when the store is there.
+fn refresh_attribution(root: &Path, store: &Path) -> BTreeMap<String, BTreeSet<String>> {
+    fs::create_dir_all(store).expect("store dir");
+    egregore_bin()
+        .arg("refresh")
+        .arg(root)
+        .arg("--data-dir")
+        .arg(store)
+        .assert()
+        .success();
+    let stored = crate::stored::records(store);
+    let lines = stored
+        .iter()
+        .map(|record| serde_json::to_value(record).expect("JSON"));
+    attribution_by_path(&lines.collect::<Vec<_>>())
 }
 
 /// A package RENAME with byte-identical sources must still re-attribute.
@@ -950,15 +962,16 @@ fn refresh_attribution(root: &Path, cache: &Path, at: &str) -> BTreeMap<String, 
 /// The per-file cache reuses records for unchanged sources, so attribution
 /// cannot be cached alongside them: `crates/alpha/src/lib.rs` does not change
 /// when `crates/alpha/Cargo.toml` renames its package, yet its owner does.
+#[cfg(feature = "embedded-aletheiadb")]
 #[test]
 fn refresh_reattributes_after_manifest_rename_with_unchanged_sources() {
     let temp = tempfile::tempdir().expect("temp dir");
     let repo = temp.path().join("repo");
     fs::create_dir_all(&repo).expect("repo dir");
     write_workspace_fixture(&repo);
-    let cache = temp.path().join("cache.json");
+    let store = temp.path().join("store");
 
-    let before = refresh_attribution(&repo, &cache, FIXED_TIME);
+    let before = refresh_attribution(&repo, &store);
     assert_eq!(
         before.get("crates/alpha/src/lib.rs"),
         Some(&BTreeSet::from(
@@ -979,7 +992,7 @@ fn refresh_reattributes_after_manifest_rename_with_unchanged_sources() {
         "precondition: sources must be byte-identical across the rename"
     );
 
-    let after = refresh_attribution(&repo, &cache, "2026-06-14T00:00:01Z");
+    let after = refresh_attribution(&repo, &store);
     assert_eq!(
         after.get("crates/alpha/src/lib.rs"),
         Some(&BTreeSet::from([
@@ -990,6 +1003,7 @@ fn refresh_reattributes_after_manifest_rename_with_unchanged_sources() {
 }
 
 /// Adding a manifest carves a subtree out of its parent package.
+#[cfg(feature = "embedded-aletheiadb")]
 #[test]
 fn refresh_reattributes_after_manifest_addition_carves_subtree() {
     let temp = tempfile::tempdir().expect("temp dir");
@@ -1006,9 +1020,9 @@ fn refresh_reattributes_after_manifest_addition_carves_subtree() {
             ("sub/src/lib.rs", "pub fn in_sub() -> u32 { 2 }\n"),
         ],
     );
-    let cache = temp.path().join("cache.json");
+    let store = temp.path().join("store");
 
-    let before = refresh_attribution(&repo, &cache, FIXED_TIME);
+    let before = refresh_attribution(&repo, &store);
     assert_eq!(
         before.get("sub/src/lib.rs"),
         Some(&BTreeSet::from(["root@Cargo.toml".to_owned()]))
@@ -1020,7 +1034,7 @@ fn refresh_reattributes_after_manifest_addition_carves_subtree() {
     )
     .expect("manifest written");
 
-    let after = refresh_attribution(&repo, &cache, "2026-06-14T00:00:01Z");
+    let after = refresh_attribution(&repo, &store);
     assert_eq!(
         after.get("sub/src/lib.rs"),
         Some(&BTreeSet::from(["sub@sub/Cargo.toml".to_owned()])),
@@ -1034,17 +1048,18 @@ fn refresh_reattributes_after_manifest_addition_carves_subtree() {
 }
 
 /// A refresh and a full scan of the same tree must agree exactly.
+#[cfg(feature = "embedded-aletheiadb")]
 #[test]
 fn refresh_and_full_scan_agree_on_attribution() {
     let temp = tempfile::tempdir().expect("temp dir");
     let repo = temp.path().join("repo");
     fs::create_dir_all(&repo).expect("repo dir");
     write_workspace_fixture(&repo);
-    let cache = temp.path().join("cache.json");
+    let store = temp.path().join("store");
 
     // Seed the cache, then refresh again so the second run reuses it.
-    let _ = refresh_attribution(&repo, &cache, FIXED_TIME);
-    let refreshed = refresh_attribution(&repo, &cache, FIXED_TIME);
+    let _ = refresh_attribution(&repo, &store);
+    let refreshed = refresh_attribution(&repo, &store);
     let scanned = attribution_by_path(&parse_jsonl(
         &aletheia_egregore::scan_repository_at(&repo, FIXED_TIME)
             .expect("full scan")
@@ -1359,19 +1374,6 @@ fn egregore_bin() -> assert_cmd::Command {
 }
 
 #[cfg(feature = "embedded-aletheiadb")]
-fn ingest_embedded(graph_path: &Path, data_dir: &Path) {
-    egregore_bin()
-        .arg("ingest")
-        .arg(graph_path)
-        .arg("--adapter")
-        .arg("embedded")
-        .arg("--data-dir")
-        .arg(data_dir)
-        .assert()
-        .success();
-}
-
-#[cfg(feature = "embedded-aletheiadb")]
 fn export_store(data_dir: &Path, out: &Path) -> String {
     egregore_bin()
         .arg("export")
@@ -1382,20 +1384,6 @@ fn export_store(data_dir: &Path, out: &Path) -> String {
         .assert()
         .success();
     fs::read_to_string(out).expect("export should be readable")
-}
-
-#[cfg(feature = "embedded-aletheiadb")]
-fn inspect_store_stdout(data_dir: &Path) -> String {
-    let output = egregore_bin()
-        .arg("inspect")
-        .arg("--data-dir")
-        .arg(data_dir)
-        .assert()
-        .success()
-        .get_output()
-        .stdout
-        .clone();
-    String::from_utf8(output).expect("inspect output should be UTF-8")
 }
 
 /// Attribution must survive scan → ingest → export unchanged.
@@ -1412,9 +1400,10 @@ fn crate_attribution_survives_the_store_round_trip() {
     write_workspace_fixture(&repo);
 
     let graph_path = temp.path().join("graph.jsonl");
-    fs::write(&graph_path, scan_jsonl(&repo)).expect("graph written");
+    let graph = aletheia_egregore::scan_repository_at(&repo, FIXED_TIME).expect("scan");
+    fs::write(&graph_path, graph.to_jsonl().expect("JSONL")).expect("graph written");
     let data_dir = temp.path().join("store");
-    ingest_embedded(&graph_path, &data_dir);
+    super::stored::init(&repo, &data_dir, &[]);
 
     let exported = export_store(&data_dir, &temp.path().join("export.jsonl"));
     let exported_attribution = attribution_by_path(&parse_jsonl(&exported));
@@ -1431,47 +1420,6 @@ fn crate_attribution_survives_the_store_round_trip() {
     assert!(
         exported.contains("virtual_manifest_only"),
         "an unattributed reason must survive the round-trip"
-    );
-}
-
-/// Re-ingesting the SAME graph must be idempotent.
-///
-/// `compare_node_record` is full structural equality of the record reconstructed
-/// from the store, so a property written but not read back makes every record
-/// compare unequal and mints a NEW physical version on every re-ingest —
-/// forever, silently, with no validator catching it.
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn reingest_of_attributed_graph_is_idempotent() {
-    let temp = tempfile::tempdir().expect("temp dir");
-    let repo = temp.path().join("repo");
-    fs::create_dir_all(&repo).expect("repo dir");
-    write_workspace_fixture(&repo);
-
-    let graph_path = temp.path().join("graph.jsonl");
-    let jsonl = scan_jsonl(&repo);
-    assert!(
-        jsonl.contains("crate_attribution"),
-        "anti-vacuity: the graph must carry attribution"
-    );
-    fs::write(&graph_path, &jsonl).expect("graph written");
-    let data_dir = temp.path().join("store");
-
-    ingest_embedded(&graph_path, &data_dir);
-    let after_first = inspect_store_stdout(&data_dir);
-    let export_first = export_store(&data_dir, &temp.path().join("export1.jsonl"));
-
-    ingest_embedded(&graph_path, &data_dir);
-    let after_second = inspect_store_stdout(&data_dir);
-    let export_second = export_store(&data_dir, &temp.path().join("export2.jsonl"));
-
-    assert_eq!(
-        after_first, after_second,
-        "a re-ingest of an unchanged graph must write no new physical versions"
-    );
-    assert_eq!(
-        export_first, export_second,
-        "exports must be byte-identical across a re-ingest"
     );
 }
 
@@ -1497,7 +1445,7 @@ fn every_carrying_node_kind_roundtrips_through_the_store() {
     let jsonl = scan_jsonl(&repo);
     fs::write(&graph_path, &jsonl).expect("graph written");
     let data_dir = temp.path().join("store");
-    ingest_embedded(&graph_path, &data_dir);
+    super::stored::init(&repo, &data_dir, &[]);
     let exported = export_store(&data_dir, &temp.path().join("export.jsonl"));
 
     let kinds_in_scan = attributed_kinds(&parse_jsonl(&jsonl));
@@ -2226,33 +2174,6 @@ fn package_scope_answers_identically_with_and_without_sidecar_index() {
     assert_eq!(miss_cold.code, miss_indexed.code);
 }
 
-/// The daemon lane does not carry the field, so the flag is REFUSED there
-/// rather than silently ignored while returning unscoped rows.
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn package_scope_with_daemon_exits_1_unsupported_combination() {
-    let temp = tempfile::tempdir().expect("temp dir");
-    let data_dir = temp.path().join("store");
-    fs::create_dir_all(&data_dir).expect("store dir");
-
-    let run = run_query(&[
-        "query",
-        "symbol",
-        "handle",
-        "--data-dir",
-        data_dir.to_str().unwrap(),
-        "--daemon",
-        "--package",
-        "alpha",
-    ]);
-    assert_eq!(run.code, 1, "stdout: {} stderr: {}", run.stdout, run.stderr);
-    assert!(
-        run.stderr.contains("unsupported_combination"),
-        "the flag must be refused, never silently ignored: {}",
-        run.stderr
-    );
-}
-
 /// A legacy record (produced before issue #117) omits the key entirely — never
 /// `null`, and never a rendered "unattributed" line that would fabricate a
 /// negative fact.
@@ -2610,9 +2531,10 @@ fn package_scoped_query_does_not_mutate_the_store() {
     write_workspace_fixture(&repo);
 
     let graph_path = temp.path().join("graph.jsonl");
-    fs::write(&graph_path, scan_jsonl(&repo)).expect("graph written");
+    let graph = aletheia_egregore::scan_repository_at(&repo, FIXED_TIME).expect("scan");
+    fs::write(&graph_path, graph.to_jsonl().expect("JSONL")).expect("graph written");
     let data_dir = temp.path().join("store");
-    ingest_embedded(&graph_path, &data_dir);
+    super::stored::init(&repo, &data_dir, &[]);
 
     // The embedded store rewrites its own index files under `indexes/`
     // whenever it is OPENED, including for a plain read — pre-existing
@@ -2703,9 +2625,10 @@ fn graph_and_data_dir_agree_under_package_scope() {
     write_workspace_fixture(&repo);
 
     let graph_path = temp.path().join("graph.jsonl");
-    fs::write(&graph_path, scan_jsonl(&repo)).expect("graph written");
+    let graph = aletheia_egregore::scan_repository_at(&repo, FIXED_TIME).expect("scan");
+    fs::write(&graph_path, graph.to_jsonl().expect("JSONL")).expect("graph written");
     let data_dir = temp.path().join("store");
-    ingest_embedded(&graph_path, &data_dir);
+    super::stored::init(&repo, &data_dir, &[]);
 
     let from_graph = run_query(&[
         "query",

@@ -108,15 +108,6 @@ Mutual exclusion (all violations exit `1` with a machine-readable
 - Neither `--at-head` nor `--all-history` can be combined with `--at`/`--as-of`
   (a temporal pin already selects a single-commit corpus).
 
-`eg query symbol` and `eg query file` honor both flags, and refuse the same
-combinations, with `--daemon` (issue #712). The daemon answers at HEAD unless
-`--all-history` is given, so `--at-head` only makes that explicit. Rows carry the
-corpus the daemon reports, so over a store that does not know its HEAD they say
-`single_snapshot`, also with `--at-head`. The daemon returns at most 5,000 rows:
-when more match, each row carries `result_complete: false` and `total_matches`,
-and stderr carries a `daemon_row_limit` diagnostic. A running daemon that is too
-old to support `--all-history` is refused with exit 1, never answered at HEAD.
-
 ## Per-category defaults
 
 - **Current-state code lanes** default to `head_anchored` over a snapshot-bearing
@@ -151,8 +142,7 @@ HEAD row per live symbol plus a `status: "deleted"` row per removed match, like
 `symbol`, and gains the flag pair.
 Issue #767 flipped `task`: its `source_facts` listed every commit version of
 each cited record, deleted ones as if live. It now lists one HEAD row per live
-record plus a `status: "deleted"` row per removed one, and gains the flag pair,
-also with `--daemon`. The flags change `source_facts` only.
+record plus a `status: "deleted"` row per removed one, and gains the flag pair. The flags change `source_facts` only.
 `symbol`, `symbols` and `file` disclose the corpus per NDJSON row rather than on an envelope
 (`file` stamps rows only over a store that carries commit history); the
 inventory lanes that already offered `--at` keep it as `commit_pinned` and reject

@@ -3,6 +3,7 @@
 
 #![cfg(feature = "embedded-aletheiadb")]
 
+mod encryption;
 mod extract;
 mod local;
 mod records;

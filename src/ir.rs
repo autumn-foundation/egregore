@@ -437,7 +437,7 @@ pub struct NodeProvenance {
     /// Wall-clock time the agent observed the fact (RFC 3339).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observed_at: Option<String>,
-    /// Transaction time when the daemon committed the record (RFC 3339).
+    /// Transaction time when the write path committed the record (RFC 3339).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ingested_at: Option<String>,
     /// Extraction confidence `[0.0, 1.0]` (Observation, Decision, Lesson).
@@ -543,7 +543,7 @@ pub enum IdentitySource {
     /// Derived from the root commit SHA (no remote available).
     LocalRootCommit,
     /// Derived from the canonical absolute path (no git or no commits).
-    /// Not stable across machines; unsafe for shared daemon stores.
+    /// Not stable across machines; unsafe for shared stores.
     LocalPath,
     /// Supplied directly by the operator via `--repo-id-override`.
     OperatorOverride,
@@ -1089,11 +1089,11 @@ pub struct LogOccurrenceBucketPayload {
 ///
 /// Evidence links are stored both on the source node (for fast read) and as
 /// graph edges (for traversal). Both representations MUST agree at write time;
-/// the daemon write applier is the enforcement point.
+/// the write path is the enforcement point.
 ///
 /// The target may be specified either by its stable `target_record_id` or by
 /// the `(target_repo_relative_path, target_span, target_git_commit)` triple
-/// when the writer cannot compute the stable hash. The daemon write applier
+/// when the writer cannot compute the stable hash. The write path
 /// resolves the triple at write time.
 ///
 /// Documented in docs/schema/agent-memory.md.
@@ -2042,7 +2042,7 @@ pub enum GraphRecord {
         /// Wall-clock time the agent observed the fact (RFC 3339).
         #[serde(skip_serializing_if = "Option::is_none")]
         observed_at: Option<ThinText>,
-        /// Transaction time when the daemon committed the record (RFC 3339).
+        /// Transaction time when the write path committed the record (RFC 3339).
         #[serde(skip_serializing_if = "Option::is_none")]
         ingested_at: Option<ThinText>,
         /// Extraction confidence `[0.0, 1.0]` (Observation, Decision, Lesson).
@@ -2512,7 +2512,7 @@ impl GraphRecord {
     /// `source_kind` (e.g. `github_pr`, `github_issue`), or `None` for a node
     /// with no attribution and for every non-node record.
     ///
-    /// This is the single classification arm shared by the daemon's in-batch
+    /// This is the single classification arm shared by the write path's in-batch
     /// `source_kind` resolution and the offline `eg validate` reviewer-identity
     /// parity check (issue #369), so the two can never drift on how one record's
     /// attribution is read.
@@ -2526,16 +2526,16 @@ impl GraphRecord {
 
     /// Resolves a record ID's importer `source_kind` within one record batch by
     /// last-write-wins over forward order — equivalently, the first match in
-    /// reverse order — the EXACT semantics of the daemon's in-batch
-    /// `lookup_node_source_kind` reverse scan (`src/daemon.rs`).
+    /// reverse order — the EXACT semantics of the write path's in-batch
+    /// `lookup_node_source_kind` reverse scan (`src/memory_rules.rs`).
     ///
     /// The outer `Option` distinguishes "a record with this id exists in the
-    /// batch" (`Some`) from "no record with this id" (`None`, which the daemon
+    /// batch" (`Some`) from "no record with this id" (`None`, which the write path
     /// resolves through its store `read_back` fallback). The inner `Option` is
     /// the matched record's [`source_kind_ref`](Self::source_kind_ref): a
     /// trailing record whose attribution is absent (a node with no `source_kind`,
     /// or any non-node record sharing the id) resolves to `Some(None)` and thus
-    /// SHADOWS an earlier attribution — matching the daemon exactly (issue #369).
+    /// SHADOWS an earlier attribution — matching the write path exactly (issue #369).
     #[must_use]
     pub fn resolve_source_kind_in_batch<'a>(
         id: &str,
@@ -2551,8 +2551,8 @@ impl GraphRecord {
     /// Returns this record's resolved node kind: a node's [`NodeKind`], or `None`
     /// for every non-node record (an `Edge` or `Tombstone`).
     ///
-    /// This is the single classification arm shared by the daemon's in-batch
-    /// node-kind resolution (`lookup_node_kind`, `src/daemon.rs`) and the offline
+    /// This is the single classification arm shared by the write path's in-batch
+    /// node-kind resolution (`lookup_node_kind`, `src/memory_rules.rs`) and the offline
     /// `eg validate` kind gates (issue #391), so the two can never drift on how
     /// one record's kind is read: a non-node record sharing an id resolves to
     /// `None` and thus shadows an earlier node.
@@ -2566,15 +2566,15 @@ impl GraphRecord {
 
     /// Resolves a record ID's node kind within one record batch by last-write-wins
     /// over forward order — equivalently, the first match in reverse order — the
-    /// EXACT semantics of the daemon's in-batch `lookup_node_kind` reverse scan
-    /// (`src/daemon.rs`).
+    /// EXACT semantics of the write path's in-batch `lookup_node_kind` reverse scan
+    /// (`src/memory_rules.rs`).
     ///
     /// The outer `Option` distinguishes "a record with this id exists in the
-    /// batch" (`Some`) from "no record with this id" (`None`, which the daemon
+    /// batch" (`Some`) from "no record with this id" (`None`, which the write path
     /// resolves through its store `read_back` fallback). The inner `Option` is the
     /// matched record's [`node_kind_ref`](Self::node_kind_ref): a trailing non-node
     /// record sharing the id resolves to `Some(None)` and thus SHADOWS an earlier
-    /// node kind — matching the daemon exactly (issue #391).
+    /// node kind — matching the write path exactly (issue #391).
     #[must_use]
     pub fn resolve_node_kind_in_batch(id: &str, records: &[Self]) -> Option<Option<NodeKind>> {
         records
@@ -3213,8 +3213,8 @@ impl GraphRecord {
     /// ID and the code-graph schema version, this mints a `project:v1:` ID and
     /// [`PROJECT_SCHEMA_VERSION`] so the edge serializes under the project domain.
     /// Project-graph consumers (which filter on the `project:v1:` prefix) and the
-    /// daemon project-edge validator only see edges that carry this identity. The
-    /// ID is derived solely from `(label, source, target)`, matching the daemon's
+    /// project-edge check only see edges that carry this identity. The
+    /// ID is derived solely from `(label, source, target)`, matching the write path's
     /// synthesized project-edge ID scheme, so it stays byte-identical across runs.
     #[must_use]
     pub fn project_edge(
@@ -5428,12 +5428,12 @@ impl EdgeLabel {
     /// `evidence_links` entry, or `None` when the relation puts no limit on
     /// its source kind (issue #549).
     ///
-    /// This is the one table both the daemon write gate
+    /// This is the one table both the write path
     /// (`validate_evidence_endpoint_constraints`) and the offline `eg validate`
     /// evidence-link gate read, so the two can never disagree about which
     /// source kinds a relation allows. It follows the FROM-kind column of
     /// `docs/schema/agent-memory.md` §6a; `ValidatedBy`, `ProducedPatch` and
-    /// `TouchedFile` also admit the legacy and verification kinds the daemon
+    /// `TouchedFile` also admit the legacy and verification kinds the write path
     /// has always accepted. The match has no wildcard arm, so a new label
     /// fails to compile until it is classified (#247).
     #[must_use]

@@ -121,7 +121,7 @@ pub fn resolve_drift_target<'a>(
 /// `resolve_drift_target` performs up to three linear scans of `records` per
 /// call (the `DriftsFrom` edge lookup, the target's temporal-version check,
 /// and the version-matching scan). Calling it once per row — as `eg query
-/// context`, the daemon's `observations_for_symbol`, and the MCP
+/// context`, the write path's `observations_for_symbol`, and the MCP
 /// `symbol_context` tool all do when rendering a symbol's full drift history —
 /// makes rendering O(D×N) for D drift rows over N total records; a long-lived
 /// symbol's drift history over a large `scan-history` store can make that

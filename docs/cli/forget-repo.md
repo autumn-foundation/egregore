@@ -46,9 +46,9 @@ eg forget-repo widget --data-dir .egregore --reason "x"         # ambiguous_repo
 | `--transaction-time` | Fixed RFC 3339 instant for deterministic output; defaults to now. |
 | `--confirm` | Perform the eviction. **Dry-run is the default** — without this flag the command is strictly read-only, takes no write lease, and mutates nothing. |
 
-`--confirm` needs exclusive store access (the ordinary embedded write lease); a
-running daemon holding the lease is refused with `store_contended`. Dry-run reads
-a throwaway snapshot copy and never takes the lease.
+`--confirm` writes, so no other process may have the store open
+([embedded-concurrency.md](embedded-concurrency.md)); a dry run reads a private
+copy.
 
 ## Exit codes
 
@@ -217,15 +217,8 @@ erase history. A re-ingest of the evicted repository revives its records under
 latest-write-wins (the eviction tombstone is superseded).
 
 **The retained snapshots are disclosed, never silent.** Every plan and report —
-dry-run and `--confirm` alike — carries a `temporal_snapshots_retained` section
-enumerating (count + representative record IDs) exactly the commit-anchored code
-records retained for history views. On a non-temporal store the section is empty.
+dry-run and `--confirm` alike — carries a `temporal_snapshots_retained` section, which is always empty: the commits go too.
 
 Read-only in dry-run, redaction-safe (record IDs, domains, kinds, handles,
 counts, and the redacted reason/actor only), deterministic and byte-identical
 across runs.
-
-## A store of the new kind
-
-`--data-dir` can name a store that `eg serve --engine` made. The commits go too: see
-[`docs/schema/lanes.md`](../schema/lanes.md#forget-repo).

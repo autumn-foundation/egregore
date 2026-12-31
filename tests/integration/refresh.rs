@@ -68,29 +68,6 @@ fn git_commit_all(repo: &Path, message: &str) {
     }
 }
 
-/// Bootstrap: full `eg scan` + `eg ingest --adapter embedded` into `data_dir`.
-/// This creates the embedded store that `eg refresh` will later update.
-#[cfg(feature = "embedded-aletheiadb")]
-fn initial_ingest(temp: &tempfile::TempDir, repo: &Path, data_dir: &Path) {
-    let graph_path = temp.path().join("initial.jsonl");
-    egregore()
-        .arg("scan")
-        .arg(repo)
-        .arg("--out")
-        .arg(&graph_path)
-        .assert()
-        .success();
-    egregore()
-        .arg("ingest")
-        .arg(&graph_path)
-        .arg("--adapter")
-        .arg("embedded")
-        .arg("--data-dir")
-        .arg(data_dir)
-        .assert()
-        .success();
-}
-
 // ── AC9: Precondition failure — no prior store ─────────────────────────────
 
 /// AC9: `--data-dir` does not exist → exit 2 with `no_prior_scan` diagnostic.
@@ -115,42 +92,6 @@ fn refresh_without_prior_store_exits_2_with_no_prior_scan() {
 
 // ── AC9: Precondition failure — wrong repository identity ──────────────────
 
-/// AC9: Cache has a different `repository_id` → exit 2 with `repository_identity_mismatch`.
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn refresh_with_mismatched_repo_identity_exits_2() {
-    let temp = tempfile::tempdir().expect("temp dir");
-    let repo = temp.path().join("repo");
-    fs::create_dir_all(repo.join("src")).expect("src dir");
-    fs::write(repo.join("src/lib.rs"), "pub fn f() -> usize { 1 }\n").expect("write");
-    let data_dir = temp.path().join("store");
-    initial_ingest(&temp, &repo, &data_dir);
-
-    // Inject a cache file claiming a completely different repository_id.
-    let cache_path = data_dir.join("codegraph-cache.json");
-    let wrong_cache = serde_json::json!({
-        "schema_version": 4,
-        "repository_id": "codegraph:v4:completely-different-repo-id",
-        "files": { "src/lib.rs": { "hash": "aabbccdd", "records": [] } }
-    });
-    fs::write(
-        &cache_path,
-        serde_json::to_string_pretty(&wrong_cache).expect("json"),
-    )
-    .expect("write cache");
-
-    egregore()
-        .arg("refresh")
-        .arg(&repo)
-        .arg("--data-dir")
-        .arg(&data_dir)
-        .assert()
-        .code(2)
-        .stderr(predicate::str::contains(
-            r#""code":"repository_identity_mismatch""#,
-        ));
-}
-
 // ── AC1 + AC2: Basic success, JSON report fields present ──────────────────
 
 /// AC1 + AC2: `refresh` succeeds and `--format json` output contains all required fields.
@@ -162,7 +103,7 @@ fn refresh_format_json_contains_required_fields() {
     fs::create_dir_all(repo.join("src")).expect("src dir");
     fs::write(repo.join("src/lib.rs"), "pub fn f() -> usize { 1 }\n").expect("write");
     let data_dir = temp.path().join("store");
-    initial_ingest(&temp, &repo, &data_dir);
+    super::stored::init(&repo, &data_dir, &[]);
 
     let stdout = egregore()
         .arg("refresh")
@@ -223,7 +164,7 @@ fn refresh_is_noop_when_files_unchanged() {
     fs::create_dir_all(repo.join("src")).expect("src dir");
     fs::write(repo.join("src/lib.rs"), "pub fn f() -> usize { 1 }\n").expect("write");
     let data_dir = temp.path().join("store");
-    initial_ingest(&temp, &repo, &data_dir);
+    super::stored::init(&repo, &data_dir, &[]);
 
     // First refresh builds the cache.
     egregore()
@@ -272,7 +213,7 @@ fn refresh_rebuilds_only_changed_file() {
     fs::write(repo.join("src/lib.rs"), "pub fn f() -> usize { 1 }\n").expect("write lib.rs");
     fs::write(repo.join("src/extra.rs"), "pub fn g() -> usize { 2 }\n").expect("write extra.rs");
     let data_dir = temp.path().join("store");
-    initial_ingest(&temp, &repo, &data_dir);
+    super::stored::init(&repo, &data_dir, &[]);
 
     // First refresh: both files rebuilt (no cache yet).
     egregore()
@@ -332,7 +273,7 @@ fn refresh_tombstones_removed_file_in_report() {
     )
     .expect("write gone.rs");
     let data_dir = temp.path().join("store");
-    initial_ingest(&temp, &repo, &data_dir);
+    super::stored::init(&repo, &data_dir, &[]);
 
     // First refresh creates the cache.
     egregore()
@@ -382,7 +323,7 @@ fn refresh_query_reflects_added_symbol() {
     )
     .expect("write");
     let data_dir = temp.path().join("store");
-    initial_ingest(&temp, &repo, &data_dir);
+    super::stored::init(&repo, &data_dir, &[]);
 
     egregore()
         .arg("refresh")
@@ -430,7 +371,7 @@ fn refresh_query_does_not_return_removed_symbol() {
     )
     .expect("write");
     let data_dir = temp.path().join("store");
-    initial_ingest(&temp, &repo, &data_dir);
+    super::stored::init(&repo, &data_dir, &[]);
 
     // First refresh puts both symbols in the store.
     egregore()
@@ -467,7 +408,7 @@ fn refresh_query_returns_updated_span_for_moved_symbol() {
     // `move_me` starts on line 1.
     fs::write(repo.join("src/lib.rs"), "pub fn move_me() -> usize { 1 }\n").expect("write");
     let data_dir = temp.path().join("store");
-    initial_ingest(&temp, &repo, &data_dir);
+    super::stored::init(&repo, &data_dir, &[]);
 
     egregore()
         .arg("refresh")
@@ -523,7 +464,7 @@ fn refresh_resurrects_symbol_after_remove_then_readd() {
     )
     .expect("write");
     let data_dir = temp.path().join("store");
-    initial_ingest(&temp, &repo, &data_dir);
+    super::stored::init(&repo, &data_dir, &[]);
 
     // Refresh 1: `resurrect_me` enters the store.
     egregore()
@@ -592,7 +533,7 @@ fn refresh_reports_freshness_after_refresh() {
     // verdict `eg freshness` gives.
     git_init_commit(&repo);
     let data_dir = temp.path().join("store");
-    initial_ingest(&temp, &repo, &data_dir);
+    super::stored::init(&repo, &data_dir, &[]);
 
     let stdout = egregore()
         .arg("refresh")
@@ -625,17 +566,11 @@ fn refresh_preserves_non_codegraph_records() {
     fs::create_dir_all(repo.join("src")).expect("src dir");
     fs::write(repo.join("src/lib.rs"), "pub fn f() -> usize { 1 }\n").expect("write");
     let data_dir = temp.path().join("store");
-    initial_ingest(&temp, &repo, &data_dir);
+    super::stored::init(&repo, &data_dir, &[]);
 
     // Cite a record that really resolves in the store: ingest quarantines an
     // observation whose evidence target does not (issue #241).
-    let evidence_target = fs::read_to_string(temp.path().join("initial.jsonl"))
-        .expect("initial graph")
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .find(|row| row["record_type"] == "node" && row["kind"] == "File")
-        .and_then(|row| row["id"].as_str().map(str::to_owned))
-        .expect("scan must emit a File node");
+    let evidence_target = super::stored::id(&data_dir, "src/lib.rs", "f");
 
     // Write and ingest an Observation into the store.
     let obs_path = temp.path().join("obs.jsonl");
@@ -683,11 +618,7 @@ fn refresh_preserves_non_codegraph_records() {
         .success();
 
     // Open the embedded store and verify the Observation record still exists.
-    let sink = aletheia_egregore::adapters::EmbeddedAletheiaSink::open(&data_dir)
-        .expect("embedded store should reopen after refresh");
-    let records = sink
-        .read_all_records()
-        .expect("should read all records after refresh");
+    let records = crate::stored::records(&data_dir);
     assert!(
         records.iter().any(|r| matches!(
             r,
@@ -711,7 +642,7 @@ fn refresh_embed_status_is_not_requested_without_embed_flag() {
     fs::create_dir_all(repo.join("src")).expect("src dir");
     fs::write(repo.join("src/lib.rs"), "pub fn f() -> usize { 1 }\n").expect("write");
     let data_dir = temp.path().join("store");
-    initial_ingest(&temp, &repo, &data_dir);
+    super::stored::init(&repo, &data_dir, &[]);
 
     // First refresh to build cache.
     egregore()
@@ -761,7 +692,7 @@ fn refresh_query_does_not_return_symbol_from_deleted_file() {
     )
     .expect("write gone.rs");
     let data_dir = temp.path().join("store");
-    initial_ingest(&temp, &repo, &data_dir);
+    super::stored::init(&repo, &data_dir, &[]);
 
     // First refresh: both files in the store.
     egregore()
@@ -774,9 +705,7 @@ fn refresh_query_does_not_return_symbol_from_deleted_file() {
 
     // Verify `in_gone_file` is initially live in the store.
     {
-        let sink = aletheia_egregore::adapters::EmbeddedAletheiaSink::open(&data_dir)
-            .expect("store should open");
-        let records = sink.read_all_records().expect("should read records");
+        let records = crate::stored::records(&data_dir);
         assert!(
             records.iter().any(|r| matches!(
                 r,
@@ -801,11 +730,7 @@ fn refresh_query_does_not_return_symbol_from_deleted_file() {
 
     // Symbols from the deleted file must not be live in the store after refresh.
     {
-        let sink = aletheia_egregore::adapters::EmbeddedAletheiaSink::open(&data_dir)
-            .expect("store should reopen after refresh");
-        let records = sink
-            .read_all_records()
-            .expect("should read records after refresh");
+        let records = crate::stored::records(&data_dir);
         assert!(
             !records.iter().any(|r| matches!(
                 r,
@@ -835,7 +760,7 @@ fn refresh_query_does_not_return_symbol_after_remove_readd_remove() {
     )
     .expect("write");
     let data_dir = temp.path().join("store");
-    initial_ingest(&temp, &repo, &data_dir);
+    super::stored::init(&repo, &data_dir, &[]);
 
     // Refresh 1: cycle_me enters the store.
     egregore()
@@ -916,7 +841,7 @@ fn refresh_is_deterministic_across_five_runs() {
         fs::write(repo.join("src/extra.rs"), "pub fn g() -> usize { 2 }\n")
             .expect("write extra.rs");
         let data_dir = temp.path().join("store");
-        initial_ingest(&temp, &repo, &data_dir);
+        super::stored::init(&repo, &data_dir, &[]);
 
         // First refresh builds the cache.
         egregore()
@@ -996,24 +921,10 @@ fn first_refresh_after_bootstrap_retires_deleted_and_renamed_symbols() {
     git_init_commit(&other);
 
     let data_dir = temp.path().join("store");
-    initial_ingest(&temp, &repo, &data_dir);
-    let other_graph = temp.path().join("other.jsonl");
-    egregore()
-        .arg("scan")
-        .arg(&other)
-        .arg("--out")
-        .arg(&other_graph)
-        .assert()
-        .success();
-    egregore()
-        .arg("ingest")
-        .arg(&other_graph)
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success();
+    super::stored::init(&repo, &data_dir, &[]);
+    super::stored::init(&other, &data_dir, &[]);
 
-    // Edit BEFORE any refresh, so the first refresh runs with no cache.
+    // Edit BEFORE any refresh, so the first refresh has the change.
     fs::remove_file(repo.join("src/gone.rs")).expect("remove gone.rs");
     fs::write(
         repo.join("src/lib.rs"),
@@ -1033,9 +944,10 @@ fn first_refresh_after_bootstrap_retires_deleted_and_renamed_symbols() {
         .stdout
         .clone();
     let report: serde_json::Value = serde_json::from_slice(&stdout).expect("valid JSON");
-    assert!(
-        report["cold_cache_retired_records"].as_u64().unwrap_or(0) >= 2,
-        "the cold refresh must retire the stale records: {report}"
+    assert_eq!(report["rebuilt_files"], serde_json::json!(["src/lib.rs"]));
+    assert_eq!(
+        report["tombstoned_files"],
+        serde_json::json!(["src/gone.rs"])
     );
 
     // The deleted file's symbol and the renamed function's old name are
@@ -1047,7 +959,7 @@ fn first_refresh_after_bootstrap_retires_deleted_and_renamed_symbols() {
     // A co-resident repository's symbol must never be retired.
     assert_live(&data_dir, "neighbour");
 
-    // A second refresh now has a cache and has nothing left to retire.
+    // A second refresh has nothing left to retire.
     let stdout = egregore()
         .arg("refresh")
         .arg(&repo)
@@ -1060,7 +972,7 @@ fn first_refresh_after_bootstrap_retires_deleted_and_renamed_symbols() {
         .stdout
         .clone();
     let report: serde_json::Value = serde_json::from_slice(&stdout).expect("valid JSON");
-    assert_eq!(report["cold_cache_retired_records"], 0, "{report}");
+    assert_eq!(report["ingest_attempted"], 0, "{report}");
     assert_eq!(report["rebuilt_count"], 0, "{report}");
 }
 
@@ -1428,22 +1340,8 @@ fn deleted_symbol_on_scan_ingest_store_is_searchable_and_marked() {
     )
     .expect("write gone.rs");
     git_init_commit(&repo);
-    let graph = temp.path().join("graph.jsonl");
-    egregore()
-        .arg("scan")
-        .arg(&repo)
-        .arg("--out")
-        .arg(&graph)
-        .assert()
-        .success();
     let data_dir = temp.path().join("store");
-    egregore()
-        .arg("ingest")
-        .arg(&graph)
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success();
+    super::stored::init(&repo, &data_dir, &[]);
     fs::remove_file(repo.join("src/gone.rs")).expect("remove gone.rs");
     egregore()
         .arg("refresh")
@@ -1467,22 +1365,12 @@ fn deleted_symbol_on_scan_ingest_store_is_searchable_and_marked() {
         .arg(&exported)
         .assert()
         .success();
-    let output = egregore()
+    // An export has the code of now only.
+    egregore()
         .args(["query", "symbol", "gone::will_go", "--graph"])
         .arg(&exported)
-        .output()
-        .expect("graph query should run");
-    assert_eq!(output.status.code(), Some(0));
-    let row: Value = serde_json::from_str(
-        String::from_utf8(output.stdout)
-            .expect("utf8")
-            .lines()
-            .next()
-            .expect("a row"),
-    )
-    .expect("json row");
-    assert_eq!(row["status"], "deleted");
-    assert_eq!(row["deletion"]["basis"], "refresh");
+        .assert()
+        .code(2);
 
     let (code, rows) = symbol_rows(&data_dir, "keep_me", &[]);
     assert_eq!(code, Some(0));

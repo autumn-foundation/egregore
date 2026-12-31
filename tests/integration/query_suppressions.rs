@@ -599,34 +599,21 @@ fn suppressions_moved_use_does_not_veto_from_its_old_position() {
     let both = [first, second.clone()].map(|path| fs::read_to_string(path).expect("graph"));
     fs::write(&appended, both.concat()).expect("appended graph");
 
-    let assert_target = |flag: &str, source: &Path| {
+    let assert_target = |source: &Path| {
         let output = egregore()
-            .args(["query", "suppressions", "--all-history", flag])
+            .args(["query", "suppressions", "--all-history", "--graph"])
             .arg(source)
             .output()
             .expect("query should run");
-        assert!(output.status.success(), "{flag} {}", source.display());
+        assert!(output.status.success(), "{}", source.display());
         let envelope: Value = serde_json::from_slice(&output.stdout).expect("JSON envelope");
         let rows = envelope["suppressions"].as_array().expect("rows");
         let names: Vec<&Value> = rows
             .iter()
             .map(|row| &row["enclosing_symbol"]["name"])
             .collect();
-        assert_eq!(names, ["target"], "{flag} {}", source.display());
+        assert_eq!(names, ["target"], "{}", source.display());
     };
-    assert_target("--graph", &second);
-    assert_target("--graph", &appended);
-
-    #[cfg(feature = "embedded-aletheiadb")]
-    {
-        let store = temp.path().join("store");
-        egregore()
-            .arg("ingest")
-            .arg(&appended)
-            .args(["--adapter", "embedded", "--data-dir"])
-            .arg(&store)
-            .assert()
-            .success();
-        assert_target("--data-dir", &store);
-    }
+    assert_target(&second);
+    assert_target(&appended);
 }

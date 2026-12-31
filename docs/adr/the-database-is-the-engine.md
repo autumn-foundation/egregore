@@ -5,13 +5,12 @@
 Accepted, 2026-12-27. Mark asked for it: use the cursors and property indexes
 of AletheiaDB 0.6, and stop doing in Egregore what the database does.
 
-Steps 1 to 5 of the plan are built: [the new store](../schema/store.md),
-[its extractor](../schema/extractor.md), [the tools](../schema/tools.md) and
-[one service](../cli/serve.md#one-service---engine). Step 6 has its
-groups, [every lane but a few, and the audits](../schema/lanes.md#lanes-that-refuse-the-new-store).
-When step 7 is done, this replaces ADRs 0009, 0013, 0015, 0016, 0020, 0024, 0025 and
-0026, and the daemon half of ADR 0003. Those ADRs make whole-store reads
-cheaper. This one removes the whole-store reads.
+All seven steps are built: [the store](../schema/store.md), [its extractor](../schema/extractor.md),
+[the tools](../schema/tools.md), [one service](../cli/serve.md) and
+[the lanes and audits](../schema/lanes.md). The old adapter, the daemon and the delta code of the
+store are gone. This replaces ADRs 0013, 0020, 0023, 0024, 0025 and 0026, and the daemon half of ADR
+0003. ADRs 0009, 0015 and 0016 still hold for the graph files of `eg scan-history`. Those ADRs make
+whole-store reads cheaper. This one removes the whole-store reads.
 
 ## Context
 

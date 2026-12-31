@@ -26,7 +26,8 @@ mod failure_history_tests {
     };
     use aletheia_egregore::{
         EdgeLabel, EvidenceLink, GraphRecord, NodeKind, SourceSpan,
-        mcp::{EgregoreMcpServer, FailureHistoryArgs, tool_failure_history_from_records},
+        evidence_answers::tool_failure_history_from_records,
+        mcp::{EgregoreMcpServer, FailureHistoryArgs},
     };
     use rmcp::handler::server::wrapper::Parameters;
     use serde_json::Value;

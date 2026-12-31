@@ -757,48 +757,6 @@ fn cli_head_anchors_the_caller_walk_by_default() {
     );
 }
 
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn cli_data_dir_matches_graph_answer() {
-    let f = seed();
-    // The embedded sink rejects an edge to a missing node, so drop the drift
-    // that targets the absent `gone` symbol (and its DRIFTS_FROM edge).
-    let gone = sym_id("src/lib.rs", "gone");
-    let gone_drift = &f.drifts[4];
-    let mut graph = Graph::new();
-    for record in f.graph.records() {
-        let dangling = match record {
-            GraphRecord::Edge { target, .. } => *target == gone,
-            _ => record.id() == gone_drift,
-        };
-        if !dangling {
-            graph.push(record.clone());
-        }
-    }
-    let (temp, path) = write_graph(&graph);
-    let data_dir = temp.path().join("store");
-    eg().arg("ingest")
-        .arg(&path)
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success();
-
-    let (code, from_graph) = cli(&path, &[]);
-    assert_eq!(code, 0, "{from_graph}");
-    let output = eg()
-        .args(["query", "drift-reach", "--data-dir"])
-        .arg(&data_dir)
-        .output()
-        .expect("run eg");
-    assert_eq!(output.status.code(), Some(0));
-    assert_eq!(
-        String::from_utf8(output.stdout).unwrap(),
-        from_graph,
-        "--graph and --data-dir must agree byte for byte"
-    );
-}
-
 /// Regression (Codex review on #530): over a HEAD-anchored walk, an ID's
 /// non-HEAD versions must not speak for it. The stale c1 version of `target`
 /// (line 40) is written AFTER the HEAD version (line 1), so a last-wins pick

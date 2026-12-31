@@ -23,11 +23,9 @@ eg audit evidence-pack verify pack.json            # exit 0 clean, 1 defect, 2 l
 ## Shortest end-to-end workflow
 
 ```powershell
-eg scan . --out graph.jsonl                 # current structure (public API, docs, deltas source)
-eg scan-history . --out history.graph.jsonl # commit history: commits, valid times, authorship
+eg init . --data-dir .egregore              # the code and the commit history
 eg import github <owner/repo> --out gh.jsonl # PR Tasks (#333), Reviews, external links
-cat graph.jsonl history.graph.jsonl gh.jsonl > all.graph.jsonl
-eg ingest all.graph.jsonl --adapter embedded --data-dir .egregore
+eg ingest gh.jsonl --adapter embedded --data-dir .egregore
 eg audit evidence-pack assemble --control CC8.1 \
   --from <T0> --to <T1> --data-dir .egregore > pack.json
 ```

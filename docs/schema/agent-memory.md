@@ -6,15 +6,13 @@ requires a schema version bump. The `schema_version` field on every record is
 the enforcement point.
 
 **Source of truth:** This document. `src/ir.rs` (node kinds, edge labels, ID
-functions) and `src/daemon.rs` (write applier validation) must conform to it.
+functions) must conform to it.
 
 **Related documents:**
-- Wire contract: [`docs/schema/daemon-api.md`](daemon-api.md)
 - Agent actions and patch artifacts: [`docs/schema/agent-actions.md`](agent-actions.md)
 - Semantic drift domain: [`docs/schema/semantic-drift.md`](semantic-drift.md)
 - Code-graph schema: [`docs/prd/0001-codebase-knowledge-graph.md`](../prd/0001-codebase-knowledge-graph.md)
 - Vision PRD: [`docs/prd/0000-egregore-vision.md`](../prd/0000-egregore-vision.md)
-- Daemon design: [`docs/plans/2026-05-17-egregore-daemon-design.md`](../plans/2026-05-17-egregore-daemon-design.md)
 
 ---
 
@@ -36,11 +34,6 @@ Preference-promotion records live in the authorization-derived
 [`user_context`](user-context.md) domain. Agent-memory observations may supply
 evidence for `PromoteCandidate` records, but they do not become durable policy
 without an approved user-context decision.
-
-Existing in-store `Agent` and `AgentSession` records emitted by the daemon
-before this schema was published are declared `schema_version: 1`
-retroactively — the field set the daemon was already writing is the field set
-this document now codifies.
 
 ---
 
@@ -70,7 +63,7 @@ these fields.
 | `agent_kind` | enum string | all agent-memory nodes | See additive enum below. |
 | `session_id` | string | all agent-memory nodes | Identifies the agent session that produced the record. |
 | `observed_at` | RFC 3339 | all agent-memory nodes | Wall-clock time the agent observed the fact. |
-| `ingested_at` | RFC 3339 | all agent-memory nodes | Transaction time: when the daemon committed the record. |
+| `ingested_at` | RFC 3339 | all agent-memory nodes | Transaction time: when the record was written. |
 | `confidence` | float string `[0.0, 1.0]` | `Observation`, `Decision`, `Lesson` | Omitted for purely-derived shapes (`ToolCall`, etc.). |
 | `source_handle` | string (path or hash) | when upstream artifact exists | The artifact path or hash the record was extracted from. |
 | `redaction_policy_version` | string | when any field passed through redaction | Reserved by this schema; populated once issue #4 ships. |
@@ -99,7 +92,7 @@ schema version bump):
 
 All `NodeKind` enum variants must appear in this table or in the code-graph
 schema (`docs/prd/0001-codebase-knowledge-graph.md`). The exhaustive `match`
-in `tests/daemon.rs::all_node_kinds_have_documented_schema` enforces this at
+in `tests/integration/schema_docs.rs::all_node_kinds_have_documented_schema` enforces this at
 compile time.
 
 ### 4a — Agent-memory nodes (full schema, this slice)
@@ -127,7 +120,7 @@ compile time.
 | `schema_version` | `1` | yes | |
 | `name` | string | yes | Set to `agent_id`. |
 | `summary` | string | yes | `Agent {agent_id} ({agent_kind}) scoped to {project_scope}` |
-| provenance fields | see §3 | — | Carried at registration via the daemon's `POST /v1/agents/register` envelope. |
+| provenance fields | see §3 | — |  |
 
 The `display_summary` field (human-readable version of the structured summary)
 is preserved as the `summary` field value for backward read compatibility.
@@ -187,22 +180,13 @@ is never tombstoned, so the act of forgetting stays citable. See
 | `valid_time_source` | `"inferred_from_transaction_time"` | yes | |
 | `redaction_policy_version` | string | when redacted | See §3. |
 
-Daemon ingest constraints (issue #331): the daemon HTTP write path and the CLI
-ingest validator enforce one identical `Retraction` contract. Both accept a
-`Retraction` under the `agent_memory:v1:` namespace against the required-field
-set above (it is exempt from the generic `agent_kind`/`session_id`/`observed_at`/
-`ingested_at` provenance fields and from the Observation-only
-`confidence`/`evidence_links`). Two ingest-time invariants apply beyond the field
-set:
+`eg forget` writes these records (issue #331). They keep two rules:
 
 * **Deterministic ID.** The node `id` must equal
   `["node", "retraction", source_handle]` hashed under `agent_memory:v1:` (the
-  same value `eg forget` mints). A mismatch is rejected.
-* **Tombstone pairing.** A `Retraction` is accepted only when a tombstone whose
-  `deleted_id` equals its `source_handle` is present in the same ingest batch or
-  already persisted in the store. A lone `Retraction` is rejected with a
-  machine-readable diagnostic naming the missing tombstone handle; the daemon
-  never synthesizes the tombstone (prevention at ingest, repair via `eg forget`).
+  same value `eg forget` mints).
+* **Tombstone pairing.** A tombstone whose `deleted_id` equals the `source_handle` goes
+  with it. `eg forget` completes a retraction that has none.
 
 The record shape itself is unchanged.
 
@@ -396,7 +380,7 @@ producer.
 | `CommandEvidence` | Command output or terminal evidence. |
 
 Adding a new reserved kind requires updating this table and the compile-time
-conformance test in `tests/integration/daemon.rs`.
+conformance test in `tests/integration/schema_docs.rs`.
 
 ---
 
@@ -410,20 +394,9 @@ write time:
    fast single-record reads without traversal.
 2. **Graph edge** — for traversal queries (e.g. `eg query context X`).
 
-The daemon write applier is the enforcement point. When a node with
-`evidence_links` is ingested, the applier MUST:
-- Verify that each `target_record_id` exists in the store (by read-back).
-- Reject the write with `unresolved_evidence_target` (HTTP 422) if any target
-  is missing.
-- Emit a corresponding graph edge for each link.
-
-Every other ingest emits the same edge (issue #550): `eg ingest` with the
-dry-run, embedded or chunked adapter builds the edge for each inline link
-that names a `target_record_id` and resolves, unless the batch already
-carries it, so a record written by `eg write … --out` + `eg ingest` and the
-same record written through the daemon store the same graph. Missing targets
-are handled by the ingest dangling-citation policy (issue #241). See
-`docs/cli/ingest.md`.
+Each write makes the edge for each inline link that names a `target_record_id`, unless the
+batch already carries it (issue #550). A citation of a record that is not there is left out,
+and the answer lists it. See `docs/cli/ingest.md`.
 
 ### EvidenceLink fields
 
@@ -437,16 +410,11 @@ are handled by the ingest dangling-citation policy (issue #241). See
 
 ### Target ID resolution
 
-A writer MAY specify the target either:
-- By its **stable `codegraph:v1:`, `agent_memory:v1:`, or `project:v1:` ID** directly (no
-  indirection required).
-- By a `(repo_relative_path, span, git_commit)` triple when the writer cannot
-  compute the stable hash. The daemon write applier resolves the triple to the
-  canonical ID and rejects with `unresolved_evidence_target` if no matching
-  record exists.
+A writer names the target by its **stable ID**, such as `codegraph:v1:`, `agent_memory:v1:`
+or `project:v1:`.
 
 A stable ID names one logical record, which a `scan-history` store holds as one
-temporal observation per commit. The daemon routes the synthesized edge to one
+temporal observation per commit in a graph file. The edge goes to one
 observation (issue #560):
 
 - With `as_of_commit`: the observation at that commit; a commit the target has
@@ -467,7 +435,7 @@ The routed commit is stored as the edge's routing-only `temporal.git_commit`.
 
 All `EdgeLabel` enum variants must appear in this table or in the code-graph
 schema. The exhaustive `match` in
-`tests/daemon.rs::all_edge_labels_have_documented_schema` enforces this at
+`tests/integration/schema_docs.rs::all_edge_labels_have_documented_schema` enforces this at
 compile time.
 
 Adding a new label is additive and requires updating this table. Renaming or
@@ -524,8 +492,7 @@ documented in `docs/prd/0001-codebase-knowledge-graph.md`:
 `MENTIONS`, `CHANGED_IN`, `PARENT_OF`.
 
 Semantic drift edge labels are in the registry above and are specified in
-[`docs/schema/semantic-drift.md`](semantic-drift.md). This is the issue #15
-coordination point for #6's daemon edge validation.
+[`docs/schema/semantic-drift.md`](semantic-drift.md).
 
 ---
 
@@ -586,9 +553,6 @@ Both functions null-terminate each input part before hashing, so
   extension, and `PRODUCED_EVIDENCE` are contributed by
   [`docs/schema/agent-actions.md`](agent-actions.md); this registry remains the
   canonical edge table.
-- **Issue #5 (daemon wire):** `unresolved_evidence_target` is added to the
-  daemon error-code enum. HTTP 422, non-retryable. See
-  `docs/schema/daemon-api.md` §5.
 - **Issue #14 (project graph):** `REFERENCES_TASK` is promoted from reserved
   to defined with `project.Task` as TO. `CLOSES_ACCEPTANCE_CRITERION`,
   `OWNED_BY_TASK`, `EXTERNAL_HANDLE`, `TOUCHES_FILE`, and the project-domain

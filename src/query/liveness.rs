@@ -2,10 +2,7 @@
 //!
 //! A `--graph` JSONL from `scan`/`ingest`/`export` is an APPEND-ONLY history: a
 //! non-temporal node or edge re-ingested AFTER its own tombstone revives that id.
-//! Embedded `EmbeddedAletheiaSink::read_all_records` (src/adapters/aletheiadb.rs)
-//! already collapses to this current state — it drops a tombstone once a later
-//! node write (higher `NodeId`) or edge write (higher `egregore_seq`) of the same
-//! id supersedes it, both monotonic in write order. Several query lanes, however,
+//! A read of a store gives this current state. Several query lanes, however,
 //! historically gated liveness with a set-membership test
 //! (`tombstoned.contains(id) && !has_temporal.contains(id)`) that treats EVERY
 //! tombstone as permanently active, so a node/edge re-added after its tombstone

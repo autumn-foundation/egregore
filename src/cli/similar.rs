@@ -1,16 +1,12 @@
 //! Find symbols similar to a given symbol (issue #154).
 //!
 //! `eg query similar <handle>` ranks the symbol/file nodes most similar to an
-//! existing symbol by cosine similarity of their stored embeddings. The
-//! anchor's already-stored embedding is the query vector: this lane never
-//! loads an embedding model, never touches the network, and never re-scans
-//! the corpus.
+//! existing symbol by cosine similarity of their vectors. This command makes
+//! the vectors, also that of the anchor.
 
 #![cfg(feature = "embeddings")]
 
 use super::*;
-
-use crate::embeddings::VectorIndexState;
 
 /// Cosine-similarity floor: a candidate must score strictly above this to
 /// count as "similar". Zero or negative cosine means orthogonal or opposed —
@@ -24,7 +20,6 @@ pub(crate) const SIMILAR_UNKNOWN_HANDLE_CODE: &str = "unknown_symbol_handle";
 pub(crate) const SIMILAR_AMBIGUOUS_HANDLE_CODE: &str = "ambiguous_symbol_handle";
 pub(crate) const SIMILAR_NOT_SYMBOL_CODE: &str = "handle_not_symbol";
 pub(crate) const SIMILAR_ANCHOR_NOT_EMBEDDED_CODE: &str = "anchor_not_embedded";
-pub(crate) const SIMILAR_INDEX_UNREADABLE_CODE: &str = "semantic_index_unreadable";
 pub(crate) const NO_SIMILAR_MATCHES_CODE: &str = "no_similar_matches";
 
 /// Anchor-resolution failure for `eg query similar`.
@@ -174,37 +169,12 @@ fn rank_similar_matches(matches: &mut Vec<SemanticMatch>, anchor_id: &str, limit
             && m.kind.as_deref().is_some_and(|k| k == "File" || k == "Symbol")
             && m.score > SIMILAR_SCORE_FLOOR
     });
-    matches.sort_by(crate::adapters::compare_semantic_matches);
+    matches.sort_by(meaning::compare_semantic_matches);
     // Issue #121: the pre-truncate pool size feeds the per-row completeness
     // stamp — bind it before the limit narrows the rows.
     let total_matches = matches.len();
     matches.truncate(limit);
     total_matches
-}
-
-/// Refuses a `similar` query against a store whose vector index is absent or
-/// unreadable. Unlike `eg query semantic`, there is no model-identity gate:
-/// the anchor's stored vector is the query, so no query-side model exists to
-/// compare against.
-fn check_similar_index_ready(vectors: &meaning::Vectors, data_dir: &Path) -> Result<()> {
-    match vectors.state() {
-        VectorIndexState::Loaded { .. } => Ok(()),
-        VectorIndexState::Absent => Err(report_similar_error(
-            semantic::SEMANTIC_INDEX_ABSENT_CODE,
-            &data_dir.display().to_string(),
-            "the store was ingested without --embed; re-ingest with --embed to enable similarity search",
-            None,
-        )),
-        VectorIndexState::Unreadable { artifacts } => Err(report_similar_error(
-            SIMILAR_INDEX_UNREADABLE_CODE,
-            &data_dir.display().to_string(),
-            &format!(
-                "the vector index exists on disk but was skipped at load as corrupted or unreadable (artifacts: {})",
-                artifacts.join(", "),
-            ),
-            Some(("index_artifacts", serde_json::json!(artifacts))),
-        )),
-    }
 }
 
 /// Entry point for `eg query similar`.
@@ -224,7 +194,6 @@ pub(crate) fn query_similar_cmd(
     }
     // Read-only: matches the other query lanes' lease-free store open.
     let vectors = meaning::Vectors::open(data_dir, meaning::Topic::Code)?;
-    check_similar_index_ready(&vectors, data_dir)?;
     let records = vectors.records()?;
     let anchor = resolve_similar_anchor(&records, handle).map_err(|error| {
         let extra = match &error {
@@ -267,7 +236,7 @@ pub(crate) fn query_similar_cmd(
     let completeness = RowCompleteness::capped(total_matches, limit);
     for m in &matches {
         let row = SemanticResult::from_match(m, &index, completeness);
-        print_result(&row.judged(vectors.floors()), format)?;
+        print_result(&row.judged(meaning::FLOORS), format)?;
     }
     Ok(())
 }

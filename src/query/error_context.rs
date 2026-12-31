@@ -1231,18 +1231,10 @@ pub fn error_context(
         }
     };
 
-    // Embedded-store retention caveat (issue #363), mirroring `log-deltas`
-    // (#326): the embedded `--data-dir` current-state read surface returns one
-    // record per stable ID, and `ErrorSignature` / `LogOccurrenceBucket` are
-    // non-temporal, so multiple `scan-logs` ingests of the same stable ID are
-    // collapsed (last-write-wins) BEFORE this query runs — the `--graph`
-    // cross-scan view is not reconstructable here. DIAGNOSE rather than reject:
-    // a single-ingest store is correct and must keep working, and error-context
-    // also runs over pure `scan` graphs with zero log records, so the caveat is
-    // gated on at least one `ErrorSignature` node being present in the store.
-    // The `--graph` path preserves every ingested line, so it never carries this
-    // caveat. Fixed string, no wall clock — byte-stable. See issue #363 and
-    // docs/cli/error-context.md.
+    // Embedded-store retention caveat (issue #363), as in `log-deltas`: a store
+    // counts the same `scan-logs` output once, and a file with two copies counts
+    // it twice. A graph without log records has nothing to disclose. A fixed
+    // string, so the answer stays byte-stable. See docs/cli/error-context.md.
     let embedded_log_retention_caveat = if embedded_source
         && records.iter().any(|r| {
             matches!(

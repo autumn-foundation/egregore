@@ -428,27 +428,6 @@ fn ingest_dry_run_rebuilds_sidecar() {
     assert_valid_index(&graph);
 }
 
-// `--adapter embedded` only exists when the embedded store is compiled in.
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn ingest_embedded_rebuilds_sidecar() {
-    let temp = tempfile::tempdir().expect("temp dir");
-    let graph = scan_without_index(temp.path());
-    let data_dir = temp.path().join("store");
-
-    egregore()
-        .arg("ingest")
-        .arg(&graph)
-        .arg("--adapter")
-        .arg("embedded")
-        .arg("--data-dir")
-        .arg(&data_dir)
-        .assert()
-        .success();
-
-    assert_valid_index(&graph);
-}
-
 #[test]
 fn ingest_no_index_opts_out() {
     let temp = tempfile::tempdir().expect("temp dir");

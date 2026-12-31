@@ -589,7 +589,7 @@ pub(super) fn open_to_read(data_dir: &Path) -> Result<ReadStore> {
     copy_store_tree(data_dir, &root)
         .with_context(|| format!("failed to copy store {}", data_dir.display()))?;
     let store = Store::open_copy(&root)
-        .with_context(|| format!("failed to open store {}", data_dir.display()))?;
+        .map_err(|error| super::engine_write::open_error(data_dir, error))?;
     Ok(ReadStore { store, _copy: copy })
 }
 

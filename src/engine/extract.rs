@@ -61,7 +61,7 @@ use crate::redaction::RedactionTally;
 
 pub use error::ExtractError;
 pub use history::Replayed;
-pub use reports::{Copied, Dangling, Reported, Unlinked, copy_reports, find, write_reports};
+pub use reports::{Dangling, Reported, Unlinked, find, write_reports};
 
 use parsed::Parsed;
 use wants::{Tree, Wants, package, whole};
@@ -136,7 +136,7 @@ impl Repository {
 impl From<RepositoryIdentity> for Repository {
     fn from(identity: RepositoryIdentity) -> Self {
         Self {
-            key: key::of_record(&identity.id).to_owned(),
+            key: key::of_record(&identity.id).into_owned(),
             id: identity.id,
             name: repository_name(&identity.payload),
             identity: identity.payload,

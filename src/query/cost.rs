@@ -51,7 +51,7 @@ pub const COST_FIELD_MAX_CHARS: usize = 128;
 const TRUNCATION_MARKER: char = '…';
 
 /// The standing epistemic disclaimer every cost answer carries verbatim, on
-/// both the CLI envelope and the daemon result.
+/// both the CLI envelope and the write path result.
 pub const COST_DISCLAIMER: &str = "cost, token, and duration figures are transcript-derived claims read verbatim from trajectory info blocks, never recomputed or verified against provider billing; absent values are unknown (null), never zero; rows are agent-memory records, not deterministic code facts";
 
 /// Trust class stamped on every cost row: transcript-derived accounting is

@@ -993,7 +993,7 @@ fn context_from_seeds<'a>(
                         // Node has no resolved evidence link to seed_ids but may have
                         // triple-form links (target_repo_relative_path/span/commit with
                         // no target_record_id). Pre-resolution graph slices produced
-                        // before daemon resolution can contain only these triples.
+                        // before the write path resolves them can contain only these triples.
                         // Surface them in `unresolved` so consumers can diagnose the
                         // citation without requiring a raw graph reload.
                         let has_triple = links.iter().any(|link| {
@@ -2419,7 +2419,7 @@ mod decision_section_tests {
 
     #[test]
     fn decision_row_serializes_with_expected_fields() {
-        // The row shape the CLI/MCP/daemon lanes share: every field the
+        // The row shape the CLI/MCP lanes share: every field the
         // issue requires must be present on the wire.
         let mut decision = GraphRecord::node(
             DEC_ID.to_owned(),

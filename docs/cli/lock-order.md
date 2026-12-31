@@ -9,7 +9,7 @@ eg scan . --out graph.jsonl
 eg query lock-order --graph graph.jsonl --format text
 eg query lock-order --graph graph.jsonl --verdict cycle,relock
 eg query lock-order --graph graph.jsonl --lock Store.index --format text
-eg query lock-order --data-dir .egregore --repo my-repo --under src/daemon
+eg query lock-order --data-dir .egregore --repo my-repo --under src/engine
 ```
 
 ```text
@@ -111,9 +111,6 @@ function runs where it is awaited.
   the body asks for the writer. A program that puts a range, deletes or cuts the
   cached file and puts the range again waits forever. `hf-hub` 1.0.0 passes no
   such cache, so `eg` does not run into it.
-- This repository: the order `head`, then another slot, then the store lock,
-  which `src/daemon/snapshots.rs` states in a comment, comes back as
-  `consistent` rows, with no cycle.
 - `redb` 4.1.0: one cycle among `allocated_since_commit`, `unpersisted` and
   `state` of `TransactionalMemory`. Its functions do take them in different
   orders. Only one write transaction runs at a time, which is what keeps it from

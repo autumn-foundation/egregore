@@ -43,7 +43,7 @@ pub(crate) struct ReinstateCmdArgs<'a> {
 #[cfg(feature = "embedded-aletheiadb")]
 enum Backend {
     Graph(PathBuf),
-    Store(WriteStore),
+    Store(Box<WriteStore>),
 }
 
 /// Default embedded store when neither `--graph` nor `--data-dir` is given.
@@ -61,6 +61,7 @@ const DEFAULT_EMBEDDED_DATA_DIR: &str = ".egregore";
 fn load_backend(
     graph: Option<&Path>,
     data_dir: Option<&Path>,
+    handle: &str,
 ) -> Result<(Vec<GraphRecord>, Backend)> {
     match (graph, data_dir) {
         (Some(_), Some(_)) => {
@@ -74,8 +75,8 @@ fn load_backend(
         (None, data_dir) => {
             let dir = data_dir.unwrap_or_else(|| Path::new(DEFAULT_EMBEDDED_DATA_DIR));
             let mut store = WriteStore::open(dir)?;
-            let records = store.records()?;
-            Ok((records, Backend::Store(store)))
+            let records = store.records_and(handle)?;
+            Ok((records, Backend::Store(Box::new(store))))
         }
     }
 }
@@ -85,7 +86,7 @@ fn load_backend(
 #[cfg(feature = "embedded-aletheiadb")]
 fn persist_generated(backend: Backend, generated: &[GraphRecord]) -> Result<()> {
     match backend {
-        Backend::Store(mut store) => store.write(generated, "retirement records")?,
+        Backend::Store(store) => store.write_receipt(generated, "retirement records")?,
         Backend::Graph(path) => {
             let mut file = fs::OpenOptions::new()
                 .create(true)
@@ -164,7 +165,7 @@ pub(crate) fn retire_cmd(args: RetireCmdArgs<'_>) -> Result<()> {
         retired_by: args.retired_by,
         transaction_time: args.transaction_time,
     };
-    let (records, backend) = load_backend(args.graph, args.data_dir)?;
+    let (records, backend) = load_backend(args.graph, args.data_dir, args.handle)?;
 
     let outcome =
         retire_from_records(&records, &req).unwrap_or_else(|error| exit_with_retire_error(&error));
@@ -205,7 +206,7 @@ pub(crate) fn reinstate_cmd(args: ReinstateCmdArgs<'_>) -> Result<()> {
         reinstated_by: args.reinstated_by,
         transaction_time: args.transaction_time,
     };
-    let (records, backend) = load_backend(args.graph, args.data_dir)?;
+    let (records, backend) = load_backend(args.graph, args.data_dir, args.handle)?;
 
     let outcome = reinstate_from_records(&records, &req)
         .unwrap_or_else(|error| exit_with_reinstate_error(&error));

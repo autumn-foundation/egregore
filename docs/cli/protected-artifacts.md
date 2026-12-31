@@ -307,5 +307,5 @@ No error ever echoes raw payload bytes, bearer tokens, patch hunks, secrets, or 
 ## Scope
 
 This slice consumes existing artifact, redaction, transcript-import, project, verification, and
-daemon/query contracts.  It introduces no new trust model, schema domain, embedding workflow,
+query contracts.  It introduces no new trust model, schema domain, embedding workflow,
 hosted sync, remote repository crawler, or mandatory remote storage service (issue #60, AC9).

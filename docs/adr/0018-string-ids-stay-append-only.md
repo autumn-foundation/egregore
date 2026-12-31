@@ -15,6 +15,8 @@ reached the store stayed, with its own strings.
 Before that: accepted, 2026-12-22, for `AletheiaDB` 0.4.0. Fixed the cause of
 #613.
 
+> **Update:** the repair command and the old layout are gone ([The Database Is the Engine](the-database-is-the-engine.md)).
+
 ## Context
 
 `AletheiaDB` 0.4.0 stores strings (labels, property keys, property values) as

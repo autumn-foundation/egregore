@@ -36,7 +36,6 @@ fn test_watcher_polling_and_incremental_ingestion() {
         None,
         None,
         Duration::from_millis(10),
-        false,
         Some(
             &(move || {
                 ran_first_clone.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -116,7 +115,6 @@ fn test_watcher_polling_and_incremental_ingestion() {
         None,
         None,
         Duration::from_millis(10),
-        false,
         Some(
             &(move || {
                 ran_second_clone.store(true, std::sync::atomic::Ordering::SeqCst);

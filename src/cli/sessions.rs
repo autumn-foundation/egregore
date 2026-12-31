@@ -10,7 +10,7 @@ use super::*;
 /// The envelope carries the resolved repository identity, the standing
 /// disclaimer, the disclosed unsupported count kinds, the ordered rows, and the
 /// sorted diagnostics. Rows and diagnostics are serialized from the SAME core
-/// values the daemon verb `agent_sessions_for_repo` returns, so the two
+/// values the MCP tool `agent_sessions_for_repo` returns, so the two
 /// transports cannot drift.
 pub(crate) fn query_sessions_cmd(
     records: &[GraphRecord],

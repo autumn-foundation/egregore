@@ -11,7 +11,7 @@ use super::*;
 /// (record IDs, run/session/source handles, verbatim transcript values), the
 /// totals, and the sorted diagnostics. Rows and totals are serialized from
 /// the SAME core values [`query::cost_rollup`] returns, so the CLI and any
-/// future daemon verb cannot drift.
+/// future MCP tool cannot drift.
 pub(crate) fn query_cost_cmd(
     records: &[GraphRecord],
     filters: &query::CostFilters,

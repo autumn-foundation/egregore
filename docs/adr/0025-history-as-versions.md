@@ -5,6 +5,8 @@
 Accepted, 2026-12-26, behind a flag (`--history-versions`). The copies of
 ADR 0009 stay the default until a store can be converted.
 
+> **Update:** replaced by [The Database Is the Engine](the-database-is-the-engine.md), where every store holds versions.
+
 ## Context
 
 AletheiaDB is bi-temporal: a node has versions, each with the time from which

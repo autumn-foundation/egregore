@@ -5,7 +5,7 @@
 //! top-3 recall, mean reciprocal rank, and false-positive count for ambiguous queries.
 //!
 //! This module does not introduce a new embedding provider, ranking algorithm,
-//! graph domain, schema field, daemon verb, or MCP tool. It consumes the existing
+//! graph domain, schema field, MCP tool, or MCP tool. It consumes the existing
 //! `eg query semantic` surfaces only.
 
 use std::path::Path;
@@ -138,7 +138,7 @@ pub struct BoringSubstitute {
 
 /// One search result returned by the embedded store.
 ///
-/// Mirrors `adapters::aletheiadb::SemanticMatch` without requiring the
+/// Mirrors `cli::SemanticMatch` without requiring the
 /// `embedded-aletheiadb` feature, enabling feature-free metrics tests.
 #[derive(Debug, Clone)]
 pub struct SearchHit {
@@ -155,8 +155,8 @@ pub struct SearchHit {
 }
 
 #[cfg(all(feature = "embedded-aletheiadb", feature = "embeddings"))]
-impl From<&crate::adapters::SemanticMatch> for SearchHit {
-    fn from(m: &crate::adapters::SemanticMatch) -> Self {
+impl From<&crate::cli::SemanticMatch> for SearchHit {
+    fn from(m: &crate::cli::SemanticMatch) -> Self {
         Self {
             record_id: m.record_id.clone(),
             name: m.name.clone(),

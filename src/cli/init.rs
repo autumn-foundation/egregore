@@ -38,6 +38,12 @@ pub(crate) struct InitArgs {
     pub from: Option<String>,
     /// The history ends with this commit.
     pub to: Option<String>,
+    /// Makes the store encrypted (issue #54).
+    pub encrypted: bool,
+    /// The key file of `--encrypted`.
+    pub key_file: Option<PathBuf>,
+    /// The variable with the passphrase of the key file.
+    pub passphrase_env: Option<String>,
 }
 
 /// Lifecycle of one bootstrap stage.
@@ -224,11 +230,36 @@ pub(crate) fn init_cmd(args: &InitArgs) -> Result<()> {
     scan_args.from_rev.clone_from(&args.from);
     scan_args.to_rev.clone_from(&args.to);
     preflight_history_window(&args.repo_path, &scan_args);
+    prepare_encryption(args, &data_dir);
     let args = &InitArgs {
         repo_id_override: scan_args.repo_id_override,
         ..args.clone()
     };
     init_new_store(args, &data_dir)
+}
+
+/// Says in an empty directory that its store is encrypted, before the store
+/// opens. An encrypted store stays as it is.
+#[cfg(feature = "embedded-aletheiadb")]
+fn prepare_encryption(args: &InitArgs, data_dir: &Path) {
+    if !args.encrypted {
+        if args.key_file.is_some() || args.passphrase_env.is_some() {
+            refuse_init(
+                "invalid_encryption_options",
+                "--key-file and --passphrase-env need --encrypted",
+            );
+        }
+        return;
+    }
+    let passphrase = args.passphrase_env.as_deref();
+    let prepared = crate::encrypted_store::prepare_encrypted_store(
+        data_dir,
+        args.key_file.as_deref(),
+        passphrase,
+    );
+    if let Err(error) = prepared {
+        refuse_init(error.code(), &error.to_string());
+    }
 }
 
 /// Prints why nothing was done, and ends.
@@ -258,11 +289,8 @@ fn init_new_store(args: &InitArgs, data_dir: &Path) -> Result<()> {
     let refreshed = engine_refresh::refresh(&RefreshOptions {
         repo_path: args.repo_path.clone(),
         data_dir: data_dir.to_path_buf(),
-        cache: None,
         #[cfg(feature = "embeddings")]
         embed: false,
-        #[cfg(feature = "embeddings")]
-        embed_model: None,
         raw_literals: args.raw_literals,
         history: true,
         newest,

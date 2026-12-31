@@ -35,11 +35,10 @@ use super::*;
 #[serde(rename_all = "snake_case")]
 enum StoreMode {
     /// Structural store: a JSONL graph or an embedded store. No embedding
-    /// model and no `--embed` ingest required.
+    /// model is loaded.
     Structural,
-    /// Semantic store: an embedded store ingested with `--embed`. The lane
-    /// needs a vector index and refuses to answer when the query embedder's
-    /// identity does not match the recorded one.
+    /// A search by meaning over a store. The lane loads the embedding model
+    /// and makes the vectors itself.
     #[cfg_attr(not(feature = "embeddings"), allow(dead_code))]
     Semantic,
 }

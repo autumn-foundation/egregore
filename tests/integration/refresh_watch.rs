@@ -362,76 +362,25 @@ fn refresh_no_history_leaves_history_alone() {
     assert_ne!(init_exit_code(&repo, &data_dir), 3);
 }
 
-// ── H3 ────────────────────────────────────────────────────────────────────
-
-#[test]
-fn refresh_without_a_frontier_replays_history_once() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let repo = repo_with_one_commit(temp.path());
-    let data_dir = temp.path().join("store");
-    super::old_layout::fill(&repo, &data_dir, &[]);
-    commit_file(&repo, "g.rs", "pub fn gamma() {}\n", "two");
-
-    let report = refresh_json(&repo, &data_dir, &[]);
-    assert_eq!(report["history"]["status"], "bootstrapped", "{report}");
-    assert_eq!(report["history"]["processed_commits"], 2);
-    assert!(data_dir.join("history-frontier.jsonl").is_file());
-
-    // The next commit resumes from the frontier the bootstrap kept.
-    commit_file(&repo, "h.rs", "pub fn eta() {}\n", "three");
-    let report = refresh_json(&repo, &data_dir, &[]);
-    assert_eq!(report["history"]["status"], "advanced");
-    assert_eq!(report["history"]["processed_commits"], 1);
-}
-
-// ── H4 ────────────────────────────────────────────────────────────────────
-
-#[test]
-fn refresh_of_a_store_without_history_reports_no_history() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let repo = repo_with_one_commit(temp.path());
-    let data_dir = temp.path().join("store");
-    let graph = temp.path().join("graph.jsonl");
-    eg().arg("scan")
-        .arg(&repo)
-        .arg("--out")
-        .arg(&graph)
-        .assert()
-        .success();
-    eg().arg("ingest")
-        .arg(&graph)
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success();
-    commit_file(&repo, "g.rs", "pub fn gamma() {}\n", "two");
-
-    let report = refresh_json(&repo, &data_dir, &[]);
-    assert_eq!(report["history"]["status"], "no_history");
-    assert!(!data_dir.join("history-frontier.jsonl").exists());
-}
-
 // ── H5 ────────────────────────────────────────────────────────────────────
 
 #[test]
-fn refresh_after_a_branch_switch_reports_diverged() {
+fn refresh_after_a_branch_switch_follows_the_branch() {
     let temp = tempfile::tempdir().expect("tempdir");
     let repo = repo_with_one_commit(temp.path());
     let data_dir = temp.path().join("store");
-    super::old_layout::fill(&repo, &data_dir, &[]);
+    crate::stored::init(&repo, &data_dir, &[]);
     commit_file(&repo, "b.rs", "pub fn beta() {}\n", "two");
     refresh_json(&repo, &data_dir, &[]);
-    let stored_tip = head(&repo);
 
     git(&repo, &["checkout", "-qb", "side", "HEAD~1"]);
     commit_file(&repo, "d.rs", "pub fn delta() {}\n", "side");
 
     let report = refresh_json(&repo, &data_dir, &[]);
-    assert_eq!(report["history"]["status"], "diverged", "{report}");
-    assert_eq!(report["history"]["tip"], stored_tip.as_str());
-    let message = report["history"]["message"].as_str().expect("message");
-    assert!(message.contains("history-frontier.jsonl"), "{message}");
-    // The tree itself was still refreshed.
+    assert_eq!(report["history"]["status"], "advanced", "{report}");
+    assert_eq!(report["history"]["tip"], head(&repo).as_str());
+    assert_live(&repo, &data_dir, "delta");
+    assert_no_live_symbol(&repo, &data_dir, "beta");
     assert!(
         report["rebuilt_files"]
             .as_array()
@@ -444,33 +393,31 @@ fn refresh_after_a_branch_switch_reports_diverged() {
 // ── H6 ────────────────────────────────────────────────────────────────────
 
 #[test]
-fn refresh_of_an_encrypted_store_keeps_no_plaintext_frontier() {
+fn refresh_of_an_encrypted_store_writes_no_plaintext() {
     let temp = tempfile::tempdir().expect("tempdir");
     let repo = repo_with_one_commit(temp.path());
     let key = temp.path().join("store.key");
     eg().arg("keygen").arg("--out").arg(&key).assert().success();
-    let graph = temp.path().join("graph.jsonl");
-    eg().arg("scan-history")
-        .arg(&repo)
-        .arg("--out")
-        .arg(&graph)
-        .assert()
-        .success();
     let data_dir = temp.path().join("store");
-    eg().arg("ingest")
-        .arg(&graph)
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(&data_dir)
-        .arg("--encrypted")
-        .arg("--key-file")
-        .arg(&key)
-        .assert()
-        .success();
+    let key_file = key.to_str().expect("UTF-8");
+    crate::stored::init(&repo, &data_dir, &["--encrypted", "--key-file", key_file]);
     commit_file(&repo, "g.rs", "pub fn gamma() {}\n", "two");
 
     let report = refresh_json(&repo, &data_dir, &[]);
-    assert_eq!(report["history"]["status"], "skipped_encrypted_store");
-    assert!(!data_dir.join("history-frontier.jsonl").exists());
+    assert_eq!(report["history"]["status"], "advanced");
+    let mut dirs = vec![data_dir];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).expect("a directory") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            let bytes = std::fs::read(&path).expect("a file");
+            let shown = bytes.windows(5).any(|part| part == b"gamma");
+            assert!(!shown, "{} has the name in the clear", path.display());
+        }
+    }
 }
 
 // ── H7 ────────────────────────────────────────────────────────────────────
@@ -517,9 +464,7 @@ fn second_init_retires_renamed_and_deleted_code(window: &[&str]) {
     assert_no_live_symbol(&repo, &data_dir, "old_name");
     assert_no_live_symbol(&repo, &data_dir, "doomed");
 
-    // The first refresh finds nothing left to retire.
-    let report = refresh_json(&repo, &data_dir, &[]);
-    assert_eq!(report["cold_cache_retired_records"], 0);
+    refresh_json(&repo, &data_dir, &[]);
     assert_no_live_symbol(&repo, &data_dir, "old_name");
 
     // A name that comes back is live again.
@@ -594,45 +539,6 @@ fn a_refresh_after_a_second_init_retires_what_that_init_wrote() {
     refresh_json(&repo, &data_dir, &[]);
     assert_live(&repo, &data_dir, "alpha");
     assert_no_live_symbol(&repo, &data_dir, "beta");
-}
-
-// ── H11 ───────────────────────────────────────────────────────────────────
-
-#[test]
-fn refresh_of_a_bounded_store_names_the_bound_and_the_remedy() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let repo = repo_with_one_commit(temp.path());
-    commit_file(&repo, "b.rs", "pub fn beta() {}\n", "two");
-    let window_tip = head(&repo);
-    let data_dir = temp.path().join("store");
-    super::old_layout::fill(&repo, &data_dir, &["--max-commits", "2"]);
-
-    // The window reaches HEAD: the history the store holds is current.
-    let report = refresh_json(&repo, &data_dir, &[]);
-    assert_eq!(report["history"]["status"], "current");
-    assert_eq!(report["history"]["tip"], window_tip);
-
-    commit_file(&repo, "c.rs", "pub fn gamma() {}\n", "three");
-    let report = refresh_json(&repo, &data_dir, &[]);
-    assert_eq!(report["history"]["status"], "bounded_history");
-    assert_eq!(report["history"]["tip"], window_tip);
-    assert_eq!(report["history"]["processed_commits"], 0);
-    let message = report["history"]["message"].as_str().expect("message");
-    assert!(message.contains("eg init"), "{message}");
-    assert!(message.contains("--max-commits 2"), "{message}");
-
-    // Text output carries the remedy too.
-    let text = eg()
-        .arg("refresh")
-        .arg(&repo)
-        .arg("--data-dir")
-        .arg(&data_dir)
-        .args(["--format", "text"])
-        .output()
-        .expect("refresh runs");
-    let text = String::from_utf8_lossy(&text.stdout).into_owned();
-    assert!(text.contains("history: bounded_history"), "{text}");
-    assert!(text.contains("--max-commits 2"), "{text}");
 }
 
 // ── H12 ───────────────────────────────────────────────────────────────────

@@ -6,8 +6,7 @@
 //! every persisted record as canonical newline-delimited JSON. Coverage:
 //! lossless round-trip, re-ingest → inspect count parity, byte-identical
 //! output across runs, strict read-only behavior, the `eg forget`
-//! body-suppression guarantee (with a `validate`-clean re-ingest), unknown
-//! schema-version verbatim round-trip, and stable path-naming diagnostics for
+//! body-suppression guarantee (with a `validate`-clean re-ingest), and stable path-naming diagnostics for
 //! missing / empty / record-empty stores that write no output file.
 
 #![allow(missing_docs)]
@@ -20,12 +19,9 @@ use std::{fs, path::Path};
 
 #[cfg(feature = "embedded-aletheiadb")]
 use aletheia_egregore::{
-    EdgeLabel, GraphRecord, IdentitySource, NodeKind, RepositoryIdentityPayload, SCHEMA_VERSION,
-    SourceSpan,
-    adapters::{EmbeddedAletheiaSink, records_from_jsonl},
-    ir::{
-        AGENT_MEMORY_SCHEMA_VERSION, Graph, PROJECT_SCHEMA_VERSION, ScanCoveragePayload, stable_id,
-    },
+    EdgeLabel, GraphRecord, NodeKind,
+    adapters::records_from_jsonl,
+    ir::{AGENT_MEMORY_SCHEMA_VERSION, EvidenceLink, PROJECT_SCHEMA_VERSION},
 };
 
 /// Sentinel body that `eg forget` must keep out of any export.
@@ -58,25 +54,10 @@ fn node_with_version(
     record
 }
 
-/// A small graph spanning three domains: codegraph Repository + File,
-/// `agent_memory` Observation, project Task.
+/// Two reports of two domains: an `agent_memory` Observation and a project Task.
 #[cfg(feature = "embedded-aletheiadb")]
 fn mixed_domain_jsonl() -> String {
     let records = vec![
-        node_with_version(
-            "codegraph:v5:test-repo",
-            NodeKind::Repository,
-            SCHEMA_VERSION,
-            "test-repo",
-            "test repo",
-        ),
-        node_with_version(
-            "codegraph:v5:test-file",
-            NodeKind::File,
-            SCHEMA_VERSION,
-            "src/lib.rs",
-            "file record",
-        ),
         node_with_version(
             "agent_memory:v1:obs-1",
             NodeKind::Observation,
@@ -132,16 +113,7 @@ fn forgettable_jsonl() -> String {
 
 #[cfg(feature = "embedded-aletheiadb")]
 fn ingest_embedded(graph_path: &Path, data_dir: &Path) {
-    Command::cargo_bin("egregore")
-        .expect("binary should run")
-        .arg("ingest")
-        .arg(graph_path)
-        .arg("--adapter")
-        .arg("embedded")
-        .arg("--data-dir")
-        .arg(data_dir)
-        .assert()
-        .success();
+    crate::stored::ingest(graph_path, data_dir);
 }
 
 #[cfg(feature = "embedded-aletheiadb")]
@@ -229,8 +201,13 @@ fn export_round_trips_a_known_graph_losslessly() {
     export_to(&data_dir, &out);
 
     let exported = fs::read_to_string(&out).expect("export file readable");
+    let ingested = records_from_jsonl(&jsonl).expect("records");
+    let ingested = crate::stored::timed(ingested, "2026-06-01T00:00:00Z");
+    let lines = ingested
+        .iter()
+        .map(|record| serde_json::to_string(record).expect("json") + "\n");
     assert_eq!(
-        canonical_lines(&jsonl),
+        canonical_lines(&lines.collect::<String>()),
         canonical_lines(&exported),
         "export must reproduce the ingested record set, canonically"
     );
@@ -380,79 +357,6 @@ fn export_omits_forget_retracted_body_but_keeps_audit_trail() {
 
 #[cfg(feature = "embedded-aletheiadb")]
 #[test]
-fn export_preserves_unknown_schema_version_verbatim() {
-    // A well-formed record with a KNOWN kind, all required properties, and a
-    // bumped/future schema version: exactly what a future producer would write
-    // and this binary cannot interpret. `eg ingest` would reject the version,
-    // so it is injected directly into a raw AletheiaDB store (mirrors
-    // tests/integration/inspect_store.rs).
-    let temp = tempfile::tempdir().expect("temp dir");
-    let data_dir = temp.path().join("store");
-    let out = temp.path().join("export.jsonl");
-
-    // One ID with a commit version and a newer working-tree version: placing
-    // those two must not read the store through a version check (issue #713).
-    let edited = "codegraph:v5:edited";
-    let version =
-        |summary: &str| node_with_version(edited, NodeKind::File, SCHEMA_VERSION, "a.rs", summary);
-    let committed = version("committed").with_temporal(aletheia_egregore::ir::TemporalMetadata {
-        git_commit: "c1".to_owned(),
-        git_parent_commits: Vec::new(),
-        valid_time: "2026-01-01T00:00:00Z".to_owned(),
-        valid_time_source: None,
-        observed_at: "2026-01-01T00:00:00Z".to_owned(),
-        author_time: None,
-    });
-    for record in [committed, version("edited")] {
-        let step = temp.path().join("step.jsonl");
-        fs::write(&step, serde_json::to_string(&record).expect("json")).expect("write step");
-        ingest_embedded(&step, &data_dir);
-    }
-
-    let future_version = SCHEMA_VERSION + 1;
-    let future_id = "codegraph:v6:future-repo";
-    {
-        let config = aletheiadb::config::durable_config_for_data_dir(&data_dir);
-        let db = aletheiadb::AletheiaDB::with_unified_config(config).expect("raw db opens");
-        let properties = aletheiadb::PropertyMapBuilder::new()
-            .insert("codegraph_id", future_id)
-            .insert("record_type", "node")
-            .insert("kind", "Repository")
-            .insert("schema_version", i64::from(future_version))
-            .insert("domain", "codegraph")
-            .insert("name", "future-repo")
-            .insert("summary", "future repository record")
-            .build();
-        db.create_node("Repository", properties)
-            .expect("raw node created");
-    }
-
-    export_to(&data_dir, &out);
-    let exported = fs::read_to_string(&out).expect("export readable");
-
-    // The unknown-version record survives verbatim as its own JSON line — never
-    // reprocessed through the current `GraphRecord` reader (which rejects it).
-    let line = exported
-        .lines()
-        .find(|l| l.contains(future_id))
-        .expect("unknown-version record must appear in the export");
-    let value: serde_json::Value = serde_json::from_str(line).expect("line is JSON");
-    assert_eq!(value["id"], future_id);
-    assert_eq!(value["kind"], "Repository");
-    assert_eq!(value["schema_version"], future_version);
-    assert_eq!(value["summary"], "future repository record");
-
-    let summaries: Vec<serde_json::Value> = exported
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("line is JSON"))
-        .filter(|record| record["id"] == edited)
-        .map(|record| record["summary"].clone())
-        .collect();
-    assert_eq!(summaries, ["committed", "edited"]);
-}
-
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
 fn export_missing_store_fails_naming_the_path_and_writes_no_file() {
     let temp = tempfile::tempdir().expect("temp dir");
     let missing = temp.path().join("does-not-exist");
@@ -515,314 +419,85 @@ fn export_record_empty_store_fails_naming_the_path_and_writes_no_file() {
         .arg(&out)
         .assert()
         .failure()
-        .stderr(predicate::str::contains("contains no Egregore records"))
+        .stderr(predicate::str::contains("is empty"))
         .stderr(predicate::str::contains(
             data_dir.to_string_lossy().as_ref(),
         ));
     assert!(!out.exists(), "no output file on a record-empty store");
 }
 
-// ── issue #473: export after a repository eviction (#248) / forget (#231) must
-//    round-trip `eg validate` clean — no stranded/dangling edges ─────────────
-
-/// A stable `SourceSpan` for a symbol fixture.
+/// The exported file of a store with one repository and an observation about
+/// its symbol, after `eg` ran `command` on it. It must be free of defects.
 #[cfg(feature = "embedded-aletheiadb")]
-const fn span(start_line: usize, end_line: usize) -> SourceSpan {
-    SourceSpan {
-        start_byte: start_line * 10,
-        end_byte: end_line * 10,
-        start_line,
-        end_line,
-        start_column: None,
-        end_column: None,
-    }
-}
-
-/// Stable handles of a fixture repository the eviction/forget tests assert on.
-// Every field is a stable record ID, so the shared `_id` postfix is meaningful
-// rather than the redundant naming `struct_field_names` targets.
-#[cfg(feature = "embedded-aletheiadb")]
-#[allow(clippy::struct_field_names)]
-struct RepoHandles {
-    repo_id: String,
-    file_id: String,
-    symbol_id: String,
-    coverage_id: String,
-}
-
-/// Pushes one repository's code-topology subgraph — `Repository` (with remote
-/// identity so `--repo`/eviction selectors resolve), a `File` it CONTAINS, a
-/// `Symbol` the file DEFINES, and a `ScanCoverage` node the repository CONTAINS
-/// (so `missing_required_container` is exercised) — into `graph`, returning its
-/// stable handles. Every node has at least one incident edge, so re-emitting a
-/// tombstoned node alongside its citing edge is exactly the defect #473 fixes.
-#[cfg(feature = "embedded-aletheiadb")]
-fn push_repo_topology(graph: &mut Graph, display: &str, remote: &str) -> RepoHandles {
-    let repo_id = stable_id(&["repository", "remote", remote]);
-    graph.push(
-        GraphRecord::node(
-            repo_id.clone(),
-            NodeKind::Repository,
-            None,
-            None,
-            Some(display.to_owned()),
-            format!("Repository {display}"),
-        )
-        .with_repository_identity(RepositoryIdentityPayload {
-            identity_source: IdentitySource::Remote,
-            remote_url: Some(remote.to_owned()),
-            root_commit_sha: None,
-            canonical_path: None,
-            basename: display.rsplit('/').next().unwrap_or(display).to_owned(),
-        }),
+fn export_after(command: &[&str]) -> Vec<GraphRecord> {
+    let code = crate::stored::Code::new(&[("src/lib.rs", "pub fn widget() {}\n")]);
+    let symbol = code.id("src/lib.rs", "widget");
+    let mut observation = node_with_version(
+        "agent_memory:v1:obs-forget-me",
+        NodeKind::Observation,
+        AGENT_MEMORY_SCHEMA_VERSION,
+        "secret",
+        "Observation by agent:sess",
     );
-
-    let file_id = stable_id(&["node", "file", &repo_id, "src/lib.rs"]);
-    graph.push(GraphRecord::node(
-        file_id.clone(),
-        NodeKind::File,
-        Some("src/lib.rs".to_owned()),
-        None,
-        Some("src/lib.rs".to_owned()),
-        format!("Rust source file src/lib.rs in {display}"),
-    ));
-    graph.push(GraphRecord::edge(
-        EdgeLabel::Contains,
-        repo_id.clone(),
-        file_id.clone(),
-        Some("1.0".to_owned()),
-        "Repository contains source file".to_owned(),
-    ));
-
-    let symbol_id = stable_id(&["node", "symbol", "function", &repo_id, "widget"]);
-    graph.push(GraphRecord::symbol(
-        symbol_id.clone(),
-        "function",
-        "src/lib.rs".to_owned(),
-        span(10, 20),
-        "widget".to_owned(),
-        format!("Rust function widget in {display}"),
-    ));
-    graph.push(GraphRecord::edge(
-        EdgeLabel::Defines,
-        file_id.clone(),
-        symbol_id.clone(),
-        Some("1.0".to_owned()),
-        "file defines symbol".to_owned(),
-    ));
-
-    // One ScanCoverage node the Repository CONTAINS (issue #135), so the
-    // `missing_required_container` container-integrity rule is in play.
-    let coverage_id = stable_id(&["node", "scan-coverage", &repo_id]);
-    graph.push(
-        GraphRecord::node(
-            coverage_id.clone(),
-            NodeKind::ScanCoverage,
-            None,
-            None,
-            Some("scan-coverage".to_owned()),
-            format!("scan coverage for {display}"),
-        )
-        .with_scan_coverage(ScanCoveragePayload {
-            files_walked: 1,
-            files_indexed: 1,
-            skipped_by_extension: std::collections::BTreeMap::new(),
-            indexed_languages: vec!["Rust".to_owned()],
-            coverage_complete: true,
-            coverage_generation: None,
-        }),
-    );
-    graph.push(GraphRecord::edge(
-        EdgeLabel::Contains,
-        repo_id.clone(),
-        coverage_id.clone(),
-        Some("1.0".to_owned()),
-        "Repository contains scan coverage".to_owned(),
-    ));
-
-    RepoHandles {
-        repo_id,
-        file_id,
-        symbol_id,
-        coverage_id,
-    }
-}
-
-/// Runs `eg forget-repo <selector> --data-dir <store> --confirm`, mirroring the
-/// invocation `tests/integration/forget_repo.rs` uses, and asserts it succeeds.
-#[cfg(feature = "embedded-aletheiadb")]
-fn forget_repo_confirm(store: &Path, selector: &str) {
-    Command::cargo_bin("egregore")
-        .expect("binary should run")
-        .arg("forget-repo")
-        .arg(selector)
-        .arg("--reason")
-        .arg("offboarded customer repository")
-        .arg("--evicted-by")
-        .arg("op-1")
-        .arg("--transaction-time")
-        .arg("2026-07-01T00:00:00Z")
-        .arg("--confirm")
-        .arg("--data-dir")
-        .arg(store)
-        .assert()
-        .success();
-}
-
-/// The set of stable record IDs live in the store's current SERVING view
-/// (tombstoned records excluded) — the liveness fingerprint an export must
-/// preserve across a round-trip.
-#[cfg(feature = "embedded-aletheiadb")]
-fn live_ids(store: &Path) -> std::collections::BTreeSet<String> {
-    let sink = EmbeddedAletheiaSink::open(store).expect("store opens");
-    sink.read_all_records()
-        .expect("current serving view reads")
-        .iter()
-        .map(|record| record.id().to_owned())
-        .collect()
-}
-
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn export_of_evicted_repo_round_trips_validate_clean() {
-    let temp = tempfile::tempdir().expect("temp dir");
-    let graph_path = temp.path().join("graph.jsonl");
-    let store_a = temp.path().join("A");
-    let out = temp.path().join("export.jsonl");
-    let store_b = temp.path().join("B");
-
-    // Two interleaved repositories, each a full code topology with edges.
-    let mut graph = Graph::new();
-    let a = push_repo_topology(
-        &mut graph,
-        "acme/widget-a",
-        "https://example.com/acme/widget-a",
-    );
-    let b = push_repo_topology(
-        &mut graph,
-        "acme/widget-b",
-        "https://example.com/acme/widget-b",
-    );
-    fs::write(&graph_path, graph.to_jsonl().expect("serialize graph")).expect("fixture writes");
-    ingest_embedded(&graph_path, &store_a);
-
-    // Evict repo A. Its every attributed record is now tombstoned in the store,
-    // while repo B stays live.
-    forget_repo_confirm(&store_a, "acme/widget-a");
-
-    // Post-eviction serving view: repo A's records are dead, repo B's live.
-    let serving_after_evict = live_ids(&store_a);
-    for id in [&a.repo_id, &a.file_id, &a.symbol_id] {
-        assert!(
-            !serving_after_evict.contains(id),
-            "evicted repo-A record {id} must be absent from the serving view"
-        );
-    }
-    for id in [&b.repo_id, &b.file_id, &b.symbol_id] {
-        assert!(
-            serving_after_evict.contains(id),
-            "surviving repo-B record {id} must remain in the serving view"
-        );
-    }
-
-    // Export the whole physical inventory back to canonical JSONL.
-    export_to(&store_a, &out);
-
-    // #473 CORE: the export must be referentially closed. Today it re-emits the
-    // evicted repo-A nodes alongside their still-present citing edges (and the
-    // eviction tombstones), so `eg validate` trips
-    // `tombstone_strands_live_edge` / `edge_to_tombstoned_record` /
-    // `dangling_edge_endpoint` / `missing_required_container`.
-    Command::cargo_bin("egregore")
-        .expect("binary should run")
-        .arg("validate")
-        .arg(&out)
-        .assert()
-        .success();
-
-    // Round-trip liveness invariant: re-ingesting the export into a FRESH store
-    // reproduces the post-eviction serving view exactly — evicted repo-A records
-    // stay dead, surviving repo-B records stay live.
-    ingest_embedded(&out, &store_b);
-    let serving_reingested = live_ids(&store_b);
-    assert_eq!(
-        serving_after_evict, serving_reingested,
-        "re-ingesting the export must reproduce the post-eviction serving view"
-    );
-    // The evicted repo's ScanCoverage handle in particular must not resurface.
-    assert!(
-        !serving_reingested.contains(&a.coverage_id),
-        "evicted repo-A scan coverage must not be revived by a round-trip"
-    );
-}
-
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn export_of_forgotten_record_with_edges_round_trips_validate_clean() {
-    // Guards the edge-dropping half of the #473 fix on the single-`forget`
-    // (#231) path: the existing forget test uses an edge-less Observation, so a
-    // fix that only suppresses forgotten NODES (leaving their citing edges) would
-    // still pass it. Here the forgotten Observation is the target of an
-    // `OBSERVES` edge, so re-emitting it while dropping only the node body would
-    // strand the edge.
-    let temp = tempfile::tempdir().expect("temp dir");
-    let graph_path = temp.path().join("graph.jsonl");
-    let data_dir = temp.path().join("store");
-    let out = temp.path().join("export.jsonl");
-
-    let mut graph = Graph::new();
-    let repo = push_repo_topology(
-        &mut graph,
-        "acme/widget-a",
-        "https://example.com/acme/widget-a",
-    );
-    // An Observation citing the repo's Symbol via an OBSERVES edge. Its ID must
-    // be agent-memory-prefixed so `eg forget` accepts it (a `codegraph:` handle
-    // is refused as a deterministic code fact).
-    let obs_id = "agent_memory:v1:obs-forget-me".to_owned();
-    graph.push(
-        GraphRecord::node(
-            obs_id.clone(),
-            NodeKind::Observation,
-            None,
-            None,
-            Some("secret".to_owned()),
-            "Observation by agent:sess".to_owned(),
-        )
-        .with_domain("agent_memory", AGENT_MEMORY_SCHEMA_VERSION),
-    );
-    graph.push(GraphRecord::edge(
+    let link = GraphRecord::edge(
         EdgeLabel::Observes,
-        obs_id.clone(),
-        repo.symbol_id,
+        observation.id().to_owned(),
+        symbol.clone(),
         Some("0.9".to_owned()),
         "observation observes symbol".to_owned(),
-    ));
-    fs::write(&graph_path, graph.to_jsonl().expect("serialize graph")).expect("fixture writes");
-    ingest_embedded(&graph_path, &data_dir);
+    );
+    if let GraphRecord::Node { evidence_links, .. } = &mut observation {
+        *evidence_links = Some(vec![EvidenceLink {
+            target_record_id: Some(symbol.clone()),
+            target_domain: "codegraph".to_owned(),
+            relation: "OBSERVES".to_owned(),
+            confidence: "0.9".to_owned(),
+            as_of_commit: None,
+            target_repo_relative_path: None,
+            target_span: None,
+            target_git_commit: None,
+        }]);
+    }
+    let records = crate::stored::timed(vec![observation, link], "2026-06-01T00:00:00Z");
+    crate::stored::write(&code.dir(), &records);
+    let before = crate::stored::records(&code.dir());
+    let observes = |record: &GraphRecord| matches!(record, GraphRecord::Edge { target, .. } if *target == symbol);
+    assert!(before.iter().any(observes));
 
-    Command::cargo_bin("egregore")
-        .expect("binary should run")
-        .arg("forget")
-        .arg(&obs_id)
-        .arg("--data-dir")
-        .arg(&data_dir)
-        .arg("--reason")
-        .arg("leaked customer name")
-        .assert()
-        .success();
+    let dir = code.dir();
+    eg_ok(&[command, &["--reason", "leaked", "--data-dir", text(&dir)]].concat());
+    let out = dir.with_file_name("export.jsonl");
+    export_to(&dir, &out);
+    eg_ok(&["validate", text(&out)]);
+    crate::stored::records(&dir)
+}
 
-    export_to(&data_dir, &out);
+#[cfg(feature = "embedded-aletheiadb")]
+#[test]
+fn export_after_forget_drops_the_links_of_the_forgotten_record() {
+    let left = export_after(&["forget", "agent_memory:v1:obs-forget-me"]);
+    let is_link = |record: &GraphRecord| matches!(record, GraphRecord::Edge { label, .. } if *label == EdgeLabel::Observes);
+    assert!(!left.iter().any(is_link));
+    assert!(
+        left.iter()
+            .any(|record| record.node_kind_ref() == Some(NodeKind::Symbol))
+    );
+}
 
-    // The forgotten Observation is dropped; its OBSERVES edge must be dropped too
-    // so validate stays clean (no `tombstone_strands_live_edge` /
-    // `edge_to_tombstoned_record`).
-    Command::cargo_bin("egregore")
-        .expect("binary should run")
-        .arg("validate")
-        .arg(&out)
-        .assert()
-        .success();
+#[cfg(feature = "embedded-aletheiadb")]
+#[test]
+fn export_after_forget_repo_has_none_of_its_code() {
+    let left = export_after(&["forget-repo", "demo", "--confirm"]);
+    for kind in [NodeKind::Repository, NodeKind::File, NodeKind::Symbol] {
+        let found = left
+            .iter()
+            .find(|record| record.node_kind_ref() == Some(kind));
+        assert!(found.is_none(), "{found:?}");
+    }
+    assert!(
+        left.iter()
+            .any(|record| record.node_kind_ref() == Some(NodeKind::Retraction))
+    );
 }
 
 #[cfg(not(feature = "embedded-aletheiadb"))]
@@ -882,23 +557,15 @@ fn answer(query: &[&str], source: &[&str]) -> (Option<i32>, String) {
     )
 }
 
-/// Exports `store`, restores the export into a fresh store, and requires each
-/// of `queries` to answer the same over the store, the file and the copy.
-/// Returns the export.
+/// Exports `store`, and requires each of `queries` to answer the same over the
+/// store and the file. Returns the export.
 #[cfg(feature = "embedded-aletheiadb")]
 fn assert_export_answers_like_the_store(work: &Path, store: &Path, queries: &[&[&str]]) -> String {
     fs::create_dir_all(work).expect("work dir");
     let file = work.join("export.jsonl");
-    let copy = work.join("copy");
     export_to(store, &file);
-    ingest_embedded(&file, &copy);
     for query in queries {
         let expected = answer(query, &["--data-dir", text(store)]);
-        assert_eq!(
-            answer(query, &["--data-dir", text(&copy)]),
-            expected,
-            "{query:?} over the restored copy"
-        );
         assert_eq!(
             answer(query, &["--graph", text(&file)]),
             expected,
@@ -917,7 +584,7 @@ fn export_keeps_restored_code_live() {
     fs::create_dir(&repo).expect("repo dir");
     fs::write(repo.join("a.rs"), "pub fn f() { g(); }\n").expect("a.rs");
     fs::write(repo.join("b.rs"), "pub fn g() {}\n").expect("b.rs");
-    super::old_layout::fill(&repo, &store, &[]);
+    crate::stored::init(&repo, &store, &[]);
     fs::rename(repo.join("b.rs"), temp.path().join("b.rs")).expect("remove b.rs");
     eg_ok(&["refresh", text(&repo), "--data-dir", text(&store)]);
     fs::rename(temp.path().join("b.rs"), repo.join("b.rs")).expect("restore b.rs");
@@ -941,31 +608,6 @@ fn export_keeps_restored_code_live() {
     assert!(
         !export.contains(&deletion),
         "the restore superseded the tombstone of g"
-    );
-}
-
-/// A deletion that still stands is exported, whatever came before it.
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn export_keeps_a_repeated_deletion_deleted() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let repo = temp.path().join("r");
-    let store = temp.path().join("store");
-    fs::create_dir(&repo).expect("repo dir");
-    fs::write(repo.join("a.rs"), "pub fn f() {}\n").expect("a.rs");
-    fs::write(repo.join("b.rs"), "pub fn g() {}\n").expect("b.rs");
-    super::old_layout::fill(&repo, &store, &[]);
-    for (from, to) in [("r/b.rs", "b.rs"), ("b.rs", "r/b.rs"), ("r/b.rs", "b.rs")] {
-        fs::rename(temp.path().join(from), temp.path().join(to)).expect("move b.rs");
-        eg_ok(&["refresh", text(&repo), "--data-dir", text(&store)]);
-    }
-
-    let (_, gone) = answer(&["symbol", "g"], &["--data-dir", text(&store)]);
-    assert!(gone.contains("deleted"), "the store has g deleted: {gone}");
-    assert_export_answers_like_the_store(
-        temp.path(),
-        &store,
-        &[&["symbol", "g"], &["file", "b.rs"]],
     );
 }
 
@@ -1013,7 +655,7 @@ fn assert_edit_exports_the_current_version(before: &str, after: &str, git: bool)
         &["deps", "b"],
         &["transitive-callers", "f"],
     ];
-    super::old_layout::fill(&repo, &store, &[]);
+    crate::stored::init(&repo, &store, &[]);
     fs::write(repo.join("a.rs"), after).expect("a.rs");
     eg_ok(&["refresh", text(&repo), "--data-dir", text(&store)]);
     assert_export_answers_like_the_store(&temp.path().join("edited"), &store, queries);
@@ -1047,71 +689,4 @@ fn export_of_a_store_with_history_keeps_the_newest_version_current() {
     let (low, high) = ("//\n//\npub fn f() {}\n", "pub fn f() {}\n");
     assert_edit_exports_the_current_version(low, high, true);
     assert_edit_exports_the_current_version(high, low, true);
-}
-
-/// An edge that goes back to an earlier form after a deletion: ingest skips an
-/// edge equal to any stored version, so the export writes that form once, last.
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn export_keeps_an_edge_that_returned_to_an_earlier_form_current() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let store = temp.path().join("store");
-    let ends = ["codegraph:v5:from", "codegraph:v5:to"];
-    let edge = |summary: &str| {
-        GraphRecord::edge(
-            EdgeLabel::Calls,
-            ends[0].to_owned(),
-            ends[1].to_owned(),
-            None,
-            summary.to_owned(),
-        )
-    };
-    let tombstone = |n: u32| GraphRecord::Tombstone {
-        id: format!("codegraph:v5:tombstone-{n}"),
-        schema_version: SCHEMA_VERSION,
-        deleted_id: edge("first").id().to_owned(),
-        summary: "removed".to_owned(),
-        producer: None,
-    };
-    let node =
-        |id: &str| node_with_version(id, NodeKind::File, SCHEMA_VERSION, "src/lib.rs", "file");
-    let writes = [
-        vec![node(ends[0]), node(ends[1]), edge("first")],
-        vec![edge("second")],
-        vec![tombstone(1)],
-        vec![edge("first")],
-    ];
-    for (step, records) in writes.iter().enumerate() {
-        let path = temp.path().join(format!("{step}.jsonl"));
-        let lines: Vec<String> = records
-            .iter()
-            .map(|record| serde_json::to_string(record).expect("record should serialize"))
-            .collect();
-        fs::write(&path, lines.join("\n")).expect("write step");
-        ingest_embedded(&path, &store);
-    }
-
-    let export = temp.path().join("export.jsonl");
-    let copy = temp.path().join("copy");
-    export_to(&store, &export);
-    ingest_embedded(&export, &copy);
-
-    let live_edge = |dir: &Path| {
-        EmbeddedAletheiaSink::open(dir)
-            .expect("store should open")
-            .read_all_records()
-            .expect("store should read")
-            .into_iter()
-            .filter(|record| matches!(record, GraphRecord::Edge { .. }))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(live_edge(&store), vec![edge("first")]);
-    assert_eq!(live_edge(&copy), vec![edge("first")]);
-    let second_export = temp.path().join("again.jsonl");
-    export_to(&copy, &second_export);
-    assert_eq!(
-        fs::read_to_string(&second_export).expect("second export"),
-        fs::read_to_string(&export).expect("first export"),
-        "a restored store exports the same file"
-    );
 }

@@ -37,7 +37,7 @@ Rows are construction-site **leads, not proof a field addition breaks**: a
 |----------|----------|-------------|
 | `<TYPE>` | yes | The type to look up: an exact type **name** (`Deal`) or a canonical **record ID** (`codegraph:v7:…`) naming the struct/enum definition symbol. An empty/blank handle is rejected (exit `1`, `malformed_type_handle`). A name matching more than one live type is ambiguous (exit `1`). A handle resolving to a file, task, or other non-symbol node is unsupported (exit `1`). |
 | `--graph <PATH>` | one of | Graph JSONL produced by `eg scan` or `eg scan-history`. |
-| `--data-dir <DIR>` | one of | Embedded `AletheiaDB` store populated by `eg ingest --adapter embedded`. Read from a throwaway copy — the store is never mutated. |
+| `--data-dir <DIR>` | one of | A store of [`eg init`](init.md). Read from a throwaway copy — the store is never mutated. |
 | `--repo <SELECTOR>` | no | Restrict the constructor set to one repository in a multi-repo store (see [query.md](query.md#repository-scope---repo-issue-67)). |
 | `--at <SHA>` | no | Resolve construction sites at a single commit (full SHA or unique prefix). Mutually exclusive with `--as-of` and the corpus flags. |
 | `--as-of <RFC3339>` | no | Resolve construction sites as of a valid-time instant. Mutually exclusive with `--at` and the corpus flags. |

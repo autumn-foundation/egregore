@@ -10,7 +10,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 
 use super::engine_read::{Beside, open_to_read, reports};
-use super::engine_write::NewStore;
+use super::engine_write::WriteStore;
 use crate::adapters::evidence_edges::missing_inline_evidence_edges;
 use crate::engine::extract::{Dangling, remove_repository};
 use crate::engine::records;
@@ -22,7 +22,7 @@ use crate::repo_evict::{
 
 pub(super) fn forget_repo(req: &EvictionRequest, data_dir: &Path, confirm: bool) -> Result<()> {
     let action = if confirm {
-        let store = NewStore::open(data_dir)?;
+        let store = WriteStore::open(data_dir)?;
         let plan = plan(&store.store, req)?;
         let action = match (plan.already_evicted, plan.repair) {
             (true, _) => "already_evicted",
@@ -135,7 +135,7 @@ pub(super) fn forgotten_ids(records: &[GraphRecord]) -> Result<BTreeSet<String>>
 }
 
 /// Writes the event first, so that a second run can finish one that stopped.
-fn evict(store: &NewStore, plan: &EvictionPlan) -> Result<()> {
+fn evict(store: &WriteStore, plan: &EvictionPlan) -> Result<()> {
     let is_code = |record: &GraphRecord| {
         matches!(record, GraphRecord::Tombstone { deleted_id, .. }
             if deleted_id.starts_with("codegraph:") || deleted_id.starts_with("log:"))
@@ -146,11 +146,11 @@ fn evict(store: &NewStore, plan: &EvictionPlan) -> Result<()> {
         .into_iter()
         .partition(|record| matches!(record, GraphRecord::Node { .. }));
     store
-        .write(&events, Dangling::LeaveOut)
+        .write_all(&events, Dangling::LeaveOut)
         .context("failed to write the eviction event")?;
     remove_repository(&store.store, &plan.repository_id)?;
     store
-        .write(&gone, Dangling::LeaveOut)
+        .write_all(&gone, Dangling::LeaveOut)
         .context("failed to remove the reports of the repository")?;
     Ok(())
 }

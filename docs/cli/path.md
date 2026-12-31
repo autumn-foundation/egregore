@@ -31,7 +31,7 @@ calls, and cross-crate calls are outside the extraction contract).
 | `<FROM>` | yes | Source symbol record ID (`codegraph:vN:<hex>`) or exact symbol name. File paths and task/source handles are rejected (exit `1`). |
 | `<TO>` | yes | Target symbol record ID or exact symbol name, same contract as `<FROM>`. |
 | `--graph <PATH>` | one of | Graph JSONL produced by `eg scan` or `eg scan-history`. |
-| `--data-dir <DIR>` | one of | Embedded `AletheiaDB` store populated by `eg ingest --adapter embedded`. |
+| `--data-dir <DIR>` | one of | A store of [`eg init`](init.md). |
 | `--repo <SELECTOR>` | no | Restrict symbol resolution — and `--at`/`--as-of` commit resolution — to one repository (see [query.md](query.md#repository-scope---repo-issue-67)). |
 | `--at <COMMIT>` | no | Trace against the graph state at this commit SHA or unique prefix (requires a history store). Mutually exclusive with `--as-of`. |
 | `--as-of <RFC3339>` | no | Trace against the graph state at the most recent commit at or before this instant. Mutually exclusive with `--at`. |

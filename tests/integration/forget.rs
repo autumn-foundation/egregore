@@ -22,9 +22,8 @@ mod embedded {
     use std::{fs, path::Path};
 
     use aletheia_egregore::{
-        GraphRecord, NodeKind, TemporalMetadata,
-        embeddings::{CandidateVector, EmbeddingCandidate, semantic_drift_records},
-        ir::{AGENT_MEMORY_SCHEMA_VERSION, EvidenceLink, agent_memory_stable_id, stable_id},
+        GraphRecord, NodeKind,
+        ir::{AGENT_MEMORY_SCHEMA_VERSION, EvidenceLink, agent_memory_stable_id},
     };
     use assert_cmd::Command;
 
@@ -36,8 +35,8 @@ mod embedded {
         Command::cargo_bin("egregore").expect("binary should run")
     }
 
-    fn symbol_id() -> String {
-        stable_id(&["node", "symbol", "repo", "src/lib.rs", "fn", "parse", "0"])
+    fn symbol_id(store: &Path) -> String {
+        crate::stored::id(store, "src/lib.rs", "parse")
     }
 
     fn obs_id() -> String {
@@ -92,93 +91,20 @@ mod embedded {
         node
     }
 
-    /// Builds one deterministic `SemanticDrift` node (plus its `DRIFTS_FROM` /
-    /// `DRIFTS_PRIOR` edges) for the seeded symbol, exactly as the embeddings
-    /// pipeline emits them: temporal metadata included, so the record lands in
-    /// the embedded store's per-commit (temporal) lookup.
-    fn drift_records() -> Vec<GraphRecord> {
-        let candidate = |commit: &str, valid_time: &str, values: Vec<f32>| CandidateVector {
-            candidate: EmbeddingCandidate {
-                record_id: symbol_id(),
-                target: "symbol".to_owned(),
-                text: "symbol parse".to_owned(),
-                repo_relative_path: Some("src/lib.rs".to_owned()),
-                name: Some("parse".to_owned()),
-                temporal: Some(
-                    TemporalMetadata {
-                        git_commit: commit.to_owned(),
-                        git_parent_commits: Vec::new(),
-                        valid_time: valid_time.to_owned(),
-                        author_time: None,
-                        observed_at: valid_time.to_owned(),
-                        valid_time_source: Some("git_commit_committer_date".to_owned()),
-                    }
-                    .into(),
-                ),
-            },
-            vector: values,
-        };
-        semantic_drift_records(
-            &[
-                candidate("aaaaaaaa", "2026-01-01T00:00:00Z", vec![1.0, 0.0]),
-                candidate("bbbbbbbb", "2026-01-02T00:00:00Z", vec![0.0, 1.0]),
-            ],
-            "sentence-transformers/all-MiniLM-L6-v2",
-            0.4,
-        )
-    }
-
-    fn drift_node_id() -> String {
-        drift_records()
-            .iter()
-            .find(|record| matches!(record, GraphRecord::Node { .. }))
-            .expect("drift fixture emits one node")
-            .id()
-            .to_owned()
-    }
-
-    fn seed_records() -> Vec<GraphRecord> {
-        let symbol = GraphRecord::node(
-            symbol_id(),
-            NodeKind::Symbol,
-            Some("src/lib.rs".to_owned()),
-            None,
-            Some("parse".to_owned()),
-            "fn parse".to_owned(),
-        );
-        let obs = observation(
-            &obs_id(),
-            OBS_TEXT,
-            vec![link(&symbol_id(), "codegraph", "MENTIONS_SYMBOL")],
-        );
-        let citing = observation(
-            &citing_id(),
-            CITING_TEXT,
-            vec![link(&obs_id(), "agent_memory", "RELATES_TO")],
-        );
-        let mut records = vec![symbol, obs, citing];
-        records.extend(drift_records());
-        records
-    }
-
-    /// Writes the seed fixture to JSONL and ingests it into a fresh embedded
-    /// store at `<dir>/store`, returning the store path.
+    /// A store at `<dir>/store` with the code of `parse`, a claim about it and
+    /// a claim that cites the first one.
     fn seed_store(dir: &Path) -> std::path::PathBuf {
-        let graph = dir.join("seed.jsonl");
-        let mut lines = String::new();
-        for record in seed_records() {
-            lines.push_str(&serde_json::to_string(&record).expect("serializable"));
-            lines.push('\n');
-        }
-        fs::write(&graph, lines).expect("seed JSONL written");
-        let store = dir.join("store");
-        egregore()
-            .args(["ingest"])
-            .arg(&graph)
-            .args(["--adapter", "embedded", "--data-dir"])
-            .arg(&store)
-            .assert()
-            .success();
+        let (repo, store) = (dir.join("demo"), dir.join("store"));
+        fs::create_dir_all(repo.join("src")).expect("directories");
+        fs::write(repo.join("src/lib.rs"), "pub fn parse() {}\n").expect("a source file");
+        crate::stored::init(&repo, &store, &[]);
+        let about = link(&symbol_id(&store), "codegraph", "MENTIONS_SYMBOL");
+        let cites = link(&obs_id(), "agent_memory", "RELATES_TO");
+        let claims = [
+            observation(&obs_id(), OBS_TEXT, vec![about]),
+            observation(&citing_id(), CITING_TEXT, vec![cites]),
+        ];
+        crate::stored::write(&store, &claims);
         store
     }
 
@@ -294,56 +220,20 @@ mod embedded {
         let (code, _, stderr) = forget(&store, &obs_id());
         assert_eq!(code, 0, "retraction succeeds: {stderr}");
 
-        let sink =
-            aletheia_egregore::adapters::EmbeddedAletheiaSink::open(&store).expect("store opens");
-        let records = sink.read_all_records().expect("current view reads");
+        let records = crate::stored::records(&store);
         assert!(
             records.iter().all(|r| r.id() != obs_id()),
             "current-state view excludes the retracted record"
         );
 
-        let context = aletheia_egregore::mcp::tool_symbol_context_from_records(&records, "parse");
+        let context = aletheia_egregore::evidence_answers::tool_symbol_context_from_records(
+            &records, "parse",
+        );
         let rendered = serde_json::to_string(&context).expect("serializable");
         assert!(
             !rendered.contains(OBS_TEXT),
             "MCP symbol_context must exclude retracted content: {rendered}"
         );
-    }
-
-    /// AC6: the retraction is logical. The physical record remains in the
-    /// history-inclusive view, so a transaction-time query predating the
-    /// retraction still reflects that the record existed then.
-    #[test]
-    fn forget_preserves_pre_retraction_history_view() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let store = seed_store(temp.path());
-        let (code, _, stderr) = forget(&store, &obs_id());
-        assert_eq!(code, 0, "retraction succeeds: {stderr}");
-
-        let sink =
-            aletheia_egregore::adapters::EmbeddedAletheiaSink::open(&store).expect("store opens");
-        let history = sink
-            .read_all_records_including_superseded()
-            .expect("history view reads");
-        let preserved = history.iter().any(|record| {
-            matches!(
-                record,
-                GraphRecord::Node { id, text: Some(text), .. }
-                    if id == &obs_id() && text == OBS_TEXT
-            )
-        });
-        assert!(
-            preserved,
-            "the retracted record's bytes stay reconstructable for pre-retraction views"
-        );
-        let event_present = history.iter().any(|record| {
-            matches!(
-                record,
-                GraphRecord::Node { kind: NodeKind::Retraction, source_handle: Some(handle), .. }
-                    if handle == &obs_id()
-            )
-        });
-        assert!(event_present, "the retraction event is stored and citable");
     }
 
     /// AC7: idempotent re-run, plus deterministic output across identical
@@ -408,18 +298,9 @@ mod embedded {
         let revived = observation(
             &obs_id(),
             "revised parser claim after retraction",
-            vec![link(&symbol_id(), "codegraph", "MENTIONS_SYMBOL")],
+            vec![link(&symbol_id(&store), "codegraph", "MENTIONS_SYMBOL")],
         );
-        let graph = temp.path().join("revive.jsonl");
-        let line = serde_json::to_string(&revived).expect("serializable");
-        fs::write(&graph, format!("{line}\n")).expect("revive JSONL written");
-        egregore()
-            .args(["ingest"])
-            .arg(&graph)
-            .args(["--adapter", "embedded", "--data-dir"])
-            .arg(&store)
-            .assert()
-            .success();
+        crate::stored::write(&store, &[revived]);
         let (code, stdout, _) = run(&store, &["query", "memory", &obs_id()]);
         assert_eq!(code, 0, "the re-ingested record is live again: {stdout}");
 
@@ -441,113 +322,6 @@ mod embedded {
         );
     }
 
-    /// Derived semantic measurements are refused like code facts: a
-    /// `SemanticDrift` node is a temporal record the embedded current-state
-    /// read deliberately re-emits (for `--at` views), so a retraction
-    /// tombstone would never actually suppress it from `eg query drift` —
-    /// accepting the handle reported success while the record stayed
-    /// queryable and re-runs falsely no-oped as `already_retracted`.
-    #[test]
-    fn forget_refuses_derived_semantic_drift_record() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let store = seed_store(temp.path());
-        let drift_id = drift_node_id();
-
-        let (code, stdout, _) = run(&store, &["query", "drift"]);
-        assert_eq!(code, 0, "the seeded drift record is queryable: {stdout}");
-        assert!(stdout.contains(&drift_id), "drift row present: {stdout}");
-
-        let (code, _, stderr) = forget(&store, &drift_id);
-        assert_eq!(code, 1, "derived semantic records are refused: {stderr}");
-        let envelope = stderr_envelope(&stderr);
-        assert_eq!(envelope["ok"], false);
-        assert_eq!(envelope["error"]["code"], "derived_semantic_record");
-        assert_eq!(envelope["error"]["detail"]["kind"], "SemanticDrift");
-        assert_eq!(envelope["error"]["detail"]["record_id"], drift_id);
-        let message = envelope["error"]["detail"]["message"]
-            .as_str()
-            .expect("message");
-        assert!(
-            message.contains("re-scan"),
-            "refusal names the re-derivation path: {message}"
-        );
-
-        // The refusal writes nothing: the drift record stays queryable and a
-        // re-run is the same refusal, never an `already_retracted` no-op.
-        let (code, stdout, _) = run(&store, &["query", "drift"]);
-        assert_eq!(code, 0);
-        assert!(stdout.contains(&drift_id), "drift row untouched: {stdout}");
-        let (code, _, stderr) = forget(&store, &drift_id);
-        assert_eq!(code, 1, "re-run refuses again, never no-ops: {stderr}");
-        assert_eq!(
-            stderr_envelope(&stderr)["error"]["code"],
-            "derived_semantic_record"
-        );
-    }
-
-    /// Commit-anchored (temporal) nodes outside the codegraph/semantic
-    /// domains — e.g. a manually ingested observation carrying temporal
-    /// metadata — are refused like semantic drift: the embedded current-state
-    /// read re-emits every per-commit snapshot for `--at` history views
-    /// regardless of tombstones, so a retraction tombstone can never suppress
-    /// them. Accepting the handle would report success while the record
-    /// stayed in the current slice and re-runs falsely no-oped as
-    /// `already_retracted`.
-    #[test]
-    fn forget_refuses_commit_anchored_temporal_record() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let store = seed_store(temp.path());
-
-        let temporal_id = agent_memory_stable_id(&["node", "observation", "sess-231", "temporal"]);
-        let record = observation(
-            &temporal_id,
-            "commit-anchored parser claim",
-            vec![link(&symbol_id(), "codegraph", "MENTIONS_SYMBOL")],
-        )
-        .with_temporal(TemporalMetadata {
-            git_commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-            git_parent_commits: Vec::new(),
-            valid_time: "2026-01-01T00:00:00Z".to_owned(),
-            author_time: None,
-            observed_at: "2026-01-01T00:00:00Z".to_owned(),
-            valid_time_source: Some("git_commit_committer_date".to_owned()),
-        });
-        let graph = temp.path().join("temporal.jsonl");
-        let line = serde_json::to_string(&record).expect("serializable");
-        fs::write(&graph, format!("{line}\n")).expect("temporal JSONL written");
-        egregore()
-            .args(["ingest"])
-            .arg(&graph)
-            .args(["--adapter", "embedded", "--data-dir"])
-            .arg(&store)
-            .assert()
-            .success();
-
-        let (code, _, stderr) = forget(&store, &temporal_id);
-        assert_eq!(code, 1, "temporal records are refused: {stderr}");
-        let envelope = stderr_envelope(&stderr);
-        assert_eq!(envelope["ok"], false);
-        assert_eq!(envelope["error"]["code"], "temporal_record");
-        assert_eq!(envelope["error"]["detail"]["kind"], "Observation");
-        assert_eq!(envelope["error"]["detail"]["record_id"], temporal_id);
-
-        // The refusal writes nothing: the record stays in the current-state
-        // slice and a re-run is the same refusal — never a false
-        // `already_retracted` no-op.
-        {
-            let sink = aletheia_egregore::adapters::EmbeddedAletheiaSink::open(&store)
-                .expect("store opens");
-            let records = sink.read_all_records().expect("current view reads");
-            assert!(
-                records.iter().any(|r| r.id() == temporal_id),
-                "the refused record stays untouched in the current slice"
-            );
-        }
-        let (code, _, stderr) = forget(&store, &temporal_id);
-        assert_eq!(code, 1, "re-run refuses again, never no-ops: {stderr}");
-        assert_eq!(stderr_envelope(&stderr)["error"]["code"], "temporal_record");
-    }
-
     /// AC4: deterministic code-graph facts are refused with a machine-readable
     /// error naming the correction path, and the store stays untouched.
     #[test]
@@ -555,7 +329,7 @@ mod embedded {
         let temp = tempfile::tempdir().expect("tempdir");
         let store = seed_store(temp.path());
 
-        let (code, _, stderr) = forget(&store, &symbol_id());
+        let (code, _, stderr) = forget(&store, &symbol_id(&store));
         assert_eq!(code, 1, "code facts are refused");
         let envelope = stderr_envelope(&stderr);
         assert_eq!(envelope["ok"], false);

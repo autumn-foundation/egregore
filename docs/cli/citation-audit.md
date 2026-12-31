@@ -41,12 +41,12 @@ eg audit citations --graph graph.jsonl
 echo "exit: $?"   # 0 = gate passed, 1 = gate failed, 2 = usage/load error
 ```
 
-The `semantic` workflow needs a vector index, so over a `--graph` fixture it is
+The `semantic` workflow searches a store, so over a `--graph` fixture it is
 reported `enabled: false` with `disabled_reason: "requires_embedded_store"`. To
-include it, point the audit at an embedded store built with embeddings:
+include it, point the audit at a store:
 
 ```sh
-eg ingest graph.jsonl --adapter embedded --data-dir .egregore --embed
+eg init . --data-dir .egregore
 eg audit citations --data-dir .egregore
 ```
 
@@ -243,7 +243,7 @@ gate when answers regress into uncited prose.
 ## Scope
 
 This slice consumes existing query, evidence-link, redaction, protected-artifact,
-project, verification, user-context, log-domain, daemon, and schema-version
+project, verification, user-context, log-domain, and schema-version
 contracts. It introduces no new graph domain, node kind, edge label, trust class,
 schema-version rule, redaction taxonomy, protected-artifact retrieval behavior,
 hosted service, LLM-generated answer, language expansion, or project-management

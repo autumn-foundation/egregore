@@ -153,7 +153,7 @@ wrapped and trimmed):
 - Binding tracking is lexical and ignores block scopes. Both members of a
   group have the same tree shape, so the approximation splits them alike.
 - Identifiers outside the ASCII allow-list are never mapped.
-- Not exposed over MCP or the daemon.
+- Not exposed over MCP.
 
 ## Field results
 

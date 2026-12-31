@@ -256,20 +256,6 @@ egregore_version 0.1.0: 120
 egregore_version legacy_pre_v1: 80
 ```
 
-### Daemon `/v1/status`
-
-The `/v1/status` response (specced in `docs/schema/daemon-runtime.md`) MUST
-include the producer identity of the currently-running daemon binary. The
-`producer_kind` for the daemon binary itself is not a record producer (it is a
-store manager), so its identity is reported as a separate top-level field on the
-status response rather than as a `GraphRecord` producer envelope.
-
-### Daemon `/v1/query`
-
-The `/v1/query` response (specced in `docs/schema/daemon-query.md`) MUST surface
-the `producer` field on every returned record without redaction. It is metadata,
-not payload, and cannot be selectively withheld.
-
 ---
 
 ## 9 — Success Metric
@@ -341,8 +327,7 @@ producer:
 | `unclassifiable_producer_kind` | `producer_kind: other` — an unknown or future variant this binary cannot classify. Flagged fail-closed: an unclassifiable producer is a violation, never a silent pass. |
 
 Edges are audited against the trust class implied by their **source** node's
-kind (resolved in-batch, last-write-wins — the same semantics as the daemon's
-`lookup_node_kind`). Tombstones are audited against the trust class implied by
+kind (resolved in-batch, last-write-wins). Tombstones are audited against the trust class implied by
 their **target** record's kind. An edge or tombstone whose endpoint kind cannot
 be resolved in the batch is **not** a trust-class violation — it is skipped
 (referential integrity is `eg validate`'s job, not this audit's) — **unless**

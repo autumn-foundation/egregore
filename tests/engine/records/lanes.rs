@@ -322,16 +322,16 @@ fn a_lane_names_deleted_code() {
     assert!(!lines.join("\n").contains("deleted"));
 }
 
-/// A lane that needs more than the code of now says so. An empty answer would
+/// A lane about records that the store does not have says so. An empty answer would
 /// read as "no such thing".
 #[test]
 fn a_lane_that_cannot_read_the_store_says_so() {
     let both = Both::of(Pair::fixtures());
-    for lane in [&["drift"][..], &["eg", "audit", "schema-constraints"][..]] {
+    for lane in [&["drift"][..], &["drift-reach"]] {
         let (status, lines) = Both::ask("--data-dir", &both.store, lane);
         assert_ne!(status, Some(0), "{lane:?}");
         let said = lines.join("\n");
-        assert!(said.contains("docs/schema/lanes.md"), "{lane:?}: {said}");
+        assert!(said.contains("pass --graph <path>"), "{lane:?}: {said}");
     }
 }
 

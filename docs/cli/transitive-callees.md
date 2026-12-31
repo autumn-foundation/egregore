@@ -34,7 +34,7 @@ FFI, and cross-crate targets are outside the extraction contract).
 |----------|----------|-------------|
 | `<HANDLE>` | yes | Stable symbol record ID (`codegraph:vN:<hex>`) or exact symbol name. File paths and task/source handles are rejected (exit `1`). |
 | `--graph <PATH>` | one of | Graph JSONL produced by `eg scan` or `eg scan-history`. |
-| `--data-dir <DIR>` | one of | Embedded `AletheiaDB` store populated by `eg ingest --adapter embedded`. |
+| `--data-dir <DIR>` | one of | A store of [`eg init`](init.md). |
 | `--repo <SELECTOR>` | no | Restrict symbol resolution — and `--at`/`--as-of` commit resolution — to one repository (see [query.md](query.md#repository-scope---repo-issue-67)). |
 | `--max-depth N` | no | Outbound walk bound in hops. Default `5`; must be ≥ 1. |
 | `--at <COMMIT>` | no | Walk the graph state at this commit SHA or unique prefix (requires a history store). Mutually exclusive with `--as-of`. |

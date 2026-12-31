@@ -33,12 +33,7 @@ pub(crate) fn eval_semantic_cmd(
 
         let matches = vectors
             .search(&records, &query_vector, records.len().max(top_k.max(3)))
-            .with_context(|| {
-                format!(
-                    "semantic search failed for query {} — was the store ingested with --embed?",
-                    query.id
-                )
-            })?;
+            .with_context(|| format!("semantic search failed for query {}", query.id))?;
 
         let hits: Vec<SearchHit> = matches
             .iter()
@@ -255,12 +250,7 @@ pub(crate) fn eval_memory_recall_cmd(
         // bounds memory hits rather than the code+memory blend.
         let matches = vectors
             .search(&records, &query_vector, records.len().max(top_k))
-            .with_context(|| {
-                format!(
-                    "semantic search failed for question {} — was the store ingested with --embed?",
-                    question.id
-                )
-            })?;
+            .with_context(|| format!("semantic search failed for question {}", question.id))?;
 
         // Collect every recallable hit, then apply the canonical score/record-id
         // ordering before truncating to top-k: truncating the raw ANN order first
@@ -370,7 +360,7 @@ pub(crate) fn eval_drift_cmd(corpus_path: &Path, threshold: f64) -> Result<()> {
     let embedder = aletheia_embeddings::EmbedderBuilder::new()
         .model_architecture(DEFAULT_EMBEDDING_MODEL_ARCHITECTURE)
         .model_id(Some(DEFAULT_EMBEDDING_MODEL_NAME))
-        .revision(crate::reembed::cached_hub_revision(DEFAULT_EMBEDDING_MODEL_NAME).as_deref())
+        .revision(crate::model_cache::cached_hub_revision(DEFAULT_EMBEDDING_MODEL_NAME).as_deref())
         .from_pretrained_hf()
         .context("failed to load embedding model")?;
 

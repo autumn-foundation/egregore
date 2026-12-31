@@ -6,19 +6,16 @@ requires a schema version bump enforced by the `schema_version` field on every
 record.
 
 **Source of truth:** This document. `src/ir.rs` (node kinds, edge labels, ID
-functions, `VERIFICATION_SCHEMA_VERSION`) and `src/daemon.rs` (write applier
-validation, `validate_verification_domain_records`) must conform to it.
+functions, `VERIFICATION_SCHEMA_VERSION`) must conform to it.
 
 **Trust class:** `deterministic-but-runtime-derived` — evidence is captured
 from real execution artefacts (process exit codes, content hashes, timing) but
 is not checkable by static analysis alone.
 
 **Related documents:**
-- Wire contract: [`docs/schema/daemon-api.md`](daemon-api.md)
 - Agent-memory domain (cross-domain edges): [`docs/schema/agent-memory.md`](agent-memory.md)
 - Agent actions and tool-call evidence links: [`docs/schema/agent-actions.md`](agent-actions.md)
 - Vision PRD: [`docs/prd/0000-egregore-vision.md`](../prd/0000-egregore-vision.md)
-- Daemon design: [`docs/plans/2026-05-17-egregore-daemon-design.md`](../plans/2026-05-17-egregore-daemon-design.md)
 
 ---
 
@@ -183,9 +180,7 @@ pub struct OutputHandle {
 
 ### 4a — Inline ceiling
 
-`inline` MUST be `None` when `bytes > 16 384` (16 KiB). The daemon write
-applier enforces this at ingestion time and returns
-`inline_payload_exceeds_ceiling` if violated.
+`inline` MUST be `None` when `bytes > 16 384` (16 KiB).
 Callers MUST demote to handle-only (`inline: None`, `hash` and `bytes` set)
 before writing large outputs.
 
@@ -212,7 +207,7 @@ the verification state at any point in history.
 | Field | Notes |
 |-------|-------|
 | `valid_time` | When the run actually occurred (RFC 3339). |
-| `transaction_time` | When the record was written to the store (set by daemon). |
+| `transaction_time` | When the record was written to the store. |
 | `git_commit` | Commit SHA the run targeted, when applicable. |
 
 ---
@@ -244,49 +239,19 @@ the project side is defined in [`docs/schema/project-graph.md`](project-graph.md
 
 ---
 
-## 7 — Write applier validation rules
+## 7 — Rules for a writer
 
-The `validate_verification_domain_records` function in `src/daemon.rs` enforces
-these rules on every ingest write that contains verification-domain records.
+The `eg` commands that write these records keep these rules. `eg ingest` checks the schema version
+only, so a file of another writer is on trust.
 
-A record is treated as verification-domain when:
-- Its `id` starts with `verification:v1:`, **or**
-- Its `domain` field equals `"verification"`.
-
-Rules enforced at write time:
-
-1. **Schema version** — `schema_version` must equal `1` (`VERIFICATION_SCHEMA_VERSION`).  
-   Error: `bad_request` (HTTP 400).
-
-2. **Node kind** — `kind` must be one of `TestRun`, `CIStatus`, `BenchmarkRun`,
-   `CoverageReport`, or `ProofResult`.  
-   Error: `bad_request` (HTTP 400).
-
-3. **`executed_at` format** — when present, `executed_at` must be a valid RFC 3339
-   timestamp.  
-   Error: `bad_request` (HTTP 400).
-
-4. **Evidence handle required** — at least one of `source_artifact_hash`,
-   `source_artifact_path`, `stdout_handle.hash`, or `stderr_handle.hash` must
-   be present and non-empty.  
-   Error: `missing_evidence_handle` (HTTP 422).
-
-5. **Inline ceiling** — `stdout_handle.inline` and `stderr_handle.inline` must
-   be `None` when the corresponding actual content length or `bytes` field
-   exceeds 16 384.  
-   Error: `inline_payload_exceeds_ceiling` (HTTP 400).
-
----
-
-## 8 — Error codes
-
-| Code | HTTP | Meaning |
-|------|------|---------|
-| `missing_evidence_handle` | 422 | A verification-domain node was submitted without any evidence handle. |
-| `inline_payload_exceeds_ceiling` | 400 | An inline output handle exceeded the 16 KiB ceiling. |
-| `bad_request` | 400 | Wrong `schema_version`, disallowed `kind`, invalid `executed_at` format, or invalid handle metadata. |
-
-See `docs/schema/daemon-api.md` §5 for the full error-code table.
+1. **Schema version**: `schema_version` is `1` (`VERIFICATION_SCHEMA_VERSION`).
+2. **Node kind**: one of `TestRun`, `CIStatus`, `BenchmarkRun`, `CoverageReport`, or
+   `ProofResult`.
+3. **`executed_at`**: when present, a valid RFC 3339 timestamp.
+4. **Evidence handle**: at least one of `source_artifact_hash`, `source_artifact_path`,
+   `stdout_handle.hash`, or `stderr_handle.hash` is present and non-empty.
+5. **Inline ceiling**: `stdout_handle.inline` and `stderr_handle.inline` are `None` when the
+   content or the `bytes` field exceeds 16 384.
 
 ---
 
@@ -294,6 +259,6 @@ See `docs/schema/daemon-api.md` §5 for the full error-code table.
 
 `src/embeddings.rs` contains an exhaustive match over `NodeKind`. All
 verification node kinds must appear in the `return None` arm (they are not
-embedded). The `tests/daemon.rs::all_node_kinds_have_documented_schema` test
+embedded). The `tests/integration/schema_docs.rs::all_node_kinds_have_documented_schema` test
 enforces that every `NodeKind` variant is documented; verification kinds map to
 the `"verification-domain-documented"` bucket.

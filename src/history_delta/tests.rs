@@ -375,89 +375,6 @@ fn marker(base: Option<&str>, retired: &[&str]) -> HistoryDeltaPayload {
     }
 }
 
-#[test]
-fn live_version_follows_the_chain_and_stops_at_a_retirement() {
-    let mut index = DeltaChainIndex::default();
-    assert!(index.is_empty());
-    // Registered out of order, as a sorted ingest writes commit nodes.
-    index.register("commit:c3", "c3", &marker(Some("c2"), &[]));
-    index.register("commit:c0", "c0", &marker(None, &[]));
-    index.register("commit:c2", "c2", &marker(Some("c1"), &["x"]));
-    index.register("commit:c1", "c1", &marker(Some("c0"), &[]));
-    assert!(!index.is_empty());
-    let versions = ["c0"];
-    assert_eq!(index.live_version_at("x", "c0", versions), Some("c0"));
-    assert_eq!(index.live_version_at("x", "c1", versions), Some("c0"));
-    // Retired at c2: nothing is live at c2 or c3.
-    assert_eq!(index.live_version_at("x", "c2", versions), None);
-    assert_eq!(index.live_version_at("x", "c3", versions), None);
-    // Re-added at c3.
-    let versions = ["c0", "c3"];
-    assert_eq!(index.live_version_at("x", "c3", versions), Some("c3"));
-    assert_eq!(index.live_version_at("x", "c1", versions), Some("c0"));
-    // A commit outside every chain answers nothing.
-    assert_eq!(index.live_version_at("x", "zz", versions), None);
-    // Re-registering a commit replaces its retirements.
-    index.register("commit:c2", "c2", &marker(Some("c1"), &[]));
-    assert_eq!(index.live_version_at("x", "c2", ["c0"]), Some("c0"));
-}
-
-#[test]
-fn live_version_on_a_branched_chain_stays_on_its_branch() {
-    let mut index = DeltaChainIndex::default();
-    index.register("commit:c0", "c0", &marker(None, &[]));
-    index.register("commit:a1", "a1", &marker(Some("c0"), &[]));
-    index.register("commit:a2", "a2", &marker(Some("a1"), &[]));
-    index.register("commit:b1", "b1", &marker(Some("c0"), &[]));
-    index.register("commit:b2", "b2", &marker(Some("b1"), &[]));
-    // A version written on branch `a` is not live on branch `b`.
-    assert_eq!(index.live_version_at("x", "b2", ["c0", "a1"]), Some("c0"));
-    assert_eq!(index.live_version_at("x", "a2", ["c0", "a1"]), Some("a1"));
-}
-
-#[test]
-fn store_order_keeps_other_records_in_place_and_sorts_chain_copies() {
-    let commits = history(REPO, &sample_trees());
-    let mut records = vec![GraphRecord::node(
-        "project:v1:first".to_owned(),
-        NodeKind::Task,
-        None,
-        None,
-        None,
-        "first".to_owned(),
-    )];
-    records.extend(encoded(&commits));
-    records.push(GraphRecord::node(
-        "project:v1:last".to_owned(),
-        NodeKind::Task,
-        None,
-        None,
-        None,
-        "last".to_owned(),
-    ));
-    let store = materialize_in_store_order(records.clone());
-    assert_eq!(store.first().map(GraphRecord::id), Some("project:v1:first"));
-    assert_eq!(store.last().map(GraphRecord::id), Some("project:v1:last"));
-    assert_eq!(canonical(&store), canonical(&materialize(records.clone())));
-    // Chain copies are in the `--graph` order, nodes first.
-    let nodes_then_edges = |records: &[GraphRecord]| -> Vec<String> {
-        let (mut nodes, mut edges): (Vec<String>, Vec<String>) = records
-            .iter()
-            .filter(|record| record_commit(record).is_some())
-            .map(|record| serde_json::to_string(record).expect("serialize"))
-            .partition(|line| line.starts_with(r#"{"record_type":"node""#));
-        nodes.append(&mut edges);
-        nodes
-    };
-    assert_eq!(
-        nodes_then_edges(&store),
-        nodes_then_edges(&materialize_in_file_order(records))
-    );
-    // No marker: unchanged.
-    let full = full_copy(&commits);
-    assert_eq!(materialize_in_store_order(full.clone()), full);
-}
-
 /// A fork and its upstream ingested together: both replays stamp the same
 /// commit SHAs; returns the delta graph and the full-copy graph.
 fn shared_sha_graphs() -> (Vec<GraphRecord>, Vec<GraphRecord>) {
@@ -666,28 +583,6 @@ fn an_unmarked_repository_sharing_shas_is_left_alone() {
     );
 }
 
-/// Codex review on upstream PR 536 (P2): two repositories that share SHAs
-/// with different replay windows keep their own markers, so an upstream
-/// chain A→B→C still resolves after a fork rooted at C is registered.
-#[test]
-fn live_version_survives_a_second_repository_window_at_a_shared_sha() {
-    let mut index = DeltaChainIndex::default();
-    index.register("commit:up:a", "a", &marker(None, &[]));
-    index.register("commit:up:b", "b", &marker(Some("a"), &[]));
-    index.register("commit:up:c", "c", &marker(Some("b"), &[]));
-    assert_eq!(index.live_version_at("up:sym", "c", ["a", "b"]), Some("b"));
-    // The fork replayed only from C: its marker at C has no base.
-    index.register("commit:fork:c", "c", &marker(None, &[]));
-    assert_eq!(index.live_version_at("up:sym", "c", ["a", "b"]), Some("b"));
-    assert_eq!(index.live_version_at("fork:sym", "c", ["c"]), Some("c"));
-    // A fork chain that continues past C reaches back through upstream's
-    // longer ancestry, and its own retirement still applies.
-    index.register("commit:fork:d", "d", &marker(Some("c"), &["fork:gone"]));
-    assert_eq!(index.live_version_at("up:sym", "d", ["a", "b"]), Some("b"));
-    assert_eq!(index.live_version_at("fork:gone", "d", ["c"]), None);
-    assert_eq!(index.live_version_at("fork:gone", "c", ["c"]), Some("c"));
-}
-
 /// Codex review on upstream PR 581 (P2): resuming one repository in a
 /// shared frontier where another repository already replayed the new SHA
 /// leaves that repository's records, and its marker, untouched.
@@ -779,78 +674,6 @@ fn a_resume_leaves_another_repositorys_records_at_the_new_sha_alone() {
             .iter()
             .all(|record| record_commit(record) == Some(tip))
     );
-}
-
-/// Codex review on upstream PR 581 (P2): a store that ingested a history
-/// replay, then a plain scan, then a resumed replay must keep the resumed
-/// commits (and the copies carried to them) after the scan, so a keep-last
-/// lane picks the later replay's state.
-#[test]
-fn store_order_keeps_a_later_replay_after_an_intervening_scan() {
-    let commits = history(REPO, &sample_trees());
-    let mut encoder = DeltaEncoder::new();
-    let mut stored = Vec::new();
-    let scan = GraphRecord::node(
-        "sym:a".to_owned(),
-        NodeKind::Symbol,
-        Some("src/lib.rs".to_owned()),
-        None,
-        Some("a".to_owned()),
-        "fn a stale-scan".to_owned(),
-    );
-    let scan_edge = GraphRecord::edge(
-        EdgeLabel::Calls,
-        "sym:a".to_owned(),
-        "sym:b".to_owned(),
-        Some("1.0".to_owned()),
-        "a calls b".to_owned(),
-    );
-    for (index, commit) in commits.iter().enumerate() {
-        if index == 3 {
-            stored.push(scan.clone());
-            stored.push(scan_edge.clone());
-        }
-        stored.extend(encoder.encode_commit(&commit.sha, commit.records.clone()));
-    }
-    // The store's shape: nodes then edges, each in write order.
-    let (nodes, edges): (Vec<GraphRecord>, Vec<GraphRecord>) = stored
-        .into_iter()
-        .partition(|record| !matches!(record, GraphRecord::Edge { .. }));
-    let mut records = nodes;
-    records.extend(edges);
-
-    let out = materialize_in_store_order(records.clone());
-    assert_eq!(canonical(&out), canonical(&materialize(records)));
-    let position = |pred: &dyn Fn(&GraphRecord) -> bool| -> Vec<usize> {
-        out.iter()
-            .enumerate()
-            .filter(|(_, record)| pred(record))
-            .map(|(index, _)| index)
-            .collect()
-    };
-    let later: BTreeSet<&str> = commits[3..].iter().map(|c| c.sha.as_str()).collect();
-    let earlier: BTreeSet<&str> = commits[..3].iter().map(|c| c.sha.as_str()).collect();
-    for (scan_record, is_edge) in [(&scan, false), (&scan_edge, true)] {
-        let scan_at = position(&|record| record == scan_record)[0];
-        let same = |record: &GraphRecord, shas: &BTreeSet<&str>| {
-            record.id() == scan_record.id()
-                && matches!(record, GraphRecord::Edge { .. }) == is_edge
-                && record_commit(record).is_some_and(|sha| shas.contains(sha))
-        };
-        let after = position(&|record| same(record, &later));
-        let before = position(&|record| same(record, &earlier));
-        assert!(!after.is_empty() && !before.is_empty());
-        assert!(
-            after.iter().all(|&index| index > scan_at),
-            "{}: later replay copies follow the scan",
-            scan_record.id()
-        );
-        assert!(
-            before.iter().all(|&index| index < scan_at),
-            "{}: earlier replay copies precede the scan",
-            scan_record.id()
-        );
-    }
 }
 
 /// The order `materialize_in_file_order` produced before the sort was keyed
@@ -2048,68 +1871,5 @@ fn a_line_the_stub_cannot_vouch_for_gives_the_full_decodings_error() {
             .push_line(line, 7)
             .expect_err(line);
         assert_eq!(actual.to_string(), expected.to_string(), "{line}");
-    }
-}
-
-/// [`StoreHistory::rebuild`] of some records is the matching subsequence of
-/// the full rebuild, under every view, with a plain scan and an unrelated
-/// record written between two replays (issue #638).
-#[test]
-fn a_partial_store_rebuild_is_a_subsequence_of_the_full_one() {
-    let mut next = lcg(0x0638);
-    for round in 0..200 {
-        let commits = history(REPO, &random_trees(&mut next));
-        let mut encoder = DeltaEncoder::new();
-        let split = next(commits.len() + 1);
-        let mut stored = Vec::new();
-        for (index, commit) in commits.iter().enumerate() {
-            if index == split {
-                for id in ["sym:a", "project:v1:task"] {
-                    stored.push(GraphRecord::node(
-                        id.to_owned(),
-                        NodeKind::Symbol,
-                        None,
-                        None,
-                        Some("a".to_owned()),
-                        "unstamped".to_owned(),
-                    ));
-                }
-            }
-            stored.extend(encoder.encode_commit(&commit.sha, commit.records.clone()));
-        }
-        let (mut records, edges): (Vec<GraphRecord>, Vec<GraphRecord>) = stored
-            .into_iter()
-            .partition(|record| !matches!(record, GraphRecord::Edge { .. }));
-        records.extend(edges);
-
-        let plan = StoreHistory::of(&records).expect("a delta-encoded history");
-        let views = [
-            HistoryView::EveryCommit,
-            HistoryView::Head,
-            HistoryView::Window(HistoryWindow {
-                commits: CommitFilter::Pinned(vec![commits[next(commits.len())].sha.clone()]),
-                classes: None,
-            }),
-        ];
-        for view in &views {
-            let full = materialize_in_store_order_with(records.clone(), view);
-            assert_eq!(plan.rebuild(&records, view, |_| true), full);
-            let is_v1 = |record: &GraphRecord| matches!(record, GraphRecord::Node { summary, .. } if summary.contains("v1"));
-            let is_a = |record: &GraphRecord| record.id() == "sym:a";
-            let is_edge = |record: &GraphRecord| matches!(record, GraphRecord::Edge { .. });
-            let filters: [&dyn Fn(&GraphRecord) -> bool; 3] = [&is_v1, &is_a, &is_edge];
-            for (filter, wanted) in filters.iter().enumerate() {
-                let want: Vec<GraphRecord> = full
-                    .iter()
-                    .filter(|record| wanted(record))
-                    .cloned()
-                    .collect();
-                assert_eq!(
-                    plan.rebuild(&records, view, wanted),
-                    want,
-                    "round {round}, filter {filter}, {view:?}"
-                );
-            }
-        }
     }
 }

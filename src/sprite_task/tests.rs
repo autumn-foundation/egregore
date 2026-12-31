@@ -237,32 +237,14 @@ const CLASSIFIED: &[(&str, &str, usize, &str)] = &[
     (
         "serve_feed.rs",
         "thread::spawn(",
-        2,
-        "a feed run takes a busy guard before it starts; its pipe drains live inside the run",
+        1,
+        "a feed run takes a busy guard before it starts",
     ),
     (
         "mcp.rs",
         "spawn_blocking(",
         1,
         "a tool call takes a soon guard on its blocking thread, so a call that outlives its caller still holds",
-    ),
-    (
-        "daemon.rs",
-        "thread::spawn(",
-        4,
-        "a connection takes a soon guard, the write worker one per write, each ingest job a busy guard",
-    ),
-    (
-        "daemon/code_search.rs",
-        "Builder::new()",
-        1,
-        "the thread that makes vectors takes a busy guard while it has work, and none while it waits",
-    ),
-    (
-        "run_log.rs",
-        "thread::spawn(",
-        1,
-        "it only waits for a stop signal, so a hold would keep an idle Sprite up for good",
     ),
 ];
 
@@ -278,11 +260,6 @@ fn every_detached_start_on_the_index_sprite_holds_it() {
         ("serve.rs", include_str!("../serve.rs")),
         ("serve_feed.rs", include_str!("../serve_feed.rs")),
         ("serve_data.rs", include_str!("../serve_data.rs")),
-        ("daemon.rs", include_str!("../daemon.rs")),
-        (
-            "daemon/code_search.rs",
-            include_str!("../daemon/code_search.rs"),
-        ),
         ("mcp.rs", include_str!("../mcp.rs")),
         ("run_log.rs", include_str!("../run_log.rs")),
     ];

@@ -8,7 +8,7 @@ compiler will point at it or the new variant slips through.
 eg scan . --out graph.jsonl
 eg query who-matches ir::NodeKind --graph graph.jsonl --format text
 eg query who-matches NodeKind --graph graph.jsonl --names SpanSignature --format text
-eg query who-matches Event --graph graph.jsonl --outcome absorbed --under src/daemon
+eg query who-matches Event --graph graph.jsonl --outcome absorbed --under src/serve
 ```
 
 ```text

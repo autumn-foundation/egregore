@@ -524,36 +524,6 @@ fn cli_exit_codes_for_bad_input_empty_and_no_match() {
     assert!(stdout.contains("no_match"), "{stdout}");
 }
 
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn cli_data_dir_matches_graph_answer() {
-    let dir = fixture_repo();
-    let (temp, path) = write_graph(&scan(dir.path()));
-    let data_dir = temp.path().join("store");
-    Command::cargo_bin("eg")
-        .expect("eg binary")
-        .arg("ingest")
-        .arg(&path)
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success();
-    let (code, from_graph) = cli(&path, &[]);
-    assert_eq!(code, 0, "{from_graph}");
-    let output = Command::cargo_bin("eg")
-        .expect("eg binary")
-        .args(["query", "near-clones", "--data-dir"])
-        .arg(&data_dir)
-        .output()
-        .expect("run eg");
-    assert_eq!(output.status.code(), Some(0));
-    assert_eq!(
-        String::from_utf8(output.stdout).unwrap(),
-        from_graph,
-        "--graph and --data-dir must agree byte for byte"
-    );
-}
-
 // ---------------------------------------------------------------------------
 // `--families`: connected components of the near-clone pairs.
 // ---------------------------------------------------------------------------

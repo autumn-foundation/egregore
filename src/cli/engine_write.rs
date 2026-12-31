@@ -17,92 +17,19 @@ use super::engine_read::{Beside, reports};
 use super::validate_existing_embedded_store;
 use crate::adapters::evidence_edges::inline_link_defects;
 use crate::adapters::{
-    AdapterError, AdapterResult, DanglingCitationPolicy, EmbeddedAletheiaSink, IngestFailure,
-    IngestReport, STORE_CONTENDED_CODE, ingest_records,
+    AdapterError, AdapterResult, DanglingCitationPolicy, IngestFailure, IngestReport,
+    STORE_CONTENDED_CODE,
 };
-use crate::daemon::StoredLookup;
 use crate::engine::extract::{Dangling, Reported, write_reports};
 use crate::engine::local::Local;
 use crate::engine::records::{self, Past};
 use crate::engine::store::{Store, StoreError};
 use crate::engine::tools::Sightings;
-use crate::forget::retraction_tombstone_id;
 use crate::ir::{GraphRecord, LogPayload, NodeKind};
-use crate::repo_evict::eviction_event_id;
+use crate::memory_rules::StoredLookup;
 
-/// The store that a command reads and then writes to, of either kind.
-pub(super) enum WriteStore {
-    Old(Box<EmbeddedAletheiaSink>),
-    New(Box<NewStore>),
-}
-
-impl WriteStore {
-    /// Opens a store that is there.
-    pub(super) fn open(data_dir: &Path) -> Result<Self> {
-        if is_new(data_dir) {
-            return Ok(Self::New(Box::new(NewStore::open(data_dir)?)));
-        }
-        validate_existing_embedded_store(data_dir)?;
-        Self::open_or_make(data_dir)
-    }
-
-    /// Opens a store, or makes one of the old kind.
-    pub(super) fn open_or_make(data_dir: &Path) -> Result<Self> {
-        if is_new(data_dir) {
-            return Self::open(data_dir);
-        }
-        let sink = EmbeddedAletheiaSink::open(data_dir)
-            .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
-        Ok(Self::Old(Box::new(sink)))
-    }
-
-    /// The live records.
-    pub(super) fn records(&mut self) -> Result<Vec<GraphRecord>> {
-        match self {
-            Self::Old(sink) => sink
-                .read_all_records()
-                .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}")),
-            Self::New(store) => store.records(),
-        }
-    }
-
-    /// What the checks of a record ask.
-    pub(super) fn lookup(&self) -> &dyn StoredLookup {
-        match self {
-            Self::Old(sink) => &**sink,
-            Self::New(store) => &**store,
-        }
-    }
-
-    /// Writes `records`, which are `what`, all or none.
-    pub(super) fn write(&mut self, records: &[GraphRecord], what: &str) -> Result<()> {
-        match self {
-            Self::Old(sink) => {
-                let report = ingest_records(records, sink.as_mut());
-                if !report.is_success() {
-                    for failure in &report.failures {
-                        eprintln!("{}: {}", failure.record_id, failure.message);
-                    }
-                    anyhow::bail!("failed to write {what} to store");
-                }
-                sink.persist_indexes()
-                    .context("failed to persist the embedded store")
-            }
-            Self::New(store) => {
-                // A report says all of its links each time it is written, and
-                // a copy of one from the store comes without them.
-                let is_new = |r: &&GraphRecord| store.live.get(r.id()) != Some(*r);
-                let new: Vec<GraphRecord> = records.iter().filter(is_new).cloned().collect();
-                let done = store.write(&new, Dangling::Refuse);
-                done.with_context(|| format!("failed to write {what} to store"))?;
-                Ok(())
-            }
-        }
-    }
-}
-
-/// A new store that this command has open, and what it holds.
-pub(super) struct NewStore {
+/// A store that this command has open, and what it holds.
+pub(super) struct WriteStore {
     pub(super) store: Store,
     /// The live record of each ID, set by [`Self::records`].
     live: HashMap<String, GraphRecord>,
@@ -118,9 +45,16 @@ pub(crate) fn is_or_becomes_new(data_dir: &Path) -> bool {
     Store::is_in(data_dir) || Store::can_begin_in(data_dir)
 }
 
-impl NewStore {
-    /// Opens the store to write to it.
+impl WriteStore {
+    /// Opens a store that is there.
     pub(super) fn open(data_dir: &Path) -> Result<Self> {
+        validate_existing_embedded_store(data_dir)?;
+        Self::open_or_make(data_dir)
+    }
+
+    /// Opens a store, or makes one in an empty directory.
+    pub(super) fn open_or_make(data_dir: &Path) -> Result<Self> {
+        super::check_new_or_empty(data_dir)?;
         let store = open_store(data_dir)?;
         let live = HashMap::new();
         Ok(Self { store, live })
@@ -128,31 +62,20 @@ impl NewStore {
 
     /// Every report, the code that reports name, and what somebody forgot.
     pub(super) fn records(&mut self) -> Result<Vec<GraphRecord>> {
-        let mut records = reports(&self.store, &Beside::Named, None)?;
+        let records = reports(&self.store, &Beside::Named, None)?;
         let live = records.iter();
         self.live = live.map(|r| (r.id().to_owned(), r.clone())).collect();
-        let forgotten = records.iter().filter_map(|record| match record {
-            GraphRecord::Node {
-                kind: NodeKind::Retraction,
-                source_handle: Some(target),
-                id,
-                ..
-            } if *id != eviction_event_id(target) && !self.live.contains_key(target.as_str()) => {
-                Some(target.to_string())
-            }
-            _ => None,
-        });
-        let forgotten: BTreeSet<String> = forgotten.collect();
-        records.extend(forgotten.into_iter().map(|target| {
-            let (id, schema_version) = retraction_tombstone_id(&target);
-            GraphRecord::Tombstone {
-                id,
-                schema_version,
-                summary: format!("{target} was retracted"),
-                deleted_id: target,
-                producer: None,
-            }
-        }));
+        Ok(records)
+    }
+
+    /// The records of [`Self::records`], and the code that `handle` names, so a
+    /// refusal can say that it is code.
+    pub(super) fn records_and(&mut self, handle: &str) -> Result<Vec<GraphRecord>> {
+        let mut records = self.records()?;
+        if !self.live.contains_key(handle) {
+            let named = [crate::graph_index::Selector::ById(handle.to_owned())];
+            records.extend(crate::engine::records::read(&self.store, &named)?);
+        }
         Ok(records)
     }
 
@@ -175,8 +98,33 @@ impl NewStore {
         Ok(())
     }
 
+    /// Writes `records`, which are `what`, all or none. A report says all of its
+    /// links each time it is written, and a copy of one from the store comes
+    /// without them. So this writes only what differs from the store.
+    pub(super) fn write(&self, records: &[GraphRecord], what: &str) -> Result<()> {
+        self.write_new(records, what, Dangling::Refuse)
+    }
+
+    /// As [`Self::write`], for a receipt that can name evidence that is gone:
+    /// that is what `eg retire --reason drifted` says.
+    pub(super) fn write_receipt(&self, records: &[GraphRecord], what: &str) -> Result<()> {
+        self.write_new(records, what, Dangling::LeaveOut)
+    }
+
+    fn write_new(&self, records: &[GraphRecord], what: &str, dangling: Dangling) -> Result<()> {
+        let is_new = |r: &&GraphRecord| self.live.get(r.id()) != Some(*r);
+        let new: Vec<GraphRecord> = records.iter().filter(is_new).cloned().collect();
+        self.write_all(&new, dangling)
+            .with_context(|| format!("failed to write {what} to store"))?;
+        Ok(())
+    }
+
     /// Writes reports and saves the indexes.
-    pub(super) fn write(&self, records: &[GraphRecord], dangling: Dangling) -> Result<Reported> {
+    pub(super) fn write_all(
+        &self,
+        records: &[GraphRecord],
+        dangling: Dangling,
+    ) -> Result<Reported> {
         let done = write_reports(&self.store, records, None, dangling)?;
         for link in &done.unlinked {
             eprintln!(
@@ -194,17 +142,13 @@ impl NewStore {
 
 /// What the checks of a decision ask. The records that they get have every
 /// report already.
-impl StoredLookup for NewStore {
+impl StoredLookup for WriteStore {
     fn read_back(&self, id: &str) -> AdapterResult<Option<GraphRecord>> {
         Ok(self.live.get(id).cloned())
     }
 
     fn has_commit_observation(&self, id: &str) -> bool {
         id.starts_with("codegraph:")
-    }
-
-    fn repositories_share_a_commit(&self) -> AdapterResult<bool> {
-        Ok(false)
     }
 
     fn read_with_commits(&self, ids: &BTreeSet<String>) -> AdapterResult<Vec<GraphRecord>> {
@@ -243,15 +187,18 @@ pub(super) fn ingest(
     policy: DanglingCitationPolicy,
 ) -> Result<IngestReport> {
     // The store keeps code as the extractor reads it, with facts that a scan
-    // file does not have.
-    let is_code = |record: &GraphRecord| {
-        matches!(
-            record,
-            GraphRecord::Node {
-                kind: NodeKind::Symbol | NodeKind::Commit,
-                ..
-            }
-        )
+    // file does not have. An importer can name the repository or a file that
+    // its reports are about: that is no code, and `write_all` leaves it out.
+    let is_code = |record: &GraphRecord| match record {
+        GraphRecord::Node { kind, .. } => {
+            *kind == NodeKind::DependencyDeclaration
+                || crate::redaction::is_code_graph_kind(*kind)
+                    && !matches!(
+                        kind,
+                        NodeKind::Repository | NodeKind::File | NodeKind::Diagnostic
+                    )
+        }
+        GraphRecord::Edge { .. } | GraphRecord::Tombstone { .. } => false,
     };
     anyhow::ensure!(
         !records.iter().any(is_code),
@@ -264,7 +211,7 @@ pub(super) fn ingest(
         DanglingCitationPolicy::Quarantine => Dangling::LeaveOut,
         DanglingCitationPolicy::RejectBatch => Dangling::Refuse,
     };
-    let store = NewStore::open(data_dir)?;
+    let store = WriteStore::open_or_make(data_dir)?;
     let mut report = IngestReport {
         attempted: records.len(),
         ..IngestReport::default()
@@ -297,7 +244,7 @@ pub(super) fn ingest(
         good = taken.cloned().collect();
         &good
     };
-    let done = store.write(records, dangling)?;
+    let done = store.write_all(records, dangling)?;
     for (kind, count) in &done.no_place {
         eprintln!("left out: {count} {kind} records, which this store does not keep");
     }
@@ -356,8 +303,9 @@ fn wrong_links(store: &Store, records: &[GraphRecord]) -> Result<BTreeMap<String
     Ok(wrong)
 }
 
-/// Another process, such as `eg serve`, can have the store open.
-fn open_error(data_dir: &Path, error: StoreError) -> anyhow::Error {
+/// Another process, such as `eg serve`, can have the store open, or the key of
+/// an encrypted store is not there. A script finds the code on stdout.
+pub(super) fn open_error(data_dir: &Path, error: StoreError) -> anyhow::Error {
     if let StoreError::Database(aletheiadb::Error::Storage(StorageError::DatabaseLocked {
         ..
     })) = &error
@@ -374,6 +322,18 @@ fn open_error(data_dir: &Path, error: StoreError) -> anyhow::Error {
         });
         println!("{envelope}");
         return anyhow::anyhow!("{STORE_CONTENDED_CODE}: {error}");
+    }
+    if let StoreError::Encryption(why) = &error {
+        let envelope = serde_json::json!({
+            "ok": false,
+            "error": {
+                "code": why.code(),
+                "message": why.to_string(),
+                "data_dir": data_dir.display().to_string(),
+            },
+        });
+        println!("{envelope}");
+        return anyhow::anyhow!("{why}");
     }
     anyhow::Error::new(error).context(format!("failed to open store {}", data_dir.display()))
 }

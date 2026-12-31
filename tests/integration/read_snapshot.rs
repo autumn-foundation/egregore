@@ -68,33 +68,23 @@ fn query_over_a_store_with_an_unreplayed_wal_leaves_it_untouched() {
         }
         fs::write(repo.join(format!("src/m{file}.rs")), body).expect("module");
     }
-    let graph = temp.path().join("graph.jsonl");
-    egregore()
-        .args(["scan"])
-        .arg(&repo)
-        .arg("--out")
-        .arg(&graph)
-        .arg("--no-index")
-        .assert()
-        .success();
-
     let store = temp.path().join("store");
     // Kill the writer once its WAL has grown, leaving an un-replayed tail.
     let mut writer = std::process::Command::new(assert_cmd::cargo::cargo_bin("egregore"))
-        .arg("ingest")
-        .arg(&graph)
-        .args(["--adapter", "embedded", "--data-dir"])
+        .arg("init")
+        .arg(&repo)
+        .arg("--data-dir")
         .arg(&store)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .expect("spawn ingest");
+        .expect("spawn init");
     let deadline = Instant::now() + Duration::from_mins(5);
     while dir_bytes(&store.join("wal")) < 256 * 1024 {
-        if writer.try_wait().expect("poll ingest").is_some() {
+        if writer.try_wait().expect("poll init").is_some() {
             break;
         }
-        assert!(Instant::now() < deadline, "ingest never grew its WAL");
+        assert!(Instant::now() < deadline, "init never grew its WAL");
         std::thread::sleep(Duration::from_millis(50));
     }
     let _ = writer.kill();
@@ -144,9 +134,8 @@ fn query_over_a_missing_store_does_not_create_it() {
 }
 
 /// Many CLI refusals end through `process::exit`, which runs no destructors,
-/// so a read's private copy can outlive the read — the semantic lane's
-/// `semantic_index_absent` refusal over an un-embedded store does exactly
-/// that. Each later read reclaims every abandoned copy: however many reads
+/// so a read's private copy can outlive the read — the `similar`
+/// lane's refusal of an unknown handle does exactly that. Each later read reclaims every abandoned copy: however many reads
 /// run, at most one copy (the last read's) is ever left in the temp dir.
 #[cfg(feature = "embeddings")]
 #[test]
@@ -155,37 +144,22 @@ fn repeated_refused_reads_never_accumulate_store_copies() {
     let repo = temp.path().join("repo");
     fs::create_dir_all(repo.join("src")).expect("src dir");
     fs::write(repo.join("src/lib.rs"), "pub fn anchor_fn() -> u8 { 1 }\n").expect("lib.rs");
-    let graph = temp.path().join("graph.jsonl");
-    egregore()
-        .arg("scan")
-        .arg(&repo)
-        .arg("--out")
-        .arg(&graph)
-        .arg("--no-index")
-        .assert()
-        .success();
     let store = temp.path().join("store");
-    egregore()
-        .arg("ingest")
-        .arg(&graph)
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(&store)
-        .assert()
-        .success();
+    crate::stored::init(&repo, &store, &[]);
 
     let tmpdir = temp.path().join("tmp");
     fs::create_dir(&tmpdir).expect("tmp dir");
     for query in ["first", "second", "third", "fourth"] {
         let output = egregore()
             .env("TMPDIR", &tmpdir)
-            .args(["query", "semantic", query, "--data-dir"])
+            .args(["query", "similar", query, "--data-dir"])
             .arg(&store)
             .output()
             .expect("query runs");
         assert_eq!(
             output.status.code(),
-            Some(2),
-            "an un-embedded store refuses: {}",
+            Some(1),
+            "an unknown handle is refused: {}",
             String::from_utf8_lossy(&output.stdout)
         );
     }

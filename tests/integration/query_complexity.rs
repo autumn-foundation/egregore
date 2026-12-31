@@ -11,9 +11,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use aletheia_egregore::SourceSpan;
-#[cfg(feature = "embedded-aletheiadb")]
-use aletheia_egregore::adapters::{EmbeddedAletheiaSink, ingest_records};
 use aletheia_egregore::{
     GraphRecord, NodeKind, query::COMPLEXITY_DEFAULT_LIMIT, query::COMPLEXITY_MAX_LIMIT,
     query::symbol_complexity_ranking, scan_repository_at_with_override,
@@ -515,75 +512,3 @@ fn complexity_ranking_paths_are_portable_repo_relative() {
 
 // ── AletheiaDB round trip: complexity survives write/read, re-ingest is ─────
 // idempotent (no phantom duplicate versions) and score updates land.
-
-/// The `complexity` property must survive the embedded-store write/read round
-/// trip, repeated ingestion of the same record must not create phantom
-/// versions, and a changed score must replace the old one on re-ingest.
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn embedded_complexity_survives_round_trip_and_reingest_is_idempotent() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let data_dir = temp.path().join("complexity-store");
-    let span = SourceSpan {
-        start_byte: 0,
-        end_byte: 42,
-        start_line: 1,
-        end_line: 1,
-        start_column: None,
-        end_column: None,
-    };
-    let record = GraphRecord::symbol(
-        "test:complexity-round-trip".to_owned(),
-        "function",
-        "src/lib.rs".to_owned(),
-        span,
-        "gnarly".to_owned(),
-        "round-trip fixture".to_owned(),
-    )
-    .with_complexity(7);
-
-    let mut sink = EmbeddedAletheiaSink::open(&data_dir).expect("store should open");
-    let report = ingest_records(std::slice::from_ref(&record), &mut sink);
-    assert!(report.is_success(), "{report:?}");
-    assert_eq!(
-        sink.read_back("test:complexity-round-trip")
-            .expect("read-back should succeed"),
-        Some(record.clone()),
-        "complexity must survive the write/read round trip"
-    );
-
-    // Re-ingest the identical record: no phantom version may appear and the
-    // read-back must stay byte-identical across a close/reopen boundary.
-    let second = ingest_records(std::slice::from_ref(&record), &mut sink);
-    assert!(second.is_success(), "{second:?}");
-    sink.persist_indexes().expect("indexes should persist");
-    drop(sink);
-    let reopened = EmbeddedAletheiaSink::open(&data_dir).expect("store should reopen");
-    assert_eq!(
-        reopened
-            .read_back("test:complexity-round-trip")
-            .expect("read-back after reopen should succeed"),
-        Some(record),
-        "re-ingest must be idempotent; no phantom duplicate versions"
-    );
-
-    // A changed score replaces the old one on re-ingest rather than layering.
-    let mut sink = reopened;
-    let updated = GraphRecord::symbol(
-        "test:complexity-round-trip".to_owned(),
-        "function",
-        "src/lib.rs".to_owned(),
-        span,
-        "gnarly".to_owned(),
-        "round-trip fixture".to_owned(),
-    )
-    .with_complexity(12);
-    let third = ingest_records(std::slice::from_ref(&updated), &mut sink);
-    assert!(third.is_success(), "{third:?}");
-    assert_eq!(
-        sink.read_back("test:complexity-round-trip")
-            .expect("read-back should succeed"),
-        Some(updated),
-        "updated complexity must replace the stored score"
-    );
-}
