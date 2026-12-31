@@ -270,6 +270,55 @@
         "repo_path": {
           "type": "string"
         },
+        "repositories": {
+          "description": "The last scan of each repository that the answer cites code of, or of every repository when it cites none.",
+          "items": {
+            "additionalProperties": true,
+            "properties": {
+              "dirty": {
+                "type": "boolean"
+              },
+              "head": {
+                "additionalProperties": true,
+                "properties": {
+                  "sha": {
+                    "type": "string"
+                  },
+                  "state": {
+                    "enum": [
+                      "commit",
+                      "no_git",
+                      "unborn_head"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "state"
+                ],
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              },
+              "repository_id": {
+                "type": "string"
+              },
+              "scanned_at": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "head",
+              "dirty",
+              "repository_id",
+              "scanned_at"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
         "repository_id": {
           "type": "string"
         },
