@@ -23,6 +23,7 @@
 mod lazy;
 pub(super) mod regions;
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use tree_sitter::Node;
@@ -32,8 +33,8 @@ use self::regions::{
 };
 use super::dropped_errors::{callee, method_call, spaced, text};
 use super::effects::{
-    Callee, EffectKind, EffectsError, FileKey, Function, Imports, compact_path, declares_type,
-    find_function, may_be_shadowed, read_imports, resolve_callee,
+    Callee, EffectKind, EffectsError, FileKey, Function, Imports, compact_path, declared_types,
+    find_function, is_in_impl_header, may_be_rebound, read_imports, resolve_callee,
 };
 use super::near_clones::rust_parser;
 use super::panic_reach::{OutEdge, PanicWitnessStep, ReachGraph, walk, witness_chain};
@@ -452,8 +453,12 @@ struct CallReader<'r, 'a> {
     /// the type.
     makers: &'r BTreeSet<(&'static str, &'a str)>,
     source: &'r str,
+    /// The root of the tree of `source`.
+    root: Node<'r>,
     /// The function's own node.
     item: Node<'r>,
+    /// The types that `source` declares, read when a path first asks.
+    declared: OnceCell<BTreeSet<&'r str>>,
 }
 
 /// A type that does nothing until one of its methods is called.
@@ -570,8 +575,14 @@ impl CallReader<'_, '_> {
     /// own: a bare name can be a local variable, the head of a path a type.
     fn is_shadowed(&self, path: &str) -> bool {
         match path.split_once("::") {
-            None => may_be_shadowed(Some(self.source), path),
-            Some((head, _)) => declares_type(self.function, head),
+            None => may_be_rebound(self.root, self.source, path),
+            Some((head, _)) => {
+                is_in_impl_header(self.function, head)
+                    || self
+                        .declared
+                        .get_or_init(|| declared_types(self.root, self.source))
+                        .contains(head)
+            }
         }
     }
 
@@ -1312,7 +1323,8 @@ fn read_bodies<'a>(
         else {
             continue;
         };
-        let Some(item) = function_item(syntax.tree.root_node()) else {
+        let root = syntax.tree.root_node();
+        let Some(item) = function_item(root) else {
             continue;
         };
         let called_makers: BTreeSet<(&str, &str)> = outbound
@@ -1328,7 +1340,9 @@ fn read_bodies<'a>(
             also,
             makers: &called_makers,
             source: &source,
+            root,
             item,
+            declared: OnceCell::new(),
         };
         let on_worker = entry == Some(*id);
         let mut shape = read(item, &source, on_worker, |call| reader.read(&call));

@@ -36,3 +36,23 @@ are 6,285 and 979 parses of bodies whose tree the lane still holds.
 Answers: 20 (`async-blocking` with three flag sets, `effects` and `hash-order`,
 over the four graphs), 12,414,849 bytes, sha256
 `d7722f65a146a823c9046bd372c2788a9d47f27f0d159e6d1130f61e183a8311`.
+
+## After: names read from the tree at hand
+
+`CallReader` keeps the root of the tree that the lane walks anyway.
+`declared_types` collects every type name that a body declares in one walk,
+when the first path asks, and `may_be_rebound` walks the same tree. Neither
+parses.
+
+| graph | Ir | Δ Ir | `lane` | Δ | `declared` | `shadowed` | parses |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| ripgrep | 3,404,826,395 | −33.4% | 2,355,961,974 | −42.0% | 127,982,352 | 55,749,660 | 3,441 |
+| bevy_ecs | 8,794,822,779 | −28.5% | 5,200,641,309 | −40.2% | 289,255,280 | 95,098,448 | 8,433 |
+| tokio | 13,270,003,766 | −35.1% | 7,724,650,051 | −48.1% | 507,007,723 | 201,965,745 | 13,062 |
+
+Answers sha256: `d7722f65a146a823c9046bd372c2788a9d47f27f0d159e6d1130f61e183a8311`
+(identical to the baseline, over the same graphs).
+
+`effects` and `hash-order` still parse per question. They ask only about calls
+that are effects, or functions that iterate a hash map: 7.1% of `effects` on
+ripgrep, and no call at all in `hash-order` there.
