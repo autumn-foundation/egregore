@@ -13,6 +13,9 @@ pub enum StoreError {
     /// The database refused.
     #[error("the database refused: {0}")]
     Database(#[from] aletheiadb::Error),
+    /// The store is encrypted, and its key or its marker does not fit.
+    #[error(transparent)]
+    Encryption(#[from] crate::encrypted_store::EncryptedStoreError),
     /// A file of the store cannot be read or written.
     #[error("cannot use {path}: {source}")]
     Io {

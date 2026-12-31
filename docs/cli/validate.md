@@ -92,8 +92,7 @@ same input is byte-identical.
 2b. **Importer-edge source-kind attribution** (issues #369, #386) — the two
    reviewer-identity edges (issue #335) and the two commit-anchor project edges
    (issues #333/#334) additionally require the SOURCE node's importer
-   `source_kind` string to match the daemon's `require_project_edge_source_kind`
-   gate, not merely the source node kind
+   `source_kind` string to match, not merely the source node kind
    (`edge_source_kind_attribution_violation`):
 
    | Relation | Required source node kind | Required source `source_kind` |
@@ -103,14 +102,11 @@ same input is byte-identical.
    | `MERGED_AS` | `Task` | `github_pr` |
    | `REVIEWS_COMMIT` | `Review` | `github_review` |
 
-   `MERGED_AS` and `REVIEWS_COMMIT` additionally require a `Commit` target,
-   matching the daemon's target rule.
+   `MERGED_AS` and `REVIEWS_COMMIT` additionally require a `Commit` target.
 
    Without this, a node-kind-correct but mis-attributed source — a hand-authored
    `Review` carrying no `source_kind`, or a `github_issue` `Task` merged as a
-   commit — would pass the offline gate while the daemon's `validate_project_edge`
-   rejects it, so direct embedded ingest could persist a merge/review binding
-   `eg validate` called clean. The check runs only when the source node kind is already valid for the
+   commit — would make a wrong merge or review binding look clean. The check runs only when the source node kind is already valid for the
    relation, so a wrong-kind source is reported once (as
    `edge_source_kind_violation`), never doubly. The diagnostic carries the
    observed `source_kind` (absent when the node has none) and the
@@ -197,12 +193,11 @@ same input is byte-identical.
    its own and its buckets' source attribution.
 
 8. **Inline evidence-link source kinds** (issue #549) — every node's
-   `evidence_links` entry becomes a cross-domain edge FROM that node when the
-   daemon applies the batch, so the relation must allow the node's kind as a
+   `evidence_links` entry becomes a cross-domain edge FROM that node when
+   `eg ingest` writes it, so the relation must allow the node's kind as a
    source (`evidence_link_source_kind_violation`). The allowed kinds come from
-   `EdgeLabel::evidence_link_source_kinds`, the same table the daemon's write
-   gate reads, so a batch `eg validate` calls clean is never refused by the
-   daemon for this reason, and the reverse:
+   `EdgeLabel::evidence_link_source_kinds`, the same table that
+   `eg ingest` reads:
 
    | Relation | Allowed source kinds |
    |----------|----------------------|
@@ -214,7 +209,7 @@ same input is byte-identical.
    | `FAILED_ON` | `TestRun`, `CIStatus`, `Failure` |
 
    Every other relation leaves its source kind open, and an unknown relation
-   string is left to the daemon's own error. The diagnostic names the carrying
+   string is left to `eg ingest`. The diagnostic names the carrying
    node (`record`, `kind`), the `relation`, the link's `target` when set, and
    `allowed_kinds`. `eg write decision` and MCP `record_decision` cite code
    with `OBSERVES`, which a `Decision` may carry.
@@ -249,19 +244,8 @@ The final stdout line is always a machine-readable summary:
 
 ## Out of scope
 
-- Auto-repair or rewriting of a broken graph (`eg repair`, issue #72 family).
 - Schema-version compatibility validation (issue #16): a graph line with an
   unknown future schema version is a load error (exit 2), not a defect
   classification.
 - Parse/extraction-completeness signals (issue #87), semantic correctness,
   drift quality (issue #55), and agent-memory composition health (issue #94).
-
-## See also
-
-`eg validate` gates a graph JSONL file **between `scan` and `ingest`**, so it
-cannot see a bad record that reaches an embedded store by another path.
-[`eg audit schema-constraints`](schema-constraints.md) (issue #486) is the
-complementary surface: it evaluates — and optionally declares — `AletheiaDB`
-per-label schema constraints, which are enforced at the store's own pre-apply
-commit hook. The two are not substitutes: `eg validate` checks reference closure
-across a whole graph, which a per-label constraint cannot express.

@@ -761,8 +761,10 @@ fn mcp_symbol_context_labels_every_record_with_a_trust_class() {
         .map(|l| serde_json::from_str(l).expect("parse record"))
         .collect();
 
-    let envelope =
-        aletheia_egregore::mcp::tool_symbol_context_from_records(&records, "trusted_function");
+    let envelope = aletheia_egregore::evidence_answers::tool_symbol_context_from_records(
+        &records,
+        "trusted_function",
+    );
     assert_eq!(envelope["ok"], Value::Bool(true));
 
     let mut seen = 0_usize;

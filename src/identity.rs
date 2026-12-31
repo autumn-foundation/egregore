@@ -63,7 +63,7 @@ pub fn compute_repository_identity(
 
     // Case 1: .git with at least one non-local remote → use lowest-name-sorted remote URL.
     // Case 1b: all remotes are machine-local (file://, /path, ../rel) → skip Case 2 and go
-    //   directly to Case 3 (LocalPath) so the daemon's local-path shared-store guard applies.
+    //   directly to Case 3 (LocalPath) so the write path's local-path shared-store guard applies.
     //   LocalRootCommit is intentionally skipped: root commits are shared across unrelated forks
     //   that clone the same template, so they are not a reliable shared-store-safe identity.
     let all_local_remotes = match git_canonical_remote_url(repo_root) {

@@ -3,7 +3,7 @@
 Sweep every agent-memory observation's cited evidence and classify each link as
 `resolves_live`, `drifted`, or `dangling` — plus flag nodes whose denormalized
 `evidence_links` array disagrees with their stored edge representation.
-Local-first, read-only, no network, no embeddings, no daemon.
+Local-first, read-only, no network, no embeddings.
 
 > A citation that silently rotted still *looks* authoritative. This command is
 > the maintenance primitive that turns "which stored agent memories now cite
@@ -46,7 +46,8 @@ Or over an ingested embedded store (read through a throwaway copy — the
 original is never re-persisted or mutated):
 
 ```powershell
-eg ingest history.graph.jsonl --adapter embedded --data-dir .egregore
+eg init . --data-dir .egregore
+eg ingest claims.jsonl --adapter embedded --data-dir .egregore
 eg audit memory-evidence-health --data-dir .egregore --format text
 ```
 

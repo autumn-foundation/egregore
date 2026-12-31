@@ -6,7 +6,7 @@
 //! greps or rebuilds the answer by hand. The page is correct, and nobody lands
 //! on it.
 //!
-//! The map names a command by its path (`daemon start`). An area that states a
+//! The map names a command by its path (`config show`). An area that states a
 //! group, as in "History queries (eg query …)", leaves the group out.
 //! Its page is `docs/cli/` plus the name as written, with spaces as hyphens.
 //! When the page has another name, it follows in brackets, and it then counts
@@ -278,7 +278,7 @@ fn map_pages_come_from_the_name_or_the_brackets() {
     let map = parse_map(
         "| Area | Commands | Also |\n\
          | Q (eg query …) | `deps`, `at` / `locate` (`query.md`) | `docs/cli/scan.md` |\n\
-         | S | `daemon start`, `serve` (`/mcp`), `watch` (`--help`) | `docs/schema/mcp.md` |",
+         | S | `config show`, `serve` (`/mcp`), `watch` (`--help`) | `docs/schema/mcp.md` |",
     );
     let commands: Vec<_> = map
         .commands
@@ -288,7 +288,7 @@ fn map_pages_come_from_the_name_or_the_brackets() {
     assert_eq!(
         commands,
         [
-            ("daemon start", "daemon-start.md"),
+            ("config show", "config-show.md"),
             ("query at", "query.md"),
             ("query deps", "deps.md"),
             ("query locate", "query.md"),

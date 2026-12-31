@@ -803,8 +803,8 @@ const fn is_codegraph_temporal_kind(kind: NodeKind) -> bool {
 }
 
 /// The full verification-domain node-kind set, matching `docs/schema/verification.md`
-/// §2 and the daemon's own `VERIFICATION_NODE_KINDS` write-time validator
-/// (`src/daemon.rs`) exactly. This issue's AC names only the five
+/// §2 and the write path's own `VERIFICATION_NODE_KINDS` write-time validator
+/// (`src/memory_rules.rs`) exactly. This issue's AC names only the five
 /// specialized run-kinds as illustrative examples, but `CommandRun` and the
 /// umbrella `Verification` kind are equally verification-domain per the
 /// schema (§6 documents `MENTIONS_SYMBOL`/`TOUCHED_FILE` as valid FROM "any
@@ -819,7 +819,7 @@ const fn is_codegraph_temporal_kind(kind: NodeKind) -> bool {
 /// `NodeKind` variants for a DIFFERENT semantic meaning (an agent activity
 /// log entry, never a verification claim). `NodeKind` alone cannot
 /// distinguish the two, so this also requires the SAME id-prefix/domain
-/// check the daemon's own write-time validator applies
+/// check the write path's own write-time validator applies
 /// (`validate_verification_domain_records`): `id.starts_with("verification:v1:")
 /// || domain == Some("verification")`.
 /// Whether a node is a verification-domain record, shared with the

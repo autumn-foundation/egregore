@@ -1,12 +1,12 @@
 //! Local setup preflight report for the `eg doctor` command (issue #75).
 //!
-//! Classifies machine readiness for the `eg` scan → ingest → semantic-search
-//! workflow before agents rely on it.
+//! Classifies machine readiness for a store and for a search by meaning, before
+//! agents rely on it.
 //!
 //! # Design
 //!
 //! The module uses a pure/impure split so the entire fixture matrix is
-//! testable without real git, python, or network access:
+//! testable without real git or network access:
 //!
 //! - [`build_report`]: pure, deterministic, no I/O.
 //! - [`gather_observations`]: the only impure code; reduces every env-sensitive
@@ -16,17 +16,16 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::embeddings::{
-    DEFAULT_EMBEDDING_MODEL_DIMENSIONS, DEFAULT_EMBEDDING_MODEL_NAME,
-    DEFAULT_EMBEDDING_MODEL_PROVIDER,
-};
+use crate::code_search::MODEL_NAME;
 
 /// Schema version stamped on every doctor report.
 /// Bump on breaking JSON field changes.
-pub const DOCTOR_SCHEMA_VERSION: u32 = 1;
+pub const DOCTOR_SCHEMA_VERSION: u32 = 2;
 
-/// Expected HF model subdirectory prefix (slug-encoded model name).
-const MODEL_CACHE_DIR_SLUG: &str = "models--sentence-transformers--all-MiniLM-L6-v2";
+/// The directory of [`MODEL_NAME`] in the Hugging Face cache.
+fn model_dir(hf_cache_dir: &Path) -> PathBuf {
+    hf_cache_dir.join(format!("models--{}", MODEL_NAME.replace('/', "--")))
+}
 
 // ── Stable machine-readable identifiers ────────────────────────────────────
 
@@ -51,27 +50,20 @@ pub enum CheckId {
     OutputPathWritable,
     /// `--data-dir` is writable (or its parent, if it does not yet exist).
     DataDirWritable,
-    /// The embedded `AletheiaDB` store could be opened at `--data-dir` (runtime
-    /// sidecar is usable and no stale daemon metadata blocks it). Skipped when
-    /// the `embedded-aletheiadb` adapter is not compiled in.
+    /// The embedded `AletheiaDB` store could be opened at `--data-dir` (it
+    /// holds a store of this version, or nothing). Skipped when the `embedded-aletheiadb` adapter is not compiled in.
     EmbeddedStoreOpenable,
     // ── Informational (always Pass) ─────────────────────────────────────────
     /// Resolved Hugging Face cache path (always Pass; informational).
     HfCacheLocation,
-    /// Expected embedding model name and provider (always Pass; informational).
+    /// The model of a search by meaning (always Pass; informational).
     EmbeddingModelIdentity,
-    /// Expected embedding model vector dimension (always Pass; informational).
-    EmbeddingModelDimension,
     // ── Semantic ─────────────────────────────────────────────────────────────
     /// This binary was compiled with the `embeddings` feature (Warn when not,
-    /// since semantic ingest/query are unavailable in that build).
+    /// since that build has no search by meaning).
     EmbeddingsFeatureEnabled,
     /// Expected model directory is present under the HF cache.
     ModelCachePresent,
-    /// `python3` or `python` is available on PATH.
-    PythonAvailable,
-    /// `import sentence_transformers` succeeds (Skipped when python absent).
-    PythonPrimingRunnable,
     /// HF cache path is readable.
     HfCacheReadable,
     /// Windows Developer Mode or registry symlinks are enabled (Warn on
@@ -178,25 +170,6 @@ pub struct DoctorConfig {
     pub network: bool,
 }
 
-/// Reason a direct embedded-store open would be rejected, mirrored from the
-/// embedded adapter's open path (`EmbeddedAletheiaSink::open`).
-///
-/// Only computed when the `embedded-aletheiadb` feature is compiled in; the
-/// variants carry only safe paths and an operator remediation string.
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub enum EmbeddedOpenBlock {
-    /// The runtime sidecar path already exists but is not a usable directory
-    /// (it is a symlink or a regular file), so `ensure_runtime_dir` would fail.
-    RuntimeSidecarUnusable(PathBuf),
-    /// Stale, non-stopped daemon metadata blocks a direct embedded open. The
-    /// string is the operator remediation from `repair::embedded_open_repair_gate`.
-    StaleDaemonMetadata(String),
-    /// A live Egregore daemon currently holds the store lease, so a direct
-    /// embedded open would be rejected by `StoreLease::acquire`. This is a
-    /// healthy state (ingest via `--adapter daemon`), reported as a warning.
-    StoreLeased,
-}
-
 /// Pure snapshot of environment observations used to build a [`PreflightReport`].
 ///
 /// Contains no raw environment variable values — only booleans, resolved safe
@@ -230,10 +203,10 @@ pub struct Observations {
     /// (`embedded-aletheiadb` feature). When false, the embedded-store-open
     /// check is not applicable and is reported as Skipped.
     pub embedded_adapter_available: bool,
-    /// Mirror of the embedded-store-open preconditions for `--data-dir`
-    /// (runtime sidecar health + stale-daemon repair gate). `None` when the
-    /// embedded open would not be blocked (or the adapter is unavailable).
-    pub embedded_open_block: Option<EmbeddedOpenBlock>,
+    /// Why a command cannot open or make a store in `--data-dir`: it holds the
+    /// store of an older eg, or something that is not a store. `None` when
+    /// one can (or the adapter is unavailable).
+    pub embedded_open_block: Option<String>,
 
     // ── semantic / HF ────────────────────────────────────────────────────────
     /// Resolved HF cache directory (safe path — no token values).
@@ -244,18 +217,8 @@ pub struct Observations {
     pub hf_offline: bool,
     /// Expected model subdirectory found under `hf_cache_dir`.
     pub model_cache_present: bool,
-    /// `python3` or `python` binary found on PATH.
-    pub python_available: bool,
-    /// The interpreter `find_python` detected (`"python3"` or `"python"`), so
-    /// remediation/`next_command` strings name a runnable executable. `None`
-    /// when no interpreter is on PATH.
-    pub python_executable: Option<String>,
-    /// The `sentence_transformers` package is installed (detected without
-    /// executing it). Only needed to *prime* a missing model cache — the
-    /// embedding runtime loads the cached model through Rust, not Python.
-    pub python_import_ok: bool,
-    /// This binary was compiled with the `embeddings` feature, so `eg ingest
-    /// --embed` and `eg query semantic` exist. Gathered via `cfg!`.
+    /// This binary was compiled with the `embeddings` feature, so
+    /// `eg query semantic` exists. Gathered via `cfg!`.
     pub embeddings_feature_enabled: bool,
 
     // ── platform ─────────────────────────────────────────────────────────────
@@ -466,64 +429,21 @@ fn check_embedded_store_openable(obs: &Observations) -> Check {
             path: None,
         };
     }
-    match &obs.embedded_open_block {
-        None => Check {
-            id: CheckId::EmbeddedStoreOpenable,
-            status: CheckStatus::Pass,
-            requirement: Requirement::Required,
-            gate: Gate::Structural,
-            summary: format!(
-                "embedded store can be opened at: {}",
-                obs.data_dir.display()
-            ),
-            remediation: None,
-            path: Some(obs.data_dir.clone()),
-        },
-        Some(EmbeddedOpenBlock::RuntimeSidecarUnusable(sidecar)) => Check {
-            id: CheckId::EmbeddedStoreOpenable,
-            status: CheckStatus::Fail,
-            requirement: Requirement::Required,
-            gate: Gate::Structural,
-            summary: format!(
-                "embedded runtime path is not usable (symlink or unexpected type): {}",
-                sidecar.display()
-            ),
-            remediation: Some(
-                "remove or replace the runtime path (the sidecar directory and its \
-                 egregored.lock must not be symlinks or non-directories) so embedded \
-                 ingest can open the store"
-                    .to_owned(),
-            ),
-            path: Some(sidecar.clone()),
-        },
-        Some(EmbeddedOpenBlock::StaleDaemonMetadata(remediation)) => Check {
-            id: CheckId::EmbeddedStoreOpenable,
-            status: CheckStatus::Fail,
-            requirement: Requirement::Required,
-            gate: Gate::Structural,
-            summary: format!(
-                "stale daemon metadata blocks embedded store open at: {}",
-                obs.data_dir.display()
-            ),
-            remediation: Some(remediation.clone()),
-            path: Some(obs.data_dir.clone()),
-        },
-        Some(EmbeddedOpenBlock::StoreLeased) => Check {
-            id: CheckId::EmbeddedStoreOpenable,
-            status: CheckStatus::Warn,
-            requirement: Requirement::Optional,
-            gate: Gate::Structural,
-            summary: format!(
-                "a running daemon holds the store lease for: {}",
-                obs.data_dir.display()
-            ),
-            remediation: Some(
-                "ingest via --adapter daemon, or stop the daemon \
-                 (eg daemon stop --data-dir <dir>) before using --adapter embedded"
-                    .to_owned(),
-            ),
-            path: Some(obs.data_dir.clone()),
-        },
+    let (status, can) = match obs.embedded_open_block {
+        None => (CheckStatus::Pass, "can"),
+        Some(_) => (CheckStatus::Fail, "cannot"),
+    };
+    Check {
+        id: CheckId::EmbeddedStoreOpenable,
+        status,
+        requirement: Requirement::Required,
+        gate: Gate::Structural,
+        summary: format!(
+            "embedded store {can} be opened at: {}",
+            obs.data_dir.display()
+        ),
+        remediation: obs.embedded_open_block.clone(),
+        path: Some(obs.data_dir.clone()),
     }
 }
 
@@ -545,23 +465,7 @@ fn check_embedding_model_identity() -> Check {
         status: CheckStatus::Pass,
         requirement: Requirement::Optional,
         gate: Gate::None,
-        summary: format!(
-            "expected model: {DEFAULT_EMBEDDING_MODEL_NAME} (provider: {DEFAULT_EMBEDDING_MODEL_PROVIDER})"
-        ),
-        remediation: None,
-        path: None,
-    }
-}
-
-fn check_embedding_model_dimension() -> Check {
-    Check {
-        id: CheckId::EmbeddingModelDimension,
-        status: CheckStatus::Pass,
-        requirement: Requirement::Optional,
-        gate: Gate::None,
-        summary: format!(
-            "expected embedding dimension: {DEFAULT_EMBEDDING_MODEL_DIMENSIONS} (all-MiniLM-L6-v2)"
-        ),
+        summary: format!("model of a search by meaning: {MODEL_NAME}"),
         remediation: None,
         path: None,
     }
@@ -574,7 +478,7 @@ fn check_embeddings_feature(obs: &Observations) -> Check {
             status: CheckStatus::Pass,
             requirement: Requirement::Optional,
             gate: Gate::Semantic,
-            summary: "embeddings feature is compiled in (semantic ingest/query available)"
+            summary: "embeddings feature is compiled in (eg query semantic is available)"
                 .to_owned(),
             remediation: None,
             path: None,
@@ -586,7 +490,7 @@ fn check_embeddings_feature(obs: &Observations) -> Check {
             requirement: Requirement::Optional,
             gate: Gate::Semantic,
             summary: "this binary was built without the embeddings feature; \
-                      eg ingest --embed and eg query semantic are unavailable"
+                      eg query semantic is unavailable"
                 .to_owned(),
             remediation: Some(
                 "rebuild with default features (or --features embeddings) to enable semantic search"
@@ -597,124 +501,41 @@ fn check_embeddings_feature(obs: &Observations) -> Check {
     }
 }
 
-/// The interpreter to name in remediation/`next_command` strings: the one the
-/// probe detected, or the documented `python` when none was found.
-fn python_exe(obs: &Observations) -> &str {
-    obs.python_executable.as_deref().unwrap_or("python")
-}
-
-/// The documented model-priming command, using the detected interpreter so it is
-/// runnable in the same environment being diagnosed (`python3 -m pip` / `python3
-/// -c` when only `python3` exists).
-fn priming_command(py: &str) -> String {
-    format!(
-        "{py} -m pip install -U sentence-transformers && {py} -c \
-         \"from sentence_transformers import SentenceTransformer; \
-         SentenceTransformer('{DEFAULT_EMBEDDING_MODEL_NAME}')\""
-    )
-}
-
 fn check_model_cache_present(obs: &Observations) -> Check {
-    if obs.model_cache_present {
-        Check {
-            id: CheckId::ModelCachePresent,
-            status: CheckStatus::Pass,
-            requirement: Requirement::Optional,
-            gate: Gate::Semantic,
-            summary: format!(
-                "model cache found: {}",
-                obs.hf_cache_dir.join(MODEL_CACHE_DIR_SLUG).display()
-            ),
-            remediation: None,
-            path: Some(obs.hf_cache_dir.join(MODEL_CACHE_DIR_SLUG)),
-        }
-    } else {
-        let py = python_exe(obs);
-        let remediation = if obs.hf_offline {
+    let model = model_dir(&obs.hf_cache_dir);
+    let (status, summary, remediation) = if obs.model_cache_present {
+        let summary = format!("model cache found: {}", model.display());
+        (CheckStatus::Pass, summary, None)
+    } else if obs.hf_offline {
+        (
+            CheckStatus::Fail,
             format!(
-                "HF_HUB_OFFLINE is set but model is not cached; \
-                 disable offline mode and run: {}",
-                priming_command(py)
-            )
-        } else {
-            format!("prime the model cache: {}", priming_command(py))
-        };
-        Check {
-            id: CheckId::ModelCachePresent,
-            status: CheckStatus::Fail,
-            requirement: Requirement::Optional,
-            gate: Gate::Semantic,
-            summary: format!(
-                "model cache not found under: {}",
+                "offline mode is on, and the model is not under {}",
                 obs.hf_cache_dir.display()
             ),
-            remediation: Some(remediation),
-            path: Some(obs.hf_cache_dir.clone()),
-        }
+            Some(UNSET_OFFLINE.to_owned()),
+        )
+    } else {
+        (
+            CheckStatus::Warn,
+            "the first search by meaning downloads the model (18 MB)".to_owned(),
+            None,
+        )
+    };
+    Check {
+        id: CheckId::ModelCachePresent,
+        status,
+        requirement: Requirement::Optional,
+        gate: Gate::Semantic,
+        summary,
+        remediation,
+        path: Some(model),
     }
 }
 
-fn check_python_available(obs: &Observations) -> Check {
-    if obs.python_available {
-        Check {
-            id: CheckId::PythonAvailable,
-            status: CheckStatus::Pass,
-            requirement: Requirement::Optional,
-            gate: Gate::Semantic,
-            summary: "python3 or python is available on PATH".to_owned(),
-            remediation: None,
-            path: None,
-        }
-    } else {
-        Check {
-            id: CheckId::PythonAvailable,
-            status: CheckStatus::Fail,
-            requirement: Requirement::Optional,
-            gate: Gate::Semantic,
-            summary: "python3 and python not found on PATH".to_owned(),
-            remediation: Some(
-                "install Python 3.8+ (https://python.org/downloads) to enable model priming"
-                    .to_owned(),
-            ),
-            path: None,
-        }
-    }
-}
-
-fn check_python_priming_runnable(obs: &Observations) -> Check {
-    if !obs.python_available {
-        Check {
-            id: CheckId::PythonPrimingRunnable,
-            status: CheckStatus::Skipped,
-            requirement: Requirement::Optional,
-            gate: Gate::Semantic,
-            summary: "skipped — python not available".to_owned(),
-            remediation: None,
-            path: None,
-        }
-    } else if obs.python_import_ok {
-        Check {
-            id: CheckId::PythonPrimingRunnable,
-            status: CheckStatus::Pass,
-            requirement: Requirement::Optional,
-            gate: Gate::Semantic,
-            summary: "sentence_transformers package is installed (model priming available)"
-                .to_owned(),
-            remediation: None,
-            path: None,
-        }
-    } else {
-        Check {
-            id: CheckId::PythonPrimingRunnable,
-            status: CheckStatus::Fail,
-            requirement: Requirement::Optional,
-            gate: Gate::Semantic,
-            summary: "sentence_transformers package is not installed".to_owned(),
-            remediation: Some(priming_command(python_exe(obs))),
-            path: None,
-        }
-    }
-}
+/// What lets the first search by meaning download the model.
+const UNSET_OFFLINE: &str = "unset HF_HUB_OFFLINE and TRANSFORMERS_OFFLINE: \
+     the first search by meaning downloads the model (18 MB)";
 
 fn check_hf_cache_readable(obs: &Observations) -> Check {
     if obs.hf_cache_readable {
@@ -838,11 +659,8 @@ pub fn build_report(config: &DoctorConfig, obs: &Observations) -> PreflightRepor
         check_embedded_store_openable(obs),
         check_hf_cache_location(obs),
         check_embedding_model_identity(),
-        check_embedding_model_dimension(),
         check_embeddings_feature(obs),
         check_model_cache_present(obs),
-        check_python_available(obs),
-        check_python_priming_runnable(obs),
         check_hf_cache_readable(obs),
         check_windows_symlink_support(obs),
     ];
@@ -861,13 +679,8 @@ pub fn build_report(config: &DoctorConfig, obs: &Observations) -> PreflightRepor
             && c.status == CheckStatus::Fail)
     });
 
-    // Semantic readiness reflects what the embedding *runtime* needs:
-    //   1. structural readiness (scan/ingest must work first),
-    //   2. the `embeddings` feature compiled into this binary, and
-    //   3. the model cache present on disk.
-    // Python / sentence-transformers are NOT runtime dependencies — the cached
-    // model loads through AletheiaDB's Rust `from_pretrained_hf()`. Python only
-    // primes a *missing* cache, so the Python checks stay advisory and never gate.
+    // A search by meaning needs a store, the `embeddings` feature, and the model:
+    // in the cache, or by a download.
     let model_cache_ready = !checks
         .iter()
         .any(|c| c.id == CheckId::ModelCachePresent && c.status == CheckStatus::Fail);
@@ -914,37 +727,13 @@ fn compute_next_command(
                     to enable semantic search"
                 .to_owned();
         }
-        let model_missing = checks
-            .iter()
-            .any(|c| c.id == CheckId::ModelCachePresent && c.status == CheckStatus::Fail);
-        if model_missing {
-            if !obs.python_available {
-                // The priming command needs Python, so install it first.
-                return "install Python 3.8+ (https://python.org/downloads), \
-                        then prime the model cache with pip install -U \
-                        sentence-transformers and the SentenceTransformer snippet"
-                    .to_owned();
-            }
-            if obs.hf_offline {
-                // Priming downloads the model, so offline mode must be cleared first.
-                return format!(
-                    "unset HF_HUB_OFFLINE/TRANSFORMERS_OFFLINE, then {}",
-                    priming_command(python_exe(obs))
-                );
-            }
-            return priming_command(python_exe(obs));
-        }
-        return format!(
-            "eg ingest {} --adapter embedded --data-dir {} --embed",
-            config.out.display(),
-            config.data_dir.display()
-        );
+        return UNSET_OFFLINE.to_owned();
     }
 
     format!(
-        "eg scan {} --out {}",
+        "eg init {} --data-dir {}",
         config.repo_path.display(),
-        config.out.display()
+        config.data_dir.display()
     )
 }
 
@@ -1059,11 +848,6 @@ pub fn gather_observations(config: &DoctorConfig) -> Observations {
     let hf_offline = is_hf_offline();
     let model_cache_present = model_snapshot_present(&hf_cache_dir);
 
-    let python_cmd = find_python();
-    let python_available = python_cmd.is_some();
-    let python_executable = python_cmd.map(str::to_owned);
-    let python_import_ok = python_cmd.is_some_and(probe_sentence_transformers_installed);
-
     let embeddings_feature_enabled = cfg!(feature = "embeddings");
 
     let is_windows = cfg!(windows);
@@ -1087,9 +871,6 @@ pub fn gather_observations(config: &DoctorConfig) -> Observations {
         hf_cache_readable,
         hf_offline,
         model_cache_present,
-        python_available,
-        python_executable,
-        python_import_ok,
         embeddings_feature_enabled,
         is_windows,
         windows_symlinks_enabled,
@@ -1152,125 +933,32 @@ fn probe_out_writable(out_path: &Path) -> bool {
     probe_writable(&parent)
 }
 
-/// Probe whether `eg ingest --adapter embedded --data-dir <dir>` could write.
-///
-/// Two locations must be writable:
-///   1. inside `data_dir` (or its nearest existing ancestor, if it does not yet
-///      exist) — where the embedded store files live; and
-///   2. the parent directory of `data_dir` — where `StoreLease::acquire` creates
-///      a sibling runtime directory (`<name>.egregore-runtime`) via
-///      `create_dir_all`. This matters even when `data_dir` already exists.
+/// Whether a command can write a store to `data_dir`, or make it in the nearest directory that
+/// is there.
 fn probe_data_dir_writable(data_dir: &Path) -> bool {
-    let inside_ok = probe_writable(&nearest_existing_ancestor(data_dir));
-    let parent = data_dir
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-    let parent_ok = probe_writable(&nearest_existing_ancestor(&parent));
-    inside_ok && parent_ok
+    probe_writable(&nearest_existing_ancestor(data_dir))
 }
 
-/// Mirror the embedded-store-open preconditions for `data_dir`, noncreating.
-///
-/// Replicates the checks `EmbeddedAletheiaSink::open` performs before opening:
-/// the stale-daemon repair gate ([`repair::embedded_open_repair_gate`]) and the
-/// runtime sidecar directory health (`ensure_runtime_dir` rejects a sidecar that
-/// is a symlink or a regular file). Returns `None` when not blocked.
-/// True when `path` exists and is either a symlink or not a directory.
+/// Why a command cannot open or make a store in `data_dir`. Writes nothing.
 #[cfg(feature = "embedded-aletheiadb")]
-fn path_is_symlink_or_nondir(path: &Path) -> bool {
-    std::fs::symlink_metadata(path)
-        .is_ok_and(|meta| meta.file_type().is_symlink() || !meta.is_dir())
-}
-
-#[cfg(feature = "embedded-aletheiadb")]
-fn compute_embedded_open_block(data_dir: &Path) -> Option<EmbeddedOpenBlock> {
-    // 1. Stale, non-stopped daemon metadata (same gate the adapter applies first).
-    if let Some(message) = crate::repair::embedded_open_repair_gate(data_dir) {
-        return Some(EmbeddedOpenBlock::StaleDaemonMetadata(message));
-    }
-    // 2. A live daemon holding the lease: metadata is non-stopped AND not stale
-    //    (the lock is held). `StoreLease::acquire` would reject a direct embedded
-    //    open here. This is healthy (use `--adapter daemon`), so it is a warning.
-    if embedded_store_is_leased(data_dir) {
-        return Some(EmbeddedOpenBlock::StoreLeased);
-    }
-    // 3. Runtime sidecar must be a real directory (not a symlink or file), since
-    //    `ensure_runtime_dir` would otherwise fail before the store is opened.
-    let runtime_dir = crate::daemon::runtime_dir_for_data_dir(data_dir);
-    if path_is_symlink_or_nondir(&runtime_dir) {
-        return Some(EmbeddedOpenBlock::RuntimeSidecarUnusable(runtime_dir));
-    }
-    // 4. The lock file inside the sidecar must not be a symlink: `StoreLease::acquire`
-    //    rejects it via `reject_runtime_symlink(&path, "runtime file")`. The lock
-    //    file is named `egregored.lock` (see daemon `LOCK_FILE`).
-    let lock_file = runtime_dir.join("egregored.lock");
-    if std::fs::symlink_metadata(&lock_file).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Some(EmbeddedOpenBlock::RuntimeSidecarUnusable(lock_file));
-    }
-    None
-}
-
-/// Whether a live daemon currently holds the embedded store lease.
-///
-/// Noncreating: metadata exists with a non-stopped state and the runtime lock is
-/// held (not stale). Mirrors the condition under which `repair::embedded_open_repair_gate`
-/// returns `None` but `StoreLease::acquire` would still reject a direct open.
-#[cfg(feature = "embedded-aletheiadb")]
-fn embedded_store_is_leased(data_dir: &Path) -> bool {
-    let Ok(Some(metadata)) = crate::daemon::try_read_raw_metadata(data_dir) else {
-        return false;
-    };
-    if metadata.state == crate::daemon::DaemonState::Stopped {
-        return false;
-    }
-    // Non-stopped metadata with the lock still held (not stale) means a live lease.
-    !crate::daemon::runtime_metadata_is_stale_noncreating(data_dir).unwrap_or(false)
+fn compute_embedded_open_block(data_dir: &Path) -> Option<String> {
+    crate::cli::store_refusal(data_dir)
 }
 
 /// Embedded adapter is not compiled in, so there is nothing to gate on.
 #[cfg(not(feature = "embedded-aletheiadb"))]
 #[allow(clippy::missing_const_for_fn)]
-fn compute_embedded_open_block(_data_dir: &Path) -> Option<EmbeddedOpenBlock> {
+fn compute_embedded_open_block(_data_dir: &Path) -> Option<String> {
     None
-}
-
-/// Detect whether the `sentence_transformers` package is installed **without
-/// importing it**.
-///
-/// `eg doctor` is advertised as read-only, so the probe must not execute
-/// arbitrary code. Importing would run a `sentence_transformers.py` planted in an
-/// untrusted checkout (the cwd is on `sys.path`). Instead we use
-/// `importlib.util.find_spec`, which locates the installed package without
-/// executing it, run from a neutral working directory with `PYTHONSAFEPATH=1`
-/// (Python 3.11+) so the checkout directory is never prepended to `sys.path`.
-///
-/// We deliberately avoid `-I`/`-s`, which would drop the user-site directory and
-/// hide a `pip install --user sentence-transformers` that the documented priming
-/// command would actually use.
-fn probe_sentence_transformers_installed(py: &str) -> bool {
-    use std::process::Command;
-    Command::new(py)
-        .args([
-            "-c",
-            "import importlib.util, sys; \
-             sys.exit(0 if importlib.util.find_spec('sentence_transformers') is not None else 1)",
-        ])
-        .current_dir(std::env::temp_dir())
-        .env("PYTHONSAFEPATH", "1")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
 }
 
 /// Whether a usable model snapshot exists under the HF cache.
 ///
 /// A bare top-level `models--…` directory can be left behind by an interrupted
-/// priming run, so require a non-empty `snapshots/` subdirectory rather than
+/// download, so require a non-empty `snapshots/` subdirectory rather than
 /// accepting any directory with the expected slug.
 fn model_snapshot_present(hf_cache_dir: &Path) -> bool {
-    let snapshots = hf_cache_dir.join(MODEL_CACHE_DIR_SLUG).join("snapshots");
+    let snapshots = model_dir(hf_cache_dir).join("snapshots");
     std::fs::read_dir(&snapshots).is_ok_and(|mut entries| entries.next().is_some())
 }
 
@@ -1329,31 +1017,6 @@ fn is_hf_offline() -> bool {
         }
     }
     false
-}
-
-/// Find a usable Python interpreter on PATH.
-///
-/// Requires Python 3.8+ (the documented minimum) so that a stray Python 2.x — or
-/// any older 3.x — does not get recommended for the priming command that would
-/// then fail. The probe runs only the builtin `sys` module (no importable code
-/// from the cwd), so it stays read-only/safe.
-fn find_python() -> Option<&'static str> {
-    use std::process::Command;
-    for candidate in &["python3", "python"] {
-        let ok = Command::new(candidate)
-            .args([
-                "-c",
-                "import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)",
-            ])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if ok {
-            return Some(candidate);
-        }
-    }
-    None
 }
 
 fn tcp_reachable(addr: &str) -> bool {
@@ -1417,9 +1080,6 @@ mod tests {
             hf_cache_readable: true,
             hf_offline: false,
             model_cache_present: false,
-            python_available: false,
-            python_executable: None,
-            python_import_ok: false,
             embeddings_feature_enabled: true,
             is_windows: false,
             windows_symlinks_enabled: None,
@@ -1432,9 +1092,6 @@ mod tests {
     fn ready_obs_semantic() -> Observations {
         Observations {
             model_cache_present: true,
-            python_available: true,
-            python_executable: Some("python3".to_owned()),
-            python_import_ok: true,
             ..ready_obs_structural()
         }
     }
@@ -1456,10 +1113,12 @@ mod tests {
     // ── Fixtures: ready states ────────────────────────────────────────────────
 
     #[test]
-    fn ready_structural_exit_0_semantic_not_ready() {
+    fn a_missing_model_is_downloaded_later() {
         let report = build_report(&default_config(), &ready_obs_structural());
         assert!(report.structural_ready, "structural should be ready");
-        assert!(!report.semantic_ready, "semantic not ready without model");
+        assert!(report.semantic_ready, "the first search gets the model");
+        let c = find_check(&report, CheckId::ModelCachePresent).unwrap();
+        assert_eq!(c.status, CheckStatus::Warn);
         assert!(report.overall_ready, "overall_ready == structural_ready");
     }
 
@@ -1579,37 +1238,18 @@ mod tests {
     }
 
     #[test]
-    fn stale_daemon_metadata_blocks_structural() {
+    fn a_store_of_an_older_eg_blocks_structural() {
         let obs = Observations {
-            embedded_open_block: Some(EmbeddedOpenBlock::StaleDaemonMetadata(
-                "run `eg repair preflight`".to_owned(),
-            )),
-            ..ready_obs_structural()
-        };
-        let report = build_report(&default_config(), &obs);
-        assert!(
-            !report.structural_ready,
-            "stale daemon metadata blocks embedded ingest"
-        );
-        let c = find_check(&report, CheckId::EmbeddedStoreOpenable).unwrap();
-        assert_eq!(c.status, CheckStatus::Fail);
-        assert_eq!(c.requirement, Requirement::Required);
-        assert_eq!(c.gate, Gate::Structural);
-        assert!(c.remediation.as_deref().unwrap().contains("repair"));
-    }
-
-    #[test]
-    fn unusable_runtime_sidecar_blocks_structural() {
-        let obs = Observations {
-            embedded_open_block: Some(EmbeddedOpenBlock::RuntimeSidecarUnusable(PathBuf::from(
-                "/repo/.egregore.egregore-runtime",
-            ))),
+            embedded_open_block: Some("a store of an older eg".to_owned()),
             ..ready_obs_structural()
         };
         let report = build_report(&default_config(), &obs);
         assert!(!report.structural_ready);
         let c = find_check(&report, CheckId::EmbeddedStoreOpenable).unwrap();
         assert_eq!(c.status, CheckStatus::Fail);
+        assert_eq!(c.requirement, Requirement::Required);
+        assert_eq!(c.gate, Gate::Structural);
+        assert_eq!(c.remediation.as_deref(), Some("a store of an older eg"));
     }
 
     #[test]
@@ -1626,23 +1266,6 @@ mod tests {
         );
         let c = find_check(&report, CheckId::EmbeddedStoreOpenable).unwrap();
         assert_eq!(c.status, CheckStatus::Skipped);
-    }
-
-    #[test]
-    fn live_lease_is_warn_not_structural_fail() {
-        let obs = Observations {
-            embedded_open_block: Some(EmbeddedOpenBlock::StoreLeased),
-            ..ready_obs_structural()
-        };
-        let report = build_report(&default_config(), &obs);
-        assert!(
-            report.structural_ready,
-            "a running daemon lease is healthy and must not fail structural readiness"
-        );
-        let c = find_check(&report, CheckId::EmbeddedStoreOpenable).unwrap();
-        assert_eq!(c.status, CheckStatus::Warn);
-        assert_eq!(c.requirement, Requirement::Optional);
-        assert!(c.remediation.as_deref().unwrap().contains("daemon"));
     }
 
     #[test]
@@ -1667,89 +1290,11 @@ mod tests {
     // ── Fixtures: semantic-only failures (exit 0) ─────────────────────────────
 
     #[test]
-    fn missing_python_semantic_not_ready_exit_0() {
-        let obs = Observations {
-            python_available: false,
-            python_import_ok: false,
-            model_cache_present: false,
-            ..ready_obs_structural()
-        };
-        let report = build_report(&default_config(), &obs);
-        assert!(report.structural_ready, "structural still ready");
-        assert!(!report.semantic_ready);
-        let py = find_check(&report, CheckId::PythonAvailable).unwrap();
-        assert_eq!(py.status, CheckStatus::Fail);
-        let priming = find_check(&report, CheckId::PythonPrimingRunnable).unwrap();
-        assert_eq!(
-            priming.status,
-            CheckStatus::Skipped,
-            "priming skipped when python absent"
-        );
-    }
-
-    #[test]
-    fn missing_sentence_transformers_semantic_not_ready() {
-        let obs = Observations {
-            python_available: true,
-            python_import_ok: false,
-            model_cache_present: false,
-            ..ready_obs_structural()
-        };
-        let report = build_report(&default_config(), &obs);
-        assert!(report.structural_ready);
-        assert!(!report.semantic_ready);
-        let c = find_check(&report, CheckId::PythonPrimingRunnable).unwrap();
-        assert_eq!(c.status, CheckStatus::Fail);
-    }
-
-    #[test]
-    fn missing_model_cache_semantic_not_ready() {
-        let obs = Observations {
-            python_available: true,
-            python_import_ok: true,
-            model_cache_present: false,
-            ..ready_obs_structural()
-        };
-        let report = build_report(&default_config(), &obs);
-        assert!(report.structural_ready);
-        assert!(!report.semantic_ready);
-        let c = find_check(&report, CheckId::ModelCachePresent).unwrap();
-        assert_eq!(c.status, CheckStatus::Fail);
-    }
-
-    #[test]
-    fn cached_model_without_python_is_semantic_ready() {
-        // The embedding runtime loads the cached model through Rust, not Python,
-        // so a present cache should be semantic-ready even with no Python at all.
-        let obs = Observations {
-            model_cache_present: true,
-            python_available: false,
-            python_import_ok: false,
-            ..ready_obs_structural()
-        };
-        let report = build_report(&default_config(), &obs);
-        assert!(report.structural_ready);
-        assert!(
-            report.semantic_ready,
-            "cached model + embeddings feature should be semantic-ready without Python"
-        );
-        // Python checks remain visible but advisory (do not gate).
-        assert_eq!(
-            find_check(&report, CheckId::PythonAvailable)
-                .unwrap()
-                .status,
-            CheckStatus::Fail
-        );
-    }
-
-    #[test]
     fn semantic_not_ready_when_embeddings_feature_disabled() {
-        // A --no-default-features binary cannot run semantic ingest/query even
-        // with a primed cache, so semantic_ready must be false.
+        // A --no-default-features binary has no search by meaning, also with
+        // the model in the cache.
         let obs = Observations {
             model_cache_present: true,
-            python_available: true,
-            python_import_ok: true,
             embeddings_feature_enabled: false,
             ..ready_obs_structural()
         };
@@ -1774,8 +1319,6 @@ mod tests {
         let obs = Observations {
             hf_offline: true,
             model_cache_present: false,
-            python_available: true,
-            python_import_ok: true,
             ..ready_obs_structural()
         };
         let report = build_report(&default_config(), &obs);
@@ -1784,7 +1327,7 @@ mod tests {
         let c = find_check(&report, CheckId::ModelCachePresent).unwrap();
         assert_eq!(c.status, CheckStatus::Fail);
         assert!(
-            c.remediation.as_deref().unwrap_or("").contains("offline"),
+            c.remediation.as_deref().unwrap_or("").contains("OFFLINE"),
             "remediation should mention offline mode"
         );
     }
@@ -1904,7 +1447,7 @@ mod tests {
         assert_eq!(report.schema_version, DOCTOR_SCHEMA_VERSION);
         let v: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&report).unwrap()).unwrap();
-        assert_eq!(v["schema_version"], 1);
+        assert_eq!(v["schema_version"], 2);
     }
 
     // ── next_command ──────────────────────────────────────────────────────────
@@ -1925,28 +1468,11 @@ mod tests {
     }
 
     #[test]
-    fn next_command_all_ready_suggests_scan() {
+    fn next_command_all_ready_suggests_init() {
         let report = build_report(&default_config(), &ready_obs_semantic());
         assert!(
-            report.next_command.contains("scan"),
-            "next_command for ready env should suggest scan: {}",
-            report.next_command
-        );
-    }
-
-    #[test]
-    fn next_command_structural_ready_semantic_not_suggests_model_priming() {
-        let obs = Observations {
-            python_available: true,
-            python_import_ok: true,
-            model_cache_present: false,
-            ..ready_obs_structural()
-        };
-        let report = build_report(&default_config(), &obs);
-        assert!(
-            report.next_command.contains("sentence_transformers")
-                || report.next_command.contains("SentenceTransformer"),
-            "next_command should suggest model priming: {}",
+            report.next_command.starts_with("eg init"),
+            "next_command for ready env should suggest init: {}",
             report.next_command
         );
     }
@@ -1956,51 +1482,12 @@ mod tests {
         let obs = Observations {
             hf_offline: true,
             model_cache_present: false,
-            python_available: true,
-            python_executable: Some("python3".to_owned()),
-            python_import_ok: true,
             ..ready_obs_structural()
         };
         let report = build_report(&default_config(), &obs);
         assert!(
             report.next_command.contains("HF_HUB_OFFLINE"),
             "offline next_command must tell the operator to clear offline mode first: {}",
-            report.next_command
-        );
-    }
-
-    #[test]
-    fn next_command_uses_detected_python_executable() {
-        // Only python3 exists; the priming next_command must name python3, not python.
-        let obs = Observations {
-            python_available: true,
-            python_executable: Some("python3".to_owned()),
-            python_import_ok: true,
-            model_cache_present: false,
-            ..ready_obs_structural()
-        };
-        let report = build_report(&default_config(), &obs);
-        assert!(
-            report.next_command.contains("python3 -m pip")
-                && report.next_command.contains("python3 -c"),
-            "next_command should use the detected python3 executable: {}",
-            report.next_command
-        );
-    }
-
-    #[test]
-    fn next_command_model_missing_without_python_suggests_python_install() {
-        // The priming command needs Python; when it is absent, point there first.
-        let obs = Observations {
-            python_available: false,
-            python_import_ok: false,
-            model_cache_present: false,
-            ..ready_obs_structural()
-        };
-        let report = build_report(&default_config(), &obs);
-        assert!(
-            report.next_command.contains("Python"),
-            "next_command should recommend installing Python first: {}",
             report.next_command
         );
     }

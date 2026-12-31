@@ -3,8 +3,8 @@
 //! Threat model: an attacker who can commit to a repository can make an
 //! operator who scans or refreshes a clone of it overwrite a file outside the
 //! clone, through a committed symlink at a name `eg` writes by itself: the
-//! sidecar index's staging file next to `--out`, and the refresh cache in the
-//! data directory. The operator named neither file, and only followed the
+//! sidecar index's staging file next to `--out`, and the store in the data
+//! directory. The operator named neither file, and only followed the
 //! documented workflow.
 //!
 //! Every case drives the real `egregore` binary over a repository that holds
@@ -83,59 +83,30 @@ fn scan_never_writes_its_index_through_a_committed_symlink() {
     assert_regular_file(&fixture.repo.join("graph.jsonl.idx"));
 }
 
+/// A repository can hold a link where the data directory goes. No command makes
+/// a store there, so none writes through the link.
 #[cfg(feature = "embedded-aletheiadb")]
-mod refresh_cache {
-    use super::{OUTSIDE, assert_regular_file, egregore, fixture, symlink};
-
-    /// Builds the store with the documented scan + ingest steps.
-    fn ingest(fixture: &super::Fixture) {
-        egregore(&fixture.repo, &["scan", ".", "--out", "graph.jsonl"]);
-        egregore(
-            &fixture.repo,
-            &[
-                "ingest",
-                "graph.jsonl",
-                "--adapter",
-                "embedded",
-                "--data-dir",
-                ".egregore",
-            ],
-        );
-    }
-
-    #[test]
-    fn refresh_never_creates_a_file_through_a_committed_cache_symlink() {
+#[test]
+fn no_store_begins_beside_a_committed_symlink() {
+    for command in ["init", "refresh"] {
         let fixture = fixture();
         let absent = fixture.outside.with_file_name("absent.txt");
-        let cache = fixture.repo.join(".egregore/codegraph-cache.json");
-        std::fs::create_dir_all(cache.parent().expect("parent")).expect("mkdir data dir");
-        symlink(&absent, &cache).expect("plant link");
-        ingest(&fixture);
+        let dir = fixture.repo.join(".egregore");
+        std::fs::create_dir_all(&dir).expect("mkdir data dir");
+        symlink(&fixture.outside, dir.join("wal")).expect("plant link");
+        symlink(&absent, dir.join("graph")).expect("plant link");
 
-        egregore(&fixture.repo, &["refresh", ".", "--data-dir", ".egregore"]);
+        let output = Command::new(env!("CARGO_BIN_EXE_egregore"))
+            .current_dir(&fixture.repo)
+            .args([command, ".", "--data-dir", ".egregore"])
+            .stdin(Stdio::null())
+            .output()
+            .expect("egregore should execute");
 
-        assert!(
-            !absent.exists(),
-            "eg refresh created a file outside the repository"
-        );
-        assert_regular_file(&cache);
-    }
-
-    /// A link counts as "no cache": its target is neither read nor written,
-    /// and the refresh rebuilds every file.
-    #[test]
-    fn refresh_neither_reads_nor_writes_a_file_behind_a_cache_symlink() {
-        let fixture = fixture();
-        let cache = fixture.repo.join(".egregore/codegraph-cache.json");
-        std::fs::create_dir_all(cache.parent().expect("parent")).expect("mkdir data dir");
-        symlink(&fixture.outside, &cache).expect("plant link");
-        ingest(&fixture);
-
-        egregore(&fixture.repo, &["refresh", ".", "--data-dir", ".egregore"]);
-
+        assert!(!output.status.success(), "{command}: {output:?}");
         let after = std::fs::read_to_string(&fixture.outside).expect("outside file");
-        assert_eq!(after, OUTSIDE);
-        assert_regular_file(&cache);
+        assert_eq!(after, OUTSIDE, "{command}");
+        assert!(!absent.exists(), "{command} made a file outside");
     }
 }
 

@@ -7,7 +7,6 @@
 
 use std::{fs, path::Path, process::Command};
 
-use aletheia_egregore::incremental::scan_repository_incremental_at;
 use aletheia_egregore::{
     EdgeLabel, GraphRecord, NodeKind, SourceSpan, scan_repository_at_with_override,
     scan_repository_history_with_override,
@@ -214,51 +213,4 @@ fn a_replay_marks_the_commit_with_the_error_and_not_the_one_that_fixes_it() {
         query(repo, &["diagnostics", "--file", "a.rs"])[0]["empty_reason"],
         "no_gaps_in_scope"
     );
-}
-
-#[test]
-fn a_refresh_adds_the_marker_and_takes_it_away_again() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let cache = dir.path().join(".cache.json");
-    let refresh = |text: &str, at: &str| {
-        fs::write(dir.path().join("a.rs"), text).expect("source file");
-        scan_repository_incremental_at(dir.path(), &cache, at)
-            .expect("refresh")
-            .graph
-    };
-    let clean = "pub fn keep() {}\n";
-    assert!(markers(refresh(clean, "2026-01-01T00:00:00Z").records()).is_empty());
-    let broken = refresh(RUST_CONFLICT, "2026-01-02T00:00:00Z");
-    let marker = markers(broken.records()).remove(0);
-    // Unchanged bytes come from the cache, marker included.
-    let again = refresh(RUST_CONFLICT, "2026-01-03T00:00:00Z");
-    assert_eq!(markers(again.records()).len(), 1);
-    let fixed = refresh(clean, "2026-01-04T00:00:00Z");
-    assert!(markers(fixed.records()).is_empty());
-    assert!(fixed.records().iter().any(|record| matches!(
-        record,
-        GraphRecord::Tombstone { deleted_id, .. } if *deleted_id == marker.id
-    )));
-}
-
-#[test]
-fn a_function_lost_to_a_conflict_is_not_called_deleted_without_a_warning() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let source = dir.path().join("src");
-    fs::create_dir(&source).expect("source dir");
-    let cache = dir.path().join("cache.json");
-    let mut store = String::new();
-    let whole = "pub fn keep() {}\npub fn after() {}\n";
-    for (text, at) in [
-        (whole, "2026-01-01T00:00:00Z"),
-        (RUST_CONFLICT, "2026-01-02T00:00:00Z"),
-    ] {
-        fs::write(source.join("a.rs"), text).expect("source file");
-        let refresh = scan_repository_incremental_at(&source, &cache, at).expect("refresh");
-        store.push_str(&refresh.graph.to_jsonl().expect("graph serializes"));
-    }
-    fs::write(dir.path().join("graph.jsonl"), store).expect("graph file");
-    let row = &query(dir.path(), &["symbol", "after"])[0];
-    assert_eq!(row["status"], "deleted");
-    assert_eq!(row["extraction_completeness"], "partial");
 }

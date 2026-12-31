@@ -18,6 +18,9 @@ use std::{collections::BTreeMap, fs, path::Path, path::PathBuf};
 use assert_cmd::Command;
 
 #[cfg(feature = "embedded-aletheiadb")]
+use super::stored::{git, init};
+
+#[cfg(feature = "embedded-aletheiadb")]
 use aletheia_egregore::{
     EdgeLabel, GraphRecord, IdentitySource, NodeKind, RepositoryIdentityPayload, SCHEMA_VERSION,
     SnapshotHead, SourceSnapshotPayload,
@@ -186,24 +189,30 @@ fn collision_fixture_jsonl() -> String {
     jsonl
 }
 
+/// A store with two repositories, `acme/alpha` and `acme/beta`, that both
+/// define `greet`.
 #[cfg(feature = "embedded-aletheiadb")]
-fn ingest_embedded(graph_path: &Path, data_dir: &Path) {
-    Command::cargo_bin("egregore")
-        .expect("binary should run")
-        .arg("ingest")
-        .arg(graph_path)
-        .arg("--adapter")
-        .arg("embedded")
-        .arg("--data-dir")
-        .arg(data_dir)
-        .assert()
-        .success();
+fn two_repo_store(root: &Path) -> PathBuf {
+    let day = "2026-01-01T00:00:00Z";
+    let store = root.join("store");
+    for name in ["alpha", "beta"] {
+        let repo = root.join(name);
+        fs::create_dir_all(repo.join("src")).expect("directories");
+        fs::write(repo.join("src/lib.rs"), "pub fn greet() {}\n").expect("a source file");
+        git(&repo, &["init", "-q"], day);
+        let remote = format!("https://github.com/acme/{name}");
+        git(&repo, &["remote", "add", "origin", &remote], day);
+        git(&repo, &["add", "-A"], day);
+        git(&repo, &["commit", "-q", "-m", name], day);
+        init(&repo, &store, &[]);
+    }
+    store
 }
 
 #[cfg(feature = "embedded-aletheiadb")]
-fn repos_stdout(data_dir: &Path, format: Option<&str>) -> String {
+fn repos_stdout(source: &[&std::ffi::OsStr], format: Option<&str>) -> String {
     let mut cmd = Command::cargo_bin("egregore").expect("binary should run");
-    cmd.arg("repos").arg("--data-dir").arg(data_dir);
+    cmd.arg("repos").args(source);
     if let Some(format) = format {
         cmd.arg("--format").arg(format);
     }
@@ -222,12 +231,11 @@ fn parse_jsonl(stdout: &str) -> Vec<serde_json::Value> {
 }
 
 #[cfg(feature = "embedded-aletheiadb")]
-fn scoped_symbol_rows(data_dir: &Path, selector: &str) -> Vec<serde_json::Value> {
+fn scoped_symbol_rows(source: &[&std::ffi::OsStr], selector: &str) -> Vec<serde_json::Value> {
     let output = Command::cargo_bin("egregore")
         .expect("binary should run")
         .args(["query", "symbol", "greet"])
-        .arg("--data-dir")
-        .arg(data_dir)
+        .args(source)
         .arg("--repo")
         .arg(selector)
         .assert()
@@ -267,11 +275,9 @@ fn dir_snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 fn repos_lists_exactly_two_repositories_with_stable_shape() {
     let temp = tempfile::tempdir().expect("temp dir should be created");
     let graph_path = temp.path().join("graph.jsonl");
-    let data_dir = temp.path().join("store");
     fs::write(&graph_path, two_repo_fixture_jsonl()).expect("fixture should write");
-    ingest_embedded(&graph_path, &data_dir);
 
-    let stdout = repos_stdout(&data_dir, None);
+    let stdout = repos_stdout(&[graph_path.as_os_str()], None);
     let entries = parse_jsonl(&stdout);
     assert_eq!(
         entries.len(),
@@ -321,12 +327,9 @@ fn repos_selectors_round_trip_through_scoped_query() {
     // by the #67 repository-scoped query path and scopes to the right
     // repository — proven end to end through the CLI.
     let temp = tempfile::tempdir().expect("temp dir should be created");
-    let graph_path = temp.path().join("graph.jsonl");
-    let data_dir = temp.path().join("store");
-    fs::write(&graph_path, two_repo_fixture_jsonl()).expect("fixture should write");
-    ingest_embedded(&graph_path, &data_dir);
+    let data_dir = two_repo_store(temp.path());
 
-    let stdout = repos_stdout(&data_dir, None);
+    let stdout = repos_stdout(&["--data-dir".as_ref(), data_dir.as_os_str()], None);
     let entries = parse_jsonl(&stdout);
     assert_eq!(entries.len(), 2);
 
@@ -337,7 +340,7 @@ fn repos_selectors_round_trip_through_scoped_query() {
         let expected_id = entry["repository_id"]
             .as_str()
             .expect("id must be a string");
-        let rows = scoped_symbol_rows(&data_dir, selector);
+        let rows = scoped_symbol_rows(&["--data-dir".as_ref(), data_dir.as_os_str()], selector);
         assert!(
             !rows.is_empty(),
             "scoped query with catalog selector {selector:?} must return rows"
@@ -357,11 +360,9 @@ fn repos_selectors_round_trip_through_scoped_query() {
 fn repos_collision_surfaces_distinct_stable_ids() {
     let temp = tempfile::tempdir().expect("temp dir should be created");
     let graph_path = temp.path().join("graph.jsonl");
-    let data_dir = temp.path().join("store");
     fs::write(&graph_path, collision_fixture_jsonl()).expect("fixture should write");
-    ingest_embedded(&graph_path, &data_dir);
 
-    let stdout = repos_stdout(&data_dir, None);
+    let stdout = repos_stdout(&[graph_path.as_os_str()], None);
     let entries = parse_jsonl(&stdout);
     assert_eq!(
         entries.len(),
@@ -385,7 +386,7 @@ fn repos_collision_surfaces_distinct_stable_ids() {
             .as_str()
             .expect("id must be a string");
         assert_eq!(selector, expected_id);
-        let rows = scoped_symbol_rows(&data_dir, selector);
+        let rows = scoped_symbol_rows(&["--graph".as_ref(), graph_path.as_os_str()], selector);
         assert!(!rows.is_empty());
         for row in &rows {
             assert_eq!(row["repository_id"].as_str(), Some(expected_id));
@@ -401,7 +402,6 @@ fn repos_empty_store_reports_explicit_empty_roster() {
     // diagnostic — never silent success.
     let temp = tempfile::tempdir().expect("temp dir should be created");
     let graph_path = temp.path().join("graph.jsonl");
-    let data_dir = temp.path().join("store");
     let dead = repo_id("dead");
     let records = vec![
         GraphRecord::node(
@@ -427,9 +427,8 @@ fn repos_empty_store_reports_explicit_empty_roster() {
         jsonl.push('\n');
     }
     fs::write(&graph_path, jsonl).expect("fixture should write");
-    ingest_embedded(&graph_path, &data_dir);
 
-    let stdout = repos_stdout(&data_dir, None);
+    let stdout = repos_stdout(&[graph_path.as_os_str()], None);
     let value: serde_json::Value =
         serde_json::from_str(stdout.trim()).expect("empty roster must be valid JSON");
     assert_eq!(
@@ -468,15 +467,12 @@ fn repos_missing_data_dir_fails_naming_the_path() {
 #[test]
 fn repos_is_read_only_and_byte_identical_across_runs() {
     let temp = tempfile::tempdir().expect("temp dir should be created");
-    let graph_path = temp.path().join("graph.jsonl");
-    let data_dir = temp.path().join("store");
-    fs::write(&graph_path, two_repo_fixture_jsonl()).expect("fixture should write");
-    ingest_embedded(&graph_path, &data_dir);
+    let data_dir = two_repo_store(temp.path());
 
     let before = dir_snapshot(&data_dir);
-    let first = repos_stdout(&data_dir, None);
+    let first = repos_stdout(&["--data-dir".as_ref(), data_dir.as_os_str()], None);
     for run in 2..=5 {
-        let again = repos_stdout(&data_dir, None);
+        let again = repos_stdout(&["--data-dir".as_ref(), data_dir.as_os_str()], None);
         assert_eq!(
             again, first,
             "run {run} must be byte-identical to run 1 on an unchanged store"
@@ -494,11 +490,9 @@ fn repos_is_read_only_and_byte_identical_across_runs() {
 fn repos_text_format_matches_eg_style() {
     let temp = tempfile::tempdir().expect("temp dir should be created");
     let graph_path = temp.path().join("graph.jsonl");
-    let data_dir = temp.path().join("store");
     fs::write(&graph_path, two_repo_fixture_jsonl()).expect("fixture should write");
-    ingest_embedded(&graph_path, &data_dir);
 
-    let stdout = repos_stdout(&data_dir, Some("text"));
+    let stdout = repos_stdout(&[graph_path.as_os_str()], Some("text"));
     assert!(
         stdout.contains(&format!("repository: {}", repo_id("alpha"))),
         "text mode lists each repository: {stdout}"

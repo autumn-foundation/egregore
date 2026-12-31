@@ -15,11 +15,11 @@ This file is deliberately short. Detailed behavior lives in docs; read the relev
 - `docs/cli/<command>.md` — the per-command reference (one file per `eg` subcommand or query lane, e.g. `docs/cli/deps.md`, `docs/cli/who-imports.md`). `docs/cli/query.md` is the query-lane overview and `docs/cli/query-lanes.md` the lane catalog.
 - `docs/feature-contracts.md` — the full behavioral contract for every shipped surface (exit codes, determinism, trust labels, honest limits, issue history), grouped by area. This is where the long-form notes that used to live in this file went.
 - `docs/schema/` — persisted record contracts; `docs/schema/schema-versioning.md` owns `SCHEMA_VERSION` / `CACHE_SCHEMA_VERSION` bump rules.
-- `docs/schema/store.md` — the new store (`src/engine/store`, ADR `the-database-is-the-engine`). `eg init`, `refresh`, `watch`, `mcp` and `serve` make it in a new directory. Its write rule is proved in `formal/verus`; change the rule and the proof in one commit.
-- `docs/schema/extractor.md` — how `src/engine/extract` reads code into that store, where each fact goes, and the comparison with `eg scan`. A change of what `eg scan` extracts needs the same change there: `cargo xtask store` compares the two.
-- `docs/schema/reports.md` — tasks, reviews, checks, claims, posts, errors and spans in that store, and the feeds that write them.
-- `docs/schema/tools.md` — the tools on that store (`src/engine/tools`) and how each answer differs from the one of a server without `--engine`. A query of a tool is a constant in `questions.rs`; a test fails when its plan reads a whole label.
-- `docs/schema/lanes.md` — which `eg query` lanes read that store, and what differs. A lane says what it reads in `src/cli/engine_read.rs`; one that is not there refuses the store. A difference in a record that `tests/engine/records/same.rs` allows is on that page.
+- `docs/schema/store.md` — the store (`src/engine/store`, ADR `the-database-is-the-engine`). Its write rule is proved in `formal/verus`; change the rule and the proof in one commit.
+- `docs/schema/extractor.md` — how `src/engine/extract` reads code into the store, where each fact goes, and the comparison with `eg scan`. A change of what `eg scan` extracts needs the same change there: `cargo xtask store` compares the two.
+- `docs/schema/reports.md` — tasks, reviews, checks, claims, posts, errors and spans in the store, and the feeds that write them.
+- `docs/schema/tools.md` — the tools of `eg serve` and `eg mcp` (`src/engine/tools`) and how they answer. A query of a tool is a constant in `questions.rs`; a test fails when its plan reads a whole label.
+- `docs/schema/lanes.md` — how each `eg query` lane reads the store, and what differs from a graph file. A lane says what it reads in `src/cli/engine_read.rs`. A difference in a record that `tests/engine/records/same.rs` allows is on that page.
 - `docs/adr/` — architecture decisions (e.g. ADR-0004 symbol identity). `docs/prd/`, `docs/rfcs/`, `docs/design/`, `docs/plans/` hold product and design history.
 - `docs/cli/store-upgrade.md` — AletheiaDB upgrade notes and store compatibility.
 - `docs/ci/test-health.md` — CI verdict path timings, the flake census, the quarantine ledger and the `cargo xtask rerun` protocol.
@@ -34,14 +34,14 @@ cargo run -- scan-logs app.log --repo-path . --out log.graph.jsonl
 cargo run -- inspect graph.jsonl
 cargo run -- index graph.jsonl
 cargo run -- validate graph.jsonl
-cargo run -- ingest graph.jsonl --adapter dry-run
-cargo run -- ingest history.graph.jsonl --adapter embedded --data-dir .egregore
+cargo run -- init . --data-dir .egregore
+cargo run -- ingest log.graph.jsonl --adapter embedded --data-dir .egregore
 cargo run -- inspect --data-dir .egregore
 cargo run -- refresh . --data-dir .egregore --watch
 cargo run -- risk . --range trunk..HEAD
 cargo run -- query context <symbol> --graph graph.jsonl
 cargo run -- query deps <symbol> --graph graph.jsonl
-cargo run -- query semantic "request timeout handling" --data-dir .egregore --under src/daemon
+cargo run -- query semantic "request timeout handling" --data-dir .egregore --under src/engine
 cargo run -- query semantic-memory "parser edge case on empty input" --data-dir .egregore
 ```
 
@@ -49,16 +49,16 @@ Example invocations with exit codes for every query lane are in `docs/feature-co
 
 ## Surface map
 
-Every command is here; a test (`src/cli/doc_surface_map.rs`) fails when one is missing. A command's page is `docs/cli/` plus the name as written below, with spaces as hyphens (`daemon start`: `daemon-start.md`). An area with a group in brackets leaves the group out of its names, so `deps` there is `eg query deps`, and its page `deps.md`. A page with another name follows in brackets, for the whole list joined by `/`; (`--help`) means that no page exists yet.
+Every command is here; a test (`src/cli/doc_surface_map.rs`) fails when one is missing. A command's page is `docs/cli/` plus the name as written below, with spaces as hyphens (`export scip`: `export-scip.md`). An area with a group in brackets leaves the group out of its names, so `deps` there is `eg query deps`, and its page `deps.md`. A page with another name follows in brackets, for the whole list joined by `/`; (`--help`) means that no page exists yet.
 
 | Area | Commands | More pages |
 | --- | --- | --- |
 | Extraction | `scan`, `scan-history`, `refresh`, `init`, `verify-scan`, `scan-logs`, `resolve-frames`, `link-logs`, `config show` (`config.md`), `doctor` | `crate-attribution.md`, `test-production-roles.md`, `history-safety.md` |
-| Store | `ingest`, `inspect`, `repos`, `freshness`, `export`, `export scip`, `index`, `validate`, `forget`, `forget-repo`, `repair preflight` / `repair run` (`repair.md`), `re-embed`, `keygen` (`encrypted-store.md`), `bundle export` / `bundle verify` / `bundle inspect` (`bundle.md`), `schema export` / `schema list` (`schema.md`), `daemon start`, `daemon status`, `daemon stop` (`docs/schema/daemon-runtime.md`) | `embedded-concurrency.md`, `store-upgrade.md` |
+| Store | `ingest`, `inspect`, `repos`, `freshness`, `export`, `export scip`, `index`, `validate`, `forget`, `forget-repo`, `keygen` (`encrypted-store.md`), `bundle export` / `bundle verify` / `bundle inspect` (`bundle.md`), `schema export` / `schema list` (`schema.md`) | `embedded-concurrency.md`, `store-upgrade.md` |
 | Structural queries (eg query …) | `symbol` / `symbols` / `context` / `file` / `at` / `locate` / `subsystem` / `implementors` / `uses` / `resolve` / `cost` (`query.md`), `orient`, `deps`, `tests`, `diagram`, `transitive-callers`, `transitive-callees`, `path`, `who-imports`, `who-constructs`, `who-matches`, `change-impact`, `blast-radius`, `cycles`, `evidence-path`, `load-bearing`, `stability`, `lanes` (`query-lanes.md`) | `corpus-modes.md` |
 | History queries (eg query …) | `deltas`, `public-api-deltas`, `lifeline`, `since`, `origin`, `who` / `changes` / `drift` (`query.md`), `coupling`, `hidden-coupling`, `churn`, `recency`, `ownership`, `hotspots`, `clone-divergence` | |
 | Inventory queries (eg query …) | `public-api`, `undocumented`, `unreferenced`, `dead-code`, `deprecated-symbols`, `complexity`, `diagnostics`, `blind-spots`, `risk-markers`, `suppressions`, `unsafe-sites`, `unsafe-reach`, `panic-reach`, `effects`, `async-blocking`, `lock-order`, `dropped-errors`, `test-hazards`, `hash-order`, `call-habits`, `unwrap-expect`, `debt-markers`, `manifest-deps`, `advisories`, `advisory-paths`, `producer-drift`, `clones`, `near-clones`, `rename-slips`, `stale-mentions` | |
-| Semantic (eg query …) | `semantic` / `similar` (`query.md`), `semantic-memory` (`semantic-memory-recall.md`), `semantic-context` (`semantic-search-guidance.md`), `drift-reach` | `semantic-index-identity.md` |
+| Semantic (eg query …) | `semantic` / `similar` (`query.md`), `semantic-memory` (`semantic-memory-recall.md`), `semantic-context` (`semantic-search-guidance.md`), `drift-reach` | |
 | Runtime logs and spans | `query log-deltas` (`log-deltas.md`), `query error-context` (`error-context.md`), `query error-owners` (`error-owners.md`), `query hot-paths` (`hot-paths.md`), `import span-rollups` (`docs/schema/span-rollup.md`) | `docs/schema/log-graph.md` |
 | Agent memory: record | `import-claude-code` / `import-codex` / `import-traj` / `import-antigravity` (`agent-sessions.md`), `watch` (`--help`), `link-evidence`, `write observation` (`supersede-write.md`), `write decision`, `write failure`, `write artifact` (`five-domain-join.md`), `write command-evidence` / `write verification` (`criteria-coverage.md`), `decide` (`policy-context.md`), `retire` / `reinstate` (`retire.md`) | `redaction.md`, `docs/schema/agent-memory.md` |
 | Agent memory: ask (eg query …) | `sessions` (`agent-sessions.md`), `session` (`session-retrospective.md`), `memory` (`memory-audit.md`), `failures` (`failure-history.md`), `failure-hotspots`, `conflicts`, `belief-timeline`, `evidence-freshness`, `track-record` (`agent-track-record.md`), `trust-audit`, `redaction-audit`, `retirement` (`retire.md`), `policy` (`policy-context.md`), `candidates` / `audit` (`--help`) | `recall-supersession.md` |
@@ -68,7 +68,7 @@ Every command is here; a test (`src/cli/doc_surface_map.rs`) fails when one is m
 | Verification: capture | `capture-tests`, `capture-bench`, `capture-coverage`, `capture-proof` | |
 | Verification: ask (eg query …) | `verification-coverage`, `verification-freshness`, `bench` (`query-bench.md`) | |
 | Change review | `risk`, `brief` | |
-| Audits (eg audit …) | `citations` (`citation-audit.md`), `token-cost`, `schema-constraints`, `control-catalog`, `evidence-pack assemble` / `evidence-pack verify` (`evidence-pack.md`), `review-coverage`, `criteria-coverage`, `evidence-links` (`evidence-link-audit.md`), `memory-health`, `memory-evidence-health` | |
+| Audits (eg audit …) | `citations` (`citation-audit.md`), `token-cost`, `control-catalog`, `evidence-pack assemble` / `evidence-pack verify` (`evidence-pack.md`), `review-coverage`, `criteria-coverage`, `evidence-links` (`evidence-link-audit.md`), `memory-health`, `memory-evidence-health` | |
 | Quality gates of eg itself | `audit accuracy` (`accuracy.md`), `audit query-latency` (`query-latency.md`), `audit query-budget` (`query-budget.md`), `audit symbol-latency` (`symbol-latency.md`), `audit semantic-relevance` (`semantic-relevance-eval.md`), `eval-semantic` (`semantic-search-guidance.md`), `eval-memory-recall` (`semantic-memory-recall.md`), `eval-drift` (`drift-calibration.md`) | |
 | Protected artifacts | `protected capture` / `protected get` / `protected list` (`protected-artifacts.md`) | |
 
@@ -84,13 +84,13 @@ These hold across every surface; the per-command docs say how each lane honors t
 - **Exhaustive classifiers.** Classifications over `NodeKind` / `EdgeLabel` are `match`es with no wildcard arm, so a new variant fails to compile until classified (#247 completeness invariant).
 - **Corpus scope.** Over a `scan-history` store, current-state lanes default to HEAD-anchored and disclose `corpus_mode`; `--all-history` / `--at-head` opt in or out. See `docs/cli/corpus-modes.md`.
 - **Deleted code stays searchable.** A symbol the current code no longer has is never hidden or answered as live: `query symbol` returns it as a `status: deleted` row with a `deletion` basis (commit / refresh / absent_at_head), and HEAD-anchored lanes treat it as absent. See "Deleted symbols stay searchable" in `docs/feature-contracts.md` and `docs/cli/query.md`.
-- **Read-only reads.** Read commands never take the write lease; `--data-dir` reads go through a private copy (`open_read_snapshot` / `readonly_audit_store`, never `open_unleased` on the live dir: an open rewrites index files and races a live writer); see `docs/cli/embedded-concurrency.md`. Every embedded write takes the exclusive store lease (`store_contended` on conflict).
-- **Schema bumps.** Changing extracted facts bumps the domain `SCHEMA_VERSION` (and `CACHE_SCHEMA_VERSION` when cache contents change); follow `docs/schema/schema-versioning.md`. A codegraph ID's `codegraph:vN:` prefix is the identity epoch `CODEGRAPH_ID_EPOCH`, not `SCHEMA_VERSION` (ADR 0014): a shape-only bump leaves every ID unchanged, and only an identity-preimage change bumps the epoch.
+- **Read-only reads.** `--data-dir` reads open a private copy (`src/adapters/read_copy.rs`), never the live directory: an open rewrites index files. One process at a time has a store open to write (`store_contended` on conflict); see `docs/cli/embedded-concurrency.md`.
+- **Schema bumps.** Changing extracted facts bumps the domain `SCHEMA_VERSION` and `CACHE_SCHEMA_VERSION`, by which the store knows the files that an older `eg` read; follow `docs/schema/schema-versioning.md`. A codegraph ID's `codegraph:vN:` prefix is the identity epoch `CODEGRAPH_ID_EPOCH`, not `SCHEMA_VERSION` (ADR 0014): a shape-only bump leaves every ID unchanged, and only an identity-preimage change bumps the epoch.
 
 ## Dependency pins to respect
 
 - Egregore links **`AletheiaDB` 0.6.0**. Do not downgrade a store: only 0.6.0 back to 0.5.0 is safe. See `docs/cli/store-upgrade.md`.
-- Every `EmbedderBuilder` load must pass `.revision(reembed::cached_hub_revision(id))` so cached and staged local models load with zero network traffic. Any new model-load site must do the same.
+- Every `EmbedderBuilder` load must pass `.revision(model_cache::cached_hub_revision(id))` so cached and staged local models load with zero network traffic. Any new model-load site must do the same.
 - Set no `max_interned_strings`: a store that reaches a string cap stops saving its indexes.
 
 ## Orient with eg first
@@ -123,7 +123,7 @@ Then answer questions against `target/egregore/self.graph.jsonl` (`G` below). Ro
 | Did my function skip a call its peers make? | `eg query call-habits --under src/fs.rs --graph G --format text` | ~8 s |
 | Declared dependency versions | `eg query manifest-deps --name <crate> --graph G --format text` | ~6 s |
 
-Limits: prefer this tree graph. A `scan-history` graph works for the lanes above (they read its head view, ADR 0015) but takes about 50 s and 6.6 GB for this repository's full history; history lanes, `--at` and `--all-history` rebuild only the commits and record kinds they need (ADR 0016), and a read past `--history-budget` (default 1M records, about 9 GB) is refused with `history_read_over_budget`: narrow a history lane with `--max-commits N` or `--commits-since <RFC 3339>` (for example `recency --max-commits 20`, 42 s here). An `eg init` store still loads every stored record. `who-imports` sees `use` declarations only, so a module that callers reach by full path (`crate::history_delta::…`) answers `no_match`; use `transitive-callers` on its functions instead. Calls whose receiver type is unproven are `ambiguous` and link every same-named method. `--max-depth 1` keeps caller lists readable.
+Limits: prefer this tree graph. A `scan-history` graph works for the lanes above (they read its head view, ADR 0015) but takes about 50 s and 6.6 GB for this repository's full history; history lanes, `--at` and `--all-history` rebuild only the commits and record kinds they need (ADR 0016), and a read past `--history-budget` (default 1M records, about 9 GB) is refused with `history_read_over_budget`: narrow a history lane with `--max-commits N` or `--commits-since <RFC 3339>` (for example `recency --max-commits 20`, 42 s here). `who-imports` sees `use` declarations only, so a module that callers reach by full path (`crate::history_delta::…`) answers `no_match`; use `transitive-callers` on its functions instead. Calls whose receiver type is unproven are `ambiguous` and link every same-named method. `--max-depth 1` keeps caller lists readable.
 
 ## Working Rules
 
@@ -134,7 +134,7 @@ Limits: prefer this tree graph. A `scan-history` graph works for the lanes above
 - History replay must read Git objects without mutating the user's active checkout.
 - Spawn every `git` process through `crate::git_command::git()`, never `Command::new("git")`: it pins repository-configured programs (`core.fsmonitor`, signature checks) off and never fetches, and a unit test enforces it. Only the served code feed may use `network_git()`.
 - Prefer Tree-sitter for syntax parsing rather than ad hoc regex parsing.
-- Keep AletheiaDB writes behind an adapter so embedded, daemon, SDK, or CLI transports can swap without changing the extractor.
+- Keep AletheiaDB writes in `src/engine/store`. Nothing else writes to the database.
 - Use the published `aletheiadb` crate. Do not use a local path dependency.
 - Do not depend on `embed_anything` directly. Use AletheiaDB's `embeddings` feature and re-export boundary.
 - Keep `.cargo/config.toml`'s MSVC C++ CRT flag unless the upstream tokenizers/esaxx-rs link mismatch is fixed.

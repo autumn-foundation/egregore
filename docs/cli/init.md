@@ -14,9 +14,11 @@ It reads Git and never writes to it. `HEAD`, the index and the working tree stay
 are. It needs no network.
 
 **A directory of the old layout.** `init` refuses a store that an earlier `eg` made, with exit
-code 2 and `not_a_new_store`: name a new directory. The code comes from Git again. For the
-reports, such as decisions and observations, start
-[`eg serve --copy-from <old>`](serve.md#one-service---engine) on the new directory once.
+code 2 and `not_a_new_store`: name a new directory. The code comes from Git again, and
+[store-upgrade.md](store-upgrade.md) says how the reports come over.
+
+**An encrypted store.** `--encrypted --key-file <file>` makes one, with a key of
+[`eg keygen`](encrypted-store.md). Later commands find the key by themselves.
 
 ## Search by meaning
 

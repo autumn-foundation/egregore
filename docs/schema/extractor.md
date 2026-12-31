@@ -1,8 +1,6 @@
-# The extractor of the new store
+# The extractor of the store
 
-Step 2 of ADR [the-database-is-the-engine](../adr/the-database-is-the-engine.md),
-in `src/engine/extract`. It reads the code of a repository into
-[the new store](store.md). `eg serve --engine` feeds a store with it.
+It is in `src/engine/extract`, and reads the code of a repository into [the store](store.md).
 
 The parsers and the rules that resolve calls are those of `eg scan`. The
 extractor drops the records of a file before it reads the next one, and keeps
@@ -10,7 +8,7 @@ only what the resolver needs. So no graph of the repository is ever in memory.
 
 ## Where each fact goes
 
-| `eg scan` | The new store |
+| `eg scan` | The store |
 |---|---|
 | The record ID of the repository | `Repo.record`, whole: it is not made from what the store has |
 | `Module` | `Symbol` with `kind: "module"` |

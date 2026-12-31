@@ -52,7 +52,7 @@ pub(crate) struct LocateResponse<'a> {
 
 /// Maps a [`query::FileAtPointError`] to the stable machine-readable error body
 /// and the process exit code the cold CLI path uses for it. Shared by the
-/// local `query locate` surface and the daemon `locate` verb so both report
+/// local `query locate` surface and the write path `locate` verb so both report
 /// identical typed errors.
 pub(crate) fn file_at_point_error_parts(err: &query::FileAtPointError) -> (serde_json::Value, i32) {
     match err {
@@ -117,7 +117,7 @@ pub(crate) fn file_at_point_error_parts(err: &query::FileAtPointError) -> (serde
 }
 
 /// Non-exiting variant of the temporal-pin resolution: returns the error body
-/// and exit code instead of printing and exiting, so the daemon `locate` verb
+/// and exit code instead of printing and exiting, so the write path `locate` verb
 /// can translate them into its wire contract. The CLI keeps the exiting
 /// behavior through [`location_error_exit`].
 pub(crate) fn resolve_locate_point_value(
@@ -147,9 +147,7 @@ pub(crate) fn resolve_locate_point_value(
 /// trust-separated cross-domain bundle as `eg query context`.
 ///
 /// Returns `Ok` with the success envelope, or `Err` with the stable typed
-/// error body plus the process exit code the CLI surface uses for it. The
-/// daemon `locate` verb shares this builder so the daemon answer is the same
-/// JSON the `--graph` path emits.
+/// error body plus the process exit code the CLI surface uses for it.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn locate_response_value(
     records: &[GraphRecord],
@@ -341,97 +339,10 @@ pub(crate) fn query_locate_cmd(
     }
 }
 
-/// Routes `query locate` through the running daemon (issue #212 `--daemon`).
-///
-/// The daemon `locate` verb returns the same JSON envelope the `--graph` path
-/// emits; this client prints it verbatim for `--format json`, renders the
-/// human-readable form for `--format text`, and re-emits the daemon's typed
-/// positional errors (`no_match`, `no_enclosing_symbol`, `line_out_of_range`,
-/// …) as the same machine-readable envelope plus the cold path's exit code.
-#[cfg(feature = "embedded-aletheiadb")]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn query_locate_via_daemon(
-    path: &str,
-    line: usize,
-    data_dir: &Path,
-    at: Option<&str>,
-    as_of: Option<&str>,
-    repo: Option<&str>,
-    supersession: crate::temporal_status::SupersessionMode,
-    format: OutputFormat,
-) -> Result<()> {
-    let client = DaemonClient::from_data_dir(data_dir)
-        .with_context(|| format!("failed to connect to daemon at {}", data_dir.display()))?;
-    let mut params = serde_json::json!({
-        "repo_relative_path": path,
-        "line": line,
-        "supersession": supersession,
-    });
-    if let Some(repo) = repo {
-        params["repo"] = serde_json::json!(repo);
-    }
-    if let Some(at) = at {
-        params["at"] = serde_json::json!(at);
-    }
-    if let Some(as_of) = as_of {
-        params["as_of"] = serde_json::json!(as_of);
-    }
-    match client.query_verb_raw("locate", &params, None) {
-        Ok(result) => {
-            let envelope = &result["locate"];
-            match format {
-                OutputFormat::Json => {
-                    let output = history_window::to_json_pretty(envelope)
-                        .context("failed to serialize locate response")?;
-                    println!("{output}");
-                }
-                OutputFormat::Text => print_locate_text_value(envelope),
-            }
-            Ok(())
-        }
-        Err(e) => {
-            // Re-emit the daemon's typed positional error as the
-            // machine-readable envelope the `--graph` path prints, keeping the
-            // cold path's exit-code contract (2 = not found, 1 = ambiguous /
-            // malformed).
-            if let Some(rejection) = e.downcast_ref::<crate::daemon::DaemonQueryRejection>() {
-                let mut error = serde_json::json!({
-                    "code": rejection.code,
-                    "path": path,
-                    "line": line,
-                    "message": rejection.message,
-                });
-                if let Some(candidates) = &rejection.candidates {
-                    error["candidates"] = serde_json::json!(candidates);
-                }
-                let exit_code = match rejection.code.as_str() {
-                    "no_match"
-                    | "no_enclosing_symbol"
-                    | "line_out_of_range"
-                    | "empty_history"
-                    | "missing_commit"
-                    | "no_commit_at_or_before" => 2,
-                    "ambiguous_repository"
-                    | "ambiguous_commit_prefix"
-                    | "malformed_timestamp"
-                    | "malformed_location" => 1,
-                    _ => return Err(e),
-                };
-                println!(
-                    "{}",
-                    history_window::to_json(&serde_json::json!({ "ok": false, "error": error }))?
-                );
-                std::process::exit(exit_code);
-            }
-            Err(e)
-        }
-    }
-}
-
 /// Human-readable rendering of a located answer from the JSON envelope: the
 /// symbol handle, its enclosing chain, and a one-line count of each
 /// trust-separated section. Reads the same fields the struct-based renderer
-/// used so `--format text` renders identically over the daemon transport.
+/// used so `--format text` renders identically over the write path transport.
 fn print_locate_text_value(value: &serde_json::Value) {
     let symbol = &value["symbol"];
     let name = symbol["name"].as_str().unwrap_or("(unknown)");

@@ -17,7 +17,7 @@ eg audit criteria-coverage --data-dir .egregore --min-proven-ratio 0.8 --max-cla
 eg audit criteria-coverage --graph graph.jsonl --format text
 ```
 
-No network, no hosted indexing, no remote embeddings, no daemon.
+No network, no hosted indexing, no remote embeddings.
 
 ## How this differs from its neighbours
 
@@ -61,12 +61,11 @@ Being a verification record takes **four checks, not one**:
 3. the record carries the **evidence handle** the schema requires
    (`source_artifact_hash`, `source_artifact_path`, or an output-handle hash).
    A bare `TestRun { status: "pass" }` claims an outcome while citing nothing,
-   and the daemon refuses to persist one (`MissingEvidenceHandle`);
+   and `eg write` makes none;
 4. the handle is not the criterion's own record ID.
 
-Checks 2 and 3 exist because `--graph` reads and embedded ingest both **bypass**
-the daemon's `validate_verification_domain_records` and `validate_project_edge`.
-A store really can hold a node with a `verification:v1:` ID and an `Observation`
+Checks 2 and 3 exist because no writer checks a graph file that somebody made by
+hand. A file or a store really can hold a node with a `verification:v1:` ID and an `Observation`
 kind, or a passing `TestRun` citing no artifact at all — each of which a
 prefix-only gate would certify as proof. Every rule here is the *same constant*
 the write path enforces (`CLOSURE_TARGET_KINDS`, `has_evidence_handle`), shared

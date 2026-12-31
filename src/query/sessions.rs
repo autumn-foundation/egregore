@@ -57,7 +57,7 @@ pub const MAX_AGENT_CANDIDATES_PER_SESSION: usize = 20;
 pub const MAX_UNRESOLVED_SESSION_IDS: usize = 200;
 
 /// The standing epistemic disclaimer every sessions answer carries verbatim,
-/// on both the CLI envelope and the daemon verb result.
+/// on both the CLI envelope and the MCP tool result.
 pub const SESSIONS_DISCLAIMER: &str = "rows are recorded agent-authored memory and project-state facts; outcomes, observations, decisions, failures, and counts are agent claims, never verification, proof of task completion, or proof that code works; an absent citation is not evidence that no work happened; task status is a recorded project-domain fact, not a correctness claim";
 
 /// Count kinds the digest cannot report because no backing `NodeKind` exists.
@@ -336,7 +336,7 @@ impl SessionsDiagnostic {
 /// The full digest: ordered rows plus sorted diagnostics.
 ///
 /// The repository identity and the standing disclaimer live on the caller's
-/// envelope (CLI or daemon), so both transports serialize these two fields
+/// envelope (CLI or tool), so both transports serialize these two fields
 /// from the same value and cannot drift.
 #[derive(Debug, Clone, Eq, PartialEq, serde::Serialize)]
 pub struct SessionsDigest {
@@ -417,7 +417,7 @@ struct PendingRow {
 /// slice so `owner_of` attributions line up. `repository_id` is an already
 /// resolved repository record ID (selector resolution is the caller's job).
 /// `limit` is assumed pre-validated against `1..=SESSIONS_MAX_LIMIT`
-/// (see [`SESSIONS_MAX_LIMIT`]) — except that the daemon may pass a SMALLER
+/// (see [`SESSIONS_MAX_LIMIT`]) — except that the write path may pass a SMALLER
 /// effective cap after folding in the common `budget.max_results` contract;
 /// any value simply truncates the ordered rows, with `results_truncated`
 /// reporting the cap that actually applied.
@@ -508,7 +508,7 @@ pub fn sessions_for_repo(
             scoped_stamps.insert(stamped);
         }
 
-        // A `limit` of 0 (e.g. a daemon caller's `budget.max_results: 0`)
+        // A `limit` of 0 (e.g. a tool caller's `budget.max_results: 0`)
         // discards every row regardless, so skip building one entirely —
         // no point paying the allocation for a row that can never survive.
         if limit == 0 {
@@ -577,7 +577,7 @@ pub fn sessions_for_repo(
         rows.push(entry.row);
     }
 
-    // `matched == 0`, never `rows.is_empty()`: a zero `limit` (e.g. a daemon
+    // `matched == 0`, never `rows.is_empty()`: a zero `limit` (e.g. a tool
     // caller's `budget.max_results: 0`) truncates every matched row away, and
     // that is a `results_truncated` answer, not "this repository has no
     // sessions" — the two diagnostics must never both describe the same
@@ -1332,7 +1332,7 @@ fn is_enum_token(token: &str) -> bool {
 /// Mirrors the agent-authored branch of the CLI's `safe_summary` helper
 /// (`src/cli/output.rs`) — a structured label built from typed fields plus a
 /// BLAKE3 handle over the stored bytes — but is computed HERE so the CLI
-/// envelope and the daemon verb serialize the identical value. Session
+/// envelope and the MCP tool serialize the identical value. Session
 /// summaries are producer-templated today, yet nothing in the schema stops an
 /// importer from embedding free text, so the raw summary is never forwarded.
 ///
@@ -2190,7 +2190,7 @@ mod tests {
     fn zero_limit_truncates_without_a_no_sessions_diagnostic() {
         // A `limit` of zero is unreachable through the CLI (which validates
         // 1..=SESSIONS_MAX_LIMIT before ever calling this core), but the
-        // daemon can pass one after folding in a caller's `budget.max_results:
+        // tool can pass one after folding in a caller's `budget.max_results:
         // 0`. The repository genuinely HAS a matching session, so the answer
         // must be `results_truncated`, never the false claim `no_sessions`.
         let repo = repository("repo-a");

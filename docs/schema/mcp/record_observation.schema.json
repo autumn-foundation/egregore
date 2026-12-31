@@ -11,7 +11,7 @@
       "type": "string"
     },
     "records_written": {
-      "description": "Records the daemon accepted in the write batch (Agent, AgentSession, Observation nodes plus SESSION_OF and AUTHORED_BY edges).",
+      "description": "Records the store accepted in the write batch (Agent, AgentSession, Observation nodes plus SESSION_OF and AUTHORED_BY edges).",
       "type": "integer"
     }
   },

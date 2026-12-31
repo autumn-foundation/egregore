@@ -6,9 +6,7 @@ use std::{
     path::PathBuf,
 };
 
-use aletheia_egregore::{
-    incremental::scan_repository_incremental, scan_repository, scan_repository_at_with_override,
-};
+use aletheia_egregore::{scan_repository, scan_repository_at_with_override};
 use serde_json::Value;
 
 fn fixture_repo() -> PathBuf {
@@ -271,33 +269,6 @@ fn go_interface_type_constraints_are_not_treated_as_embedding() {
     assert!(
         !has_edge(&records, "IMPLEMENTS", &approx_id, &my_type_id),
         "approximation constraint `~MyType` must not emit an Implements edge"
-    );
-}
-
-#[test]
-fn go_incremental_cache_reuses_unchanged_files() {
-    let temp = tempfile::tempdir().expect("temp dir should be created");
-    let repo = temp.path().join("repo");
-    fs::create_dir_all(repo.join("pkg")).expect("pkg dir should be created");
-    fs::write(
-        repo.join("pkg/mod.go"),
-        "package pkg\n\nfunc Bar() int { return 1 }\n",
-    )
-    .expect("mod.go should write");
-    let cache = temp.path().join("cache.json");
-
-    let first = scan_repository_incremental(&repo, &cache).expect("first incremental scan");
-    assert!(
-        first.rebuilt_files.iter().any(|f| f == "pkg/mod.go"),
-        "first scan rebuilds the module: {:?}",
-        first.rebuilt_files
-    );
-
-    let second = scan_repository_incremental(&repo, &cache).expect("second incremental scan");
-    assert!(
-        second.reused_files.iter().any(|f| f == "pkg/mod.go"),
-        "unchanged module should be reused: {:?}",
-        second.reused_files
     );
 }
 

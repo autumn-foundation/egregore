@@ -5,20 +5,62 @@
 //! tree has besides them.
 
 use anyhow::{Context, Result};
+use serde::Serialize;
 
 use super::cli_project_config;
 use super::config::note_scan_scope;
 use super::engine_write::open_store;
 use super::freshness_cmd::store_exclusions_including_egregore;
-use super::refresh_history::{
-    HISTORY_ADVANCED, HISTORY_BOOTSTRAPPED, HISTORY_CURRENT, HISTORY_NONE, HistoryCatchUpReport,
-};
 use super::scan::{RefreshOptions, RefreshReport};
 use crate::engine::extract::{Extractor, Repository};
 use crate::engine::store::{Receipt, ValidTime};
 use crate::freshness;
 use crate::identity::{working_tree_has_edits, working_tree_snapshot_excluding};
 use crate::ir::{SnapshotHead, SourceSnapshotPayload};
+
+/// `--no-history` was passed.
+const HISTORY_NOT_REQUESTED: &str = "not_requested";
+/// `--watch` only: `HEAD` did not move since the last refresh, so this one did
+/// not look at the history.
+const HISTORY_HEAD_UNCHANGED: &str = "head_unchanged";
+/// The directory has no Git history.
+const HISTORY_NONE: &str = "no_history";
+/// The store has the commit at `HEAD` already.
+const HISTORY_CURRENT: &str = "current";
+/// New commits were written.
+const HISTORY_ADVANCED: &str = "advanced";
+/// The store was empty, and got the history.
+const HISTORY_BOOTSTRAPPED: &str = "bootstrapped";
+
+/// What a refresh did with the Git history. Part of the `eg refresh` report.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub(crate) struct HistoryCatchUpReport {
+    /// One of the `HISTORY_*` codes.
+    pub(crate) status: &'static str,
+    /// The commit that the history ends with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) tip: Option<String>,
+    /// The commits that were written.
+    pub(crate) processed_commits: usize,
+    /// The nodes and links that they changed.
+    pub(crate) records_written: usize,
+}
+
+impl HistoryCatchUpReport {
+    fn of(status: &'static str, tip: Option<&str>, commits: usize, records: usize) -> Self {
+        Self {
+            status,
+            tip: tip.map(str::to_owned),
+            processed_commits: commits,
+            records_written: records,
+        }
+    }
+
+    /// The report of a `--watch` refresh whose `HEAD` did not move.
+    pub(super) fn head_unchanged() -> Self {
+        Self::of(HISTORY_HEAD_UNCHANGED, None, 0, 0)
+    }
+}
 
 /// Makes the store say what the repository says.
 pub(super) fn refresh(options: &RefreshOptions) -> Result<RefreshReport> {
@@ -32,7 +74,7 @@ pub(super) fn refresh(options: &RefreshOptions) -> Result<RefreshReport> {
             .unwrap_or_default();
     anyhow::ensure!(
         !raw,
-        "a store of the new kind never keeps a secret in the source, so it takes no raw literals"
+        "a store never keeps a secret in the source, so it takes no raw literals"
     );
     #[cfg(feature = "embeddings")]
     if options.embed {
@@ -92,8 +134,6 @@ pub(super) fn refresh(options: &RefreshOptions) -> Result<RefreshReport> {
         reused_files,
         tombstoned_count: tombstoned_files.len(),
         tombstoned_files,
-        cold_cache_retired_records: 0,
-        head_stale_retired_records: 0,
         ingest_attempted: written,
         ingest_succeeded: written,
         ingest_failed: 0,
@@ -115,7 +155,7 @@ fn history(
     receipt: &mut Receipt,
 ) -> Result<HistoryCatchUpReport> {
     if !options.history {
-        return Ok(HistoryCatchUpReport::not_requested());
+        return Ok(HistoryCatchUpReport::of(HISTORY_NOT_REQUESTED, None, 0, 0));
     }
     let SnapshotHead::Commit { sha } = head else {
         return Ok(HistoryCatchUpReport::of(HISTORY_NONE, None, 0, 0));

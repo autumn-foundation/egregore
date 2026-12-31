@@ -1,9 +1,9 @@
-//! Current-state lanes over a store that also holds a branch with newer
+//! Current-state lanes over history that also holds a branch with newer
 //! commits than the checkout HEAD (issue #779).
 //!
-//! An operator ingests the history of a feature branch, goes back to `main`
-//! and ingests again into the same store. Every current-state lane must then
-//! answer as it does over a store that only ever saw `main`.
+//! An operator replays a feature branch, goes back to `trunk` and replays
+//! again into the same graph. Every current-state lane must then answer as it
+//! does over a graph that only ever saw `trunk`.
 #![allow(missing_docs, clippy::doc_markdown)]
 
 use std::{
@@ -40,35 +40,25 @@ fn utf8(path: &Path) -> &str {
     path.to_str().expect("utf-8")
 }
 
-/// Replays the checked-out history and ingests it into `<root>/<store>`.
-fn load(fx: &Fixture, store: &str, flags: &[&str]) -> PathBuf {
-    let graph = fx.root.join("checkout.jsonl");
-    let store = fx.root.join(store);
+/// Replays the checked-out history and appends it to `<root>/<graph>`.
+fn load(fx: &Fixture, graph: &str) -> PathBuf {
+    let checkout = fx.root.join("checkout.jsonl");
     let repo = fx.root.join("repo");
-    eg(&[
-        "scan-history",
-        utf8(&repo),
-        "--out",
-        utf8(&graph),
-        "--no-index",
-    ]);
-    let mut args = vec![
-        "ingest",
-        utf8(&graph),
-        "--adapter",
-        "embedded",
-        "--no-index",
-        "--data-dir",
-        utf8(&store),
-    ];
-    args.extend(flags);
-    eg(&args);
-    store
+    let out = ["--out", utf8(&checkout), "--no-index"];
+    eg(&[&["scan-history", utf8(&repo)], &out[..]].concat());
+    append(&checkout, &fx.root.join(graph))
 }
 
-/// Ingests a branch, then `trunk`, into one store, and `trunk` alone into
+fn append(from: &Path, to: &Path) -> PathBuf {
+    let before = fs::read_to_string(to).unwrap_or_default();
+    let more = fs::read_to_string(from).expect("graph");
+    fs::write(to, before + &more).expect("write");
+    to.to_path_buf()
+}
+
+/// Replays a branch, then `trunk`, into one graph, and `trunk` alone into
 /// another. With `trunk_moves`, `trunk` has a commit that the branch lacks.
-fn branch_then_trunk(trunk_moves: bool, flags: &[&str]) -> (Fixture, PathBuf, PathBuf) {
+fn branch_then_trunk(trunk_moves: bool) -> (Fixture, PathBuf, PathBuf) {
     let fx = fixture();
     let repo = fx.root.join("repo");
     let lib = fs::read_to_string(repo.join("src/lib.rs")).expect("lib.rs");
@@ -92,22 +82,22 @@ fn branch_then_trunk(trunk_moves: bool, flags: &[&str]) -> (Fixture, PathBuf, Pa
     git(&repo, &["add", "-A"], LATER);
     git(&repo, &["commit", "-q", "-m", "feature"], LATER);
 
-    let both = load(&fx, "both", flags);
+    let both = load(&fx, "both");
     git(&repo, &["checkout", "-q", "trunk"], LATER);
-    assert_eq!(load(&fx, "both", flags), both);
-    let alone = load(&fx, "alone", flags);
+    assert_eq!(load(&fx, "both"), both);
+    let alone = load(&fx, "alone");
     (fx, both, alone)
 }
 
-/// Exit code and stdout of a lane; stderr counts what the store holds.
-fn answer(fx: &Fixture, lane: &[&str], store: &Path, every: bool) -> String {
-    let run = run_on(fx, lane, &["--data-dir", utf8(store)], every);
+/// Exit code and stdout of a lane; stderr counts what the graph holds.
+fn answer(fx: &Fixture, lane: &[&str], graph: &Path, every: bool) -> String {
+    let run = run_on(fx, lane, &["--graph", utf8(graph)], every);
     let (answer, _) = run.split_once("--- stderr").expect("a stderr part");
     answer.to_owned()
 }
 
-fn assert_lanes_answer_trunk(trunk_moves: bool, flags: &[&str], every: bool) {
-    let (fx, both, alone) = branch_then_trunk(trunk_moves, flags);
+fn assert_lanes_answer_trunk(trunk_moves: bool, every: bool) {
+    let (fx, both, alone) = branch_then_trunk(trunk_moves);
     let mut mismatches = Vec::new();
     for lane in LANES.iter().chain(OTHER_LANES) {
         // `symbols` also lists the branch's own code, as absent at HEAD.
@@ -138,28 +128,18 @@ fn assert_lanes_answer_trunk(trunk_moves: bool, flags: &[&str], every: bool) {
 
 #[test]
 fn lanes_answer_trunk_when_the_ingested_branch_is_ahead_of_it() {
-    assert_lanes_answer_trunk(false, &[], false);
+    assert_lanes_answer_trunk(false, false);
 }
 
 #[test]
 fn lanes_answer_trunk_when_both_branches_moved_on() {
-    assert_lanes_answer_trunk(true, &[], false);
+    assert_lanes_answer_trunk(true, false);
 }
 
 /// The lanes themselves pick the version at HEAD, also among every commit's.
 #[test]
 fn lanes_answer_trunk_from_a_full_rebuild() {
-    assert_lanes_answer_trunk(true, &[], true);
-}
-
-#[test]
-fn lanes_answer_trunk_from_versioned_history_behind_a_branch() {
-    assert_lanes_answer_trunk(false, &["--history-versions"], false);
-}
-
-#[test]
-fn lanes_answer_trunk_from_versioned_history_beside_a_branch() {
-    assert_lanes_answer_trunk(true, &["--history-versions"], false);
+    assert_lanes_answer_trunk(true, true);
 }
 
 /// The `(basis, removing commit, commit of the version shown)` of `name`.
@@ -219,46 +199,30 @@ fn both_remove(fx: &Fixture, branch_removes: bool) -> (String, String) {
     (base, removed)
 }
 
-fn assert_removals_are_of_trunk(branch_removes: bool, flags: &[&str]) {
+fn assert_removals_are_of_trunk(branch_removes: bool) {
     let fx = fixture();
     let (base, removed) = both_remove(&fx, branch_removes);
-    let store = load(&fx, "both", flags);
-    let branch = fs::read_to_string(fx.root.join("checkout.jsonl")).expect("graph");
+    load(&fx, "both");
     git(&fx.root.join("repo"), &["checkout", "-q", "trunk"], LATER);
-    load(&fx, "both", flags);
-    let trunk = fs::read_to_string(fx.root.join("checkout.jsonl")).expect("graph");
-    let appended = fx.root.join("appended.jsonl");
-    fs::write(&appended, branch + &trunk).expect("write");
-
-    for source in [["--data-dir", utf8(&store)], ["--graph", utf8(&appended)]] {
-        assert_eq!(
-            deletion(&fx, "gone::old", &source),
-            (
-                "commit".to_owned(),
-                Some(removed.clone()),
-                Some(base.clone())
-            ),
-            "{source:?}"
-        );
-        let (basis, commit, _) = deletion(&fx, "wip::wip", &source);
-        assert_eq!((basis.as_str(), commit), ("absent_at_head", None));
-    }
+    let both = load(&fx, "both");
+    let source = ["--graph", utf8(&both)];
+    assert_eq!(
+        deletion(&fx, "gone::old", &source),
+        ("commit".to_owned(), Some(removed), Some(base))
+    );
+    let (basis, commit, _) = deletion(&fx, "wip::wip", &source);
+    assert_eq!((basis.as_str(), commit), ("absent_at_head", None));
 }
 
 /// Issue #838: the removing commit is one that leads to `HEAD`.
 #[test]
 fn a_deletion_names_the_commit_of_trunk_not_the_later_one_of_a_branch() {
-    assert_removals_are_of_trunk(true, &[]);
+    assert_removals_are_of_trunk(true);
 }
 
 #[test]
 fn a_deletion_names_the_commit_of_trunk_when_a_branch_still_has_the_code() {
-    assert_removals_are_of_trunk(false, &[]);
-}
-
-#[test]
-fn a_deletion_names_the_commit_of_trunk_from_versioned_history() {
-    assert_removals_are_of_trunk(true, &["--history-versions"]);
+    assert_removals_are_of_trunk(false);
 }
 
 /// After a merge, the removal on the branch leads to `HEAD` too.
@@ -273,8 +237,8 @@ fn a_deletion_names_the_commit_of_a_merged_branch() {
     commit_file(&repo, "src/more.rs", "pub fn more() {}\n", LATER);
     let merge = ["merge", "-q", "--no-ff", "-m", "merge", "feature"];
     git(&repo, &merge, LATER);
-    let store = load(&fx, "both", &[]);
-    let (basis, commit, _) = deletion(&fx, "wip::wip", &["--data-dir", utf8(&store)]);
+    let graph = load(&fx, "both");
+    let (basis, commit, _) = deletion(&fx, "wip::wip", &["--graph", utf8(&graph)]);
     assert_eq!((basis.as_str(), commit), ("commit", Some(removed)));
 }
 
@@ -305,7 +269,7 @@ fn a_refresh_on_another_line_names_no_commit_of_the_branch() {
     }
 }
 
-/// Nothing connects a window to `HEAD` across a gap, so the store cannot tell
+/// Nothing connects a window to `HEAD` across a gap, so a reader cannot tell
 /// it from a line that was abandoned.
 #[test]
 fn a_removal_before_a_gap_in_the_history_is_not_called_the_removing_commit() {
@@ -313,15 +277,13 @@ fn a_removal_before_a_gap_in_the_history_is_not_called_the_removing_commit() {
     let repo = fx.root.join("repo");
     commit_file(&repo, "src/gone.rs", "pub fn old() {}\n", DAY);
     commit_file(&repo, "src/gone.rs", "//\n", DAY);
-    let store = load(&fx, "both", &[]);
+    let both = load(&fx, "both");
     commit_file(&repo, "src/more.rs", "pub fn more() {}\n", LATER);
     commit_file(&repo, "src/more.rs", "pub fn most() {}\n", LATER);
-    let graph = fx.root.join("window.jsonl");
-    let (graph, store) = (utf8(&graph), utf8(&store));
-    let window = ["--max-commits", "1", "--no-index"];
-    eg(&[&["scan-history", utf8(&repo), "--out", graph], &window[..]].concat());
-    let ingest = ["ingest", graph, "--adapter", "embedded", "--no-index"];
-    eg(&[&ingest[..], &["--data-dir", store]].concat());
-    let (basis, commit, _) = deletion(&fx, "gone::old", &["--data-dir", store]);
+    let window = fx.root.join("window.jsonl");
+    let flags = ["--out", utf8(&window), "--max-commits", "1", "--no-index"];
+    eg(&[&["scan-history", utf8(&repo)], &flags[..]].concat());
+    append(&window, &both);
+    let (basis, commit, _) = deletion(&fx, "gone::old", &["--graph", utf8(&both)]);
     assert_eq!((basis.as_str(), commit), ("absent_at_head", None));
 }

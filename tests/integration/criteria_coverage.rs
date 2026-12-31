@@ -642,24 +642,20 @@ fn ingest_planted() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let graph = temp.path().join("embeddable.graph.jsonl");
     fs::write(&graph, embeddable_lines().join("\n")).expect("write graph");
     let data_dir = temp.path().join("store");
-    // Ingest rejects a citation whose target is only a tombstone (issue #241),
-    // so the target is written live first and retracted in a later ingest —
-    // the "write the record, retract it later" path the store really takes.
+    // The store takes no report whose target is only a tombstone, so the target
+    // is written live and then forgotten, as an operator does it.
     let tombstone = tombstone_line("verification:v1:tombed");
-    let (retraction, live): (Vec<String>, Vec<String>) = embeddable_lines()
-        .into_iter()
-        .partition(|line| *line == tombstone);
-    for (name, lines) in [("live", live), ("retraction", retraction)] {
-        let batch = temp.path().join(format!("{name}.graph.jsonl"));
-        fs::write(&batch, lines.join("\n")).expect("write batch");
-        egregore()
-            .arg("ingest")
-            .arg(&batch)
-            .args(["--adapter", "embedded", "--data-dir"])
-            .arg(&data_dir)
-            .assert()
-            .success();
-    }
+    let mut live = embeddable_lines();
+    live.retain(|line| *line != tombstone);
+    let batch = temp.path().join("live.graph.jsonl");
+    fs::write(&batch, live.join("\n")).expect("write batch");
+    crate::stored::ingest(&batch, &data_dir);
+    egregore()
+        .args(["forget", "verification:v1:tombed", "--reason", "wrong"])
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .assert()
+        .success();
     (temp, data_dir, graph)
 }
 
@@ -692,24 +688,37 @@ fn graph_and_data_dir_agree_on_the_gate_verdict_and_metrics() {
         .expect("run");
     let store: Value = serde_json::from_slice(&out.stdout).expect("json");
 
-    // The SAME lines over `--graph`, so any difference is a transport
-    // divergence rather than a fixture difference.
-    let (graph_code, graph_report, _) = run_graph(&graph, &[]);
-
-    // The dangling bucket must still be exercised on the store side, or this
-    // parity check would silently degrade into comparing two easy cases.
-    assert_eq!(
-        store["dangling_evidence"]["numerator"], 1,
-        "the tombstoned-target dangling case must survive ingest"
-    );
+    // The store drops the links of a forgotten check. So its criterion has no
+    // evidence there, and in the file its evidence dangles.
+    let (graph_code, mut file, _) = run_graph(&graph, &[]);
+    assert_eq!(file["dangling_evidence"]["numerator"], 1);
+    let count = |report: &Value, bucket: &str| report["bucket_counts"][bucket].as_u64().unwrap();
+    assert_eq!(count(&store, "dangling_evidence"), 0);
+    assert_eq!(count(&store, "unverified"), count(&file, "unverified") + 1);
     assert_eq!(out.status.code(), Some(graph_code), "same gate verdict");
-    // Both sides are built from IDENTICAL lines, so the WHOLE report must match
-    // — comparing only the scalars would hide an ingest round-trip that dropped
-    // `source_handle`, `ordinal`, `criterion_status`, or a closing link.
-    assert_eq!(
-        store, graph_report,
-        "--graph and --data-dir must produce the identical report"
-    );
+
+    // Everything else is the same.
+    let forgotten = |criterion: &Value| criterion["record_id"] == "project:v1:ac-d2";
+    let mut store = store;
+    for report in [&mut store, &mut file] {
+        for name in [
+            "bucket_counts",
+            "dangling_evidence",
+            "unverified",
+            "diagnostics",
+        ] {
+            report.as_object_mut().expect("a report").remove(name);
+        }
+        for list in ["criteria", "claimed_done_unproven"] {
+            let list = report[list].as_array_mut().expect("a list");
+            assert_eq!(
+                list.iter().filter(|criterion| forgotten(criterion)).count(),
+                1
+            );
+            list.retain(|criterion| !forgotten(criterion));
+        }
+    }
+    assert_eq!(store, file);
 }
 
 // ── review round 2: hostile input, gaps, and CLI-level plumbing ─────────────

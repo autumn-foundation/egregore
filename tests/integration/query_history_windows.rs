@@ -20,7 +20,7 @@ use std::process::Command;
 
 use assert_cmd::Command as CargoCommand;
 
-use super::history_head_view::{Fixture, fixture, run, run_on};
+use super::history_head_view::{Fixture, fixture, run};
 
 /// The fixture's commits, oldest first, as 12-digit prefixes.
 fn shas(fx: &Fixture) -> Vec<String> {
@@ -146,44 +146,6 @@ fn targeted_and_class_narrowed_reads_answer_exactly_as_the_full_rebuild() {
     assert!(
         differ.is_empty(),
         "{} lane(s) differ from the full rebuild:\n{}",
-        differ.len(),
-        differ.join("\n\n")
-    );
-}
-
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn targeted_and_class_narrowed_reads_answer_exactly_as_the_full_rebuild_over_a_store() {
-    let fx = fixture();
-    let data_dir = fx.root.join("store");
-    CargoCommand::cargo_bin("egregore")
-        .expect("binary builds")
-        .args([
-            "ingest",
-            fx.graph.to_str().expect("utf-8"),
-            "--adapter",
-            "embedded",
-            "--data-dir",
-            data_dir.to_str().expect("utf-8"),
-        ])
-        .assert()
-        .success();
-    let source = ["--data-dir", data_dir.to_str().expect("utf-8")];
-    let mut differ = Vec::new();
-    for lane in equivalent_lanes(&fx) {
-        let args: Vec<&str> = lane.iter().map(String::as_str).collect();
-        let shipped = run_on(&fx, &args, &source, false);
-        let full = run_on(&fx, &args, &source, true);
-        if shipped != full {
-            differ.push(format!(
-                "eg query {}\n=== shipped\n{shipped}\n=== full rebuild\n{full}",
-                lane.join(" ")
-            ));
-        }
-    }
-    assert!(
-        differ.is_empty(),
-        "{} lane(s) differ from the full rebuild over a store:\n{}",
         differ.len(),
         differ.join("\n\n")
     );
@@ -456,28 +418,6 @@ fn a_window_that_leaves_out_a_named_commit_is_refused() {
     let graph = ["--graph", fx.graph.to_str().expect("utf-8")];
     assert_refuses_outside_commits(&fx, &graph);
     assert_refuses_an_empty_window(&fx, &graph);
-}
-
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn a_window_that_leaves_out_a_named_commit_is_refused_over_a_store() {
-    let fx = fixture();
-    let data_dir = fx.root.join("store");
-    CargoCommand::cargo_bin("egregore")
-        .expect("binary builds")
-        .args([
-            "ingest",
-            fx.graph.to_str().expect("utf-8"),
-            "--adapter",
-            "embedded",
-            "--data-dir",
-            data_dir.to_str().expect("utf-8"),
-        ])
-        .assert()
-        .success();
-    let store = ["--data-dir", data_dir.to_str().expect("utf-8")];
-    assert_refuses_outside_commits(&fx, &store);
-    assert_refuses_an_empty_window(&fx, &store);
 }
 
 /// A window that holds the commits a targeted lane names never changes its

@@ -1,8 +1,7 @@
 //! `eg serve`: the Egregore MCP tools over streamable HTTP (ADR 0008).
 //!
 //! `eg mcp` speaks MCP over stdio to one local agent. A fleet of agents on
-//! other machines needs a network surface, and the daemon binds loopback
-//! only on purpose (ADR 0003). `eg serve` is that surface:
+//! other machines needs a network surface, and `eg serve` is it:
 //!
 //! - It serves rmcp's streamable HTTP transport at `/mcp`, in stateless
 //!   mode with JSON responses, so a call needs no session.
@@ -19,9 +18,8 @@
 //! - `/health` answers `{"ok":true}` with no token, for a readiness probe.
 //!   It reads nothing from the store.
 //!
-//! `eg serve` is a client of the local daemon, as `eg mcp` is. With `--engine`
-//! it opens the store itself ([`crate::engine::service`]), in the new layout,
-//! and no daemon runs (ADR `the-database-is-the-engine`).
+//! `eg serve` has the store open itself ([`crate::engine::service`]), and it is
+//! the only process that writes to it (ADR `the-database-is-the-engine`).
 
 use std::{
     convert::Infallible,
@@ -44,8 +42,6 @@ use crate::engine::service::Engine;
 #[cfg(feature = "embeddings")]
 use crate::engine::service::Loader;
 use crate::mcp::{EgregoreMcpServer, ServedPins};
-use crate::own_binary::own_binary;
-use crate::records_cache::RecordsCache;
 use crate::run_log::{RunRecord, SERVE_RUN_FILE, StopReason, StopSignals, exit_now};
 use crate::serve_data::{DataError, DataFeed, DataFeeds};
 use crate::serve_feed::{
@@ -67,26 +63,12 @@ pub const MCP_PATH: &str = "/mcp";
 /// The path that answers a readiness probe.
 pub const HEALTH_PATH: &str = "/health";
 
-/// Which process has the store of `eg serve` open.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StoreOwner {
-    /// The local daemon, which `eg serve` calls.
-    Daemon,
-    /// `eg serve` itself, in the new layout (`--engine`).
-    Engine,
-    /// `eg serve` itself, with vectors of the code for `search_code`
-    /// (`--engine --embed`).
-    #[cfg(feature = "embeddings")]
-    EngineWithVectors,
-}
-
 /// Settings for one `eg serve` process.
 #[derive(Clone, Debug)]
 pub struct ServeConfig {
-    /// Who has the store open.
-    pub owner: StoreOwner,
-    /// An old store whose reports come along. For the engine only.
-    pub copy_from: Option<PathBuf>,
+    /// Make vectors of the code for `search_code` (`--embed`).
+    #[cfg(feature = "embeddings")]
+    pub embed: bool,
     /// The store every call reads and writes.
     pub data_dir: PathBuf,
     /// The working tree freshness verdicts read.
@@ -131,6 +113,21 @@ pub fn validate_serve_token(token: Option<&str>) -> Result<String, ServeTokenErr
         return Err(ServeTokenError::TooShort);
     }
     Ok(token.to_owned())
+}
+
+/// Constant-time byte equality for the serve token (issue #70).
+///
+/// Differences accumulate with bitwise OR and no data-dependent branches, so
+/// the time tells nothing of the token but its length.
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (a, b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
 }
 
 /// The answer of the gate in front of the MCP service.
@@ -191,7 +188,7 @@ pub fn gate(path: &str, presented: Option<&[u8]>, token: &str) -> Gate {
     };
     let presented = blake3::hash(presented);
     let expected = blake3::hash(token.as_bytes());
-    if !crate::daemon::constant_time_eq(presented.as_bytes(), expected.as_bytes()) {
+    if !constant_time_eq(presented.as_bytes(), expected.as_bytes()) {
         Gate::Unauthorized
     } else if feed {
         Gate::Feed
@@ -241,18 +238,15 @@ fn allowed_hosts(extra: &[String]) -> Vec<String> {
 /// Builds the rmcp service for one config.
 fn mcp_service(
     config: &ServeConfig,
-    records: Arc<RecordsCache>,
-    engine: Option<Arc<Engine>>,
+    engine: Arc<Engine>,
 ) -> StreamableHttpService<EgregoreMcpServer, NeverSessionManager> {
     let server = EgregoreMcpServer::served(
         config.data_dir.clone(),
+        engine,
         ServedPins {
             repo_path: config.repo_path.clone(),
         },
-    )
-    .with_records_cache(records)
-    .release_records_when_idle()
-    .with_engine(engine);
+    );
     let rmcp_config = StreamableHttpServerConfig::default()
         .with_stateful_mode(false)
         .with_json_response(true);
@@ -340,11 +334,6 @@ async fn data_feed(
 }
 
 /// The answer to a data feed batch that was not written.
-///
-/// A busy daemon answers its own status and code with `retry_after_ms` and a
-/// `Retry-After` header, never `502` (issue #639). A caller backs off on
-/// that answer and sends the batch again. A daemon that does not answer in
-/// time answers `504 daemon_timeout`.
 fn data_error_response(error: DataError) -> Response<ServeBody> {
     match error {
         DataError::Invalid(line) => json_response(
@@ -361,34 +350,6 @@ fn data_error_response(error: DataError) -> Response<ServeBody> {
         ),
         DataError::Busy => error_response(StatusCode::CONFLICT, "feed_busy"),
         error @ DataError::BadRequest(_) => error_response(StatusCode::BAD_REQUEST, error.code()),
-        DataError::Overloaded(busy) => {
-            let status = StatusCode::from_u16(busy.code.http_status())
-                .unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
-            let mut response = json_response(
-                status,
-                &serde_json::json!({
-                    "ok": false,
-                    "error": {
-                        "code": busy.code.as_str(),
-                        "retry_after_ms": busy.retry_after_ms,
-                    },
-                }),
-            );
-            // Retry-After counts whole seconds. Round up, so a caller that
-            // reads only the header never comes back too soon.
-            let seconds = busy.retry_after_ms.div_ceil(1_000).max(1);
-            response
-                .headers_mut()
-                .insert(header::RETRY_AFTER, header::HeaderValue::from(seconds));
-            response
-        }
-        DataError::TimedOut(detail) => json_response(
-            StatusCode::GATEWAY_TIMEOUT,
-            &serde_json::json!({
-                "ok": false,
-                "error": { "code": "daemon_timeout", "detail": detail },
-            }),
-        ),
         DataError::Failed(detail) => json_response(
             StatusCode::BAD_GATEWAY,
             &serde_json::json!({
@@ -458,36 +419,31 @@ pub fn run_serve(config: &ServeConfig) -> anyhow::Result<()> {
             return Err(error);
         }
     };
-    let result = runtime.block_on(serve(config, engine.clone(), token, &record));
-    if let Some(engine) = engine {
-        engine.stop();
-    }
-    // A drop of the runtime waits for every blocking call, and a tool call on
-    // a daemon that does not answer lasts minutes.
+    let result = runtime.block_on(serve(config, Arc::clone(&engine), token, &record));
+    engine.stop();
+    // A drop of the runtime waits for every blocking call, and a tool call can
+    // last minutes.
     runtime.shutdown_timeout(EXIT_GRACE);
     record.stop(*result.as_ref().unwrap_or(&StopReason::Failed));
     result.map(drop)
 }
 
-/// Opens the store when this process owns it.
-fn open_engine(config: &ServeConfig) -> anyhow::Result<Option<Arc<Engine>>> {
-    let loader = match config.owner {
-        StoreOwner::Daemon => return Ok(None),
-        StoreOwner::Engine => None,
-        #[cfg(feature = "embeddings")]
-        StoreOwner::EngineWithVectors => {
-            let load: Loader = Box::new(|| Ok(Arc::new(crate::code_search::CodeModel::load()?)));
-            Some(load)
-        }
-    };
-    let engine = Engine::open(&config.data_dir, loader)
-        .with_context(|| format!("failed to open the store {}", config.data_dir.display()))?;
-    Ok(Some(engine))
+/// Opens the store.
+fn open_engine(config: &ServeConfig) -> anyhow::Result<Arc<Engine>> {
+    #[cfg(feature = "embeddings")]
+    let loader = config
+        .embed
+        .then(|| -> Loader { Box::new(|| Ok(Arc::new(crate::code_search::CodeModel::load()?))) });
+    #[cfg(not(feature = "embeddings"))]
+    let loader = None;
+    crate::cli::check_new_or_empty(&config.data_dir)?;
+    Engine::open(&config.data_dir, loader)
+        .with_context(|| format!("failed to open the store {}", config.data_dir.display()))
 }
 
 async fn serve(
     config: &ServeConfig,
-    engine: Option<Arc<Engine>>,
+    engine: Arc<Engine>,
     token: String,
     record: &RunRecord,
 ) -> anyhow::Result<StopReason> {
@@ -503,22 +459,14 @@ async fn serve(
     record.serving();
     println!("{}", serde_json::json!({ "listening": bound.to_string() }));
     let token: Arc<str> = Arc::from(token);
-    let records = Arc::new(RecordsCache::new());
-    let mcp = mcp_service(config, Arc::clone(&records), engine.clone());
-    let feed_config = FeedConfig {
-        data_dir: config.data_dir.clone(),
+    let mcp = mcp_service(config, Arc::clone(&engine));
+    let data = Arc::new(DataFeeds::new(Arc::clone(&engine)));
+    let feeds = Arc::new(Feeds::new(FeedConfig {
         feeds_dir: config.feeds_dir.clone(),
         allow_local_remotes: config.allow_local_remotes,
-        eg: own_binary().context("failed to find the eg binary")?,
         limits: config.feed_limits,
-        records,
         engine,
-    };
-    let data = Arc::new(DataFeeds::new(feed_config.clone()));
-    let feeds = Arc::new(Feeds::new(feed_config));
-    if let Some(old) = &config.copy_from {
-        feeds.start_copy(old.clone());
-    }
+    }));
     // `open` counts the live connections: each one holds a clone, and
     // `closed` ends when the last one drops. `stop` tells each to finish.
     let (open, mut closed) = tokio::sync::mpsc::channel::<()>(1);
@@ -601,14 +549,9 @@ mod tests {
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
-    /// The status, the `Retry-After` header and the JSON body of `response`.
-    fn parts(response: Response<ServeBody>) -> (StatusCode, Option<String>, serde_json::Value) {
+    /// The status and the JSON body of `response`.
+    fn parts(response: Response<ServeBody>) -> (StatusCode, serde_json::Value) {
         let status = response.status();
-        let retry_after = response
-            .headers()
-            .get(header::RETRY_AFTER)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("a runtime builds");
@@ -617,54 +560,13 @@ mod tests {
             .expect("the body reads")
             .to_bytes();
         let body = serde_json::from_slice(&bytes).expect("the body is JSON");
-        (status, retry_after, body)
+        (status, body)
     }
 
     #[test]
-    fn a_full_write_queue_answers_429_with_its_wait_never_502() {
-        let busy = crate::daemon::DaemonBusy {
-            code: crate::daemon::BusyCode::QueueFull,
-            retry_after_ms: 500,
-        };
-        let (status, retry_after, body) = parts(data_error_response(DataError::Overloaded(busy)));
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-        // 500 ms rounds up to one whole second, never down to zero.
-        assert_eq!(retry_after.as_deref(), Some("1"));
-        assert_eq!(body["error"]["code"], "queue_full");
-        assert_eq!(body["error"]["retry_after_ms"], 500);
-        assert_eq!(body["ok"], false);
-    }
-
-    #[test]
-    fn a_daemon_that_shuts_down_answers_503_with_its_wait() {
-        let busy = crate::daemon::DaemonBusy {
-            code: crate::daemon::BusyCode::ShutdownInProgress,
-            retry_after_ms: 2_001,
-        };
-        let (status, retry_after, body) = parts(data_error_response(DataError::Overloaded(busy)));
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(retry_after.as_deref(), Some("3"));
-        assert_eq!(body["error"]["code"], "shutdown_in_progress");
-        assert_eq!(body["error"]["retry_after_ms"], 2_001);
-    }
-
-    #[test]
-    fn a_daemon_that_does_not_answer_in_time_answers_504() {
-        let error = DataError::TimedOut("failed to read daemon response: timed out".into());
-        let (status, retry_after, body) = parts(data_error_response(error));
-        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
-        assert_eq!(retry_after, None);
-        assert_eq!(body["error"]["code"], "daemon_timeout");
-        assert_eq!(
-            body["error"]["detail"],
-            "failed to read daemon response: timed out"
-        );
-    }
-
-    #[test]
-    fn another_daemon_failure_still_answers_502() {
-        let error = DataError::Failed("daemon ingest failed with HTTP 500".into());
-        let (status, _, body) = parts(data_error_response(error));
+    fn a_failed_write_answers_502() {
+        let error = DataError::Failed("the store refused".into());
+        let (status, body) = parts(data_error_response(error));
         assert_eq!(status, StatusCode::BAD_GATEWAY);
         assert_eq!(body["error"]["code"], "feed_failed");
     }

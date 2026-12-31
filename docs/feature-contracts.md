@@ -20,197 +20,50 @@ with `--repo` and `--limit`, and each row keeps the stable
 `record_id`/`score`/`name`/`repo_relative_path`/`span` contract. Output is
 deterministic (byte-identical across runs on an unchanged store). A
 malformed/empty prefix exits 1 with a machine-readable `malformed_under_prefix`
-diagnostic on stdout; a valid prefix matching zero embedded nodes exits 2 with a
-"scoped, no matches" stderr message worded distinctly from the "no semantic
-index" message. `--under` is a local-CLI surface and cannot be combined with
-`--daemon`. See `docs/cli/query.md`.
+diagnostic on stdout; a valid prefix with no file or symbol under it exits 2 with a
+"scoped, no matches" stderr message. See `docs/cli/query.md`.
 
-### Embedding-index identity gate (#104)
+### One code model for search by meaning (#104)
 
-`eg query semantic` REFUSES to answer when the query embedder does not
-demonstrably share the store's vector space (issue #104). The semantic index
-stores only vectors plus a dimension, and two different models can share a
-dimension, so a dimension check alone lets a model swap, cache change, or version
-bump produce a cosine ranking computed ACROSS INCOMPATIBLE VECTOR SPACES and
-return it as a confident answer. Every `--embed` write path (`eg ingest`,
-`eg refresh`, `eg watch`) now persists ONE semantic-domain `EmbeddingModel` node
-carrying the producing model's full identity (provider/name/version/dim/
-content_hash) — the EXISTING semantic-drift `EmbeddingModel` vocabulary and node
-kind, in an additive `embedding_model` node payload; no new node kind, edge
-label, or trust class. The record ID is FIXED (one store = one vector index = one
-identity), so re-embedding SUPERSEDES it rather than accumulating a second,
-unremovable record (`eg forget` refuses every semantic-domain record and
-`eg forget-repo` never evicts a repo-agnostic one, so an accumulated second
-identity would be UNRECOVERABLE). What prevents a mixed-model index is instead a
-WRITE-TIME refusal: `--embed` into a store whose index was built by a DIFFERENT
-model exits nonzero with `embedding_index_identity_conflict` BEFORE writing
-anything, so the natural in-place fix after a version bump (`eg refresh --embed`)
-reports a clear refusal instead of quietly blending two vector spaces and
-reporting success. Same-model re-embedding is allowed and idempotent (`+1` to the
-ingest counts on a first `--embed`). The gate
-runs BEFORE the query is embedded (a refusal costs no model load), and applies to
-all three local embedded lanes (`semantic`, `semantic-memory`,
-`semantic-context`), and to the daemon `semantic_search` verb, `--daemon`, and
-MCP `search_code` (#59/#53; see "Daemon and MCP semantic search" below).
-Verdicts are a closed set with distinct stable codes and distinct nonzero exit
-codes: `embedding_identity_unrecorded` (7 — index present but no recorded
-identity, reported UNVERIFIABLE, never assumed compatible),
-`embedding_identity_ambiguous` (8 — several distinct recorded models),
-`embedding_dimension_mismatch` (9), and `embedding_model_mismatch` (10 — SAME
-dim, different model, the silent-failure case). A matching identity returns
-results EXACTLY as before (no change to ranking, scores, ordering, or output
-schema); a store with NO vector index at all is NOT an identity failure and keeps
-the documented exit-2 "no embeddings" outcome — which the gate now emits before
-the model loads, replacing a pre-existing opaque engine error at exit 1. The
-three exit-2 empty outcomes carry distinct stable codes prefixing the stderr line
-(`semantic_index_absent:` / `no_semantic_matches:` / `scoped_no_match:`), since
-`eg query` lanes leave stdout empty on exit 2. Refusal output is allow-list only
-(provider/name/version/dim/content_hash, dimensions, `query_dimensions`,
-`indexed_models`, `differing_fields`, code, remedy) — never model bytes, vectors,
-indexed source text, or the query string — and every identity VALUE is
-control-character-sanitized and length-capped
-(`IDENTITY_FIELD_MAX_CHARS`) before rendering, because values read back from a
-store are operator/attacker-controlled even though the field NAMES are
-allow-listed. A dimension mismatch discloses EVERY recorded identity, never a
-silent first pick. Output is byte-identical across runs. The remedy always names
-re-ingest into a FRESH `--data-dir`, never editing the store; Egregore never
-chooses, downloads, switches, or auto-upgrades a model, and never re-embeds on
-mismatch. HONEST LIMIT: `content_hash` is always the literal `unknown` (the
-provider boundary does not expose model bytes to this crate), so a Hugging Face
-CACHE CHANGE that resolves the same model id to different weights produces a
-byte-identical identity and is NOT detected; `provider`/`name` are compile-time
-constants, so the field that varies in practice is `version`, which pins the
-PRODUCING BINARY — upgrading `eg` therefore requires re-ingesting `--embed`
-stores, deliberate per the issue's "any identity field" contract. (That
-`unknown` holds for the BUILT-IN default model only: since the
-one-model-one-identity fix, every model ever named by `--embed-model`, an
-`[embeddings].model` pin, or `eg re-embed` resolves through ONE function,
-`reembed::resolve_embedding_model`, shared by every `--embed` write path,
-`eg re-embed`, and `eg query semantic --embed-model`. The built-in default keeps
-the built-in identity (`aletheiadb_re_export`, `unknown`) whether defaulted or
-named explicitly; any other model must be available LOCALLY — never downloaded,
-on any path; missing → `embedding_model_unavailable_locally`, exit 12, before the
-store is created — and records provider `huggingface`/`local`, the resolved id
-(`local/<slug>` for a directory), and the BLAKE3 of its weights. Before the fix
-every write recorded the built-in scheme under any name, so querying a store with
-the exact non-default model that built it refused with exit 10; such a store is
-rewritten in place by `eg re-embed --model <it>`.) `--daemon`
-applies the same gate (#59/#53). Read the indexed identity with `eg inspect --data-dir` (new
-`semantic_index` block: `index_present`, `index_status`, `index_artifacts`,
-`index_dimensions`, `identity_recorded`, `indexed_models`). See
-`docs/cli/semantic-index-identity.md`.
+A store holds no vectors. `eg query semantic`, `semantic-memory`, `semantic-context` and
+`similar` make the vectors themselves, with `minishlab/blink-code-16M-int8` (256 dimensions,
+18 MB). So no answer can compare the vectors of two models, which issue #104 is about.
+The first call downloads the model, and later calls use no network. Another name for
+`--embed-model` ends with `embedding_model_not_supported` and exit 1.
 
-### `eg query semantic --tx-as-of` (AletheiaDB 0.3.0)
+The envelope of each answer names the model of the query and the one of the code
+(`embedding_provenance`), with the hash of its files. The empty outcomes have exit 2 and
+different codes on stderr, such as `no_semantic_matches:` and `scoped_no_match:`. See
+`docs/cli/query.md` ("eg query semantic") and `docs/schema/lanes.md` ("Search by meaning").
 
-`eg query semantic <query> --tx-as-of <instant>` answers semantic search AS THE
-STORE KNEW IT at an RFC 3339 instant on the store's own COMMIT CLOCK (when each
-record version was physically written into this data dir — NOT the record-body
-`transaction_time`/`ingested_at` other `--tx-as-of` lanes read, and NOT valid
-time). It is the reason for the `AletheiaDB` 0.3.0 bump: upstream issue #3888 /
-ADR-0063 made `enable_temporal_vector_index` REBUILD its snapshots from history,
-so the temporal vector index now covers an existing store's past and survives a
-reopen (before 0.3.0 it was in-memory only and started empty at every open).
-Ranking comes from the temporal index's snapshot at the instant (so vectors a
-later `eg re-embed` overwrote in place still rank), and EVERYTHING else is read
-as of the instant too: the adapter's transaction-time read mode
-(`EmbeddedAletheiaSink::open_unleased_as_of`, `read_as_of`) routes every node and
-edge read through `get_node_at_time`/`get_edge_at_time`, so record versions,
-tombstones (a record retracted after the instant still ranks), rows, repository
-attribution, and the `#104` identity are all historical. The identity gate
-therefore compares against the model that built the store AT the instant — after
-`eg re-embed --model B` the present answers only B and the past only the original
-model (`--embed-model <it>`). Output adds one leading
-`{"as_of":{tx_as_of,clock:"store_commit_clock",temporal_snapshots,disclaimer}}`
-line ahead of the unchanged contract; byte-identical across runs (snapshots are
-rebuilt from commit timestamps, never the wall clock). Added outcomes:
-`invalid_timestamp` exit 1; `semantic_index_absent_as_of:` exit 2 (nothing
-embedded yet at the instant, worded distinctly from never-embedded);
-`temporal_index_coverage_exceeded` at NEW exit 15 (embedded nodes existed then
-but the rebuilt index holds no vectors there — upstream snapshots only the newest
-10 000 vector-changing commits, replays only hot history, and skips vectors a
-dimension-changing re-embed made unfit — never reported as "nothing matched").
-The lane NEVER writes the operator's store and nothing on the write path enables
-the temporal index: an enabled index persists a sidecar that `AletheiaDB`
-rebuilds at EVERY later open, so the lane copies the store to a temp dir, enables
-it there, and returns its exit code (never `process::exit` mid-flight) so the
-copy is always removed. Also served over `--daemon` and MCP `search_code`
-(#59/#53, below); not on `semantic-memory`/`semantic-context` yet; each query
-pays a store copy plus an in-memory rebuild. See
-`docs/cli/semantic-index-identity.md`.
+### `eg query semantic --tx-as-of`
 
-### Daemon and MCP semantic search: identity gate and transaction time (#59/#53)
-
-The daemon `semantic_search` verb used to check only the vector WIDTH, so a
-store indexed by a different model of the same width returned a confident
-ranking over `--daemon` and MCP that the embedded lane refused. It now runs the
-embedded lane's full #104 verdict. The client declares the embedder's identity
-in `params.query_identity` (`{provider,name,version,dim,content_hash}`;
-`eg query semantic --daemon` and `search_code` always send it; `dim` must equal
-the vector length or the request is `bad_request`). A client that sends none
-is gated as the built-in default model at the vector's width — the old
-behavior's implicit assumption — and the result discloses
-`query_identity_basis: "assumed_default"` (`"declared"` otherwise); the
-provenance envelope names the identity that was gated. Refusals are 422 with
-the daemon's wire codes: `missing_semantic_index`, `semantic_index_unreadable`,
-`incompatible_embedding_dimension` (unchanged), plus NEW
-`embedding_identity_unrecorded`, `embedding_identity_ambiguous`,
-`embedding_model_mismatch`. Every refusal carries `error.details`: the embedded
-lane's own refusal object (allow-list only, identity values
-control-sanitized and length-capped). `eg query semantic --daemon` prints it as
-the stdout envelope with the embedded lane's exit code (7/8/9/10/11/15), so a
-`--daemon` refusal is byte-identical to a local one; MCP `search_code` returns
-it verbatim as the error envelope. The old `--daemon` stderr "does not apply the
-gate" note is gone, and `--embed-model` now works with `--daemon` (the model
-runs locally; its identity travels with the vector).
-
-`as_of.transaction_time` is accepted on `semantic_search` (and `--tx-as-of`
-over `--daemon`, `tx_as_of` on `search_code`). Under its read lock the daemon
-persists its indexes and copies the store into a private self-reclaiming
-directory, releases the lock, and runs the same ladder as the local lane on the
-copy: absent/unreadable index as today; NEW 422 `semantic_index_absent_as_of`
-(nothing embedded at the instant; the CLI keeps exit 2); the identity gate
-against the identity recorded AT the instant; NEW 422
-`temporal_index_coverage_exceeded` (details carry the local envelope; CLI exit
-15). A success adds a `tx_as_of` object to the result — the same
-`{tx_as_of,clock,temporal_snapshots,disclaimer}` disclosure, which the CLI
-prints as its leading `as_of` line and MCP adds to the payload. A malformed
-instant is 400 `bad_request` (field `as_of.transaction_time`); the CLI and MCP
-validate it first (`invalid_timestamp`). `as_of.valid_time` on
-`semantic_search` is now refused with 501 `not_implemented` instead of being
-silently ignored. Clients raise the read budget to
-`SEMANTIC_AS_OF_BUDGET_MS` (25 s) for as-of calls. HONEST LIMITS: the copy holds
-the daemon's read lock, so writes wait for it; an encrypted store is refused
-(501) because the copy is opened without key material; a declared identity is
-the client's claim (checked against the vector width and the recorded identity,
-not against weights); the `--daemon` row lines still render keys sorted and
-floats at f64 width, so answer parity with the local lane is per field, not per
-byte, for rows (the leading envelope and refusal lines are byte-identical).
-Tests: `tests/integration/daemon.rs` (#59/#53 section),
-`tests/integration/mcp_search_code.rs`, `tests/integration/semantic_tx_as_of.rs`.
+`eg query semantic <query> --tx-as-of <instant>` answers as the store knew the code at an RFC
+3339 instant on its own clock: the time of each write. This is not the time at which a fact was true. It ranks the versions
+that the store had then. The answer starts with one more line,
+`{"as_of":{tx_as_of,clock:"store_commit_clock",temporal_snapshots,disclaimer}}`, and
+`temporal_snapshots` is 0, because the command reads the versions themselves. A malformed
+instant is `invalid_timestamp` (exit 1). A store without code at that time is
+`semantic_index_absent_as_of:` (exit 2). MCP `search_code` answers
+`unsupported_combination` for `tx_as_of`. Tests: `tests/integration/semantic_tx_as_of.rs`.
 
 ### MCP `symbol_at` + `tx_as_of`
 
-MCP `symbol_at` accepts `tx_as_of` (RFC 3339), closing the last daemon/MCP
-transaction-time gap: it answers as the store knew the symbol at that
-instant, through the daemon's `symbol_by_name` + `as_of.transaction_time` verb
-(the `eg query symbol --tx-as-of --daemon` lane, history-inclusive, so
-superseded versions count). `as_of` alongside it is the valid-time axis of the
+MCP `symbol_at` accepts `tx_as_of` (RFC 3339): it answers as the store knew the symbol at that
+instant, history-inclusive as `eg query symbol --tx-as-of`, so superseded versions count.
+`as_of` alongside it is the valid-time axis of the
 bitemporal view; `commit` + `tx_as_of` is `unsupported_combination`, as on the
 CLI. Malformed instants are `invalid_timestamp` with `field`, echo
-control-sanitized and length-capped, before any daemon contact. The row adds
+control-sanitized and length-capped. The row adds
 `transaction_time` (+ `repository_id`), the payload adds the resolver
 `diagnostics`, an empty view is `no_match` carrying them, and a cross-repository
 collision fails closed (`ambiguous_repository`). Tombstones do not hide a
-symbol deleted after the instant. Audit at the time of the change: the daemon
-takes `as_of.transaction_time` on exactly the verbs whose CLI lanes take
-`--tx-as-of` (`symbol_by_name`, `semantic_search`); every other verb refuses it
-with 501 `not_implemented`, and the other MCP tools have no CLI transaction-time
-counterpart. Several distinct same-name symbols in ONE repository are
+symbol deleted after the instant. Several distinct same-name symbols in ONE repository are
 `ambiguous_symbol` (see below). Tests: `tests/integration/mcp_symbol_at.rs`.
 
 ### Same-name symbols in single-answer time views (ADR 0007 amendment)
 
-`eg query symbol --at/--as-of` (local, embedded, `--daemon`) and MCP
+`eg query symbol --at/--as-of` and MCP
 `symbol_at` (`commit`, `as_of`, `tx_as_of`) no longer answer a name shared by
 two or more distinct symbols in one repository with the first candidate. One
 rule, `query::select_single_identity`, serves every transport: each identity
@@ -223,73 +76,10 @@ listing `candidates` with `record_id`, `repo_relative_path`, `span`,
 handle naming none is `no_match` (CLI exit `2`). `--package` / `--role` /
 `--repo` narrow candidates first. A symbol removed before the instant is not in
 view and never causes ambiguity, but its record ID still selects its last
-version (deleted code stays searchable). The daemon `symbol_at_commit` and
-`symbol_by_name` + `as_of.valid_time` verbs now return one row per identity (not
-per repository). The `--as-of` completeness stamp (#121) counts versions of the
+version (deleted code stays searchable). The `--as-of` completeness stamp (#121) counts versions of the
 answered symbol only. `--candidate` without `--at` / `--as-of`, or with
 `--tx-as-of`, is `unsupported_combination`. Tests:
 `tests/integration/ambiguous_time_views.rs`, `src/query/single_identity.rs`.
-
-### Corrupt vs absent vector index (#489)
-
-A CORRUPT vector index is no longer indistinguishable from an ABSENT one (issue
-#489). `AletheiaDB` 0.2.0 loads per-property vector indexes in parallel WITH
-ERROR ISOLATION — a corrupted or unreadable index is SKIPPED with a warning
-instead of aborting the load — and a skipped index is simply missing from
-`list_vector_indexes()`, so "never `--embed`ed" and "embedded, and the index is
-damaged" reached the #104 gate looking identical and both answered
-`semantic_index_absent` ("re-run ingest with --embed"). That is a data-loss
-condition reported as a benign configuration one — the same dishonesty
-`embedding_identity_unrecorded` exists to prevent. The fix is an ON-DISK PROBE:
-when the engine reports no `embedding` index, Egregore checks the store's own
-persisted index directory (derived from the SAME `durable_config_for_data_dir`
-call the store is opened with; the nested and flattened `vector/<property>`
-layouts are both probed, so an upstream layout change degrades to the old
-"absent" answer rather than a wrong one). A surviving property directory is
-PROVABLY the skip condition (upstream's loader requires `meta.idx`), so the
-three-way `VectorIndexState` (`Loaded`/`Unreadable`/`Absent`) replaces the
-`Option<usize>` dimension probe throughout. `eg query semantic` (and
-`semantic-memory`/`semantic-context`) REFUSE an unreadable index with the stable
-code `semantic_index_unreadable` at a NEW distinct exit code 11 — an ADDED case,
-never a renumbering: 7/8/9/10 and the exit-2 `semantic_index_absent` outcome are
-unchanged, and a genuinely never-embedded store still exits 2. The refusal
-discloses `index_artifacts` (matched against a FIXED table of AletheiaDB index
-filenames — `meta.idx`/`mappings.idx`/`current.usearch`/`current.usearch.mappings`
-— so `&'static str` by construction and no operator-controlled filename can ride
-into a diagnostic) plus the recorded `indexed_models` that built the lost index;
-output stays allow-list only and byte-identical across runs. `eg inspect
---data-dir` reports the same state as `index_status` (`loaded`/`unreadable`/
-`absent`), with `index_present: true` and `index_dimensions: null` for an
-unreadable index (a skipped index reports no dimension; that null is NOT evidence
-of absence), and the text view never says "absent" for it. The daemon
-`semantic_search` verb gets a matching 422 `semantic_index_unreadable` distinct
-from `missing_semantic_index`. The `--embed` WRITE path also refuses this store
-BEFORE enabling anything: upstream documents that `enable_vector_index` over
-skipped index files creates an EMPTY index whose next persistence cycle
-OVERWRITES them, permanently losing the indexed vectors (only
-`rebuild_vector_index` is a safe recovery, and Egregore never calls
-`enable_vector_index` on a skipped index), so refusing leaves the damaged store
-byte-identical and still repairable. HONEST LIMITS: the signal is on-disk
-EVIDENCE, so a store whose index directory was deleted outright still reports
-`absent`; upstream's skip warning is a plain stderr `eprintln!`, not an
-installable observability seam, so the engine's own reason cannot be quoted; and
-there is NO automatic repair — the remedy is a fresh `--data-dir`. See
-`docs/cli/semantic-index-identity.md` and `docs/cli/store-upgrade.md`.
-
-### `eg repair run --records` (#613)
-
-Finds stored records that no longer decode and, under `--confirm`, takes them
-out in one transaction under the store lease. List by default, from a private
-copy. A tombstone with only its producer damaged is rewritten in place of
-retired, so a deletion is never undone. Records of an unknown schema version and
-entities that Egregore did not write are counted and never changed; a damaged
-node with such an edge is kept (`keep_protected_edge`). Rows carry a
-record ID only when it has the form of a known domain, and never a stored value.
-Every decode error names the record's domain, its storage ID and this command.
-HONEST LIMITS: a wrong string that still decodes is not found, and content comes
-back only by ingesting the source again. The cause, a kill between the renames of
-the string table and the graph file, is prevented by `AletheiaDB` since 0.5.0 (ADR 0018). See
-`docs/cli/repair.md`.
 
 ## Runtime logs
 
@@ -374,16 +164,12 @@ section of `docs/schema/log-graph.md`.
 
 ### `eg inspect --data-dir` (#125)
 
-`eg inspect --data-dir` inspects an embedded store directly — no daemon, no
-network, no embeddings (issue #125, the daemon-free analog of #47). It reports
-totals plus per-domain/per-kind/per-schema-version counts grouped by trust
-class, counts unknown `(domain, kind, schema_version)` tuples distinctly, is
-strictly read-only (the store is read via a throwaway temporary copy), and by
-default emits one deterministic JSON line that is byte-identical across runs on
-an unchanged store (`--format text` matches the JSONL inspect style). A missing
-store, an empty directory, or an initialized store holding zero Egregore
-records fails with a diagnostic naming the path — never successful zero
-counts. See `docs/cli/inspect.md` for the JSON contract.
+`eg inspect --data-dir` counts what a store holds: nodes and links by label, by domain and by
+trust class, and the repositories. It reads a private copy and never writes. The answer is
+one JSON line that is the same for each run on an unchanged store (`--format text` for
+people). A missing store, an empty directory or a store without records fails with a line
+that names the path, never with counts of zero. `coverage`, `producer_kinds` and
+`egregore_versions` are empty, because it does not read the code. See `docs/cli/inspect.md`.
 
 ### A `--data-dir` that is not a store
 
@@ -394,8 +180,7 @@ the folder has a store in its `.egregore` (the repository root was passed), the
 line names that path. The engine opens any folder as a store without records,
 so such a path used to answer `no_match` or an empty success. One of the two
 folders is enough to pass: a damaged store is for the engine to report. Writes
-that need an existing store (`forget`, `forget-repo`, `re-embed`, `decide`,
-`retire`) make the same check, so they no longer create a store in a wrong
+that need an existing store (`forget`, `forget-repo`, `decide`, `retire`) make the same check, so they no longer create a store in a wrong
 folder. See `docs/cli/query.md`.
 
 ### Scan coverage (#135, #403, #406)
@@ -427,7 +212,7 @@ never dilute the counts (AC7); when `coverage_complete` is true,
 filesystem-walk fallback has no walked/skipped denominator, so it reports
 best-effort counts with `coverage_complete: false` and suppresses the stderr
 summary rather than fabricate one. `eg inspect` surfaces the same coverage block
-over both `--graph` and `--data-dir`, so an agent can tell "0 results because
+over `--graph`, so an agent can tell "0 results because
 absent" from "0 results because that file was never indexed". Over `--graph`,
 equal-ID `ScanCoverage` versions in an exported JSONL are collapsed to the
 freshest by `valid_time` instant, then — on a same-UTC-second tie — by the
@@ -435,46 +220,28 @@ record's full-precision `coverage_generation` instant (a nanosecond RFC 3339
 timestamp captured at scan time; non-identity, additive, never affects record
 IDs or any other node's `valid_time`), so the newer of two same-second scans
 wins deterministically regardless of physical line order (issue #406). The
-residual tie — two scans within the same NANOSECOND, or a legacy record produced
-before `coverage_generation` existed — falls through to a content tiebreak; use
-`--data-dir` (authoritative, ordered by store write-order) for those and other
-sub-second re-scan scenarios. The
-`codegraph` `SCHEMA_VERSION` is 6 (bumped 5→6 for the `ScanCoverage` node). `eg
-refresh` (the incremental path) maintains this same node (issue #403): each
-refresh recomputes coverage against the current tree — running manifest
-dependency extraction first, exactly like a full scan, so a dependency-declaring
-`Cargo.toml` stays `files_indexed` and is never misclassified as skipped `toml`
-— and re-emits the repo-keyed `ScanCoverage`, superseding the prior version in
-the store, so `eg inspect --data-dir` never reports stale
-`files_walked`/`files_indexed` after files are added or removed. See
+residual tie, two scans within the same nanosecond or a legacy record from before
+`coverage_generation`, falls through to a content tiebreak. The
+`codegraph` `SCHEMA_VERSION` is 6 (bumped 5→6 for the `ScanCoverage` node). See
 `docs/cli/scan.md` and `docs/cli/inspect.md`.
 
-### Bounded-memory history: streamed replay and chunked ingest (#519)
+### Bounded-memory history: a streamed replay (#519)
 
-`scan-history` re-extracts the whole tree at every commit. Neither producing nor
-ingesting its output loads it whole any more: replay streams commit by commit through
-a disk-backed external sort (`docs/cli/scan-history.md`), and an embedded ingest without `--embed`
-streams the file in 20,000-record chunks with the
-same writes and summary as a whole-batch ingest (`docs/cli/ingest.md`). Graphs out of
-canonical ID order, or carrying checked evidence citations, keep the whole-batch path.
-The daemon adapter streams an eligible graph too, as requests of at most 20,000 records
-and about 8 MiB, each with key `<key>:batch:<n>`, the `Repository` nodes first; records
-of one ID share a batch, a code-graph request that repeats a recovery key goes as parts `<key>:part:<n>` in which each key appears once (`docs/cli/ingest.md`), a graph with a tombstone goes whole, and `eg serve`'s code feed diffs its outputs from disk by line digest, so a feed
-step holds neither the history text nor a request over the daemon's 32 MiB limit (#513).
-`eg init` gains the `scan-history` window flags (`--max-commits`, `--since`,
-`--from`/`--to`), refused before anything is written when invalid; with none given it
-still replays full history (`docs/cli/init.md`).
+`scan-history` reads the whole tree again at every commit, and never holds its output whole:
+the replay streams commit by commit through an external sort on disk
+(`docs/cli/scan-history.md`). `eg init` takes the window flags of `scan-history`
+(`--max-commits`, `--since`, `--from`/`--to`), and refuses an invalid one before it writes. With
+none it reads the full history of first parents (`docs/cli/init.md`).
 
 ### Per-commit history deltas (ADR 0009)
 
 `scan-history` writes only what changed at each commit: a record equal (temporal
 provenance and producer aside) to the same ID's record at the previously replayed
 commit is left out, and the commit's `Commit` node carries a `history_delta` marker
-(`base_commit`, sorted `retired` IDs). The JSONL file and the embedded store hold only
-the deltas, so they grow with what changes rather than commits × tree size.
+(`base_commit`, sorted `retired` IDs). The JSONL file holds only
+the deltas, so it grows with what changes rather than commits × tree size.
 
-Contract for readers: every `--graph` read (`load_records_from_jsonl`) and every
-embedded read (`read_all_records` and the reads built on it) rebuilds each commit's
+Contract for readers: every `--graph` read (`load_records_from_jsonl`) rebuilds each commit's
 full state (`history_delta::materialize`), with each carried record stamped with the
 commit it is carried to. Every lane therefore answers exactly as over a full-copy
 replay: `--at`/`--as-of`, HEAD-anchored corpora, `lifeline`, deleted-symbol rows,
@@ -495,25 +262,13 @@ Honest limits: the rebuilt view is held in memory by readers (interval-based lan
 are the follow-up); see `docs/cli/scan-history.md` for the shared-SHA multi-repo
 routing limit.
 
-### Code history as versions (ADR 0025)
+### Code history as versions
 
-`eg ingest --history-versions` stores a `scan-history` replay as AletheiaDB versions: one node or edge per record and line of first parents,
-one version per change, valid from the commit. A line that rests on another commit is a
-namespace and stores only what differs. Deleted is a version with `deleted: true`.
-
-Contract: `read_all_records_physical` gives the records of the ingested delta stream, so
-every reader answers as over a store of copies. Pinned by
-`src/adapters/aletheiadb/versions/tests.rs` (branched and random repositories, growth,
-cut-off ingests, past views) and `tests/integration/history_versions.rs` (lanes, `refresh`,
-`export`, `repair`). The placement model is specified and tested against a
-whole-state model in `src/history_lines.rs`. A store has one layout for good; what the
-layout does not take is refused with `history_versions_refused` (exit 1), never stored in
-part as copies. A query lane reads only the versions that its view shows
-(`versions/planned.rs`), and the daemon tools walk to the records they need (ADR 0026):
-the answers are those of a whole read, pinned by `versions/tests.rs` and
-`neighborhood/tests.rs`. Honest limits: a store with a cut-off commit is read whole;
-`eg re-embed` sees only the current tree's records; the daemon
-adds no commits; no conversion of an existing store yet.
+A store has one version of a node or link for each change, valid from the commit
+(`docs/schema/store.md`). A deletion ends the last version. `src/engine/records` gives the
+lanes these versions as records with the IDs of `eg scan`, so each lane is the same function
+over a graph file and over a store. `docs/schema/lanes.md` lists what each lane reads, and the
+differences. Tests: `tests/engine`.
 
 ### First-parent history replay (#651)
 
@@ -546,62 +301,20 @@ refresh (the first after `eg init`) finds the records to retire in the store as 
 without rebuilding every commit: 13,569 MiB to 3,387 MiB on a 60-commit slice of this
 repository.
 
-### `eg ingest --adapter daemon` sends every record domain (#559)
-
-The daemon refuses a request whose records do not all carry the ID prefix of the
-domain it names, and the CLI used to send every record as `codegraph`, so no
-agent-memory, log, verification, artifact, project, semantic, or user-context record
-could reach a daemon-served store from `eg ingest` (the documented remedy for
-`store_contended`). The client now splits the graph by record-ID prefix and sends one
-request per domain, code graph first, then agent sessions (a `PatchArtifact` names
-its producer session), and the rest of agent memory after the domains it cites. A
-single-domain graph keeps the caller's key; a mixed one keys each request
-`<key>:<group>` (the group is the domain name, or `agent_sessions`); only a
-code-graph-only graph streams in batches, so a mixed graph goes whole, per domain. An
-unknown prefix is
-refused before anything is sent; a refused record stops the domains after it, each
-reported as `not sent`. Every record is sent. The project, evidence, and user-context edges the
-daemon makes itself, which importer output and `eg export` dumps carry, are restatements when they
-match the daemon's edge on every field but `summary` and `producer`: the daemon writes the submitted edge
-and drops its own copy (#578). A record that reuses such an ID for anything else refuses the request. The
-`eg serve` feed sends those edges too, so a criterion's `EXTERNAL_HANDLE` is no longer lost. A mixed graph is no longer one atomic request: the
-domains before a refusal stay written, and a same-key retry replays them. See
-`docs/cli/ingest.md`.
-
 ### `eg export` JSONL dump
 
-`eg export --data-dir <dir> --out <file.jsonl>` dumps every persisted record of
-an embedded store back to canonical JSONL — the inverse of `eg ingest`, distinct
-from the #68 evidence bundle (no header, manifest, run id, or timestamp). It
-reads the same physical inventory `eg inspect --data-dir` uses
-(`inspect_all_records` through the throwaway read-only copy → strictly
-read-only) and emits nodes, edges, valid-time tombstones, diagnostics,
-superseded versions, and unknown-version records across all domains in the exact
-shapes `scan`/`ingest` emit, so re-ingesting the export into a fresh `--data-dir`
-reproduces the `eg inspect` totals and per-domain/kind/schema-version counts
-(parity holds for stores ingested once, without retractions). Order (#713):
-edges, nodes, tombstones, each by record ID, and the versions of one ID in write
-order, so the last one is current for `--graph` reads and for a re-ingest; a
-tombstone that a later write superseded and an edge version that a later one
-repeats are left out; in a store with history the working-tree versions of an ID
-stand after its commit versions when newer, else before them, and ingest writes
-them after (or before) every commit version of the batch. Repeated exports of an
-unchanged store are byte-identical. The privacy deviation from "every physical
-record": a record hidden by `eg forget` (#231) OR `eg forget-repo` eviction (#248) is never
-re-emitted (every physical version of the suppressed id is dropped, fail-closed
-on privacy, AND any surviving edge whose source/target endpoint is a suppressed
-id is dropped — the JSONL analog of the serving read's liveness, so no live edge
-strands on a vanished node), while its `Retraction`/eviction event and tombstone
-audit trail are preserved — so a re-ingested export of a store containing
-retractions and/or evictions is `eg validate`-clean. Unknown `(domain, kind, schema_version)` records (only
-bumped versions of known kinds, since ingest rejects unknown kinds at the write
-path) re-emit their reconstructed canonical line verbatim; a record that cannot
-be reconstructed (a required prop absent — only reachable via artificial raw
-injection) is surfaced as an enumerated stderr skip diagnostic, the single
-documented lossless exception. Redacted records carry as-is (protected raw
-payloads stay `protected:v1:` handles/hashes, never rehydrated). A missing,
-empty, unreadable, or record-empty `--data-dir` fails with a diagnostic naming
-the path and writes no output file. See `docs/cli/export.md`.
+`eg export --data-dir <dir> --out <file.jsonl>` writes the records of `eg scan` for the code of
+now, and every report, to one file that each lane reads with `--graph`. It is distinct
+from the #68 evidence bundle: no header, manifest, run id or timestamp. It reads a private
+copy, so it never writes to the store. The code of the past is not in the file. `eg ingest` takes
+reports only, so it refuses the export of a store with code. Two exports of an unchanged store
+are byte-identical.
+
+A record that `eg forget` (#231) or `eg forget-repo` (#248) hid is never written, and
+neither is a link from or to it. The event of the retraction and its tombstone stay. Redacted
+records stay as they are: protected raw payloads are `protected:v1:` handles, never
+the bytes. A missing, empty or unreadable `--data-dir` fails with a line that names the path, and
+writes no file. See `docs/cli/export.md`.
 
 ### `eg export scip` (#233)
 
@@ -685,13 +398,9 @@ model here is repository content, not a concurrent local attacker.
 ### A planted symlink never makes a write leave the directory (Warden)
 
 A clone can hold a symlink at a name `eg` writes by itself. The sidecar index
-(`<graph>.idx`), the refresh cache (`codegraph-cache.json`), the GitHub import
-state, the encrypted store's marker and `encryption.state`, and the `eg repair`
-reports are written by `crate::fs::replace_file`: a staging file with a random
-name, then a rename that replaces a symlink and never follows it. `eg refresh`
-counts a symlink at the cache path as no cache, so it never reads the target
-and rebuilds every file. `tests/integration/planted_write_symlink.rs` drives
-the scan and refresh cases through the binary.
+(`<graph>.idx`), the GitHub import state and the encrypted store's marker are written by `crate::fs::replace_file`: a staging file with a random
+name, then a rename that replaces a symlink and never follows it.
+`tests/integration/planted_write_symlink.rs` drives the cases through the binary.
 
 Honest limits: a path the operator types (`--out graph.jsonl`) is still
 followed when it is a symlink, as a shell redirect would (`--out /dev/stdout`
@@ -1078,10 +787,7 @@ package carries exits 1 with `unknown_package_selector` + sorted
 from exit 1 `crate_attribution_unavailable` (a corpus carrying no attribution at
 all — a capability gap whose remedy is a re-scan, not a spelling fix), so a
 typo is never a silent empty answer; a name owned by ≥2 repositories in a shared
-store exits 1 `ambiguous_package_selector` rather than silently merging them; and
-`--package --daemon` exits 1 `unsupported_combination` (the daemon's symbol
-projection carries no attribution and already omits
-`visibility`/`signature`/`doc`) rather than answering a different question. The
+store exits 1 `ambiguous_package_selector` rather than silently merging them. The
 `--package` FORCES the whole-corpus load, opting out of the #447 sidecar-index
 fast path exactly as `--repo` does: both the `known_packages` enumeration and
 the cross-repository ambiguity verdict need global knowledge a one-symbol index
@@ -1151,7 +857,7 @@ Cargo package. CAPTURED: the owning package name + manifest handle. NOT in this
 slice: cross-crate canonical symbol identity, workspace membership,
 versions/features/editions, Cargo target roles (lib/bin/test/bench/example),
 inter-crate dependency resolution, non-Cargo build systems, `--package` on other
-lanes, and daemon/MCP parity. Also fixes a latent history bug this would have
+lanes, and MCP parity. Also fixes a latent history bug this would have
 inherited: `src/history.rs::git_output` set no `core.quotePath=false`, so
 `ls-tree` C-quoted a non-ASCII path (`crates/café/src/lib.rs`), the subsequent
 blob read failed, and an entire real directory vanished from the graph. Bumps
@@ -1272,7 +978,7 @@ cargo run -- query error-context does_not_exist --graph combined.graph.jsonl    
 
 # One cross-domain evidence witness path between two record handles (issue #247)
 cargo run -- query evidence-path <source_id> <target_id> --graph graph.jsonl   # exit 0 on a witness path
-cargo run -- query evidence-path <source_id> <target_id> --data-dir .egregore  # embedded, read-only
+cargo run -- query evidence-path <source_id> <target_id> --data-dir .egregore  # read-only
 cargo run -- query evidence-path <id> <id> --graph graph.jsonl                 # exit 1 (identical_endpoints)
 cargo run -- query evidence-path <live_a> <live_b> --graph graph.jsonl         # exit 1 (no_path) when disconnected
 cargo run -- query evidence-path <missing> <target> --graph graph.jsonl        # exit 2 (endpoint_not_found)
@@ -1464,13 +1170,9 @@ the located `symbol`/`enclosing_chain` anchor rows, shared with `eg query at`),
 `semantic-context` (including each match's own anchor row), `task`, `changes`
 (EVERY record-shaped section, not just the cross-domain four), `error-context`
 (every `Row`, alongside its pre-existing DOMAIN-lookup `trust_class`, which
-reads `agent_observation` for any agent claim whatever its evidence), the daemon
-`observations_for_symbol` / `criteria_for_task` verbs, and the MCP
+reads `agent_observation` for any agent claim whatever its evidence), and the MCP
 `symbol_context` / `task_evidence` tools (the primary agentic consumption path).
-All three transports call the SAME derivation, so the RULE cannot drift; the one
-caveat is that CLI lanes derive over their corpus-filtered slice while the daemon's
-`observations_for_symbol` has no corpus selector (it reads the HEAD-anchored
-corpus, the CLI default). Records already carry a `domain` namespace (#3), but `domain` is WHERE a
+Both call the SAME derivation, so the RULE cannot drift. Records already carry a `domain` namespace (#3), but `domain` is WHERE a
 record lives, not HOW MUCH it should be trusted: an `agent_memory` Observation
 may be an unverified guess, a guess backed by a passing verification record, or
 one since contradicted — all three sit in one domain, and an answer that mixes
@@ -1539,7 +1241,7 @@ carrying a fixed ROW-CLASS label (`source_fact`, `impact_lead`,
 `dependency_lead`, `reachability_lead`, `historical_co_change_lead`) — a
 different vocabulary under the same key. Those lanes return one domain, so they
 have nothing to disambiguate; `trust` is only comparable within a family, and
-unifying would break ten shipped lanes' documented output. See `docs/cli/query.md` and `docs/schema/daemon-query.md`.
+unifying would break ten shipped lanes' documented output. See `docs/cli/query.md`.
 
 ### `eg query subsystem` (#83, #325)
 
@@ -1581,9 +1283,7 @@ byte-for-byte; `drift_history` is always present (`[]`, never omitted, when the 
 drift), never changes the existing no-match verdict, excludes a tombstoned non-temporal drift
 record and one carrying a mistyped `semantic_drift` payload on a non-`SemanticDrift`-kind node,
 and is deterministic source-derived evidence that is never mixed into `observations`. The
-shared `symbol_context`/`record_context` core computes the section once, so the
-`observations_for_symbol` daemon verb (issue #86) returns the identical section, keeping CLI
-and daemon answers at parity; `eg query locate` and `eg query semantic-context` are out of
+shared `symbol_context`/`record_context` core computes the section once; `eg query locate` and `eg query semantic-context` are out of
 scope for this issue and keep their existing five sections. `eg audit citations`' `context`
 workflow shares one drift-classification cache with the `subsystem` workflow so every
 `SemanticDrift` record is resolved once per audit run, not once per workflow.
@@ -1776,9 +1476,7 @@ signal, never proof a specific field addition breaks. See
 ### `eg query sessions` (#112)
 
 `eg query sessions <repo>` returns a recency-ordered digest of the recent agent sessions
-recorded for one repository (issue #112) — the resume-a-repo lane, and the lighting-up of the
-formerly reserved `agent_sessions_for_repo` daemon verb (both transports serialize the SAME
-core digest, so they cannot drift). One row per live `AgentSession` whose members cite code in
+recorded for one repository (issue #112) — the resume-a-repo lane. One row per live `AgentSession` whose members cite code in
 the selected repo: agent/session handles, derived time bounds (min/max member `observed_at`;
 sessions have no native time fields), run outcome/exit_reason parsed ONLY from the exact
 producer template `AgentRun outcome=<X> exit_reason=<Y>` with a charset gate (anything else is
@@ -1814,7 +1512,7 @@ reads a throwaway copy), byte-identical across runs, exit 0 for rows or the expl
 ### `eg query deltas` (#118)
 
 `eg query deltas <base> <head>` returns the observed structural deltas between two commit
-handles (full SHA or unique prefix) from a `scan-history` graph or embedded store, grouped by
+handles (full SHA or unique prefix) from a `scan-history` graph or a store, grouped by
 stable change class (`added_symbols`, `removed_symbols`, `modified_symbols`, `added_files`,
 `removed_files`, `modified_files`, plus an `unresolved` diagnostic group). Renames surface as
 a removed+added pair. Each row carries a stable record ID, schema version, path, span when
@@ -1878,23 +1576,10 @@ source-aware bucket record ID, per #361), aggregate `occurrence_count` summed �
 split across conflicting classes. Exit codes and the error
 taxonomy mirror #118 exactly. Rows are regression LEADS, never proof this range caused the
 failure; a ceased signature is not proof of a fix; occurrence data only reflects scanned log
-sources. Cross-scan signature coalescing now works on BOTH read paths (#363 landed the
-adapter-level retention): the embedded (`--data-dir`) lane loads through the log-retained read
-surface (`read_all_records_log_retained`), which surfaces every distinct scan OBSERVATION —
-each superseded non-temporal `ErrorSignature`/`LogOccurrenceBucket` version that
-differing-content `scan-logs` ingests append, while an enrichment-only rewrite (evidence links
-added by `resolve-frames`/`link-logs`, log payload unchanged) is retained as a single
-observation and never double-counted (retraction boundary honored — a `forget`-retracted
-observation re-observed by a LATER `scan-logs` is not resurrected; only the post-retraction
-observation reaches the coalesced sum) — so `first_seen`/`last_seen`/occurrence counts are
-reconstructed exactly as on the concatenated `--graph` JSONL. Since issue #361 made bucket identity
-source-aware, per-window occurrence counts CONVERGE across `--graph` and `--data-dir` (distinct
-sources sum on both, rescans collapse on both). When run over `--data-dir` with log records present,
-the envelope still carries an `embedded_log_retention_caveat` disclosing the ONE residual divergence,
-rooted purely in idempotent-write dedup of byte-identical non-temporal records (not a bucket-identity
-gap): a byte-identical re-ingest of the whole `scan-logs` output is deduped to one physical record on
-`--data-dir` but summed on `--graph`, so concatenating identical JSONL inflates the `--graph` aggregate
-`occurrence_count` while an identical re-scan does not inflate `--data-dir`.
+sources. A store sums the hours of each source, so `first_seen`, `last_seen` and the counts are
+those over every scan, as on the concatenated `--graph` JSONL (#361, #363). Over `--data-dir`
+the envelope carries an `embedded_log_retention_caveat` with the one difference: the same
+`scan-logs` output twice counts once in a store, and twice in a concatenated graph file.
 A single ingest is exact either way. Read-only, redaction-safe (no raw log text), deterministic and
 byte-identical across runs. See `docs/cli/log-deltas.md`.
 
@@ -1946,15 +1631,7 @@ a fully schema-v3 scoped store carries none.
 `--protected-store <dir>` matches each signature's `LogSource` `source_artifact_hash` to a
 `protected:v1:` handle at READ time (class + byte length only; raw bytes never read); the graph
 must carry zero protected handles or the run exits 1 (`protected_handle_in_graph`). Over
-`--data-dir` the current-state (no `--at`/`--as-of`) read loads through the log-retained surface
-(#363), so multi-scan signature coalescing (earliest `first_seen`, latest `last_seen`, summed
-occurrence, all buckets) is reconstructed exactly as on `--graph`; since issue #361 made bucket
-identity source-aware, the occurrence-bucket block CONVERGES across `--graph` and `--data-dir`
-(distinct sources sum on both, rescans collapse on both). The envelope carries an
-`embedded_log_retention_caveat` disclosing the ONE residual divergence, rooted purely in
-idempotent-write dedup of byte-identical non-temporal records (not a bucket-identity gap): a
-byte-identical re-ingest of the whole output is deduped to one physical record on `--data-dir`
-but summed on `--graph`. All
+`--data-dir` the envelope carries the `embedded_log_retention_caveat` of `log-deltas`. All
 timestamp ordering is by parsed UTC instant, never raw RFC 3339 string order. Rows are
 CORRELATION LEADS, never proof of cause: a resolved frame proves the backtrace NAMES a symbol,
 an `EMITTED_DURING` edge is a correlation. Read-only, redaction-safe (only the bounded
@@ -1985,7 +1662,7 @@ shortest hop count, then the lexicographically smallest path compared as the ful
 sequence of `(neighbor_record_id, edge_record_id)` steps from the source (a difference at the
 first step dominates any later step) — cycles terminate via a visited set. A stable edge ID
 re-ingested with changed metadata over an append-only `--graph` resolves to its latest write
-(mirroring embedded `latest_edge_versions`), so both transports surface identical edge
+as in a store, so both surface identical edge
 basis/confidence. Deleted records (tombstoned and
 non-temporal) and edges touching a deleted endpoint are excluded — a current-state view, no
 `--at`/`--as-of`. Over a `scan-history` store this lane now defaults to the HEAD-anchored corpus
@@ -2008,9 +1685,9 @@ source/transcript/command/patch text), deterministic and byte-identical across r
 path proves a live evidence-edge chain connects two records; it is NOT proof the cited code
 still matches current source. See `docs/cli/evidence-path.md`.
 
-Transport parity (#550): the walk reads edges, so every ingest stores each inline evidence
-link's `OBSERVES`/`VALIDATED_BY`/… edge, not only the daemon. An observation written with
-`eg write observation --out` and `eg ingest` (embedded, dry-run, chunked) stores the same
+Transport parity (#550): the walk reads edges, so every write stores each inline evidence
+link's `OBSERVES`/`VALIDATED_BY`/… edge. An observation written with
+`eg write observation --out` and `eg ingest` stores the same
 graph as the same observation recorded through MCP `record_observation`, and
 `evidence-path` answers `ok` on both. See "Inline evidence links become traversal edges" in
 `docs/cli/ingest.md`.
@@ -2019,7 +1696,7 @@ graph as the same observation recorded through MCP `record_observation`, and
 
 `eg query file <path> --at <commit>` / `--as-of <instant>` reconstructs the deterministic
 set of symbols a file defined at a chosen commit or valid-time instant (issue #158) from a
-`scan-history` graph or embedded store. A symbol tombstoned at or before the point never
+`scan-history` graph or a store. A symbol tombstoned at or before the point never
 appears; spans and names are the recorded state as-of the point, not the current tree. Each
 row carries a stable record ID plus a repo-relative file/span handle, and the envelope
 records the resolved commit/instant. A file that existed but defined zero symbols is an
@@ -2065,11 +1742,7 @@ init` stores, where a refresh-deleted symbol used to answer as LIVE from the
 HEAD commit snapshot (tombstones never suppress history versions): the HEAD
 anchor now treats a code tombstone written after a symbol's last version as
 retiring it, so `deps`/`path`/`context` see it as absent while `--at`/`--as-of`
-are unchanged. Embedded stores drop tombstoned nodes from the serving read, so
-the lane reads them back via `EmbeddedAletheiaSink::read_retired_code_nodes`
-(`codegraph:` only; evicted records never surface), from the same private
-store snapshot as the records: one store copy and one engine open per answer
-(Ledger, `docs/perf/query-symbol-baselines.md`). `eg query lifeline` now
+are unchanged. `eg query lifeline`
 finds a refresh-retired symbol too. See the "Deleted symbols stay searchable"
 section of `docs/cli/query.md`.
 
@@ -2088,30 +1761,6 @@ shows, so the count over the whole store still decodes no record. Where two
 repositories share a commit, each node follows the `HEAD` of its own. A test
 compares the rows and edges with a plain scan of `HEAD`.
 
-### Daemon reads of a history store (#638)
-
-The daemon answers unpinned verbs from the head view of a `scan-history` store
-and never rebuilds every commit (ADR 0020). A plain `symbol_by_name` returns
-what `eg query symbol` returns: one row per live symbol at HEAD, then deleted
-symbols as `status: "deleted"` rows with the same `deletion` object.
-`params.all_history: true` returns one row per commit (the behavior before
-#638); it is refused with `as_of`. `file_defines` lists the file at HEAD (it
-answered nothing over a history store before), `observations_for_symbol` and
-`clone_classes` (and `eg query clones`, which used to count deleted bodies as
-live copies) read the HEAD-anchored corpus, and `corpus_mode` is disclosed on
-`symbol_by_name` and `file_defines`. Verbs pinned to a commit or instant answer
-as before. `eg query symbol --daemon --format text` prints the deletion lines of
-the local lane. Tests: `tests/integration/daemon_history_reads.rs`.
-
-`eg query symbol` and `eg query file` with `--daemon` pass `--all-history` on
-and refuse contradicting corpus flags with `unsupported_combination`, as without
-`--daemon` (#712; they used to drop the flags and answer at HEAD). For this,
-`file_defines` takes `params.all_history` too. Unpinned rows carry the local
-lane's `corpus_*` fields. Both verbs report `page.total_matches` and
-`page.applied_limit`, and an answer that the daemon's row limit cut says so
-(`result_complete: false` per row, `daemon_row_limit` on stderr). See
-`docs/cli/corpus-modes.md`.
-
 ### `eg query symbols` HEAD-anchors and marks deleted matches (#585)
 
 `eg query symbols <PATTERN>` used to list every commit version of every
@@ -2125,7 +1774,7 @@ See `docs/cli/query.md` § `eg query symbols`.
 
 ### Task answers HEAD-anchor the code they cite (#767)
 
-`eg query task`, the daemon verb `criteria_for_task` and the MCP tool
+`eg query task` and the MCP tool
 `task_evidence` used to list every stored commit version of a cited record in
 `source_facts` (one function gave 11 rows over 11 commits), and deleted code as
 if live. They now list each cited record once at HEAD, then each one that the
@@ -2193,8 +1842,7 @@ See `docs/cli/unsafe-sites.md`.
 `eg query at <path>:<line>` resolves a raw location (compiler diagnostic, backtrace frame,
 diff hunk, `git blame -L` output) to the smallest enclosing `Symbol` node whose recorded span
 contains that line, plus the enclosing chain of containing modules and symbols ordered
-outermost → innermost. Pure span-containment over already-stored data — no daemon, no
-embeddings. A line outside every symbol span is a typed `no_enclosing_symbol` answer (exit 2),
+outermost → innermost. Pure span-containment over already-stored data, without a model. A line outside every symbol span is a typed `no_enclosing_symbol` answer (exit 2),
 never a nearest-neighbor guess; malformed locations exit 1 (`malformed_location`). The `--at
 <commit>` temporal pin resolves spans as they existed at that commit. Output is a
 deterministic JSON envelope, byte-identical across runs. See `docs/cli/query.md`.
@@ -2216,7 +1864,7 @@ pins select which symbol is located (the bundle itself is not temporally filtere
 exit 1). Read-only over `--graph`/`--data-dir`; output (JSON or `--format text`) is deterministic
 and byte-identical across runs. See `docs/cli/query.md`.
 
-## Validation, schema constraints, sidecar index
+## Validation, sidecar index
 
 ### `eg validate` (#103)
 
@@ -2237,72 +1885,6 @@ diagnostic per defect in deterministic canonical order (byte-identical across ru
 is redaction-safe — record IDs, categories, relation labels, paths, spans, and counts only.
 Structural reference closure only: never parse correctness, semantic accuracy, schema-version
 compatibility, or extraction completeness. See `docs/cli/validate.md`.
-
-### `eg audit schema-constraints` (#486)
-
-`eg audit schema-constraints --data-dir <dir>` evaluates — and optionally declares —
-`AletheiaDB` 0.2.0's opt-in per-label schema constraints as a COMMIT-TIME BACKSTOP for the
-schema contract (issue #486). `eg validate` gates a JSONL file BETWEEN scan and ingest, so it
-cannot see a bad write reaching a store by another path (hand-edited store, foreign writer,
-adapter regression); a declared constraint is enforced at the pre-apply commit hook, aborting
-the whole transaction with zero partial application. PHASE 1 FINDING (the question that decided
-the issue): the store-side label partition is NOT too coarse — `node_label(kind) ==
-kind.as_str()` for every `NodeKind`, so it is ONE LABEL PER KIND (`Symbol` and `Task` never
-collide), plus the literal `Tombstone` label, plus one edge type per `EdgeLabel`. The inventory
-is DERIVED from new `NodeKind::ALL` / `EdgeLabel::ALL` constants, each pinned against an
-INDEPENDENT oracle — `serde`'s unknown-variant error, regenerated by the derive macro from the
-enum definition — plus a write-site test that `node_label(kind) == kind.as_str()` for every
-kind, so it can never silently drift from the adapter (a guard that merely iterated `ALL` would
-be circular and could not fail). The declarable keys are
-exactly the ones `base_properties` writes unconditionally: `codegraph_id`/`record_type`/
-`summary` (String) + `schema_version` (Int), and on edges `label`/`source_codegraph_id`/
-`target_codegraph_id`/`egregore_seq` — the last being a write-sequence NUMBER stored as a
-STRING, so declaring it `Integer` would break every edge write (a concrete trap the audit
-surfaces, pinned by test). Two profiles: `spine` (default; identity + routing only) and
-`full-base` (adds `summary`/`egregore_seq`). NO profile declares a per-kind PAYLOAD field, by
-construction and by test — that is the class a future slice is free to drop, and a constraint
-firing on a legitimate future write is worse than no constraint. SCHEMA-BUMP ANSWER: a
-per-domain `SCHEMA_VERSION` bump changes the VALUE not the TYPE (`Integer` stays valid), and a
-new `NodeKind` mints a NEW label which carries no declaration and is fully schemaless — so both
-bump directions are safe; only renaming/removing a `base_properties` key is breaking, recorded
-as a hard prerequisite in `docs/schema/schema-versioning.md` §10 (drop first). The DEFAULT
-action is a strictly read-only report (throwaway store copy, no write lease, upstream
-`.dry_run()`, which declares nothing); `--declare` is opt-in Phase 2 and takes the write lease;
-`--drop` retracts — scoped by default to Egregore's OWN labels (a foreign tool's declaration is
-retained and reported, `--include-foreign` widens) and recording a `dropped_constraints`
-before-image, since upstream rewrites the sidecar atomically and you cannot re-declare what you
-can no longer enumerate. That before-image carries the COMPLETE property descriptor
-(`property`/`declared_type`/`vector_dim`/`required`/`nullable`), not just the key names: for an
-Egregore-owned label the names would suffice (re-running `--declare <profile>` regenerates type
-and optionality), but `--include-foreign` retracts declarations `--declare` can NEVER rebuild, so
-a name-only record would leave the "recoverable" claim false in exactly the case the before-image
-exists for. `vector_dim` rides separately because upstream's type token collapses every vector arm
-to `vector`, and a restored constraint missing it silently widens to accept any dimension.
-Declaration is NOT atomic across labels, so a mid-run refusal prints
-the FULL report with `declared_labels` + `declaration_refusal` naming exactly what landed. Nothing in Egregore's write path declares
-constraints automatically. Only labels the store HOLDS are scanned (one `db.schema()` call
-finds them); every absent label is reported `not_present`, never a vacuous `conforms`, and a label the store holds that Egregore CANNOT
-write is reported under `observed.unknown_*` and NEVER scanned (the disclaimer says so, so a
-passing verdict never implies it covered them). `checked` counts store ENTITIES: the adapter is
-append-only, so an Egregore-superseded record version is a distinct live engine entity and IS
-scanned — the count tracks `eg inspect --data-dir` physical totals, it does not dedupe.
-Violations cite offending records by `codegraph_id`, resolved from upstream's engine-internal
-`u64` sample ids; an unresolvable sample is COUNTED, never emitted, and citations are published
-ONLY when the engine's sample is provably complete (upstream keeps just its first 16 offenders
-per group in randomly-seeded map order, so a larger group's subset varies per process —
-`sample_complete: false` then omits the ids rather than break byte-identical output). Every
-store-read value (record handles, foreign labels, sidecar declarations) is control-sanitized
-via the #104 helper before rendering — handles are never truncated, since a truncated handle
-stops being a citation. Output is allow-list only
-(labels, property keys, type tokens, counts, upstream reason strings, record handles — never
-payload text, never an engine id) and byte-identical across runs. Exit 0 clean, 1 non-conforming or declaration refused (full report still printed either way),
-2 usage/load — a read or scan failure is exit 2 with a stable stderr `code`, never exit 1, so a
-CI gate is never told "violations found" for an I/O error. Conformance is a STRUCTURAL
-check of property presence and type only — never proof that content is correct, that a schema
-version is semantically compatible, or that extraction was complete; and because upstream
-quarantines a corrupt constraint sidecar rather than bricking startup, a declared constraint is
-a BACKSTOP THAT CATCHES MISTAKES, never a proof obligation the rest of the system may lean on.
-See `docs/cli/schema-constraints.md`.
 
 ### `eg index` sidecar index (#447, #120)
 
@@ -2348,7 +1930,7 @@ See `docs/cli/index.md`.
 ### `eg query public-api-deltas` (#157)
 
 `eg query public-api-deltas <base> <head>` classifies changes to the externally-reachable
-public API surface between two commit handles from a `scan-history` graph or embedded store,
+public API surface between two commit handles from a `scan-history` graph or a store,
 composing the issue #118 range mechanics with the issue #124 visibility/signature capture.
 Exported-symbol changes land in a closed change-class set (`added`, `removed`,
 `signature_changed`, `visibility_narrowed`, `visibility_widened`); removal, signature change,
@@ -2376,12 +1958,10 @@ cargo run -- forget agent_memory:v1:missing --data-dir .egregore --reason "x"   
 ```
 
 `eg forget` logically retracts one record from every transaction-time-current read surface
-(structural, semantic/vector, context, task, memory, audit, failures, changes, inspect, the
-MCP tools, and the daemon's record lookups — direct `GET /v1/records/{id}` and the bulk
-`GET /v1/records` serving view) by writing a citable `Retraction` event —
+(structural, semantic/vector, context, task, memory, audit, failures, changes, inspect and the
+MCP tools) by writing a citable `Retraction` event —
 actor, transaction time, redacted reason, prior record handle — plus a tombstone in the
-target's domain, through the ordinary
-adapter boundary. Deterministic code-graph facts are refused with a machine-readable error
+target's domain. Deterministic code-graph facts are refused with a machine-readable error
 naming `eg refresh`/re-scan; derived semantic measurements (`SemanticDrift` and its edges)
 are refused the same way naming re-scan/re-ingest, as is any other commit-anchored temporal
 node (`temporal_record`) a tombstone could never suppress; tombstones and retraction events
@@ -2406,10 +1986,10 @@ cargo run -- forget-repo no-such-repo --data-dir .egregore --reason "x"         
 ```
 
 `eg forget-repo <selector>` logically evicts EVERY record of ONE repository from a shared
-multi-repo embedded store across all domains, leaving co-resident repositories byte-identical
+multi-repo store across all domains, leaving co-resident repositories byte-identical
 — the SANCTIONED BULK EXCEPTION to #231 (the unit is the whole repository, not one fact).
 Dry-run is the default (strictly read-only, no write lease, reads a throwaway snapshot copy);
-`--confirm` opens the leased store (inherits `store_contended`) and writes exactly ONE eviction
+`--confirm` opens the store to write (`store_contended` when another process has it) and writes exactly ONE eviction
 event (a reused `NodeKind::Retraction`, agent-memory domain, NO schema bump, prior handle = the
 repository id, deterministic id in a namespace distinct from #231) plus one domain-scoped
 tombstone per attributed record. Attribution SEEDS from `RepositoryIndex` (code containment,
@@ -2426,21 +2006,11 @@ so an evicted repo drops off the catalog: a scoped `eg query symbol <name> --rep
 exits 1 (`unknown_repository_selector`, the selector is genuinely gone), not an in-repo no-match —
 prove zero leakage via an unscoped lane. Idempotency keys on the surviving eviction EVENT (resolves
 against the history view with eviction tombstones stripped), so a second `--confirm` is
-`already_evicted` despite the tombstoned identity. Eviction is logical and bi-temporally honest
-(bytes stay for `--at` history); selector resolution reuses `resolve_selector` (unknown/ambiguous →
+`already_evicted` despite the tombstoned identity. Eviction is logical only:
+the bytes stay in the versions of the past; selector resolution reuses `resolve_selector` (unknown/ambiguous →
 exit 2, candidates listed). Deterministic and byte-identical under a pinned `--transaction-time`.
-Residual: on a `scan-history` store, commit-anchored temporal code snapshots are re-emitted by the
-current-state read regardless of tombstones (the same wall #231's `--at` honesty relies on), so
-they are a DOCUMENTED residual gap disclosed in the report's `temporal_snapshots_retained` section
-(present in dry-run and `--confirm`), not silently suppressed; follow-up #472 tracks the full fix.
-#472 then suppressed active eviction targets (snapshots included) from `symbol`/`symbols`/`context`/
-`deps`/`transitive-callers`/`inspect`, and #561 extended that to the union-corpus lanes
-(`subsystem --all-history`, `complexity`, `near-clones --all-history`, `file --all-history`) via
-`repo_evict::without_evicted_records`. The shared store read (`read_store_records` in
-`src/cli/records.rs`) now drops them for every command, so `ownership`, `diagram`,
-`belief-timeline`, the other `--all-history` lanes, `bundle export` and `export scip` hold the
-eviction too. The snapshots stay readable only by a query that names a commit: `--at`, `--as-of`
-or a commit range.
+The commits go too, so `--at` no longer finds them, and
+`temporal_snapshots_retained` is always empty. `eg refresh` brings the repository back.
 See `docs/cli/forget-repo.md`.
 
 ## Inventory and triage lanes
@@ -3001,7 +2571,7 @@ Citation-completeness audit (issue #65):
 # Gate over a local JSONL graph (semantic reported disabled without embeddings)
 cargo run -- audit citations --graph graph.jsonl        # exit 0 pass, 1 gate fail, 2 load error
 
-# Gate over an embedded store (drives the semantic workflow too)
+# Gate over a store (drives the semantic workflow too)
 cargo run -- audit citations --data-dir .egregore --min-code-citation 0.95
 ```
 
@@ -3215,9 +2785,8 @@ CLOSED BY A PASSING VERIFICATION RECORD via a live `CLOSES_ACCEPTANCE_CRITERION`
 link (edge OR the denormalized `verification_link_id`, both read). Being a
 verification record takes THREE checks, not one: a `verification:v<N>:` record ID,
 a `NodeKind` the verification domain permits (the SAME `VERIFICATION_DOMAIN_KINDS`
-list the daemon write path enforces, now shared so the two cannot fork), and NOT
-the criterion itself. The prefix alone is insufficient because the embedded ingest
-path does not run the daemon's `validate_verification_domain_records`, so a store
+list the ingest check uses), and NOT
+the criterion itself. The prefix alone is insufficient, because a graph file
 really can hold an `Observation`/`Task`/`AcceptanceCriterion` carrying a
 `verification:v1:` id — each of which a prefix-only gate would certify as proof.
 Never proven from `Task.status`, never from the criterion's own
@@ -3324,7 +2893,7 @@ and `ProvenanceError::to_json` in `src/evidence.rs`, so a new rejection cannot
 compile without a remedy. Tests: `tests/integration/write_error_remedy.rs`
 (19 CLI modes) and `tests/integration/mcp_record_observation.rs`.
 
-## Importers, daemon, store
+## Importers and store
 
 ### `eg import-claude-code` command runs are agent memory (#591)
 
@@ -3336,7 +2905,7 @@ domain, so a zero exit from `echo hello` passed the trust gate's domain check an
 could certify the agent's own claim (`eg query memory --verified-only`,
 `agent_verified`, `eg query session` `verification_status: verified`). The
 `ToolCall` keeps its `PRODUCED_EVIDENCE` edge and `produced_evidence_id`; the
-daemon and ingest validators accept an `agent_memory:v1:` target for that label
+ingest check accepts an `agent_memory:v1:` target for that label
 only when it is a `CommandRun`. A transcript test command (`cargo test`, …) still
 earns a pass only through the importer's separate verification-domain
 `Verification` record. The `CommandRun` ID changed, so a store holding an earlier
@@ -3382,19 +2951,9 @@ pull-only, per-named-repo — no polling, no webhooks. See
 
 ### Auto-refresh: history catch-up and `eg refresh --watch` (ADR 0012)
 
-The catch-up below is that of a store of the old layout. In a new one, a refresh writes the
-commits that the store does not have (`docs/schema/lanes.md`).
-
-`eg refresh` appends the commits since the store's `HistoryReplayTip` to the
-history after refreshing the tree, resuming from `<data-dir>/history-frontier.jsonl`
-(kept by each catch-up) and ingesting only the
-lines the frontier lacks. The report's `history.status` is a stable code:
-`advanced`, `bootstrapped`, `current`, `no_history`, `bounded_history`
-(a windowed store behind `HEAD`; `message` names the `eg init` remedy, #676), `diverged`,
-`skipped_encrypted_store`, `not_requested`, `head_unchanged`, `failed`.
-A tip that is not an ancestor of `HEAD` is `diverged`, never a silent full
-replay. `--no-history` keeps the tree-only refresh. `failed` exits 1 after the
-tree refresh is written.
+`eg refresh` writes the commits that the store does not have, and then what the working tree
+has besides them (`docs/cli/refresh.md`). Without a change it writes nothing.
+`history.status` is a stable code that the page lists. `--no-history` reads the tree only.
 
 `eg refresh --watch` polls `HEAD` plus the changed tracked files' status, size
 and mtime (read-only `git status`, untracked/ignored/store paths excluded) and
@@ -3402,146 +2961,43 @@ runs one refresh once a change has settled for `--settle-polls` polls. A
 settled signature equal to the last refreshed one never refreshes again; a
 failed refresh forgets that baseline (it may have written) and retries after
 1, 2, 4, … polls, at most 32. Index-hidden (`assume-unchanged` /
-`skip-worktree`) source files are stat'ed too. The catch-up writes the new
-`HistoryReplayTip` last, so a partial failure is retried, never answered
-`current`. These rules are a
+`skip-worktree`) source files are stat'ed too. These rules are a
 pure state machine (`src/refresh_watch.rs`) model checked over every
-observation sequence of length 1..=7. Each refresh takes the write lease for
-that refresh only. Ctrl-C/SIGTERM stop after the refresh in progress. Exit 2:
-`no_prior_scan`, `repository_identity_mismatch`, `not_a_git_repository`,
-`watch_requires_repository_root` (a subdirectory scan walks untracked files
-the tracked-only probe cannot see).
-On a dirty tree, a refresh whose catch-up wrote history (or a cold refresh),
-replays the HEAD commit alone (`incremental::replay_head_state`,
-bounded to one commit) and tombstones every HEAD record of a tree-shaped
-kind (`NodeKind::is_working_tree_scan_kind`, exhaustive) that the working
-tree no longer produces: a symbol a commit added and an uncommitted edit
-removed answers `status: deleted`, not live (`head_stale_retired_records`;
-`incremental::head_stale_tombstones`). History-only records and the
-`Repository` node are never retired; commit-pinned reads are unchanged.
-In the embedded store only a later current-state write supersedes a tombstone;
-a commit observation of the same ID does not, so replaying history after a
-deletion never revives a deleted edge, and a stored observation of a retired
-ID is not written again (#714). An eviction tombstone (`eg forget-repo`) hides
-commit observations too, so a later one of those still supersedes it.
-Tests: `refresh_watch::tests::*`, `incremental::tests::head_stale_*`,
-`tests/integration/refresh_watch.rs`. See `docs/cli/refresh.md` and ADR 0012.
+observation sequence of length 1..=7. Each refresh has the store open for
+that refresh only. Ctrl-C/SIGTERM stop after the refresh in progress.
+
+A symbol that a commit added and an uncommitted edit removed answers
+`status: deleted`, not live. Reads pinned to a commit do not change.
+Tests: `refresh_watch::tests::*`, `tests/integration/refresh_watch.rs`.
 
 ### Rescan and refresh convergence (#553)
 
-The embedded sink's unchanged check (issue #130) compares records in their
-convergence form (`GraphRecord::convergence_form`): `producer.producer_started_at`
-cleared, and a node's `valid_time` cleared when its `valid_time_source` is
-`inferred_from_transaction_time`. So a rescan + ingest, or an `eg refresh`, of an
-unchanged tree re-versions only the per-scan snapshot nodes (`Repository`,
-`ScanCoverage`), plus any node whose stable ID one scan emits more than once with
-different content. Before this it re-versioned every node: the store grew by one
-version per node per refresh. An unchanged node's current version keeps the
-`valid_time` of its first write, so `--as-of` / `--tx-as-of` time handles on
-current-tree rows read "recorded since first seen". A committer-date or agent-set
-`valid_time` is compared exactly. A project node's `transaction_time`, the instant
-of its import, is cleared too (#639), so importing an unchanged project file again
-adds no row. Tests: `reingest_noop::rescan_of_unchanged_tree_converges`,
-`reingest_noop::noop_refresh_converges`, `ir::convergence_form_tests`. Baseline:
-`docs/perf/refresh-convergence-baselines.md`. See `docs/cli/ingest.md` and
-`docs/cli/refresh.md`.
+A write of what the store has already makes no version. So a refresh of an unchanged tree, and
+an import of an unchanged file, change nothing. The compare ignores the time of the
+run (`GraphRecord::convergence_form`), such as the start of the producer or the instant of
+an import (#639). A committer date or a time that an agent set is compared exactly.
+Tests: `reingest_noop`, `ir::convergence_form_tests`.
 
-### Embedded store write locking (#200)
+### One writer for a store (#200)
 
-Embedded store write locking (issue #200):
-
-Every embedded write open takes the OS-level exclusive store lease (`egregored.lock`),
-shared with the daemon, so one data dir has exactly one live writer at a time. A second
-concurrent writer — embedded peer or live daemon — is refused before any write with the
-structured `store_contended` error naming the remedy (route concurrent writers through
-`eg daemon start` + `--adapter daemon`, or retry after the current writer releases the
-store). `eg ingest --adapter embedded` additionally prints the machine-readable
-`{"ok": false, "error": {...}}` envelope on stdout. Read-only commands never take the
-write lease; strictly read-only audits read a throwaway snapshot copy. See
-`docs/cli/embedded-concurrency.md`.
-
-### Daemon start failures (#668)
-
-`eg daemon start` watches the `daemon run` process it spawns. If that process exits, the
-start fails at once (exit 1) with `daemon_start_failed` and the daemon's own error; if it
-is still running after 10 s without answering, the start fails with
-`daemon_start_timed_out` and leaves the process alone. See `docs/cli/daemon-start.md`.
-
-### Daemon operational status (#61)
-
-Daemon operational status (issue #61): `eg daemon status` / `GET /v1/status`
-extends the machine-readable payload with `jobs_by_state` (job counts by the
-closed `{queued, running, completed, failed}` set — a job's free-string status
-canonicalizes into one bucket, unknown/`queued` → `queued`, and the counts sum to
-the scalar `jobs`), `oldest_active_job` (`start_time_unix_ms` + `age_ms` over
-queued/running jobs; `null` when none active), and `error_counts` — process-
-lifetime monotonic counters for four classes: `retryable_overload` (`queue_full`,
-counted at the single write-admission reject site so background job-path
-rejections count too), `timeout` (`query_timeout`), `auth` (`unauthorized`), and
-`schema_validation` (`unknown_schema_version`). The existing `pressure` block
-(#45) and scalar fields are unchanged; a status read is strictly read-only and
-never mutates jobs or counters. Issue #639 adds `pressure.oldest_pending` (the
-admission time and age of the oldest pending write) and `write_stages` (count and
-last/max/total ms of `queue_wait`, `validate`, `receipt`, `ingest` and
-`index_persist`). A write request waits for its result at most `wait_ms` (default
-25 s, below the client's own timeout): a write the worker has not started by then is
-given up as `429 queue_full` with nothing written, and one that runs answers
-`504 write_pending` and may still commit. A receipt is appended to a
-journal instead of rewriting every receipt (`docs/schema/daemon-runtime.md` §2),
-and a committed receipt is dropped after 24 hours (ADR 0023): a later retry is a
-new write. The daemon serves at most
-`write_queue_capacity` + 64 connections at once. Every field is a count/age/timestamp/code — safe
-to paste into an issue. Use `/v1/health` for liveness, `eg daemon status` for
-operational triage. See `docs/cli/daemon-status.md` and
-`docs/schema/daemon-api.md`.
+One process at a time has a store open to write, by a lock of the operating system. A second
+writer is refused with `store_contended` before it writes anything, and the error names the
+remedy: send the records to the `eg serve` that has the store, or try again. Reads never take the
+lock: they open a private copy. See `docs/cli/embedded-concurrency.md`.
 
 ### Binaries
 
 The primary binary is `egregore`; `eg` is also built as a short CLI alias.
 
-### AletheiaDB 0.3.0 and 0.2.0 upgrades
+### AletheiaDB
 
-Egregore links **`AletheiaDB` 0.3.0** (up from 0.2.0). A 0.2.0-era store opens in place
-with no WAL drain; do NOT downgrade after 0.3.0 has written (its `AbortTx` WAL record and
-ADR-0061 structural versions are unreadable to 0.2.0). Its `embed_anything` 0.7 dependency
-pulls `hf-xet`, whose 1.7+ line needs `sysinfo` 0.39 (Rust 1.95, above the 1.94.1 pin), so
-`Cargo.lock` pins `hf-xet`/`xet-*` to 1.6.0 — keep that pin until the toolchain is bumped.
-`embed_anything` 0.7 also moved to `hf-hub` 1.x, which asks the Hub BEFORE the cache for a
-symbolic revision and treats a 401/404 as fatal — breaking every staged `local/<slug>` model
-(`eg re-embed --model <dir>`, `--embed-model <dir>`) whenever huggingface.co is reachable. Every
-`EmbedderBuilder` load therefore passes `.revision(reembed::cached_hub_revision(id))`: a cached
-model loads at its 40-hex commit snapshot with ZERO network traffic, staged directories are
-filed under a deterministic 40-hex revision, and `hf_hub_cache_dir` follows `hf-hub` 1.x's
-cache-root order. Any new model-load site must do the same.
-The 0.3.0 capability Egregore uses is the history-rebuilt temporal vector index (`eg query
-semantic --tx-as-of`, above); everything else in 0.3.0 is inert for Egregore. See
-`docs/cli/store-upgrade.md`.
+Egregore links **`AletheiaDB` 0.6.0** (`docs/cli/store-upgrade.md`). Two rules come from its
+dependencies:
 
-The earlier **`AletheiaDB` 0.2.0** upgrade (up from 0.1.1) was a storage-substrate
-change only: record IDs, schema versions, the JSONL contract, query output, and determinism
-are all unaffected, and a graph exported before the upgrade re-ingests byte-identically after
-it. Two operator-visible effects:
-
-- **String-interner headroom, 100k → 10M (issue #439).** 0.1.1 hardcoded a process-global
-  interner cap of `100_000`, and an overflow made its background persist retry forever, the
-  observed "ingest hangs" symptom. 0.2.0 raised the cap and removed the retry loop. Since the
-  0.6.0 upgrade there is no cap at all: Egregore refuses no graph for its size. See
-  `docs/cli/ingest.md`.
-- **Pre-v13 WAL-tail refusal.** 0.2.0 REFUSES to open a data dir holding an unreplayed
-  pre-v13 write-ahead-log tail — reachable only when a 0.1.x-linked `eg` was hard-killed
-  before draining. This is fail-closed, not corruption (0.1.x wrote WAL labels as
-  process-local interner ids that 0.2.0 would resolve to unrelated strings); the failed open
-  modifies nothing. `classify_open_error` re-frames it in Egregore terms — names the data dir,
-  states nothing was modified, gives the remedy (re-open once with the previous `eg` build to
-  drain, else re-ingest into a FRESH `--data-dir`), and preserves the upstream detail. There
-  is no in-place repair and no backup/restore off-ramp (`.albk` did not exist in 0.1.x). Only
-  0.1.x-era directories are exposed; 0.2.0 writes string-labelled WAL segments that replay
-  correctly after a hard kill. See `docs/cli/store-upgrade.md`.
-
-0.2.0's other new opt-in subsystems (namespaces, property indexes, changefeed, encryption,
-replication, multi-tenancy) are INERT — none is enabled. SCHEMA CONSTRAINTS are the one
-exception: still OFF by default and never declared by any write path, but an operator can now
-evaluate and declare them via `eg audit schema-constraints` (issue #486, above).
+- `hf-xet` 1.7 and later needs a newer Rust, so `Cargo.lock` pins `hf-xet`/`xet-*` to 1.6.0.
+- `hf-hub` 1.x asks the network before the cache for a symbolic revision, and a 401 or 404
+  is fatal. So each load of a model passes `.revision(model_cache::cached_hub_revision(id))`:
+  a cached model loads with no network traffic. Any new load of a model must do the same.
 
 ## Change risk (ADR 0021)
 
@@ -3572,9 +3028,7 @@ Range mode anchors on the symbols the range changed (else its added/modified
 files). The CLI and the MCP `blast_radius` tool share one renderer, so their
 answers agree byte for byte. Over a delta-encoded history store both read the
 head view (`src/current_view.rs`), with the files and symbols of a `--range`
-and of the builds that spans name in front of it. The daemon rebuilds that
-view from the part of the store that a tool reads, and `symbol_at` rebuilds the
-versions of its symbol at the commit or instant it names. Rows are leads, never proof of breakage. See
+and of the builds that spans name in front of it. Rows are leads, never proof of breakage. See
 `docs/cli/blast-radius.md`.
 
 `eg mcp --repo-path <dir>` names the working tree a tool's freshness verdict
@@ -3594,33 +3048,20 @@ agents (ADR 0008): `/mcp` needs `Authorization: Bearer $EGREGORE_SERVE_TOKEN`
 allowed `Host` values are pinned by flags, never by tool arguments. A write
 needs `Egregore-Author: agent=<name>; session=<id>`, which replaces the call's
 own agent/session arguments (`author_required` / `author_malformed` otherwise).
-Stateless, JSON responses. `POST /feed/code` (serve token) clones or
-fetches a named repository into `--feeds-dir`, replays it with
-`scan-history --resume-from`, and sends only the new JSONL lines to the
-daemon; `GET /feed/status` reports the last run per repository. A code
-feed run is bounded (#533): the full history replays by default, as `eg init`;
-with `--feed-max-commits` or a request's `max_commits` (which narrows, never
-widens: `invalid_max_commits`) a longer history replays its newest N commits
-and reports `history_window`, and later runs extend that window
-(`scan-history --resume-from … --extend-window`) instead of sliding it. A step
-that the host cannot hold fails with `feed_memory_exceeded` before it is sent. Every `eg` child is killed past `--feed-max-rss-mib`
-(default 4096) or `--feed-timeout-secs` (default 1800), failing the run with
-`error_code` `feed_memory_exceeded` / `feed_timed_out` (a limit hit on a
-resume never falls back to a full replay). A run moves in steps of
-`--feed-step-commits` (default 100): a new clone deepens in steps, with three
-tries each, and the replay builds its frontier in steps that each send and
-keep their progress; a run that reaches `--feed-timeout-secs` stops between
-steps and reports `history_progress`, and the next run goes on. The git
-credential travels in `GIT_CONFIG_*` env only. `POST /feed/github` runs `eg
-import github` against the API base zerg names (token in `GH_TOKEN` only).
-The data feeds `POST /feed/runs` (`littleguy-run/1`), `/feed/board`
-(`board-post/1`), `/feed/project` (local project JSONL) and
-`/feed/logs?agent=<name>` (`scan-logs` under `littleguy/<agent>`) write
-one batch each, all or nothing, one daemon call per record domain (the
-daemon `log` ingest domain is new). A domain over 20,000 records or 8 MiB,
-or with two revisions of one record, goes in several requests that keep
-revisions in order and named records first (issue #515; "The data feeds"
-in `docs/cli/serve.md`); the GitHub feed shares that split. `eg import littleguy-runs` and `eg
+Stateless, JSON responses. It has the store open in its own process: the feeds write to it
+and every tool asks it, also `query`, which takes Cypher or AQL (`docs/schema/tools.md`).
+`--embed` makes the vectors of `search_code` in memory.
+
+`POST /feed/code` (serve token) clones or fetches a named repository into `--feeds-dir`, and
+writes the commits that the store does not have. `GET /feed/status` reports the last run per
+repository. A run is bounded (#533): `max_commits` bounds the first run only, and
+`--feed-max-rss-mib`, `--feed-timeout-secs` and `--feed-step-commits` bound each run. A run
+keeps what it wrote, and the next one goes on from there. The git credential travels in
+`GIT_CONFIG_*` env only. `POST /feed/github` imports from the API base that zerg names. The token
+of a request goes to that base only, and a token of the host never does. The data feeds
+`POST /feed/runs` (`littleguy-run/1`), `/feed/board` (`board-post/1`), `/feed/project` (local
+project JSONL) and `/feed/logs?agent=<name>` (`scan-logs` under `littleguy/<agent>`) write
+one batch each, all or nothing. `eg import littleguy-runs` and `eg
 import board` read the two new formats offline. See `docs/cli/serve.md`,
 `docs/schema/littleguy-run.md` and `docs/schema/board-post.md`.
 `POST /feed/spans?repo=<owner>/<name>` and `eg import span-rollups
@@ -3646,71 +3087,15 @@ bucket hour, or compares two releases (`--range BASE..HEAD`), matching a
 HEAD signature to the BASE one that ran the same symbol. Typed absence:
 `no_spans` and `unknown_revision` exit 2; `no_resolved_spans` and
 `no_rows_in_window` are diagnostics. See `docs/cli/hot-paths.md`.
-On a Sprite, `eg serve` and the daemon hold a Sprite task (`eg-serve`,
-`egd`) while a feed run, an ingest job, or a call past one second runs, so
-the Sprite never pauses mid-work; a host without `/.sprite/api.sock` holds
-nothing. See "Keeping the Sprite awake" in `docs/cli/serve.md`.
-SIGTERM and Ctrl-C stop both cleanly (exit 0): `eg serve` drains for 5
-seconds, and the daemon stops as on `eg daemon stop`. Each logs its start,
-its stop and the reason to stderr as `service_start`, `service_stopping` and
-`service_stop`, and the start line says how the last run ended (`last_run`:
-`none`, `clean`, `failed`, `unclean` with `last_phase` and `same_boot`, or
-`unknown`). See "Stops and starts in the log" in `docs/cli/serve.md`.
-`eg serve --engine` needs no daemon: it opens a store of the new layout itself
-(`src/engine/service.rs`), the feeds write to it and every tool asks it, also
-`query`, which takes Cypher or AQL. It refuses a store of the daemon. `--embed`
-(with `--engine` only) makes the vectors of `search_code`. The GitHub token of a
-request goes to the API base of that request only, and a token of the host never
-does. See "One service" in `docs/cli/serve.md` and `docs/schema/tools.md`.
-`GET /v1/records` streams its answer from a compressed copy, so a read of a
-store of 765,000 records peaks at 5.5 GiB over both processes, where it was
-killed past 13 GiB. Over a daemon without their verbs, `browse_nodes` and
-`node_neighbors` read it on each call and keep nothing. See "Memory of a large
-store" in `docs/cli/serve.md`.
-`eg serve` and `eg mcp` run each tool call on the blocking thread pool,
-at most four at once (`MAX_CONCURRENT_TOOL_CALLS`), so a slow call never
-stops `/health` or another request: before, a tool ran on an async worker,
-and on a Sprite a few slow calls left `/health` and `search_code` with no
-answer for 120 seconds. Read tools reuse the records of their last read
-while the daemon's `store_generation` (`GET /v1/status`, moved after each
-write is visible) stays the same, and read again after a write, so answers
-stay those of the current store. `search_code` asks `GET /v1/semantic-index`
-first. On a store with no vectors (a fed store) it asks the `code_search` verb,
-which a daemon started with `--embed` answers from vectors in its memory
-(`docs/adr/vectors-beside-the-store.md`); without that flag the answer is
-`missing_semantic_index`. The client loads no embedding model for either. See "Slow calls
-and `/health`" and "Reads between writes" in `docs/cli/serve.md`.
-The daemon holds its store lock for a full read at most once between two
-writes: `GET /v1/records` and the query verbs share a snapshot kept under
-`store_generation`. A write no longer reads the whole store: semantic
-validation reads it only for a semantic drift node, an evidence link by
-record ID reads only the versions of its target and the commits, every other
-evidence link and retraction of a batch shares one read, the shared-store check finds
-`Repository` nodes through the label index and non-codegraph edges through
-the edge index, and the index persist is deferred to a quiet queue (2 s),
-at most 30 s, and daemon stop, once one write in 40 (at most 20,000) is not
-persisted. A 7-record write to a 143,000-record store
-went from 4.5 s to 0.4 s. `DaemonClient` waits out `queue_full` for up to
-30 s (`QUEUE_FULL_RETRY_BUDGET`) before the 429 reaches a feed caller, and
-`eg query semantic --daemon` answers a store with no vector index (exit 2)
-before it loads a model. See "What a write costs the worker" in
-`docs/schema/daemon-api.md`.
-Two minutes after their last use, `eg serve`, `eg mcp` and the daemon drop the
-copies of the store that they keep between calls, and on x86-64 Linux the
-binaries return freed memory to the system while idle (ADR 0022). An answer
-does not change; the first call after such a pause reads the store again. See
-"Memory at rest" in `docs/cli/serve.md`.
-The daemon answers `symbol_context`, `task_evidence`, `failure_history`,
-`store_freshness`, the stamp of `search_code`, `inspect_store`, `symbol_at`
-(but not `tx_as_of`), `hot_paths`, `browse_nodes`, `node_neighbors` and
-`blast_radius` itself (ADR 0024): it walks the stored edges from what the call names, reads only the
-records that the answer can need, and runs the same renderer over them, so the
-answer is the one a full read gives. A store in which two repositories share a
-commit is read whole, except for the two tools of the explorer. One read of more than 50,000 records runs at a time.
-What the freshness stamp reads is kept until the next write, so a burst of
-`search_code` calls reads it once. `symbol_context` and `failure_history` read
-the corpus that `eg query context` and `eg query failures` read by default, one
-version per live ID at `HEAD` (issue #756).
+On a Sprite, `eg serve` holds the task `eg-serve` while a feed run or a call past one second
+runs, so the Sprite never pauses mid-work; a host without `/.sprite/api.sock` holds
+nothing. SIGTERM and Ctrl-C stop it cleanly (exit 0) after a drain of 5 seconds. It logs its
+start, its stop and the reason to stderr as `service_start`, `service_stopping` and
+`service_stop`, and the start line says how the last run ended (`last_run`). `eg serve` and
+`eg mcp` run each tool call on the blocking thread pool, at most four at once
+(`MAX_CONCURRENT_TOOL_CALLS`), so a slow call never stops `/health` or another request. On
+x86-64 Linux the binaries return freed memory to the system while idle (ADR 0022). See
+`docs/cli/serve.md`.
 
 A handle to deleted code is a miss in `eg query context`, `eg query failures`
 and those two tools, and the refusal says so: `error.deleted` has one row per

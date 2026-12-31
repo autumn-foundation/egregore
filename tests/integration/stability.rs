@@ -582,35 +582,6 @@ fn real_scan_sees_the_trait_file_as_abstract_and_stable() {
     );
 }
 
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn cli_data_dir_matches_graph_answer() {
-    let (temp, path) = write_graph(&seed());
-    let data_dir = temp.path().join("store");
-    Command::cargo_bin("eg")
-        .expect("eg binary")
-        .arg("ingest")
-        .arg(&path)
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success();
-    let (code, from_graph) = cli(&path, &[]);
-    assert_eq!(code, 0, "{from_graph}");
-    let output = Command::cargo_bin("eg")
-        .expect("eg binary")
-        .args(["query", "stability", "--data-dir"])
-        .arg(&data_dir)
-        .output()
-        .expect("run eg");
-    assert_eq!(output.status.code(), Some(0));
-    assert_eq!(
-        String::from_utf8(output.stdout).unwrap(),
-        from_graph,
-        "--graph and --data-dir must agree byte for byte"
-    );
-}
-
 /// Codex P2 on #657: a `use` inside an inline `#[cfg(test)] mod tests` mints
 /// a file-level `IMPORTS` edge whose source is the production **File**. By
 /// default it must not count; a production `use` of the same module must.

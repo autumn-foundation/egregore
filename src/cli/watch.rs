@@ -8,7 +8,6 @@ pub(crate) fn watch_cmd(
     codex_dir: Option<&Path>,
     claude_dir: Option<&Path>,
     poll_interval: u64,
-    embed: bool,
 ) -> Result<()> {
     let home = crate::watch::get_home_dir();
 
@@ -60,7 +59,6 @@ pub(crate) fn watch_cmd(
         resolved_codex,
         resolved_claude,
         std::time::Duration::from_secs(poll_interval),
-        embed,
         None,
     )?;
 

@@ -6,7 +6,7 @@
 //! reciprocal rank over the recalled memory.
 //!
 //! This module does not introduce a new embedding provider, ranking algorithm,
-//! graph domain, schema field, daemon verb, or MCP tool. It consumes the
+//! graph domain, schema field, MCP tool, or MCP tool. It consumes the
 //! existing semantic ingest/query machinery only, narrowed to agent-memory
 //! observation-class hits.
 

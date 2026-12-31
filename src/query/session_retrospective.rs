@@ -146,7 +146,7 @@ pub struct SessionRetrospective<'a> {
 
 /// A record counts as verification evidence only when it is BOTH a
 /// verification-domain node kind and carries a verification-domain record ID:
-/// the embedded ingest path does not run the daemon's validator, so kind or ID
+/// the embedded ingest path does not run the write path's validator, so kind or ID
 /// alone is not sufficient.
 fn is_verification_evidence(record: &GraphRecord) -> bool {
     super::trust::is_verification_domain_record(record)

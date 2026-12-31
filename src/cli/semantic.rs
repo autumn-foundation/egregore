@@ -1,270 +1,25 @@
 #[cfg_attr(not(feature = "embeddings"), allow(unused_imports))]
 use super::*;
 
-/// Embeds a natural-language query into a dense vector using the default local
-/// model. Shared by the embedded and daemon-backed semantic search paths so
-/// both produce identical query vectors (and therefore identical rankings).
-///
-/// The model is loaded from the local Hugging Face cache; no remote embedding
-/// service is contacted at query time.
+/// Refuses `--embed-model` with another model than the one that makes the
+/// vectors: two models do not share a space, so no ranking compares them.
 #[cfg(feature = "embeddings")]
-pub(crate) fn embed_query_text(query: &str) -> Result<Vec<f32>> {
-    use crate::embeddings::{
-        DEFAULT_EMBEDDING_MODEL_ARCHITECTURE, DEFAULT_EMBEDDING_MODEL_NAME, aletheia_embeddings,
+fn check_embed_model(asked: Option<&str>) -> Result<()> {
+    let own = crate::code_search::MODEL_NAME;
+    let Some(asked) = asked.filter(|asked| *asked != own) else {
+        return Ok(());
     };
-
-    let embedder = aletheia_embeddings::EmbedderBuilder::new()
-        .model_architecture(DEFAULT_EMBEDDING_MODEL_ARCHITECTURE)
-        .model_id(Some(DEFAULT_EMBEDDING_MODEL_NAME))
-        .revision(crate::reembed::cached_hub_revision(DEFAULT_EMBEDDING_MODEL_NAME).as_deref())
-        .from_pretrained_hf()
-        .context("failed to load embedding model")?;
-
-    let rt =
-        crate::runtime_bridge::BlockingRuntime::new().context("failed to create tokio runtime")?;
-    let embed_data = rt
-        .block_on(aletheia_embeddings::embed_query(&[query], &embedder, None))
-        .context("failed to embed query")?;
-
-    aletheia_embeddings::embed_data_to_dense_iter(embed_data, Some(1))
-        .next()
-        .context("no embedding returned for query")?
-        .context("embedding result was not dense")
-        .map(|dense| dense.embedding)
-}
-
-/// Which model vectorizes the query text for `eg query semantic`.
-///
-/// `Default` preserves the historical behavior (the built-in model); `Custom`
-/// (issue #167) resolves a `--embed-model` argument — a local directory or a
-/// Hugging Face id from the local cache only — loads it, and derives the same
-/// complete identity `eg re-embed` persists, so the #104 gate compares the
-/// store against the model that actually produced the query vector.
-#[cfg(feature = "embeddings")]
-enum QueryEmbedder {
-    Default,
-    Custom {
-        resolved: crate::reembed::ResolvedLocalModel,
-        /// Loaded lazily via [`QueryEmbedder::load`], AFTER the
-        /// declared-identity compatibility gate passes — loading a BERT model
-        /// is expensive, and a refused query should never pay it.
-        embedder: Option<crate::embeddings::aletheia_embeddings::Embedder>,
-    },
-}
-
-#[cfg(feature = "embeddings")]
-impl QueryEmbedder {
-    /// Resolves `--embed-model`: the model must already be available locally
-    /// (never downloaded). A missing model refuses with the stable exit-12
-    /// envelope, before any store I/O beyond the open.
-    ///
-    /// This does NOT load the model weights — see [`QueryEmbedder::load`].
-    /// The declared-identity compatibility gate runs on the cheap config
-    /// read; only a query that passes the gate pays for the load.
-    fn custom(raw: &str) -> Result<Self> {
-        use crate::reembed::{self, ReembedError};
-
-        // Naming the built-in model explicitly is the built-in model: it must
-        // declare the SAME identity a default `--embed` write records, or a
-        // store built with no override would refuse its own model by name.
-        if reembed::is_builtin_model_spec(raw) {
-            return Ok(Self::Default);
+    let message = format!("the search by meaning has one model, {own}");
+    let envelope = serde_json::json!({
+        "ok": false,
+        "error": {
+            "code": "embedding_model_not_supported",
+            "embed_model": crate::embeddings::bounded_identity_field(asked),
+            "message": message,
         }
-        let spec = reembed::resolve_model_spec(raw);
-        let resolved = match reembed::ensure_model_available_locally(&spec) {
-            Ok(resolved) => resolved,
-            Err(ReembedError::ModelUnavailableLocally {
-                spec,
-                checked,
-                missing,
-            }) => {
-                let envelope = reembed::model_unavailable_envelope(&spec, &checked, &missing);
-                println!(
-                    "{}",
-                    serde_json::to_string(&envelope).unwrap_or_else(|_| "{}".to_owned())
-                );
-                std::process::exit(reembed::REEMBED_MODEL_UNAVAILABLE_EXIT_CODE);
-            }
-            Err(error) => {
-                return Err(anyhow::Error::new(error).context("failed to resolve --embed-model"));
-            }
-        };
-        Ok(Self::Custom {
-            resolved,
-            embedder: None,
-        })
-    }
-
-    /// Loads the model weights. Called after the declared-identity
-    /// compatibility gate passes; a refused query never reaches this.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the model weights fail to load.
-    fn load(&mut self) -> Result<()> {
-        if let Self::Custom { resolved, embedder } = self
-            && embedder.is_none()
-        {
-            let loaded = crate::reembed::load_embedder(resolved).map_err(|error| {
-                anyhow::Error::new(error).context("failed to load --embed-model")
-            })?;
-            *embedder = Some(loaded);
-        }
-        Ok(())
-    }
-
-    /// The query-side identity at the model's declared dimension — the
-    /// pre-load gate input. The measured vector length replaces the dimension
-    /// once a vector exists, mirroring [`embed_query_checked`]'s
-    /// declare-then-measure discipline.
-    fn declared_identity(&self) -> Result<crate::ir::EmbeddingModel> {
-        match self {
-            Self::Default => Ok(crate::embeddings::default_embedding_model_identity(
-                crate::embeddings::DEFAULT_EMBEDDING_MODEL_DIMENSIONS,
-            )),
-            Self::Custom { resolved, .. } => {
-                let dim = crate::reembed::declared_model_dim(resolved).map_err(|error| {
-                    anyhow::Error::new(error).context("failed to read --embed-model config")
-                })?;
-                Ok(crate::reembed::target_model_identity(resolved, dim))
-            }
-        }
-    }
-
-    /// The query-side identity at the measured dimension of an embedded query
-    /// vector — the post-load gate input and the provenance identity.
-    fn measured_identity(&self, dim: usize) -> crate::ir::EmbeddingModel {
-        match self {
-            Self::Default => crate::embeddings::default_embedding_model_identity(dim),
-            Self::Custom { resolved, .. } => crate::reembed::target_model_identity(resolved, dim),
-        }
-    }
-
-    /// Embeds the query text with the resolved model. The embedder must have
-    /// been loaded via [`QueryEmbedder::load`] first.
-    fn embed(&self, query: &str) -> Result<Vec<f32>> {
-        match self {
-            Self::Default => embed_query_text(query),
-            Self::Custom {
-                embedder: Some(embedder),
-                ..
-            } => meaning::embed_with(embedder, query),
-            Self::Custom { embedder: None, .. } => {
-                anyhow::bail!("--embed-model was not loaded before embedding")
-            }
-        }
-    }
-}
-
-/// Refuses a semantic query whose embedder does not share the store's vector
-/// space (issue #104).
-///
-/// Runs BEFORE the query is embedded, so an incompatible store costs an operator
-/// a refusal rather than a model load.
-///
-/// On a refusal this prints the stable machine-readable envelope on stdout, a
-/// one-line human summary on stderr, and exits with the verdict's distinct
-/// nonzero code. It never returns a ranked result list.
-///
-/// Otherwise it returns the verdict, which is one of the two non-refusal cases:
-/// [`crate::embeddings::IndexCompatibility::Compatible`], or `IndexAbsent` for a
-/// store that was never `--embed`ed and so has nothing to be incompatible with.
-/// `IndexAbsent` is returned rather than handled here because each lane words its
-/// own no-index outcome; the caller MUST handle it before searching, since a
-/// vector search against a store with no index surfaces an opaque engine error
-/// instead of the documented no-embeddings outcome.
-///
-/// A store whose index EXISTS on disk but was skipped at load is refused here
-/// (`semantic_index_unreadable`, exit `11`) rather than returned as
-/// `IndexAbsent` — issue #489: since `AletheiaDB` 0.2.0 skips a corrupted vector
-/// index instead of failing the load, "absent" and "damaged" reach this gate
-/// looking identical through the engine handle, and reporting the second as the
-/// first would answer a data-loss condition with "you never ran `--embed`".
-///
-/// The comparison is the whole point of the gate: the semantic index stores only
-/// vectors plus a dimension, and two different models can share a dimension, so
-/// a dimension check alone lets a model swap, cache change, or version bump
-/// produce a cosine ranking computed across incompatible vector spaces and
-/// return it as a confident answer.
-#[cfg(feature = "embeddings")]
-pub(crate) fn enforce_index_compatibility(
-    vectors: &meaning::Vectors,
-    records: &[GraphRecord],
-) -> Result<crate::embeddings::IndexCompatibility> {
-    enforce_index_compatibility_with(vectors, records, &vectors.query_identity(None)?)
-}
-
-/// [`enforce_index_compatibility`] against an explicit query-side identity
-/// (issue #167): `--embed-model` queries gate on the custom model's identity,
-/// not the built-in default's, so a store re-embedded under model B answers a
-/// `--embed-model <B>` query and still refuses the default-model query.
-#[cfg(feature = "embeddings")]
-pub(crate) fn enforce_index_compatibility_with(
-    vectors: &meaning::Vectors,
-    records: &[GraphRecord],
-    query_identity: &crate::ir::EmbeddingModel,
-) -> Result<crate::embeddings::IndexCompatibility> {
-    let verdict = crate::embeddings::classify_index_compatibility(
-        &vectors.state(),
-        &vectors.identities(records)?,
-        query_identity,
-    );
-    refuse_verdict(&verdict)?;
-    Ok(verdict)
-}
-
-/// Prints and exits on a refusing verdict; returns `Ok(())` for a non-refusal.
-///
-/// The `Result` is a serialization-failure channel only.
-#[cfg(feature = "embeddings")]
-fn refuse_verdict(verdict: &crate::embeddings::IndexCompatibility) -> Result<()> {
-    if let Some(exit_code) = print_refusal(verdict)? {
-        std::process::exit(exit_code);
-    }
-    Ok(())
-}
-
-/// Prints a refusing verdict's envelope + stderr line and returns its exit
-/// code, WITHOUT exiting; `None` for a non-refusal.
-///
-/// The non-exiting half of [`refuse_verdict`], for callers that must release
-/// resources (the transaction-time lane's throwaway store copy) before the
-/// process ends — `std::process::exit` runs no destructors.
-#[cfg(feature = "embeddings")]
-fn print_refusal(verdict: &crate::embeddings::IndexCompatibility) -> Result<Option<i32>> {
-    let (Some(envelope), Some(exit_code)) = (verdict.to_error_envelope(), verdict.exit_code())
-    else {
-        return Ok(None);
-    };
+    });
     println!("{}", serde_json::to_string(&envelope)?);
-    eprintln!("semantic query refused: {}", verdict.message());
-    Ok(Some(exit_code))
-}
-
-/// Embeds the query text, then re-checks the ACTUAL vector length against the
-/// index (issue #104).
-///
-/// [`enforce_index_compatibility`] runs before the model loads and can therefore
-/// only compare the embedder's DECLARED dimension constant. The vector the model
-/// actually returns is the ground truth, and the two could disagree if the
-/// resolved weights ever differ from the constant — so the real length is
-/// verified here, once, before it is used to rank anything. Cheap (one integer
-/// comparison) and fail-closed: a disagreement refuses with the same stable
-/// `embedding_dimension_mismatch` contract rather than ranking across spaces.
-#[cfg(feature = "embeddings")]
-pub(crate) fn embed_query_checked(
-    query: &str,
-    vectors: &meaning::Vectors,
-    records: &[GraphRecord],
-) -> Result<Vec<f32>> {
-    let vector = vectors.embed(query)?;
-    let verdict = crate::embeddings::classify_index_compatibility(
-        &vectors.state(),
-        &vectors.identities(records)?,
-        &vectors.query_identity(Some(vector.len()))?,
-    );
-    refuse_verdict(&verdict)?;
-    Ok(vector)
+    anyhow::bail!("{message}")
 }
 
 /// Applies subsystem-path scoping (issue #198), then deterministic ranking, then
@@ -295,7 +50,7 @@ pub(crate) fn scope_and_rank_semantic_matches(
     // Single definition of the semantic total order (issue #199): the adapter
     // already sorted the pool, and the `--under` retain above preserves that
     // order, so this re-sort is belt-and-braces before the truncation boundary.
-    matches.sort_by(crate::adapters::compare_semantic_matches);
+    matches.sort_by(meaning::compare_semantic_matches);
     // Return the scoped candidate count BEFORE truncation (issue #263): the
     // abstention verdict reports `total_candidates` over the full pool, not
     // the `--limit` window.
@@ -342,19 +97,7 @@ pub(crate) const fn classify_empty_semantic_result(
     }
 }
 
-/// Stable diagnostic code for a store that carries no semantic vector index at
-/// all — it was never ingested with `--embed` (issue #104).
-///
-/// Distinct from [`SEMANTIC_NO_MATCHES_CODE`]: "never embedded" and "embedded
-/// but nothing matched" are different operator problems, and an agent must be
-/// able to tell them apart. Both keep exit `2`, so the documented exit-code
-/// contract is unchanged — the codes ride the stderr line because `eg query`
-/// lanes leave stdout empty on exit `2`.
-#[cfg(feature = "embeddings")]
-pub(crate) const SEMANTIC_INDEX_ABSENT_CODE: &str = "semantic_index_absent";
-
-/// Stable diagnostic code for a store whose vector index exists but returned no
-/// match for this query.
+/// The code when no code matched the query.
 #[cfg(feature = "embeddings")]
 pub(crate) const SEMANTIC_NO_MATCHES_CODE: &str = "no_semantic_matches";
 
@@ -363,35 +106,9 @@ pub(crate) const SEMANTIC_NO_MATCHES_CODE: &str = "no_semantic_matches";
 #[cfg(feature = "embeddings")]
 pub(crate) const SEMANTIC_SCOPED_NO_MATCH_CODE: &str = "scoped_no_match";
 
-/// Reports the empty-result outcome of `eg query semantic` and exits `2`.
-///
-/// Shared by the two places an empty result is decided — the pre-search
-/// no-vector-index gate (issue #104) and the post-filter empty match set (issue
-/// #198) — so both emit exactly the same documented wording for the same
-/// classified outcome. `index_absent` distinguishes "this store was never
-/// `--embed`ed" from "the index exists but nothing matched"; the two share exit
-/// `2` but carry distinct stable codes.
+/// Prints why the answer is empty, and gives the exit code.
 #[cfg(feature = "embeddings")]
-fn report_empty_semantic_result(
-    under_prefix: Option<&str>,
-    index_has_hits: bool,
-    index_absent: bool,
-) -> ! {
-    std::process::exit(print_empty_semantic_result(
-        under_prefix,
-        index_has_hits,
-        index_absent,
-    ));
-}
-
-/// Prints the classified empty-result line and returns its exit code (`2`)
-/// WITHOUT exiting — the non-exiting half of [`report_empty_semantic_result`].
-#[cfg(feature = "embeddings")]
-fn print_empty_semantic_result(
-    under_prefix: Option<&str>,
-    index_has_hits: bool,
-    index_absent: bool,
-) -> i32 {
+fn print_empty_semantic_result(under_prefix: Option<&str>, index_has_hits: bool) -> i32 {
     match classify_empty_semantic_result(under_prefix, index_has_hits) {
         EmptySemanticOutcome::ScopedNoMatch => {
             let prefix = under_prefix.unwrap_or_default();
@@ -400,13 +117,8 @@ fn print_empty_semantic_result(
             );
         }
         EmptySemanticOutcome::NoSemanticIndex => {
-            let code = if index_absent {
-                SEMANTIC_INDEX_ABSENT_CODE
-            } else {
-                SEMANTIC_NO_MATCHES_CODE
-            };
             eprintln!(
-                "{code}: no results — store may not have embeddings (re-run ingest with --embed)"
+                "{SEMANTIC_NO_MATCHES_CODE}: no results — the store has no code that matches"
             );
         }
     }
@@ -483,6 +195,7 @@ impl PrintText for ConfidenceVerdictLine<'_> {
 }
 
 /// The prefix of `--under` without its last slashes. An empty one ends the command.
+#[cfg(feature = "embeddings")]
 fn under_prefix_or_exit(raw: &str) -> Result<&str> {
     let normalized = raw.trim_end_matches('/');
     if normalized.is_empty() {
@@ -525,19 +238,7 @@ pub(crate) fn query_semantic(
     // trailing slash itself; the empty check is all that remains here.
     let under_prefix = under.map(under_prefix_or_exit).transpose()?;
 
-    if let Some(raw) = tx_as_of
-        && !super::engine_write::is_new(data_dir)
-    {
-        let lane = SemanticLane {
-            query,
-            limit,
-            repo,
-            under_prefix,
-            format,
-        };
-        return query_semantic_as_of(&lane, data_dir, embed_model, raw);
-    }
-
+    check_embed_model(embed_model)?;
     let known = tx_as_of.map(parse_tx_as_of).transpose()?;
     let topic = known.map_or(meaning::Topic::Code, meaning::Topic::CodeKnownAt);
     let vectors = meaning::Vectors::open(data_dir, topic)?;
@@ -550,63 +251,8 @@ pub(crate) fn query_semantic(
     let index = query::RepositoryIndex::build(&records);
     let selected = resolve_repo_scope(&index, repo);
 
-    // Issue #167: which model vectorizes the query text. The default preserves
-    // historical behavior; `--embed-model` resolves a local directory or a
-    // locally-cached Hugging Face id — never downloaded; a missing model
-    // refuses with the stable exit-12 envelope — and gates the store against
-    // that model's complete identity. The weights load only after the gate
-    // below passes, so a refused query never pays for it.
-    let mut query_embedder = match embed_model {
-        Some(raw) if vectors.is_own_model(raw) => QueryEmbedder::Default,
-        Some(raw) => QueryEmbedder::custom(raw)?,
-        None => QueryEmbedder::Default,
-    };
-    let is_default = matches!(query_embedder, QueryEmbedder::Default);
-    let query_identity = if is_default {
-        vectors.query_identity(None)?
-    } else {
-        query_embedder.declared_identity()?
-    };
+    let query_vector = vectors.embed(query)?;
 
-    // Vector-space compatibility gate (issue #104), before the model weights
-    // are loaded. A store with no vector index at all is not an identity
-    // failure: report the documented no-embeddings outcome here rather than
-    // letting the vector search below surface an opaque engine error at
-    // exit 1.
-    if enforce_index_compatibility_with(&vectors, &records, &query_identity)?
-        == crate::embeddings::IndexCompatibility::IndexAbsent
-    {
-        // Issue #243: even a never-embedded store gets a provenance envelope —
-        // the answer still names the query model and the absent index, with the
-        // absent-marker fingerprint. Built before the model is loaded, exactly
-        // like the gate above.
-        let indexed = vectors.identities(&records)?;
-        let provenance = crate::embeddings::embedding_provenance(&query_identity, &indexed);
-        print_embedding_provenance(format, &provenance)?;
-        report_empty_semantic_result(under_prefix, false, true);
-    }
-
-    // Embed the query text, then re-check the ACTUAL vector length against the
-    // index (issue #104's declare-then-measure discipline): the pre-load gate
-    // above can only compare the model's DECLARED dimension; the vector the
-    // model actually returns is the ground truth. The weights load here —
-    // after the gate passed — so a refused query never paid for them.
-    let (query_vector, measured) = if is_default {
-        let vector = vectors.embed(query)?;
-        let identity = vectors.query_identity(Some(vector.len()))?;
-        (vector, identity)
-    } else {
-        query_embedder.load()?;
-        let vector = query_embedder.embed(query)?;
-        let identity = query_embedder.measured_identity(vector.len());
-        (vector, identity)
-    };
-    enforce_index_compatibility_with(&vectors, &records, &measured)?;
-
-    // Issue #243: stamp the embedding-provenance envelope once, before any
-    // rows or verdicts. The query identity is derived from the actual embedded
-    // vector's length — the same derivation the gate above checked — and the
-    // index identity from the store that produced the ranking below.
     if let Some(known) = known {
         if !records
             .iter()
@@ -623,8 +269,9 @@ pub(crate) fn query_semantic(
         let disclosure = crate::embeddings::TxAsOfDisclosure::new(known, 0);
         print_result(&TxAsOfLine { as_of: &disclosure }, format)?;
     }
-    let indexed = vectors.identities(&records)?;
-    let provenance = crate::embeddings::embedding_provenance(&measured, &indexed);
+    // Issue #243: say once, before the rows, which model made the vectors.
+    let model = vectors.identity()?;
+    let provenance = crate::embeddings::embedding_provenance(&model, std::slice::from_ref(&model));
     print_embedding_provenance(format, &provenance)?;
 
     // Over-fetch the whole index, not just `limit` raw hits: the shared vector
@@ -663,7 +310,7 @@ pub(crate) fn query_semantic(
     let total_candidates = scope_and_rank_semantic_matches(&mut matches, under_prefix, limit);
 
     if matches.is_empty() {
-        report_empty_semantic_result(under_prefix, index_has_hits, false);
+        std::process::exit(print_empty_semantic_result(under_prefix, index_has_hits));
     }
 
     // Calibrated confidence verdict (issues #263, #221): stamp the top-level
@@ -673,7 +320,7 @@ pub(crate) fn query_semantic(
     // canonically ordered, so the first row holds the highest score of the
     // full scoped pool (truncation keeps the top).
     let best_score = matches[0].score;
-    let floors = vectors.floors();
+    let floors = meaning::FLOORS;
     let verdict = crate::semantic_confidence::SemanticConfidenceVerdict::judged(
         best_score,
         total_candidates,
@@ -689,17 +336,6 @@ pub(crate) fn query_semantic(
         print_result(&row.judged(floors), format)?;
     }
     Ok(())
-}
-
-/// The caller-facing knobs of one `eg query semantic` answer.
-#[cfg(feature = "embeddings")]
-struct SemanticLane<'a> {
-    query: &'a str,
-    limit: usize,
-    repo: Option<&'a str>,
-    /// Already validated and trailing-slash-normalized.
-    under_prefix: Option<&'a str>,
-    format: OutputFormat,
 }
 
 /// Parses an `--tx-as-of` instant, or prints the stable `invalid_timestamp`
@@ -735,207 +371,6 @@ impl PrintText for TxAsOfLine<'_> {
             self.as_of.tx_as_of, self.as_of.clock, self.as_of.temporal_snapshots
         )
     }
-}
-
-/// `eg query semantic --tx-as-of <instant>`: the semantic lane answered as the
-/// store knew it at a past commit-clock instant.
-///
-/// `AletheiaDB` 0.3.0 rebuilds its temporal vector index from history
-/// (upstream ADR-0063), which is what makes this answerable for an existing
-/// store at all. Enabling that index records a sidecar that every later open
-/// would rebuild, so the lane works on a THROWAWAY COPY of the store: the
-/// operator's data dir is never written. Everything happens inside
-/// [`semantic_as_of_on_copy`], which returns its exit code instead of exiting,
-/// so the copy is always removed — `std::process::exit` runs no destructors.
-#[cfg(feature = "embeddings")]
-fn query_semantic_as_of(
-    lane: &SemanticLane<'_>,
-    data_dir: &Path,
-    embed_model: Option<&str>,
-    raw_tx_as_of: &str,
-) -> Result<()> {
-    let as_of = parse_tx_as_of(raw_tx_as_of)?;
-    validate_existing_embedded_store(data_dir)?;
-
-    // Resolve `--embed-model` BEFORE the copy exists: a missing model refuses
-    // with its own exit-12 envelope from inside the resolver.
-    let mut query_embedder = match embed_model {
-        Some(raw) => QueryEmbedder::custom(raw)?,
-        None => QueryEmbedder::Default,
-    };
-
-    let exit_code = {
-        // Declared before the sink so it is dropped AFTER it.
-        let copy = crate::adapters::read_copy::ReadCopyDir::claim(data_dir)
-            .context("failed to create a temporary store copy")?;
-        let copy_root = copy.path().join("store");
-        crate::adapters::read_copy::copy_store_tree(data_dir, &copy_root).with_context(|| {
-            format!(
-                "failed to copy store {} for a transaction-time read",
-                data_dir.display()
-            )
-        })?;
-        let sink = EmbeddedAletheiaSink::open_unleased_as_of(&copy_root, as_of)
-            .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
-        semantic_as_of_on_copy(lane, &sink, &mut query_embedder, as_of)?
-    };
-    if let Some(code) = exit_code {
-        std::process::exit(code);
-    }
-    Ok(())
-}
-
-/// The body of [`query_semantic_as_of`] over the as-of view of the copy.
-/// Returns `Some(exit_code)` for every non-success outcome, having printed it.
-#[cfg(feature = "embeddings")]
-#[allow(clippy::too_many_lines)] // One linear refusal ladder; splitting it scatters the exit-code contract.
-fn semantic_as_of_on_copy(
-    lane: &SemanticLane<'_>,
-    sink: &EmbeddedAletheiaSink,
-    query_embedder: &mut QueryEmbedder,
-    as_of: chrono::DateTime<chrono::Utc>,
-) -> Result<Option<i32>> {
-    use crate::embeddings::{
-        IndexCompatibility, SEMANTIC_INDEX_ABSENT_AS_OF_CODE,
-        TEMPORAL_INDEX_COVERAGE_EXCEEDED_CODE, TEMPORAL_INDEX_COVERAGE_EXCEEDED_EXIT_CODE,
-        classify_index_compatibility, embedding_provenance, indexed_identities,
-    };
-
-    // The whole record set AS OF the instant: repository attribution and the
-    // recorded embedding-model identity are what the store held then.
-    let records = sink
-        .read_all_records()
-        .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))?;
-    let index = query::RepositoryIndex::build(&records);
-    let selected = match crate::cli::try_resolve_repo_scope(&index, lane.repo) {
-        Ok(selected) => selected,
-        Err(diag) => {
-            eprintln!("{diag}");
-            return Ok(Some(1));
-        }
-    };
-    let query_identity = query_embedder.declared_identity()?;
-
-    // The store as it is NOW must carry a loadable vector index: the temporal
-    // index is rebuilt on top of it. Absent/unreadable keep their current-state
-    // outcomes (exit 2 / exit 11), since that is what is true of the store.
-    let declared_verdict = classify_index_compatibility(
-        &sink.embedding_index_state(),
-        &indexed_identities(&records),
-        &query_identity,
-    );
-    match declared_verdict {
-        IndexCompatibility::IndexAbsent => {
-            let provenance = embedding_provenance(&query_identity, &indexed_identities(&records));
-            print_embedding_provenance(lane.format, &provenance)?;
-            return Ok(Some(print_empty_semantic_result(
-                lane.under_prefix,
-                false,
-                true,
-            )));
-        }
-        IndexCompatibility::IndexUnreadable { .. } => return print_refusal(&declared_verdict),
-        _ => {}
-    }
-
-    // Nothing was embedded yet at the instant: an honest empty answer, worded
-    // distinctly from "this store was never embedded".
-    if !sink.view_has_embedded_nodes() {
-        eprintln!(
-            "{SEMANTIC_INDEX_ABSENT_AS_OF_CODE}: no results — the store held no embedded nodes as of {}",
-            as_of.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
-        );
-        return Ok(Some(2));
-    }
-
-    // Vector-space gate (#104) against the identity recorded AS OF the
-    // instant: a store re-embedded since then answers its past only for the
-    // model that built that past.
-    if let Some(code) = print_refusal(&declared_verdict)? {
-        return Ok(Some(code));
-    }
-
-    let report = sink
-        .enable_temporal_embedding_index()
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-
-    query_embedder.load()?;
-    let query_vector = query_embedder.embed(lane.query)?;
-    let measured = query_embedder.measured_identity(query_vector.len());
-    let verdict = classify_index_compatibility(
-        &sink.embedding_index_state(),
-        &indexed_identities(&records),
-        &measured,
-    );
-    if let Some(code) = print_refusal(&verdict)? {
-        return Ok(Some(code));
-    }
-
-    let disclosure = crate::embeddings::TxAsOfDisclosure::new(as_of, report.snapshots);
-    print_result(&TxAsOfLine { as_of: &disclosure }, lane.format)?;
-    print_embedding_provenance(
-        lane.format,
-        &embedding_provenance(&measured, &indexed_identities(&records)),
-    )?;
-
-    let fetch = records.len().max(lane.limit);
-    let outcome = sink
-        .semantic_search_inner(&query_vector, fetch)
-        .with_context(|| "transaction-time semantic search failed")?;
-
-    // The store held embedded nodes at the instant (checked above), so a
-    // temporal index with no vectors there could not reach that far back —
-    // never report that as "nothing matched".
-    if !outcome.raw_hits {
-        let envelope = serde_json::json!({
-            "ok": false,
-            "error": crate::embeddings::temporal_coverage_exceeded_error(
-                &disclosure.tx_as_of,
-                report.snapshots,
-            ),
-        });
-        println!("{}", serde_json::to_string(&envelope)?);
-        eprintln!(
-            "semantic query refused: {TEMPORAL_INDEX_COVERAGE_EXCEEDED_CODE}: the temporal vector index does not reach {}",
-            disclosure.tx_as_of
-        );
-        return Ok(Some(TEMPORAL_INDEX_COVERAGE_EXCEEDED_EXIT_CODE));
-    }
-
-    let mut matches = outcome.matches;
-    matches.retain(|m| {
-        m.kind
-            .as_deref()
-            .is_some_and(|k| k == "File" || k == "Symbol")
-    });
-    if let Some(repo) = selected.as_deref() {
-        matches.retain(|m| index.owner_of(&m.record_id) == Some(repo));
-    }
-    let total_candidates =
-        scope_and_rank_semantic_matches(&mut matches, lane.under_prefix, lane.limit);
-    if matches.is_empty() {
-        return Ok(Some(print_empty_semantic_result(
-            lane.under_prefix,
-            true,
-            false,
-        )));
-    }
-
-    let best_score = matches[0].score;
-    let verdict = crate::semantic_confidence::SemanticConfidenceVerdict::new(
-        crate::semantic_confidence::SemanticConfidence::of_best(best_score),
-        best_score,
-        total_candidates,
-    );
-    print_semantic_confidence_verdict(lane.format, &verdict)?;
-    let completeness = RowCompleteness::capped(total_candidates, lane.limit);
-    for m in &matches {
-        print_result(
-            &SemanticResult::from_match(m, &index, completeness),
-            lane.format,
-        )?;
-    }
-    Ok(None)
 }
 
 /// One agent-authored memory record recalled by meaning (issue #91).
@@ -1283,53 +718,15 @@ impl PrintText for query::CollapsedMemoryRow {
     }
 }
 
-/// Resolves the requested collapse mode against the store's vector-index
-/// state (issue #163).
-///
-/// `auto` uses embedding-cosine similarity when the store carries a loaded
-/// vector index and degrades to normalized-text equality clustering when the
-/// store was never embedded. A damaged (present-but-unreadable) index is
-/// refused rather than silently degraded over, and a forced
-/// `embedding-cosine` without a loaded index is refused too — both fail closed
-/// in the #104 spirit: never a semantic grouping the store cannot compute.
-#[cfg(feature = "embeddings")]
-fn resolve_collapse_mode(
-    requested: CollapseModeArg,
-    index_state: &crate::embeddings::VectorIndexState,
-) -> Result<query::CollapseMode> {
-    use crate::embeddings::VectorIndexState as IndexState;
-    match requested {
-        CollapseModeArg::Auto => match index_state {
-            IndexState::Loaded { .. } => Ok(query::CollapseMode::EmbeddingCosine),
-            IndexState::Absent => Ok(query::CollapseMode::NormalizedText),
-            IndexState::Unreadable { .. } => anyhow::bail!(
-                "cannot collapse observations: the store's vector index is present but unreadable; \
-                 refusing to degrade over a damaged index (re-ingest with --embed or repair the store)"
-            ),
-        },
-        CollapseModeArg::EmbeddingCosine => match index_state {
-            IndexState::Loaded { .. } => Ok(query::CollapseMode::EmbeddingCosine),
-            IndexState::Absent => anyhow::bail!(
-                "cannot collapse observations with --collapse-mode embedding-cosine: the store has \
-                 no vector index (re-run ingest with --embed)"
-            ),
-            IndexState::Unreadable { .. } => anyhow::bail!(
-                "cannot collapse observations: the store's vector index is present but unreadable"
-            ),
-        },
-        CollapseModeArg::NormalizedText => Ok(query::CollapseMode::NormalizedText),
-    }
-}
-
 /// Resolves the primary cited code target of a memory record (issue #163).
 ///
 /// Considers inline evidence links with relation `OBSERVES` / `MENTIONS_SYMBOL`
 /// plus standalone outgoing edge records with the same labels. Inline links
 /// carrying a `target_record_id` use it directly; triple-only links
 /// (`target_repo_relative_path` + `target_span` + `target_git_commit`, as
-/// stored by CLI ingest which — unlike the daemon — does not canonicalize
+/// stored by CLI ingest which — unlike the write path — does not canonicalize
 /// triples at write time) are resolved against the store's records with the
-/// same matching rule the daemon uses at ingest: node path, commit, and span
+/// same matching rule the write path uses at ingest: node path, commit, and span
 /// must all agree. A triple that resolves to nothing leaves the record
 /// ineligible (fail closed to a singleton cluster), exactly as if it cited no
 /// target. The primary target is the candidate sorting first by (relation,
@@ -1355,10 +752,10 @@ pub(crate) fn primary_cited_target(
             if let Some(target) = link.target_record_id.clone() {
                 targets.push((link.relation.clone(), target, link.as_of_commit.clone()));
             } else if let Some(target) = resolve_triple_target(link, by_id) {
-                // The daemon canonicalizes a resolved triple by writing back
+                // The write path canonicalizes a resolved triple by writing back
                 // only the target record ID; as_of_commit stays as the link
                 // carried it. Mirroring that here keeps a CLI-ingested triple
-                // citation and a daemon-ingested one of the same target on the
+                // citation and an ingested one of the same target on the
                 // same cluster key.
                 targets.push((link.relation.clone(), target, link.as_of_commit.clone()));
             }
@@ -1391,7 +788,7 @@ pub(crate) fn primary_cited_target(
 
 /// Resolves a triple-only evidence link to its target record ID (issue #163).
 ///
-/// Mirrors the daemon's ingest-time triple matching: the target is the node
+/// Mirrors the write path's ingest-time triple matching: the target is the node
 /// whose repository-relative path, temporal git commit, and source span all
 /// agree with the link's triple. Iteration is over the `BTreeMap` (sorted by
 /// record ID) so the first match is deterministic. Returns `None` when any
@@ -1451,7 +848,7 @@ fn emit_collapsed_answer(
             return Ok(());
         }
         eprintln!(
-            "no memory results — nothing in memory is close enough, every hit was filtered, or the store has no embedded memory (an old store gets it from `eg ingest --embed`)"
+            "no memory results — nothing in memory is close enough, or every hit was filtered"
         );
         std::process::exit(2);
     }
@@ -1764,9 +1161,12 @@ pub(crate) fn query_semantic_memory(
         CollapseModeArg::EmbeddingCosine => "embedding-cosine",
         CollapseModeArg::NormalizedText => "normalized-text",
     });
-    let collapse_mode_resolved = collapse_mode_requested
-        .map(|_| resolve_collapse_mode(collapse_mode, &vectors.state()))
-        .transpose()?;
+    let collapse_mode_resolved = collapse_mode_requested.map(|_| match collapse_mode {
+        CollapseModeArg::Auto | CollapseModeArg::EmbeddingCosine => {
+            query::CollapseMode::EmbeddingCosine
+        }
+        CollapseModeArg::NormalizedText => query::CollapseMode::NormalizedText,
+    });
 
     // Memory recall reads the SAME shared vector index code search does, so it
     // carries the same cross-vector-space hazard and the same gate (issue #104).
@@ -1791,17 +1191,7 @@ pub(crate) fn query_semantic_memory(
             include_retired,
         );
     }
-    let index_absent = enforce_index_compatibility(&vectors, &records)?
-        == crate::embeddings::IndexCompatibility::IndexAbsent;
-    // Without `--collapse` a missing index is a no-result exit 2, as before.
-    if index_absent {
-        eprintln!(
-            "no memory results — nothing in memory is close enough, every hit was filtered, or the store has no embedded memory (an old store gets it from `eg ingest --embed`)"
-        );
-        std::process::exit(2);
-    }
-
-    let query_vector = embed_query_checked(query, &vectors, &records)?;
+    let query_vector = vectors.embed(query)?;
 
     // Author selector for recalled observations (issue #195). Inactive by
     // default: recall without `--agent` / `--not-agent` is unchanged.
@@ -2049,8 +1439,7 @@ pub(crate) fn query_semantic_memory(
                 confidence_raw: row.confidence.map(str::to_owned),
                 confidence: row.confidence.and_then(|value| value.parse::<f32>().ok()),
                 observed_at: row.observed_at.map(str::to_owned),
-                // Embedding mode reuses stored vectors (no re-embedding); a
-                // missing vector fails closed to singleton behavior.
+                // A missing vector fails closed to singleton behavior.
                 vector: if fetch_vectors {
                     vectors.vector_of(record)?
                 } else {
@@ -2096,7 +1485,7 @@ pub(crate) fn query_semantic_memory(
             return Ok(());
         }
         eprintln!(
-            "no memory results — nothing in memory is close enough, every hit was filtered, or the store has no embedded memory (an old store gets it from `eg ingest --embed`)"
+            "no memory results — nothing in memory is close enough, or every hit was filtered"
         );
         std::process::exit(2);
     }
@@ -2107,308 +1496,6 @@ pub(crate) fn query_semantic_memory(
 
     for diag in &excluded_recall_diagnostics {
         print_result(diag, format)?;
-    }
-    Ok(())
-}
-
-/// Semantic similarity search routed through the running daemon (issue #59).
-///
-/// Connects to the daemon first (so a missing or stale daemon fails fast,
-/// before the model is loaded), embeds the query locally (the built-in model,
-/// or `--embed-model`), then dispatches the `semantic_search` verb with the
-/// vector AND the embedder's identity. The daemon applies the same #104
-/// vector-space gate the embedded lane applies and answers a refusal with the
-/// embedded lane's own refusal object, which is printed here with the same
-/// exit code — so `--daemon` is never a way around the gate. `--tx-as-of`
-/// rides along as `as_of.transaction_time` (#59/#53). Results are the same
-/// retrieval-lead rows the embedded path emits; the daemon owns the shared
-/// store, token, and snapshot.
-#[cfg(feature = "embeddings")]
-#[allow(clippy::too_many_lines)] // One linear transport ladder; splitting it scatters the exit-code contract.
-pub(crate) fn query_semantic_via_daemon(
-    query: &str,
-    data_dir: &Path,
-    limit: usize,
-    repo: Option<&str>,
-    format: OutputFormat,
-    embed_model: Option<&str>,
-    tx_as_of: Option<&str>,
-) -> Result<()> {
-    // A malformed instant fails before any daemon or model I/O, exactly like
-    // the local lane.
-    let as_of = tx_as_of.map(parse_tx_as_of).transpose()?;
-
-    let client = DaemonClient::from_data_dir(data_dir)
-        .with_context(|| format!("failed to connect to daemon at {}", data_dir.display()))?;
-
-    let mut query_embedder = match embed_model {
-        Some(raw) => QueryEmbedder::custom(raw)?,
-        None => QueryEmbedder::Default,
-    };
-    // A store with no vector index refuses every query vector, so answer it
-    // before the model loads: a load costs seconds, and with an empty model
-    // cache it downloads the model. The answer is the embedded lane's, from
-    // the identity the embedder declares before a load. With `--repo` or
-    // `--tx-as-of` the daemon checks other things first (an unknown
-    // selector, an encrypted store), so the verb decides those.
-    if repo.is_none()
-        && as_of.is_none()
-        && let crate::daemon::SemanticIndexProbe::Absent(rejection) =
-            client.semantic_index_probe()?
-    {
-        let declared = query_embedder.declared_identity()?;
-        if let Some(code) = report_daemon_semantic_rejection(&rejection, &declared, None, format)? {
-            std::process::exit(code);
-        }
-    }
-    query_embedder.load()?;
-    let query_vector = query_embedder.embed(query)?;
-    // Issue #243 / #104: the identity of the embedder that actually produced
-    // the vector — the measured width, exactly as on the embedded lane. The
-    // daemon gates on it and stamps it into the provenance envelope.
-    let query_identity = query_embedder.measured_identity(query_vector.len());
-    let mut params = serde_json::json!({
-        "query_vector": query_vector,
-        "limit": limit as u64,
-        "query_identity": query_identity,
-    });
-    if let Some(repo) = repo {
-        params["repo"] = serde_json::json!(repo);
-    }
-    let as_of_selector = as_of.map(|instant| {
-        serde_json::json!({
-            "transaction_time": crate::embeddings::format_tx_as_of(instant),
-        })
-    });
-    // Issue #243: fetch the raw result object (not just the records) so the
-    // answer carries the same embedding-provenance envelope the embedded lane
-    // stamps. The daemon builds the envelope from the same store/index that
-    // produced the ranking, so MCP consumers of this verb inherit it too.
-    let result = match client.query_verb_raw_with_budget(
-        "semantic_search",
-        &params,
-        as_of_selector.as_ref(),
-        as_of.map(|_| crate::daemon::SEMANTIC_AS_OF_BUDGET_MS),
-    ) {
-        Ok(result) => result,
-        Err(error) => {
-            if let Some(rejection) = error.downcast_ref::<crate::daemon::DaemonQueryRejection>()
-                && let Some(code) = report_daemon_semantic_rejection(
-                    rejection,
-                    &query_identity,
-                    as_of.map(crate::embeddings::format_tx_as_of).as_deref(),
-                    format,
-                )?
-            {
-                std::process::exit(code);
-            }
-            return Err(surface_daemon_selector_rejection(error, repo));
-        }
-    };
-
-    // A transaction-time answer leads with its disclosure, exactly as on the
-    // local lane (typed round-trip keeps the field order byte-identical).
-    if as_of.is_some() {
-        let disclosure: crate::embeddings::TxAsOfDisclosure = serde_json::from_value(
-            result.get("tx_as_of").cloned().unwrap_or_default(),
-        )
-        .context("daemon semantic_search as-of result is missing its tx_as_of disclosure")?;
-        print_result(&TxAsOfLine { as_of: &disclosure }, format)?;
-    }
-
-    // Deserialize into the typed envelope and re-serialize through the shared
-    // printer: a raw JSON round-trip would reorder the fields (serde_json maps
-    // sort keys), breaking byte parity with the embedded lane.
-    let provenance: crate::embeddings::EmbeddingProvenance = serde_json::from_value(
-        result
-            .get("embedding_provenance")
-            .cloned()
-            .unwrap_or_default(),
-    )
-    .context("daemon semantic_search result is missing its embedding_provenance envelope")?;
-    print_embedding_provenance(format, &provenance)?;
-
-    let records: Vec<serde_json::Value> =
-        serde_json::from_value(result.get("records").cloned().unwrap_or_default())
-            .context("daemon semantic_search result has no records array")?;
-
-    if records.is_empty() {
-        eprintln!("no results — store may not have embeddings (re-run ingest with --embed)");
-        std::process::exit(2);
-    }
-
-    // Confidence verdict (issue #221): the daemon stamps the answer-level
-    // verdict itself; forward it through the typed struct so the JSON field
-    // order matches the embedded lane byte-for-byte. Rows below the confident
-    // threshold are still returned — flagged per-row as weak leads — never
-    // dropped.
-    let verdict = if let Some(value) = result.get("confidence") {
-        serde_json::from_value::<crate::semantic_confidence::SemanticConfidenceVerdict>(
-            value.clone(),
-        )
-        .context("daemon semantic_search result has a malformed confidence verdict")?
-    } else {
-        // Daemon predates issue #221: derive the verdict client-side from
-        // the returned rows. Confidence is a pure function of score, so
-        // the verdict is exact; total_candidates covers only the returned
-        // window because the old daemon does not report the pre-limit pool.
-        // The f64->f32 cast is safe: scores are cosine similarities in
-        // [0,1], and the precision loss is negligible for a threshold
-        // comparison.
-        #[allow(clippy::cast_possible_truncation)]
-        let best_score = records[0]
-            .get("score")
-            .and_then(serde_json::Value::as_f64)
-            .unwrap_or(0.0) as f32;
-        crate::semantic_confidence::SemanticConfidenceVerdict::new(
-            crate::semantic_confidence::SemanticConfidence::of_best(best_score),
-            best_score,
-            records.len(),
-        )
-    };
-    print_semantic_confidence_verdict(format, &verdict)?;
-
-    // Issue #121: the daemon reports the pre-truncate pool in the page
-    // envelope; stamp every row so the --daemon answer carries the same
-    // completeness signal as the embedded lane. A daemon predating the signal
-    // reports nothing — then the rows carry no stamp rather than a guess.
-    let completeness =
-        RowCompleteness::from_daemon_page(result.get("page").unwrap_or(&serde_json::Value::Null));
-    for rec in &records {
-        let mut stamped = rec.clone();
-        if let Some(completeness) = completeness {
-            stamp_json_row(&mut stamped, completeness);
-        }
-        print_daemon_semantic_record(&stamped, format)?;
-    }
-    Ok(())
-}
-
-/// Renders a `semantic_search` rejection the way the local lane renders the
-/// same outcome, returning the exit code — or `None` for a rejection that is
-/// not a semantic outcome (selector errors, transport failures), which the
-/// caller surfaces as an error.
-///
-/// - `missing_semantic_index`: provenance (query model, absent index) then the
-///   exit-2 no-embeddings line.
-/// - `semantic_index_absent_as_of`: the exit-2 coded stderr line.
-/// - every #104 refusal, `semantic_index_unreadable`, and
-///   `temporal_index_coverage_exceeded`: the daemon's `error.details` IS the
-///   local lane's refusal object, printed verbatim on stdout with the local
-///   lane's exit code.
-#[cfg(feature = "embeddings")]
-fn report_daemon_semantic_rejection(
-    rejection: &crate::daemon::DaemonQueryRejection,
-    query_identity: &crate::ir::EmbeddingModel,
-    tx_as_of: Option<&str>,
-    format: OutputFormat,
-) -> Result<Option<i32>> {
-    use crate::embeddings::{
-        SEMANTIC_INDEX_ABSENT_AS_OF_CODE, TEMPORAL_INDEX_COVERAGE_EXCEEDED_CODE,
-        semantic_refusal_exit_code,
-    };
-
-    match rejection.code.as_str() {
-        // A store with no vector index is a no-result answer, not a transport
-        // failure: stamp the envelope (query model from the actual local
-        // embedder, absent index) and exit 2, like the embedded lane.
-        "missing_semantic_index" => {
-            let provenance = crate::embeddings::embedding_provenance(query_identity, &[]);
-            print_embedding_provenance(format, &provenance)?;
-            eprintln!("no results — store may not have embeddings (re-run ingest with --embed)");
-            return Ok(Some(2));
-        }
-        SEMANTIC_INDEX_ABSENT_AS_OF_CODE => {
-            // Worded from the locally parsed instant, byte-identical to the
-            // local lane's line.
-            eprintln!(
-                "{SEMANTIC_INDEX_ABSENT_AS_OF_CODE}: no results — the store held no embedded nodes as of {}",
-                tx_as_of.unwrap_or("the requested instant")
-            );
-            return Ok(Some(2));
-        }
-        _ => {}
-    }
-    let Some(details) = rejection.details.as_ref() else {
-        return Ok(None);
-    };
-    let Some(refusal_code) = details.get("code").and_then(serde_json::Value::as_str) else {
-        return Ok(None);
-    };
-    let Some(exit_code) = semantic_refusal_exit_code(refusal_code) else {
-        return Ok(None);
-    };
-    let envelope = serde_json::json!({ "ok": false, "error": details });
-    println!("{}", serde_json::to_string(&envelope)?);
-    if refusal_code == TEMPORAL_INDEX_COVERAGE_EXCEEDED_CODE {
-        eprintln!(
-            "semantic query refused: {TEMPORAL_INDEX_COVERAGE_EXCEEDED_CODE}: the temporal vector index does not reach {}",
-            tx_as_of.unwrap_or("the requested instant")
-        );
-    } else {
-        let message = details
-            .get("message")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or(rejection.message.as_str());
-        eprintln!("semantic query refused: {message}");
-    }
-    Ok(Some(exit_code))
-}
-
-/// Prints a daemon semantic result row (`serde_json::Value`) in the requested
-/// format. JSON output forwards the row verbatim; text output renders the
-/// bounded handle fields only.
-#[cfg(feature = "embeddings")]
-pub(crate) fn print_daemon_semantic_record(
-    rec: &serde_json::Value,
-    format: OutputFormat,
-) -> Result<()> {
-    // Issue #263: enrich daemon rows client-side with the calibrated
-    // confidence fields. Confidence is a pure function of score, so no daemon
-    // protocol change is needed.
-    // The f64->f32 cast is safe: scores are cosine similarities in [0,1], and
-    // the precision loss is negligible for a threshold comparison.
-    let mut enriched = rec.clone();
-    if let Some(obj) = enriched.as_object_mut() {
-        #[allow(clippy::cast_possible_truncation)]
-        let score = obj
-            .get("score")
-            .and_then(serde_json::Value::as_f64)
-            .unwrap_or(0.0) as f32;
-        obj.insert(
-            "confidence_band".to_string(),
-            serde_json::Value::String(
-                crate::semantic_confidence::ConfidenceBand::of_score(score)
-                    .as_str()
-                    .to_string(),
-            ),
-        );
-        obj.insert(
-            "selection_threshold".to_string(),
-            serde_json::Value::from(crate::semantic_confidence::SEMANTIC_CONFIDENT_THRESHOLD),
-        );
-        obj.insert(
-            "selection_basis".to_string(),
-            serde_json::Value::String(
-                crate::semantic_confidence::SEMANTIC_SELECTION_BASIS.to_string(),
-            ),
-        );
-    }
-    match format {
-        OutputFormat::Json => println!("{}", serde_json::to_string(&enriched)?),
-        OutputFormat::Text => {
-            let record_id = enriched["record_id"].as_str().unwrap_or("(unknown)");
-            let score = enriched["score"].as_f64().unwrap_or(0.0);
-            let path = enriched["repo_relative_path"]
-                .as_str()
-                .unwrap_or("(unknown)");
-            let line = enriched["span"]["start_line"].as_u64();
-            let location = line.map_or_else(
-                || path.to_owned(),
-                |start_line| format!("{path}:{start_line}"),
-            );
-            println!("{record_id} score={score:.4} @ {location}");
-        }
     }
     Ok(())
 }
@@ -2460,14 +1547,7 @@ pub(crate) fn query_semantic_context(
     let index = query::RepositoryIndex::build(&records);
     let selected = resolve_repo_scope(&index, repo);
 
-    // Same shared vector index, same gate (issue #104).
-    if enforce_index_compatibility(&vectors, &records)?
-        == crate::embeddings::IndexCompatibility::IndexAbsent
-    {
-        report_semantic_context_no_match(query, min_score)?;
-    }
-
-    let query_vector = embed_query_checked(query, &vectors, &records)?;
+    let query_vector = vectors.embed(query)?;
 
     // Over-fetch the whole index, not just `limit` raw hits: the shared vector
     // index also embeds agent-memory nodes (issue #91), so a query whose top
@@ -2491,7 +1571,7 @@ pub(crate) fn query_semantic_context(
     // sorted the full pool, and the retains above preserve that order, so this
     // re-sort is belt-and-braces — equal-score ANN rows can never swap
     // positions across runs.
-    matches.sort_by(crate::adapters::compare_semantic_matches);
+    matches.sort_by(meaning::compare_semantic_matches);
     matches.truncate(limit);
 
     let leads: Vec<query::SemanticLead> = matches
@@ -2838,7 +1918,7 @@ mod semantic_contract {
     fn semantic_result_json_contract_all_stable_fields_present() {
         let result = SemanticResult {
             record_id: "codegraph:v1:abc123",
-            name: Some("EmbeddedAletheiaSink::write_record"),
+            name: Some("WriteStore::write"),
             repo_relative_path: Some("src/sink/embedded.rs"),
             score: 0.9231_f32,
             span: Some(full_span()),
@@ -2949,27 +2029,5 @@ mod semantic_contract {
             "text verdict must start with the stable tag, got {text}"
         );
         assert!(!text.contains('\n'), "text verdict must be a single line");
-    }
-}
-
-#[cfg(all(test, feature = "embeddings"))]
-mod query_embedder_identity {
-    use super::*;
-
-    /// `--embed-model <built-in name>` is the built-in model: it declares the
-    /// SAME identity a default `--embed` write records, instead of resolving
-    /// the hub id (which would demand a cached copy and declare a different
-    /// provider and content hash, refusing the store's own model).
-    #[test]
-    fn naming_the_builtin_model_declares_the_builtin_identity() {
-        let embedder = QueryEmbedder::custom(crate::embeddings::DEFAULT_EMBEDDING_MODEL_NAME)
-            .expect("the built-in model never needs local files to resolve");
-        assert!(matches!(embedder, QueryEmbedder::Default));
-        assert_eq!(
-            embedder.declared_identity().expect("declared identity"),
-            crate::embeddings::default_embedding_model_identity(
-                crate::embeddings::DEFAULT_EMBEDDING_MODEL_DIMENSIONS
-            )
-        );
     }
 }

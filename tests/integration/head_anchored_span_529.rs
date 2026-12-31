@@ -6,8 +6,7 @@
 //! line 12 at c2 (ten comment lines inserted above it), and is back on line 2 at
 //! c3 = HEAD. Before the fix the HEAD-anchored corpus kept every version of an ID
 //! that had a HEAD version, and these lanes picked one by record order, so they
-//! cited the c2 span (line 12, a comment line at HEAD). Both transports are
-//! checked, and must agree byte-for-byte.
+//! cited the c2 span (line 12, a comment line at HEAD).
 #![allow(missing_docs)]
 
 use std::{
@@ -50,12 +49,10 @@ const AT_LINE_12: &str = "pub fn helper() -> u32 { 1 }\n//\n//\n//\n//\n//\n//\n
 struct Fixture {
     _dir: tempfile::TempDir,
     graph: String,
-    data_dir: String,
     head: String,
 }
 
-/// Builds the c1/c2/c3 repository, runs `scan-history`, and ingests the graph
-/// into an embedded store.
+/// Builds the c1/c2/c3 repository, and runs `scan-history`.
 fn churny_fixture() -> Fixture {
     let dir = tempfile::tempdir().expect("temp dir");
     let repo = dir.path().join("r");
@@ -78,9 +75,7 @@ fn churny_fixture() -> Fixture {
     }
 
     let graph = dir.path().join("h.jsonl");
-    let data_dir = dir.path().join("st");
     let graph = graph.to_str().expect("utf-8").to_owned();
-    let data_dir = data_dir.to_str().expect("utf-8").to_owned();
     egregore()
         .args([
             "scan-history",
@@ -90,21 +85,9 @@ fn churny_fixture() -> Fixture {
         ])
         .assert()
         .success();
-    egregore()
-        .args([
-            "ingest",
-            &graph,
-            "--adapter",
-            "embedded",
-            "--data-dir",
-            &data_dir,
-        ])
-        .assert()
-        .success();
     Fixture {
         _dir: dir,
         graph,
-        data_dir,
         head,
     }
 }
@@ -144,34 +127,23 @@ fn alpha_citations(stdout: &str) -> Vec<Value> {
 }
 
 fn assert_cites_head_span(lane: &[&str], fixture: &Fixture) {
-    let mut answers = Vec::new();
-    for transport in [
-        ["--graph", fixture.graph.as_str()],
-        ["--data-dir", fixture.data_dir.as_str()],
-    ] {
-        let mut args = lane.to_vec();
-        args.extend(transport);
-        let stdout = run(&args);
-        let first: Value =
-            serde_json::from_str(stdout.lines().next().expect("summary line")).expect("JSON");
-        assert_eq!(first["corpus_mode"], "head_anchored", "{args:?}: {first}");
-        let cites = alpha_citations(&stdout);
-        assert!(!cites.is_empty(), "{args:?} cites no alpha span: {stdout}");
-        for cite in &cites {
-            assert_eq!(
-                cite["span"]["start_line"], 2,
-                "{args:?} cited a non-HEAD alpha span: {cite}"
-            );
-            if let Some(commit) = cite.get("git_commit") {
-                assert_eq!(commit, fixture.head.as_str(), "{args:?}: {cite}");
-            }
+    let mut args = lane.to_vec();
+    args.extend(["--graph", fixture.graph.as_str()]);
+    let stdout = run(&args);
+    let first: Value =
+        serde_json::from_str(stdout.lines().next().expect("summary line")).expect("JSON");
+    assert_eq!(first["corpus_mode"], "head_anchored", "{args:?}: {first}");
+    let cites = alpha_citations(&stdout);
+    assert!(!cites.is_empty(), "{args:?} cites no alpha span: {stdout}");
+    for cite in &cites {
+        assert_eq!(
+            cite["span"]["start_line"], 2,
+            "{args:?} cited a non-HEAD alpha span: {cite}"
+        );
+        if let Some(commit) = cite.get("git_commit") {
+            assert_eq!(commit, fixture.head.as_str(), "{args:?}: {cite}");
         }
-        answers.push(stdout);
     }
-    assert_eq!(
-        answers[0], answers[1],
-        "{lane:?}: --graph and --data-dir answers differ"
-    );
 }
 
 #[test]

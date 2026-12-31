@@ -1,11 +1,11 @@
-# The new store
+# The store
 
 The store of ADR [the-database-is-the-engine](../adr/the-database-is-the-engine.md),
 in `src/engine/store`. [`eg init`](../cli/init.md), `eg refresh`, `eg watch` and `eg serve` make it
 in a new directory. [The extractor](extractor.md) writes code to it, the feeds and `eg ingest`
 write [reports](reports.md), and [the tools](tools.md) and [the lanes of `eg query`](lanes.md) read
-both. A directory that an earlier `eg` made keeps the old layout
-([schema-versioning.md](schema-versioning.md)).
+both. A directory that an `eg`
+from before this store made is refused ([store-upgrade.md](../cli/store-upgrade.md)).
 
 ## What it holds
 
@@ -82,18 +82,18 @@ This table is `rule::choose`, and Verus proves what follows from it
 
 The file `egregore-store` in the directory names the layout (`layout 1`). The
 store opens a new or empty directory, or one with this file. It refuses a store
-of the old layout, so the two never mix.
+of an older layout.
 
 ## The budget
 
 `cargo xtask store` [scans](extractor.md) this repository
 and opens the store in a new process. CI fails past these limits:
 
-| | Limit | Measured 2026-12-27, 4 cores | Old layout, same size |
-|---|---:|---:|---:|
-| Memory at rest | 520 MB | 369 MB | 1,593 MB |
-| Open | 5 s | 1.6 s | 17.3 s |
-| Most memory of a scan | 1,300 MB | 982 MB | 3,400 MB |
+| | Limit | Measured 2026-12-27, 4 cores |
+|---|---:|---:|
+| Memory at rest | 520 MB | 369 MB |
+| Open | 5 s | 1.6 s |
+| Most memory of a scan | 1,300 MB | 982 MB |
 
 The scan had 882 files, 31,768 nodes and 180,290 edges. The repository grows, so
 look at these counts first when a limit is passed. On 2026-12-30 it had 34,643 nodes

@@ -24,8 +24,7 @@ reach_weight(symbol) = max_drift_score(symbol) × transitive_caller_count(symbol
 > the graph, never proof that caller breaks. Absence of drift or of callers is
 > not proof of safety.
 
-> **No `eg` command writes `SemanticDrift` records** (issue #675), with or
-> without `--embed`. The lane answers only over records an external producer
+> **No `eg` command writes `SemanticDrift` records** (issue #675). The lane answers only over records an external producer
 > wrote in the [semantic drift schema](../schema/semantic-drift.md); on any
 > other graph or store it exits 2 with `no_drift`.
 
@@ -133,4 +132,4 @@ order, and across `--graph` vs `--data-dir` for the same records.
   sets; a shared inbound index is the obvious follow-up if they grow.
 - `--repo` scopes drift records, not callers: a cross-repository call edge in a
   shared store still counts toward reach.
-- No `--at`/`--as-of` and no `--daemon` path in this slice.
+- No `--at`/`--as-of` in this slice.

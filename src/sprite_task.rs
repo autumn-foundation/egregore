@@ -1,6 +1,6 @@
 //! A Sprite task that keeps the index Sprite running while it works.
 //!
-//! zerg runs `eg serve` and the daemon on a Sprite per owner (ADR 0008).
+//! zerg runs `eg serve` on a Sprite per owner (ADR 0008).
 //! A Sprite pauses soon after its last inbound request, and a pause
 //! freezes every process on it. A code feed answers its start request at
 //! once and then runs for minutes on its own thread, so the Sprite would
@@ -11,7 +11,7 @@
 //! task, refreshes it each minute with an expiry of five minutes, and
 //! deletes it when the last guard drops. A crash then costs at most five
 //! minutes of compute. Each process keeps its own task name, so a delete
-//! by `eg serve` never ends the hold of the daemon.
+//! by one never ends the hold of another.
 //!
 //! [`Keeper::soon`] makes a guard that is due only after a grace. A quick
 //! request then never calls the Sprite API. [`Keeper::busy`] makes a guard
@@ -33,9 +33,6 @@ pub const SOCKET: &str = "/.sprite/api.sock";
 
 /// The task of `eg serve`.
 pub const SERVE_TASK: &str = "eg-serve";
-
-/// The task of the daemon.
-pub const DAEMON_TASK: &str = "egd";
 
 /// How long a task lives without a refresh, in seconds.
 const EXPIRE_SECS: u64 = 300;

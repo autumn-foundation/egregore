@@ -108,7 +108,7 @@ pub(crate) fn decide_cmd(
     if data_dir.is_some() {
         #[cfg(feature = "embedded-aletheiadb")]
         {
-            let mut sink = sink_opt.take().unwrap();
+            let sink = sink_opt.take().unwrap();
             let edges = crate::decide::synthesize_user_context_edges(&records, &generated);
 
             let mut source_records_to_persist = Vec::new();
@@ -118,12 +118,9 @@ pub(crate) fn decide_cmd(
             }
             let mut validation_edges = Vec::new();
             if let Some(cand) = records.iter().rfind(|r| r.id() == req.candidate_id) {
-                let val_edges = crate::daemon::validate_promote_candidate_for_cli(
-                    cand,
-                    &records,
-                    sink.lookup(),
-                )
-                .context("Candidate validation failed")?;
+                let val_edges =
+                    crate::memory_rules::validate_promote_candidate_for_cli(cand, &records, &sink)
+                        .context("Candidate validation failed")?;
                 validation_edges = val_edges;
 
                 source_records_to_persist.push(cand.clone());
@@ -253,12 +250,8 @@ pub(crate) fn decide_cmd(
                     continue;
                 }
                 if rec.id().starts_with("agent_memory:v1:") {
-                    crate::daemon::validate_agent_memory_record_for_cli(
-                        rec,
-                        &records,
-                        sink.lookup(),
-                    )
-                    .context("Copied evidence record validation failed")?;
+                    crate::memory_rules::validate_agent_memory_record_for_cli(rec, &records, &sink)
+                        .context("Copied evidence record validation failed")?;
                     if let GraphRecord::Node {
                         id,
                         evidence_links: Some(links),
@@ -306,10 +299,8 @@ pub(crate) fn decide_cmd(
                         }
                     }
                 } else if rec.id().starts_with("user_context:v1:") {
-                    let edges = crate::daemon::validate_user_context_record_for_cli(
-                        rec,
-                        &records,
-                        sink.lookup(),
+                    let edges = crate::memory_rules::validate_user_context_record_for_cli(
+                        rec, &records, &sink,
                     )
                     .context("Copied user-context record validation failed")?;
                     copied_synthesized_edges.extend(edges);

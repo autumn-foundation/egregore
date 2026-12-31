@@ -7,7 +7,7 @@ reach this symbol, and by which call path?" — for pre-edit verification triage
 ## Synopsis
 
 ```text
-eg query tests <HANDLE> --graph <PATH>   [--repo <SELECTOR>] [--max-depth N] [--at <COMMIT> | --as-of <RFC3339>] [--daemon --data-dir <DIR>] [--format json|text]
+eg query tests <HANDLE> --graph <PATH>   [--repo <SELECTOR>] [--max-depth N] [--at <COMMIT> | --as-of <RFC3339>] [--format json|text]
 eg query tests <HANDLE> --data-dir <DIR> [--repo <SELECTOR>] [--max-depth N] [--at <COMMIT> | --as-of <RFC3339>] [--format json|text]
 ```
 
@@ -37,12 +37,11 @@ test, even if it calls the target directly.
 |----------|----------|-------------|
 | `<HANDLE>` | yes | Stable symbol record ID (`codegraph:vN:<hex>`) or exact symbol name. File paths, task handles, and source handles are rejected (exit `1`); so are handles that resolve to a non-symbol node. An ambiguous name is rejected (exit `1`) — walking the union would bleed an unrelated same-name symbol's tests into the result. |
 | `--graph <PATH>` | one of | Graph JSONL produced by `eg scan` or `eg scan-history`. |
-| `--data-dir <DIR>` | one of | Embedded `AletheiaDB` store populated by `eg ingest --adapter embedded`. Read-only: the store is read from a throwaway copy (issue #424). |
+| `--data-dir <DIR>` | one of | A store of [`eg init`](init.md). Read-only: the store is read from a throwaway copy (issue #424). |
 | `--repo <SELECTOR>` | no | Restrict symbol resolution — and `--at`/`--as-of` commit resolution — to one repository (see [query.md](query.md#repository-scope---repo-issue-67)). |
 | `--max-depth N` | no | Inbound walk bound in hops. Default `5`; must be ≥ 1. |
 | `--at <COMMIT>` | no | Walk the graph state at this commit SHA or unique prefix (requires a history store). Mutually exclusive with `--as-of`. |
 | `--as-of <RFC3339>` | no | Walk the graph state at the most recent commit at or before this instant. Mutually exclusive with `--at`. |
-| `--daemon` | no | Route through the running daemon's `tests_for_symbol` verb instead of reading the local store (requires `--data-dir`; see [daemon-query.md](../schema/daemon-query.md)). |
 | `--format` | no | `json` (default) or `text`. |
 
 ## Traversal semantics
@@ -120,12 +119,3 @@ for `truncation`). A miss, a task-shaped handle and a resolution error read
 the whole file, and so does a history graph. The answer is byte-identical
 either way (`tests/integration/graph_index.rs`,
 `scripts/perf/covering-tests-callgrind.sh`).
-
-## Daemon verb
-
-The equivalent daemon verb is `tests_for_symbol`
-(`POST /v1/query`, params `handle` (required), `max_depth` (default `5`),
-`repo?`, `at?`, `as_of?`), documented in
-[daemon-query.md](../schema/daemon-query.md). It returns the same header under
-the `tests` key plus the row set as `records`, and reuses the CLI's shared
-response computation, so both faces answer identically.

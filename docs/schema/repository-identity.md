@@ -120,10 +120,9 @@ The `inspect` CLI command prints the identity source alongside each repository I
 repository: codegraph:v3:<hex> (remote: https://github.com/owner/repo)
 ```
 
-For shared AletheiaDB stores (daemon mode), `local_path` identity is not recommended because absolute paths are machine-specific. Use `--repo-id-override` or a remote-backed clone instead.
+For a store that several repositories or machines share, `local_path` identity is not recommended because absolute paths are machine-specific. Use `--repo-id-override` or a remote-backed clone instead.
 
 ## Related
 
 - Issue: [#7 Derive Repository node identity from VCS remote](https://github.com/madmax983/egregore/issues/7)
-- Daemon API: [daemon-api.md](daemon-api.md)
 - Agent Memory: [agent-memory.md](agent-memory.md)

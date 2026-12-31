@@ -71,7 +71,7 @@ fn doctor_git_repo_exits_0_structural_ready() {
 
     let json: Value = serde_json::from_slice(&output.stdout).expect("stdout should be valid JSON");
 
-    assert_eq!(json["schema_version"], 1, "schema_version must be 1");
+    assert_eq!(json["schema_version"], 2, "{json}");
     assert_eq!(
         json["structural_ready"], true,
         "structural_ready must be true for a git repo with writable paths"
@@ -150,98 +150,6 @@ fn doctor_non_git_require_history_exits_1() {
     );
 }
 
-// ── Embedded store open preconditions (mirrors EmbeddedAletheiaSink::open) ─────
-
-/// A runtime sidecar left behind as a regular file makes embedded ingest fail
-/// (`ensure_runtime_dir` cannot `create_dir_all` over a file), so `eg doctor`
-/// must report it instead of claiming `structural_ready`.
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn doctor_unusable_runtime_sidecar_exits_1() {
-    use aletheia_egregore::daemon::runtime_dir_for_data_dir;
-
-    let tmp = TempDir::new().unwrap();
-    init_git_repo(tmp.path());
-    let data_dir = tmp.path().join(".egregore");
-    fs::create_dir_all(&data_dir).unwrap();
-
-    // Plant a regular file where the runtime sidecar directory must go.
-    let sidecar = runtime_dir_for_data_dir(&data_dir);
-    fs::write(&sidecar, b"not a directory").unwrap();
-
-    let output = eg()
-        .args([
-            "doctor",
-            tmp.path().to_str().unwrap(),
-            "--data-dir",
-            data_dir.to_str().unwrap(),
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("eg doctor should execute");
-
-    assert_eq!(
-        output.status.code(),
-        Some(1),
-        "an unusable runtime sidecar must fail structural readiness"
-    );
-    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(json["structural_ready"], false);
-    let check = json["checks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["id"] == "embedded_store_openable")
-        .expect("embedded_store_openable check must appear");
-    assert_eq!(check["status"], "fail");
-    assert_eq!(check["requirement"], "required");
-}
-
-/// A symlinked `egregored.lock` inside the runtime sidecar makes embedded ingest
-/// fail (`StoreLease::acquire` rejects symlinked runtime files), so `eg doctor`
-/// must report it rather than claiming `structural_ready`.
-#[cfg(all(unix, feature = "embedded-aletheiadb"))]
-#[test]
-fn doctor_symlinked_runtime_lock_exits_1() {
-    use aletheia_egregore::daemon::runtime_dir_for_data_dir;
-
-    let tmp = TempDir::new().unwrap();
-    init_git_repo(tmp.path());
-    let data_dir = tmp.path().join(".egregore");
-    fs::create_dir_all(&data_dir).unwrap();
-
-    // Create the runtime sidecar directory, then a symlinked lock file inside it.
-    let sidecar = runtime_dir_for_data_dir(&data_dir);
-    fs::create_dir_all(&sidecar).unwrap();
-    let bait = tmp.path().join("bait");
-    fs::write(&bait, b"").unwrap();
-    std::os::unix::fs::symlink(&bait, sidecar.join("egregored.lock")).unwrap();
-
-    let output = eg()
-        .args([
-            "doctor",
-            tmp.path().to_str().unwrap(),
-            "--data-dir",
-            data_dir.to_str().unwrap(),
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("eg doctor should execute");
-
-    assert_eq!(output.status.code(), Some(1));
-    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(json["structural_ready"], false);
-    let check = json["checks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["id"] == "embedded_store_openable")
-        .expect("embedded_store_openable check must appear");
-    assert_eq!(check["status"], "fail");
-}
-
 // ── --format text ─────────────────────────────────────────────────────────────
 
 #[test]
@@ -250,6 +158,8 @@ fn doctor_text_format_shows_glyphs() {
     init_git_repo(tmp.path());
 
     eg().args(["doctor", tmp.path().to_str().unwrap(), "--format", "text"])
+        .args(["--data-dir", tmp.path().join("store").to_str().unwrap()])
+        .args(["--out", tmp.path().join("g.jsonl").to_str().unwrap()])
         .assert()
         .success()
         .stdout(predicate::str::contains("[ok]").or(predicate::str::contains("[--]")));
@@ -502,19 +412,20 @@ fn doctor_out_path_is_existing_directory_exits_1() {
 // ── Model cache: bare slug dir without snapshots is not "present" ─────────────
 
 #[test]
-fn doctor_empty_model_slug_dir_is_not_ready() {
+fn doctor_empty_model_dir_is_no_model() {
     let tmp = TempDir::new().unwrap();
     init_git_repo(tmp.path());
 
-    // Simulate an interrupted priming run: top-level slug dir exists but has no
+    // Simulate an interrupted download: the directory of the model exists but has no
     // snapshots/ contents. Point HF_HUB_CACHE at it.
     let hf_cache = tmp.path().join("hf-cache");
-    let slug_dir = hf_cache.join("models--sentence-transformers--all-MiniLM-L6-v2");
+    let slug_dir = hf_cache.join("models--minishlab--blink-code-16M-int8");
     fs::create_dir_all(&slug_dir).unwrap();
 
     let output = eg()
         .args(["doctor", tmp.path().to_str().unwrap(), "--format", "json"])
         .env("HF_HUB_CACHE", hf_cache.to_str().unwrap())
+        .env("HF_HUB_OFFLINE", "1")
         .output()
         .expect("eg doctor should execute");
 
@@ -540,7 +451,7 @@ fn doctor_model_snapshot_present_is_detected() {
     // A populated snapshots/ dir signals a usable cache.
     let hf_cache = tmp.path().join("hf-cache");
     let snapshot = hf_cache
-        .join("models--sentence-transformers--all-MiniLM-L6-v2")
+        .join("models--minishlab--blink-code-16M-int8")
         .join("snapshots")
         .join("abc123");
     fs::create_dir_all(&snapshot).unwrap();

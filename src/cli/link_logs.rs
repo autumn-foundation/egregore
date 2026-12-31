@@ -62,13 +62,7 @@ pub(crate) fn link_logs_cmd(
             }
             recs
         }
-        (true, Some(dir)) => {
-            if at.is_some() || as_of.is_some() {
-                load_query_records_history(None, Some(dir))?
-            } else {
-                load_query_records(None, Some(dir))?
-            }
-        }
+        (true, Some(dir)) => load_query_records(None, Some(dir))?,
         (false, Some(_)) => {
             anyhow::bail!("provide either --graph paths or --data-dir, not both");
         }

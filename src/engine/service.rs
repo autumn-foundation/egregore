@@ -15,15 +15,12 @@ use thiserror::Error;
 use crate::adapters::read_copy::{ReadCopyDir, copy_store_tree};
 use crate::code_search::Embed;
 use crate::engine::extract::feeds::{self, FeedError};
-use crate::engine::extract::{
-    Copied, ExtractError, Extractor, Replayed, Reported, Repository, copy_reports,
-};
+use crate::engine::extract::{ExtractError, Extractor, Replayed, Reported, Repository};
 use crate::engine::store::{Receipt, Store, StoreError};
 use crate::engine::tools::{Asked, CodeVectors, Cursors, ToolError, VectorError, stamp_freshness};
 use crate::github::import::ImportOptions;
 use crate::github::state::State;
 use crate::idle_release::{KEEP_IDLE, ReleaseIdle, release_when_idle};
-use crate::ir::GraphRecord;
 
 /// After this many new versions the indexes are saved. An open reads the log
 /// after the last save again, so this limits how long an open takes after a
@@ -333,17 +330,6 @@ impl Engine {
     ) -> Result<(Reported, State), FeedError> {
         let done = feeds::github(&self.store, options, state)?;
         self.wrote(versions(&done.0.receipt));
-        Ok(done)
-    }
-
-    /// Writes the reports of an old store ([`copy_reports`]).
-    ///
-    /// # Errors
-    ///
-    /// When the store refuses.
-    pub fn copy(&self, records: &[GraphRecord], copied: &Copied) -> Result<Reported, ExtractError> {
-        let done = copy_reports(&self.store, records, copied)?;
-        self.wrote(versions(&done.receipt));
         Ok(done)
     }
 

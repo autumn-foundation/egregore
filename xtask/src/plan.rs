@@ -15,10 +15,6 @@ use smop::cli::{ValueEnum, clap};
 /// failure it found was a wall-clock budget asserted inside the suite
 /// (`symbol_latency`), now gated alone in `cargo xtask query-budget`. The
 /// integration binary takes ~300 s at 4 threads against ~440 s at 2.
-///
-/// The in-crate store gate (`embedded_store_gate` in
-/// `src/adapters/aletheiadb.rs`) still caps concurrently open in-process
-/// stores in the lib tests at two, whatever this number is.
 pub const DEFAULT_TEST_THREADS: u32 = 4;
 
 /// One cell of CI's test matrix: a set of Cargo feature flags.

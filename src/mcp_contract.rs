@@ -110,9 +110,8 @@ pub fn response_schema(tool_name: &str) -> Option<Value> {
 /// envelope (`ok: false`).
 ///
 /// Every MCP tool error — `no_match`, `stale_handle`, `ambiguous_handle`,
-/// `unsupported_handle`, `missing_argument`, `daemon_not_running`,
-/// `daemon_stale` — shares this envelope: `{"ok": false, "error": {"code":
-/// ..., ...}}`. The `code` is stable; code-specific detail fields ride
+/// `unsupported_handle`, `missing_argument` — shares this envelope:
+/// `{"ok": false, "error": {"code": ..., ...}}`. The `code` is stable; code-specific detail fields ride
 /// alongside it under `error`.
 #[must_use]
 pub fn error_schema() -> Value {
@@ -249,7 +248,7 @@ fn evidence_links_schema() -> Value {
 }
 
 /// Every returned record carries `record_id` (the stable, evidence-cited
-/// handle) and a `trust` class from the closed vocabulary the CLI and daemon
+/// handle) and a `trust` class from the closed vocabulary the CLI and the tools
 /// use (`crate::query::TrustClass`).
 fn record_header_properties() -> serde_json::Map<String, Value> {
     serde_json::Map::from_iter([
@@ -489,7 +488,7 @@ fn topology_edge_schema() -> Value {
     })
 }
 
-/// One `drift_history` row: the same citable handle the CLI and daemon
+/// One `drift_history` row: the same citable handle the CLI and the tools
 /// render, plus the closed-vocabulary trust class.
 fn drift_row_schema() -> Value {
     json!({
@@ -1297,7 +1296,7 @@ fn agent_write_schema(tool: &str, title: &str, kind: &str) -> Value {
             },
             "records_written": {
                 "type": "integer",
-                "description": "Records the daemon accepted in the write batch."
+                "description": "Records the store accepted in the write batch."
             }
         }
     });
@@ -1321,7 +1320,7 @@ fn record_observation_schema() -> Value {
             },
             "records_written": {
                 "type": "integer",
-                "description": "Records the daemon accepted in the write batch (Agent, AgentSession, Observation nodes plus SESSION_OF and AUTHORED_BY edges)."
+                "description": "Records the store accepted in the write batch (Agent, AgentSession, Observation nodes plus SESSION_OF and AUTHORED_BY edges)."
             }
         }
     });
@@ -1332,7 +1331,7 @@ fn record_observation_schema() -> Value {
 ///
 /// The row fields are the stable `eg query semantic` per-match fields —
 /// bounded handles only (no raw source text, summaries, or payload bytes) —
-/// plus the per-row confidence rendering the CLI's `--daemon` path emits.
+/// plus the per-row confidence rendering that the CLI emits.
 fn search_code_match_schema() -> Value {
     json!({
         "type": "object",
@@ -1349,15 +1348,15 @@ fn search_code_match_schema() -> Value {
             },
             "name": {
                 "type": "string",
-                "description": "Symbol/file name (absent when the daemon row omits it)."
+                "description": "Symbol/file name (absent when the row omits it)."
             },
             "repo_relative_path": {
                 "type": "string",
-                "description": "Repo-relative file handle (absent when the daemon row omits it)."
+                "description": "Repo-relative file handle (absent when the row omits it)."
             },
             "span": {
                 "type": "object",
-                "description": "Source span handle (start/end byte, line, column; absent when the daemon row omits it)."
+                "description": "Source span handle (start/end byte, line, column; absent when the row omits it)."
             },
             "repository_id": {
                 "type": "string",
@@ -1408,25 +1407,25 @@ fn search_code_schema() -> Value {
             },
             "matches": {
                 "type": "array",
-                "description": "Ranked semantic matches, daemon order (score-descending, ties by record ID); empty with a `message` marker on no-match.",
+                "description": "Ranked semantic matches (score-descending, ties by record ID); empty with a `message` marker on no-match.",
                 "items": search_code_match_schema()
             },
             "embedding_provenance": {
                 "type": ["object", "null"],
-                "description": "The issue #243 provenance envelope: query/index model identity, metric, index fingerprint, and the model-match verdict (forwarded verbatim from the daemon)."
+                "description": "The issue #243 provenance envelope: query/index model identity, metric, index fingerprint, and the model-match verdict."
             },
             "confidence": {
                 "type": ["object", "null"],
-                "description": "The issue #221 confidence verdict (verdict, best score, thresholds, selection basis; forwarded verbatim from the daemon)."
+                "description": "The issue #221 confidence verdict (verdict, best score, thresholds, selection basis)."
             },
             "compatibility_note": {
                 "type": "string",
-                "description": "States that the daemon applied the issue #104 vector-space compatibility gate (complete model identity + dimension) to this answer, as `eg query semantic` does, or that it embedded the query itself."
+                "description": "States that the server applied the issue #104 vector-space compatibility gate (complete model identity + dimension) to this answer, as `eg query semantic` does, or that it embedded the query itself."
             },
             "coverage": {
                 "type": "object",
                 "additionalProperties": true,
-                "description": "Present when the daemon keeps the vectors (`eg daemon run --embed`): how much of the store the answer covers. `building` means that some code may be missing.",
+                "description": "Present when the server keeps the vectors (`eg serve --embed`): how much of the store the answer covers. `building` means that some code may be missing.",
                 "required": ["state", "symbols", "waiting", "ranked"],
                 "properties": {
                     "state": { "enum": ["building", "ready", "unavailable"] },

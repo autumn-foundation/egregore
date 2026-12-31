@@ -153,27 +153,6 @@ pub struct DeletedSymbol<'r> {
     pub deletion: SymbolDeletion,
 }
 
-/// Every deleted symbol named `name`, one per record ID, sorted by record ID.
-///
-/// `records` is the WHOLE store in write order (not a corpus-narrowed slice:
-/// a deleted symbol is exactly what the narrowing removes). `retired_nodes`
-/// supplies the last version of retired code nodes a store's serving read
-/// drops (embedded stores; empty for a JSONL graph, which keeps them). With
-/// `committed` false only working-tree deletions are reported — the lane
-/// sets it when its corpus is not HEAD-anchored, because a union corpus
-/// already returns every historical version and a snapshot store has no
-/// commits.
-#[must_use]
-pub fn deleted_symbols_named<'r>(
-    records: &'r [GraphRecord],
-    retired_nodes: &'r [GraphRecord],
-    name: &str,
-    index: &RepositoryIndex,
-    committed: bool,
-) -> Vec<DeletedSymbol<'r>> {
-    deleted_symbols_matching(records, retired_nodes, |n| n == name, index, committed)
-}
-
 /// Every deleted symbol whose name satisfies `matches`, one per record ID.
 ///
 /// The predicate form of [`deleted_symbols_named`], used by the partial-name

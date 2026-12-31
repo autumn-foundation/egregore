@@ -520,7 +520,7 @@ struct ResolvedLink {
 /// `criterion_id` is passed in so a criterion can never close itself.
 ///
 /// The record ID prefix alone is not sufficient. The embedded ingest path does
-/// not run the daemon's `validate_verification_domain_records`, so a store can
+/// not run the write path's `validate_verification_domain_records`, so a store can
 /// hold a node with a `verification:v<N>:` ID and an `Observation`, `Task`, or
 /// even `AcceptanceCriterion` kind — each of which the prefix check alone would
 /// happily certify as proof. A link is treated as verification evidence only
@@ -528,7 +528,7 @@ struct ResolvedLink {
 ///
 /// 1. the ID is verification-domain ([`is_verification_domain_record`]);
 /// 2. the `NodeKind` is one the verification domain permits
-///    ([`is_verification_domain_kind`] — the SAME list the daemon write path
+///    ([`is_verification_domain_kind`] — the SAME list the write path
 ///    enforces);
 /// 3. the handle is not the criterion's own record ID.
 ///
@@ -580,7 +580,7 @@ fn resolve_handle(criterion_id: &str, versions: Option<&Vec<&GraphRecord>>) -> R
         && is_verification_domain_record(versions[0])
         && versions.iter().copied().all(is_verification_domain_kind)
         // NARROWER than the domain list: `docs/schema/project-graph.md` §7 and
-        // the daemon's `validate_project_edge` let a
+        // the write path's `validate_project_edge` let a
         // `CLOSES_ACCEPTANCE_CRITERION` edge target only Verification /
         // CommandRun / TestRun. Accepting a passing `CoverageReport` here would
         // certify a relationship the write API rejects.
@@ -592,7 +592,7 @@ fn resolve_handle(criterion_id: &str, versions: Option<&Vec<&GraphRecord>>) -> R
         };
     }
     // A verification record with NO evidence handle claims an outcome while
-    // citing nothing. The daemon refuses to persist one (`MissingEvidenceHandle`),
+    // citing nothing. The write path refuses to persist one (`MissingEvidenceHandle`),
     // but `--graph` reads and embedded ingest bypass that validator, so a bare
     // `TestRun { status: "pass" }` would otherwise report `proven` and exit 0.
     if !versions.iter().copied().all(has_evidence_handle) {
@@ -1383,7 +1383,7 @@ mod tests {
         r
     }
 
-    /// A verification record with NO evidence handle — what the daemon refuses
+    /// A verification record with NO evidence handle — what the write path refuses
     /// to persist but a hand-authored graph can still contain.
     fn verification_without_handle(id: &str, status: &str) -> GraphRecord {
         let mut r = verification(id, NodeKind::TestRun, Some(status), None);
@@ -1957,7 +1957,7 @@ mod tests {
     /// A node carrying a `verification:v1:` ID but a NON-verification kind must
     /// never prove a criterion.
     ///
-    /// The embedded ingest path does not run the daemon's
+    /// The embedded ingest path does not run the write path's
     /// `validate_verification_domain_records`, so such a record really can sit
     /// in a store. The ID-prefix check alone would certify it.
     #[test]
@@ -2892,7 +2892,7 @@ mod tests {
 
     /// A verification record citing NO evidence handle must not prove anything.
     ///
-    /// The daemon refuses to persist one (`MissingEvidenceHandle`), but
+    /// The write path refuses to persist one (`MissingEvidenceHandle`), but
     /// `--graph` reads and embedded ingest bypass that validator, so a bare
     /// `TestRun { status: "pass" }` would otherwise report `proven` at exit 0.
     #[test]

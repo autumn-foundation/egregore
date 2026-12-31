@@ -2,8 +2,7 @@
 //! callers their drift can reach.
 //!
 //! A read-time JOIN of two lanes that never met: semantic drift
-//! (`eg query drift`, `SemanticDrift` records minted by history replay with
-//! `--embed`) and the transitive inbound call closure (`eg query
+//! (`eg query drift`, over the `SemanticDrift` records of a graph file) and the transitive inbound call closure (`eg query
 //! transitive-callers`, issue #139). `eg query drift` answers "which symbols
 //! changed meaning the most?"; this lane answers the follow-up an agent
 //! actually needs: "which of those meaning changes can reach the most code,

@@ -2,7 +2,7 @@
 
 Import local project/task JSONL files into project-graph JSONL so that task
 intent and acceptance criteria become queryable evidence without requiring
-GitHub, Harness, or a daemon.
+GitHub or Harness.
 
 ## Shortest Local Workflow
 

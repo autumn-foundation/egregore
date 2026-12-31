@@ -1,6 +1,6 @@
 //! The reports of the store, as the records that their feeds gave.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, SecondsFormat};
 
@@ -9,7 +9,9 @@ use crate::engine::store::read::Entry;
 use crate::engine::store::{NodeLabel, Store, ValidTime};
 use crate::engine::tools::{ToolError, questions};
 use crate::feed_formats::span_bucket_records;
-use crate::ir::{EdgeLabel, GraphRecord, LogPayload, SpanBucketPayload};
+use crate::forget::retraction_tombstone_id;
+use crate::ir::{EdgeLabel, GraphRecord, LogPayload, NodeKind, SpanBucketPayload};
+use crate::repo_evict::eviction_event_id;
 
 use super::Reports;
 
@@ -108,10 +110,42 @@ pub fn reports(store: &Store) -> Result<Reports, ToolError> {
         .collect();
     records.extend(hours);
     seen(&mut records);
+    let gone = forgotten(&records);
+    records.extend(gone);
     Ok(Reports {
         records,
         unkept: found.unkept,
     })
+}
+
+/// The tombstone of each report that somebody forgot. The store keeps the event
+/// that says so. The removal of a repository is another event, and the store
+/// has no code of it.
+fn forgotten(records: &[GraphRecord]) -> Vec<GraphRecord> {
+    let live: HashSet<&str> = records.iter().map(GraphRecord::id).collect();
+    let targets = records.iter().filter_map(|record| match record {
+        GraphRecord::Node {
+            kind: NodeKind::Retraction,
+            source_handle: Some(target),
+            id,
+            ..
+        } if *id != eviction_event_id(target) && !live.contains(target.as_str()) => {
+            Some(target.as_str())
+        }
+        _ => None,
+    });
+    let targets: BTreeSet<&str> = targets.collect();
+    let tombstone = |target: &str| {
+        let (id, schema_version) = retraction_tombstone_id(target);
+        GraphRecord::Tombstone {
+            id,
+            schema_version,
+            summary: format!("{target} was retracted"),
+            deleted_id: target.to_owned(),
+            producer: None,
+        }
+    };
+    targets.into_iter().map(tombstone).collect()
 }
 
 /// Counts each kind of error over its hours. Its own record has the numbers of
@@ -200,7 +234,7 @@ impl SignatureOf {
         let LogPayload::SpanSignature(span) = &**log else {
             return None;
         };
-        let key = crate::engine::extract::key::of_record(id).to_owned();
+        let key = crate::engine::extract::key::of_record(id).into_owned();
         let own = Self {
             name: span.name.clone(),
             id: id.clone(),

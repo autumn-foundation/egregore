@@ -1,7 +1,7 @@
 # `eg audit evidence-links`
 
 Audit whether every cross-domain evidence link in a store still points at a live
-record. Local-first, read-only, no network, no embeddings, no daemon.
+record. Local-first, read-only, no network, no embeddings.
 
 > A clean gate proves every cross-domain evidence edge resolves to a **live**
 > record; it is NOT proof the cited code still matches current source (that is
@@ -38,7 +38,7 @@ echo "exit: $LASTEXITCODE"
 Or over an ingested embedded store:
 
 ```powershell
-eg ingest graph.jsonl --adapter embedded --data-dir .egregore
+eg ingest reports.jsonl --adapter embedded --data-dir .egregore
 eg audit evidence-links --data-dir .egregore
 ```
 
@@ -47,7 +47,7 @@ eg audit evidence-links --data-dir .egregore
 | Exit | Meaning |
 |---|---|
 | **0** | Clean — `broken_edge_count == 0`, `ok: true`; a `no_broken_evidence_links` diagnostic. Full report on stdout. |
-| **1** | Broken links found — `ok: false`; the full report (with `broken_edges`) is still printed to stdout so `eg repair` (#72) and CI can consume it. |
+| **1** | Broken links found — `ok: false`; the full report (with `broken_edges`) is still printed to stdout so CI can consume it. |
 | **2** | Usage/load error (both/neither input flag, unreadable/empty store or graph). A redaction-safe JSON error is printed to stderr. |
 
 The gate is binary: any broken evidence link fails it, so the command is usable
@@ -144,4 +144,3 @@ original is left byte-for-byte untouched.
 | `eg audit memory-health` (#185/#94) | Agent-memory **recall-time** staleness of observations. |
 | `eg query evidence-path` / handle resolution (#160) | Resolve **one** cited handle / trace one witness chain on demand. |
 | `eg audit citations` (#65) | Completeness of **one answer's** citations across query workflows. |
-| `eg repair` (#72) | **Fix** the broken edges this audit reports (consumes this output). |

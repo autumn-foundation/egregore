@@ -4,7 +4,7 @@ Egregore's scan/ingest/query behavior used to live entirely in transient CLI
 flags, so two operators scanning the same source could produce different
 stores with no record of the configuration that produced them. A checked-in
 `egregore.toml` pins the per-repo defaults — data directory, repository
-identity, embedding model, scan scope, and redaction policy — so every agent,
+identity, scan scope, and redaction policy — so every agent,
 machine, and CI run reproduces the same store from the same source without
 re-specifying flags. The configuration itself becomes a version-controlled,
 citable fact.
@@ -16,7 +16,7 @@ auto-discover the file by **walking up from the working directory**: the
 nearest `egregore.toml` in the current directory or any parent directory
 wins. Absence is not an error — built-in defaults apply, exactly as before.
 
-Daemon operational settings (host, port, write-queue capacity) are
+Settings of `eg serve` (address, limits of the feeds) are
 deliberately *not* pinned here: those are runtime concerns, not per-repo
 source of truth, and stay on their existing flags. No secrets or auth tokens
 belong in this file either (see issue #70 for the credential mechanism).
@@ -26,7 +26,7 @@ belong in this file either (see issue #70 for the credential mechanism).
 ```toml
 # egregore.toml — checked-in per-repo defaults for Egregore.
 
-# Default --data-dir for ingest / refresh / query. A relative path resolves
+# Default --data-dir for init / ingest / refresh / query. A relative path resolves
 # against the directory containing this file (the repository root), so
 # `eg ingest` run from a subdirectory hits the same store as from the root.
 data_dir = ".egregore"
@@ -35,15 +35,6 @@ data_dir = ".egregore"
 # for repository identity. Pin this (with scan.transaction_time below) for
 # fixture-stable scans whose output is byte-identical across machines.
 repo_id_override = "my-org/my-repo"
-
-[embeddings]
-# Identifier of the embedding model --embed runs produce
-# (a Hugging Face model id or a local model directory; any model other than
-# the built-in default must already be available locally). The resolved model is what the embedder loads AND
-# what is recorded on the store's EmbeddingModel identity node (issue #104);
-# changing it refuses to blend vector spaces. Precedence: --embed-model >
-# [embeddings].model > built-in default.
-model = "sentence-transformers/all-MiniLM-L6-v2"
 
 [scan]
 # Scan scope: globs over repo-relative `/` paths (`*`/`?` stay inside one
@@ -67,7 +58,8 @@ transaction_time = "2026-05-19T00:00:00Z"
 policy = "v1"
 
 # Mirror of --raw-literals: keep source-embedded secrets in raw form instead
-# of redacting them. Default false.
+# of redacting them, in the file of `eg scan`. A store never keeps them, so
+# `eg init` and `eg refresh` refuse `true`. Default false.
 raw_literals = false
 
 # A kind of change that `eg risk` always asks a person to read. Repeat the
@@ -86,6 +78,9 @@ against, so a change cannot edit the rules that judge it.
 An `eg` older than the `[risk]` table refuses a file that has one, as it does
 any unknown key. Update installed copies before you add rules.
 
+A table `[embeddings]` with a `model`, from an older `eg`, is accepted and has no effect: the
+search by meaning has one model.
+
 Every key is optional; an empty file means "all built-in defaults". Unknown
 keys or tables, wrong value types, an unknown `redaction.policy`, and an
 unparsable `scan.transaction_time` all **fail fast**: the command exits
@@ -103,15 +98,6 @@ Explicit CLI flag **>** config file value **>** built-in default.
   beats auto-detection.
 - `eg ingest --data-dir Y` beats `data_dir` in the file, which beats
   `.egregore`.
-- `--embed-model` beats `[embeddings] model`, which beats the built-in default.
-  The resolved model is what the embedder loads and what the store's
-  vector-index identity records, so a config pin is honored and described
-  honestly. A pinned model other than the built-in default must be available
-  locally (a local model directory, or a Hugging Face id already in the cache):
-  it is never downloaded, and a missing one refuses with
-  `embedding_model_unavailable_locally` (exit 12). It records the same full
-  identity `eg query semantic --embed-model <it>` declares — see
-  [`semantic-index-identity.md`](semantic-index-identity.md#one-model-one-identity-write-and-query-agree).
 - `--raw-literals` (a boolean flag) beats `[redaction] raw_literals`, which
   beats `false`.
 - `eg query --graph graph.jsonl` beats a config-pinned `data_dir`: the config
@@ -134,7 +120,7 @@ eg config show
 #   "config_file": "/repo/egregore.toml",
 #   "data_dir": {"value": "/repo/.egregore", "source": "config"},
 #   "repo_id_override": {"value": "my-org/my-repo", "source": "config"},
-#   "embeddings": {"model": {"value": "sentence-transformers/all-MiniLM-L6-v2", "source": "default"}},
+#   "embeddings": {"model": {"value": "minishlab/blink-code-16M-int8", "source": "default"}},
 #   ...
 # }
 ```

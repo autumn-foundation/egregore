@@ -253,10 +253,12 @@ impl Tree {
         };
         let full_path = repository.path(path);
 
-        let lines = parsed
+        let lines: Vec<_> = parsed
             .symbols
             .iter()
-            .map(|symbol| (key::of_record(&symbol.id), symbol.span));
+            .map(|symbol| (key::of_record(&symbol.id), symbol.span))
+            .collect();
+        let lines = lines.iter().map(|(key, span)| (&**key, *span));
         let lines = pack_lines(lines).map_err(|source| ExtractError::Pack {
             path: path.to_owned(),
             source,

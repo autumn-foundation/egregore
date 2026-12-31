@@ -5,7 +5,7 @@ use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::TcpListener;
 
 use aletheia_egregore::engine::extract::feeds::{self, FeedError};
-use aletheia_egregore::engine::extract::{Copied, Dangling, copy_reports, find, write_reports};
+use aletheia_egregore::engine::extract::{Dangling, find, write_reports};
 use aletheia_egregore::engine::store::pack::{Hour, unpack_moments, unpack_spans};
 use aletheia_egregore::engine::store::{
     Batch, EdgeLabel, EdgeRef, Found, NodeLabel, NodeRef, Properties, Store, Tally, ValidTime,
@@ -461,78 +461,6 @@ fn a_project_file_that_comes_again_goes_through_no_old_state() {
         said,
         states.map(|(status, updated)| (status.to_owned(), time(updated)))
     );
-}
-
-#[test]
-fn a_copy_of_an_old_store_leaves_a_newer_state_alone() {
-    let (_dir, store) = open();
-    let old = task("open", "2026-09-16T05:30:00Z");
-    let new = task("closed_completed", "2026-09-19T05:30:00Z");
-    let records = project(&[HEADER, &old]);
-    let done = copy_reports(&store, &records, &Copied::All).unwrap();
-    assert!(done.receipt.nodes.created > 0);
-    let id = records.iter().find(|r| r.node_kind_name() == Some("Task"));
-    let node = find(&store, id.unwrap().id()).unwrap().unwrap();
-    assert_eq!(text(&live(&store, &node), "status"), "open");
-
-    // A feed knows more than the old store. A copy that goes on after a stop
-    // must not take that back.
-    write_reports(&store, &project(&[HEADER, &new]), None, Dangling::LeaveOut).unwrap();
-    for copied in [
-        Copied::All,
-        Copied::Only(BTreeSet::from([node.clone()])),
-        Copied::Only(BTreeSet::new()),
-    ] {
-        let done = copy_reports(&store, &records, &copied).unwrap();
-        assert_eq!(done.receipt.nodes.versions(), 0, "{copied:?}");
-        assert_eq!(text(&live(&store, &node), "status"), "closed_completed");
-    }
-}
-
-#[test]
-fn a_copied_hour_leaves_the_spans_that_a_feed_sent() {
-    let (_dir, store) = open();
-    let newer = SPAN
-        .replace("\"count\":51", "\"count\":60")
-        .replace("[10,40]", "[10,49]");
-    feeds::spans(&store, Some("acme/app"), &newer).unwrap();
-    let other = SPAN.replace("execute_tool {name}", "chat");
-    let old = [SPAN, &other].join("\n");
-    let old = import_span_rollups(&old, &pick_repository_id("acme/app")).unwrap();
-    copy_reports(&store, old.records(), &Copied::All).unwrap();
-    let (_, said) = one(&store, NodeLabel::SpanHour, "service", "littleguy");
-    let spans = hour_of(&said);
-    let counts: BTreeSet<u64> = spans.values().map(|hour| hour.count).collect();
-    // The feed has the last word on its span, and the old store adds the other.
-    assert_eq!(counts, BTreeSet::from([51, 60]));
-}
-
-#[test]
-fn a_copied_deletion_leaves_what_a_feed_said_later() {
-    let old = project(&[HEADER, &task("open", "2026-09-16T05:30:00Z")]);
-    let new = project(&[HEADER, &task("closed_completed", "2026-09-19T05:30:00Z")]);
-    let id = old.iter().find(|r| r.node_kind_name() == Some("Task"));
-    let id = id.unwrap().id().to_owned();
-    let gone = GraphRecord::from_json_str(&format!(
-        r#"{{"record_type":"tombstone","id":"project:v1:gone","schema_version":1,"deleted_id":"{id}","summary":"removed"}}"#
-    ))
-    .unwrap();
-    let mut both = old;
-    both.push(gone.clone());
-    let live_after = |fed: Option<&[GraphRecord]>, copied: &[GraphRecord]| {
-        let (_dir, store) = open();
-        if let Some(fed) = fed {
-            write_reports(&store, fed, None, Dangling::LeaveOut).unwrap();
-        }
-        copy_reports(&store, copied, &Copied::All).unwrap();
-        let node = find(&store, &id).unwrap().unwrap();
-        live_or_none(&store, &node).is_some()
-    };
-    // The old store can hold the report and its deletion, or the deletion only.
-    assert!(live_after(Some(&new), &both));
-    assert!(live_after(Some(&new), &[gone]));
-    // With no later word of a feed, the deletion counts.
-    assert!(!live_after(None, &both));
 }
 
 #[test]

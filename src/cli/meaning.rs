@@ -1,14 +1,13 @@
-//! Search by meaning, over either kind of store (ADR
-//! `the-database-is-the-engine`, step 6).
+//! Search by meaning (ADR `the-database-is-the-engine`, step 6).
 //!
-//! A store of the old layout has the vectors that `--embed` wrote. The new
-//! store has none (ADR `vectors-beside-the-store`): the model of the code
+//! The store has no vectors (ADR `vectors-beside-the-store`): the model of the code
 //! vectors is a table of token vectors, so this command makes the vectors that
 //! it needs itself. It takes well under a millisecond for each symbol.
 
 #![cfg(feature = "embeddings")]
 
 use std::cell::OnceCell;
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,28 +16,16 @@ use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Utc};
 
 use super::engine_read::{Beside, EngineRead, open_to_read};
-use super::engine_write::is_new;
 use super::validate_existing_embedded_store;
-use crate::adapters::{
-    EmbeddedAletheiaSink, SemanticMatch, StoreReadSnapshot, compare_semantic_matches,
-};
 use crate::code_search::{
-    CONFIDENT_THRESHOLD, CodeModel, Embed as _, MODEL_NAME, VectorIndex, WEAK_THRESHOLD,
-    embeddable_text,
+    CONFIDENT_THRESHOLD, CodeModel, Embed as _, VectorIndex, WEAK_THRESHOLD, embeddable_text,
 };
-use crate::embeddings::aletheia_embeddings::{self, Embedder, EmbedderBuilder};
-use crate::embeddings::{
-    DEFAULT_EMBEDDING_MODEL_ARCHITECTURE, DEFAULT_EMBEDDING_MODEL_DIMENSIONS,
-    DEFAULT_EMBEDDING_MODEL_NAME, VectorIndexState, default_embedding_model_identity,
-    embedding_candidates, indexed_identities,
-};
+use crate::embeddings::embedding_candidates;
 use crate::engine::records;
 use crate::engine::store::ValidTime;
-use crate::ir::{EmbeddingModel, GraphRecord, NodeKind, SymbolRole};
-use crate::runtime_bridge::BlockingRuntime;
-use crate::semantic_confidence::{SEMANTIC_CONFIDENT_THRESHOLD, SEMANTIC_WEAK_THRESHOLD};
+use crate::ir::{EmbeddingModel, GraphRecord, NodeKind, SourceSpan, SymbolRole};
 
-/// What a question is about. The new store gives only that.
+/// What a question is about. The store gives only that.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Topic {
     /// The code.
@@ -58,122 +45,86 @@ pub(crate) struct Floors {
     pub(super) weak: f32,
 }
 
-/// The vectors of a store.
-pub(crate) enum Vectors {
-    /// Those in the store.
-    Old {
-        sink: Box<StoreReadSnapshot>,
-        model: OnceCell<Embedder>,
-    },
-    /// Those that this command makes.
-    New {
-        data_dir: PathBuf,
-        topic: Topic,
-        model: Box<OnceCell<CodeModel>>,
-        index: Box<OnceCell<VectorIndex>>,
-    },
+/// One hit of a search by meaning.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SemanticMatch {
+    /// The ID of the record.
+    pub(crate) record_id: String,
+    /// Its kind, such as `Symbol`.
+    pub(crate) kind: Option<String>,
+    /// Its name.
+    pub(crate) name: Option<String>,
+    /// Its file.
+    pub(crate) repo_relative_path: Option<String>,
+    /// How near it is to the question: a cosine.
+    pub(crate) score: f32,
+    /// Its place in the file.
+    pub(crate) span: Option<SourceSpan>,
+}
+
+/// The order of an answer: the best score first, and then by ID, so two runs
+/// give the same rows (issue #199).
+pub(crate) fn compare_semantic_matches(a: &SemanticMatch, b: &SemanticMatch) -> Ordering {
+    b.score
+        .total_cmp(&a.score)
+        .then_with(|| a.record_id.cmp(&b.record_id))
+}
+
+/// The vectors of a store, which this command makes.
+pub(crate) struct Vectors {
+    data_dir: PathBuf,
+    topic: Topic,
+    model: OnceCell<CodeModel>,
+    index: OnceCell<VectorIndex>,
 }
 
 impl Vectors {
     pub(super) fn open(data_dir: &Path, topic: Topic) -> Result<Self> {
-        if is_new(data_dir) {
-            return Ok(Self::New {
-                data_dir: data_dir.to_owned(),
-                topic,
-                model: Box::default(),
-                index: Box::default(),
-            });
-        }
         validate_existing_embedded_store(data_dir)?;
-        let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
-            .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
-        Ok(Self::Old {
-            sink: Box::new(sink),
+        Ok(Self {
+            data_dir: data_dir.to_owned(),
+            topic,
             model: OnceCell::new(),
+            index: OnceCell::new(),
         })
     }
 
-    /// The live records of the topic, or all of them in the old layout.
+    /// The live records of the topic.
     pub(super) fn records(&self) -> Result<Vec<GraphRecord>> {
-        match self {
-            Self::Old { sink, .. } => sink
-                .read_all_records()
-                .map_err(|e| anyhow!("failed to read from embedded store: {e}")),
-            Self::New {
-                data_dir, topic, ..
-            } => {
-                let store = open_to_read(data_dir)?;
-                let read = match topic {
-                    Topic::CodeKnownAt(at) => {
-                        let at = ValidTime::from_micros(at.timestamp_micros());
-                        return Ok(records::known(&store, at)?);
-                    }
-                    Topic::Code => EngineRead::Whole,
-                    Topic::CodeAndReports => EngineRead::Reports(Beside::Code),
-                    Topic::Memory => EngineRead::Reports(Beside::Named),
-                };
-                read.records(&store)
+        let store = open_to_read(&self.data_dir)?;
+        let read = match self.topic {
+            Topic::CodeKnownAt(at) => {
+                let at = ValidTime::from_micros(at.timestamp_micros());
+                return Ok(records::known(&store, at)?);
             }
+            Topic::Code => EngineRead::Whole,
+            Topic::CodeAndReports => EngineRead::Reports(Beside::Code),
+            Topic::Memory => EngineRead::Reports(Beside::Named),
+        };
+        read.records(&store)
+    }
+
+    /// The model that makes the vectors, also that of a question.
+    pub(super) fn identity(&self) -> Result<EmbeddingModel> {
+        Ok(self.model()?.identity())
+    }
+
+    fn model(&self) -> Result<&CodeModel> {
+        if self.model.get().is_none() {
+            let loaded = CodeModel::load()
+                .map_err(|problem| anyhow!("failed to load embedding model: {problem}"))?;
+            self.model.set(loaded).ok();
         }
-    }
-
-    pub(super) fn state(&self) -> VectorIndexState {
-        match self {
-            Self::Old { sink, .. } => sink.embedding_index_state(),
-            // This model has one width.
-            Self::New { .. } => VectorIndexState::Loaded { dimensions: 256 },
-        }
-    }
-
-    /// The models that made the vectors.
-    pub(super) fn identities(&self, records: &[GraphRecord]) -> Result<Vec<EmbeddingModel>> {
-        Ok(match self {
-            Self::Old { .. } => indexed_identities(records),
-            Self::New { model, .. } => vec![code_model(model)?.identity()],
-        })
-    }
-
-    /// The model of a question when the caller names none.
-    pub(super) fn query_identity(&self, dimensions: Option<usize>) -> Result<EmbeddingModel> {
-        Ok(match self {
-            Self::Old { .. } => default_embedding_model_identity(
-                dimensions.unwrap_or(DEFAULT_EMBEDDING_MODEL_DIMENSIONS),
-            ),
-            Self::New { model, .. } => code_model(model)?.identity(),
-        })
-    }
-
-    /// Whether `--embed-model` names the model that made these vectors.
-    pub(super) fn is_own_model(&self, name: &str) -> bool {
-        matches!(self, Self::New { .. }) && name == MODEL_NAME
+        self.model.get().context("failed to load embedding model")
     }
 
     /// The vector of a question.
     pub(super) fn embed(&self, question: &str) -> Result<Vec<f32>> {
-        match self {
-            Self::Old { model, .. } => {
-                if model.get().is_none() {
-                    let revision =
-                        crate::reembed::cached_hub_revision(DEFAULT_EMBEDDING_MODEL_NAME);
-                    let loaded = EmbedderBuilder::new()
-                        .model_architecture(DEFAULT_EMBEDDING_MODEL_ARCHITECTURE)
-                        .model_id(Some(DEFAULT_EMBEDDING_MODEL_NAME))
-                        .revision(revision.as_deref())
-                        .from_pretrained_hf()
-                        .context("failed to load embedding model")?;
-                    model.set(loaded).ok();
-                }
-                let model = model.get().context("failed to load embedding model")?;
-                embed_with(model, question)
-            }
-            Self::New { model, .. } => {
-                let made = code_model(model)?.embed(&[question]);
-                let made = made.map_err(|problem| anyhow!("failed to embed query: {problem}"))?;
-                made.into_iter()
-                    .next()
-                    .context("no embedding returned for query")
-            }
-        }
+        let made = self.model()?.embed(&[question]);
+        let made = made.map_err(|problem| anyhow!("failed to embed query: {problem}"))?;
+        made.into_iter()
+            .next()
+            .context("no embedding returned for query")
     }
 
     /// The `count` best matches, in the canonical order.
@@ -183,87 +134,38 @@ impl Vectors {
         question: &[f32],
         count: usize,
     ) -> Result<Vec<SemanticMatch>> {
-        match self {
-            Self::Old { sink, .. } => sink
-                .semantic_search(question, count)
-                .context("semantic search failed — was the store ingested with --embed?"),
-            Self::New {
-                topic,
-                model,
-                index,
-                ..
-            } => {
-                if index.get().is_none() {
-                    index
-                        .set(indexed(code_model(model)?, records, *topic)?)
-                        .ok();
-                }
-                let hits = index
-                    .get()
-                    .map(|index| index.rank(question, count))
-                    .unwrap_or_default();
-                let by_id: HashMap<&str, &GraphRecord> =
-                    records.iter().map(|record| (record.id(), record)).collect();
-                let found = hits.iter().filter_map(|hit| {
-                    let record = by_id.get(&*hit.id)?;
-                    matched(record, hit.score)
-                });
-                let mut found: Vec<SemanticMatch> = found.collect();
-                found.sort_by(compare_semantic_matches);
-                Ok(found)
-            }
+        if self.index.get().is_none() {
+            let index = indexed(self.model()?, records, self.topic)?;
+            self.index.set(index).ok();
         }
+        let hits = self.index.get().map(|index| index.rank(question, count));
+        let hits = hits.unwrap_or_default();
+        let by_id: HashMap<&str, &GraphRecord> =
+            records.iter().map(|record| (record.id(), record)).collect();
+        let found = hits.iter().filter_map(|hit| {
+            let record = by_id.get(&*hit.id)?;
+            matched(record, hit.score)
+        });
+        let mut found: Vec<SemanticMatch> = found.collect();
+        found.sort_by(compare_semantic_matches);
+        Ok(found)
     }
 
-    /// The vector of one record, or `None` when it has none.
+    /// The vector of one record, or `None` when it has no text.
     pub(super) fn vector_of(&self, record: &GraphRecord) -> Result<Option<Vec<f32>>> {
-        match self {
-            Self::Old { sink, .. } => Ok(sink.stored_embedding_vector(record)),
-            Self::New { .. } => {
-                let text = code_text(record, false).or_else(|| {
-                    let mut own = embedding_candidates(std::slice::from_ref(record));
-                    own.pop().map(|own| own.text)
-                });
-                text.map(|text| self.embed(&text)).transpose()
-            }
-        }
-    }
-
-    pub(super) const fn floors(&self) -> Floors {
-        match self {
-            Self::Old { .. } => Floors {
-                confident: SEMANTIC_CONFIDENT_THRESHOLD,
-                weak: SEMANTIC_WEAK_THRESHOLD,
-            },
-            Self::New { .. } => Floors {
-                confident: CONFIDENT_THRESHOLD,
-                weak: WEAK_THRESHOLD,
-            },
-        }
+        let text = code_text(record, false).or_else(|| {
+            let mut own = embedding_candidates(std::slice::from_ref(record));
+            own.pop().map(|own| own.text)
+        });
+        text.map(|text| self.embed(&text)).transpose()
     }
 }
 
-/// The vector that a model of the old layout makes of a question.
-pub(super) fn embed_with(model: &Embedder, question: &str) -> Result<Vec<f32>> {
-    let runtime = BlockingRuntime::new().context("failed to create tokio runtime")?;
-    let made = runtime
-        .block_on(aletheia_embeddings::embed_query(&[question], model, None))
-        .context("failed to embed query")?;
-    aletheia_embeddings::embed_data_to_dense_iter(made, Some(1))
-        .next()
-        .context("no embedding returned for query")?
-        .context("embedding result was not dense")
-        .map(|dense| dense.embedding)
-}
-
-fn code_model(model: &OnceCell<CodeModel>) -> Result<&CodeModel> {
-    if model.get().is_none() {
-        let loaded = CodeModel::load()
-            .map_err(|problem| anyhow!("failed to load embedding model: {problem}"))?;
-        model.set(loaded).ok();
-    }
-    model.get().context("failed to load embedding model")
-}
+/// The scores from which a match is confident, or weak.
+pub(super) const FLOORS: Floors = Floors {
+    confident: CONFIDENT_THRESHOLD,
+    weak: WEAK_THRESHOLD,
+};
 
 /// The text that stands for a symbol. With `searched`, `None` for one that
 /// the search leaves out, such as a test.

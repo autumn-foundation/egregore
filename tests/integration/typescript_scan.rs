@@ -8,8 +8,7 @@ use std::{
 };
 
 use aletheia_egregore::{
-    incremental::scan_repository_incremental, scan_repository, scan_repository_at_with_override,
-    scan_repository_history_with_override,
+    scan_repository, scan_repository_at_with_override, scan_repository_history_with_override,
 };
 use serde_json::Value;
 
@@ -224,38 +223,6 @@ fn typescript_module_path_qualifies_symbols_from_repo_path() {
     assert_symbol_in_path(&records, "function", "top.baz", "top.ts");
     // index.ts resolves to the package itself: pkg.VALUE
     assert_symbol_in_path(&records, "variable", "pkg.VALUE", "pkg/index.ts");
-}
-
-#[test]
-fn typescript_incremental_cache_reuses_unchanged_files() {
-    let temp = tempfile::tempdir().expect("temp dir should be created");
-    let repo = temp.path().join("repo");
-    fs::create_dir_all(repo.join("src")).expect("src dir should be created");
-    fs::write(
-        repo.join("src/mod.ts"),
-        "export function bar() { return 1; }\n",
-    )
-    .expect("mod.ts should write");
-    let cache = temp.path().join("cache.json");
-
-    let first = scan_repository_incremental(&repo, &cache).expect("first incremental scan");
-    assert!(
-        first.reused_files.is_empty(),
-        "first scan reuses nothing: {:?}",
-        first.reused_files
-    );
-    assert!(
-        first.rebuilt_files.iter().any(|f| f == "src/mod.ts"),
-        "first scan rebuilds the module: {:?}",
-        first.rebuilt_files
-    );
-
-    let second = scan_repository_incremental(&repo, &cache).expect("second incremental scan");
-    assert!(
-        second.reused_files.iter().any(|f| f == "src/mod.ts"),
-        "unchanged module should be reused: {:?}",
-        second.reused_files
-    );
 }
 
 #[test]

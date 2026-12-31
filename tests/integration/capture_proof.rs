@@ -1119,10 +1119,6 @@ fn typed_node(
 #[test]
 #[allow(clippy::too_many_lines)] // End-to-end assertion sequence by design.
 fn embedded_ingest_reads_back_proof_and_linked_criterion() {
-    use aletheia_egregore::adapters::{
-        DanglingCitationPolicy, EmbeddedAletheiaSink, ingest_records_with_policy,
-    };
-
     let workdir = seeded_workdir();
     let config = capture_config(workdir.path(), "proof_pass.rs", "verus-stub");
     let outcome = capture_proof(&config).expect("capture should succeed");
@@ -1249,17 +1245,10 @@ fn embedded_ingest_reads_back_proof_and_linked_criterion() {
     ));
 
     let data_dir = workdir.path().join("store");
-    let report = ingest_records_with_policy(
-        &records,
-        &mut EmbeddedAletheiaSink::open(&data_dir).expect("store should open"),
-        DanglingCitationPolicy::RejectBatch,
-    );
-    assert!(
-        report.is_success(),
-        "proof records plus linked criterion must ingest, got {report:?}"
-    );
-
-    let sink = EmbeddedAletheiaSink::open(&data_dir).expect("store should reopen");
+    let records = crate::stored::timed(records, EXECUTED_AT);
+    crate::stored::write(&data_dir, &records);
+    let stored = crate::stored::records(&data_dir);
+    let read_back = |id: &str| stored.iter().find(|record| record.id() == id);
     for id in [
         &outcome.proof_record_id,
         &outcome.command_record_id,
@@ -1267,29 +1256,19 @@ fn embedded_ingest_reads_back_proof_and_linked_criterion() {
         &observation_id,
     ] {
         assert!(
-            sink.read_back(id).expect("read_back should work").is_some(),
+            read_back(id).is_some(),
             "record {id} should read back with the same public handle"
         );
     }
     // The linked criterion points at the same command handle the capture
-    // emitted. (The daemon's ingest path additionally synthesizes a
-    // CLOSES_ACCEPTANCE_CRITERION edge from `verification_link_id`; that
-    // synthesis lives in `daemon::validate_project_domain_records` and is
-    // covered by the daemon's own tests. The embedded adapter path tested
-    // here guarantees the link itself round-trips intact.)
-    let ac = sink
-        .read_back(&ac_id)
-        .expect("read_back")
-        .expect("ac should exist");
+    // emitted.
+    let ac = read_back(&ac_id).expect("ac should exist");
     assert_eq!(
-        verification_link_id_of(&ac).as_deref(),
+        verification_link_id_of(ac).as_deref(),
         Some(outcome.command_record_id.as_str())
     );
-    let proof = sink
-        .read_back(&outcome.proof_record_id)
-        .expect("read_back")
-        .expect("proof should exist");
-    let proof_links = evidence_links_of(&proof);
+    let proof = read_back(&outcome.proof_record_id).expect("proof should exist");
+    let proof_links = evidence_links_of(proof);
     assert!(
         proof_links
             .iter()

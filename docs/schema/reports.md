@@ -1,15 +1,13 @@
-# Reports in the new store
+# Reports in the store
 
-Step 4 of ADR [the-database-is-the-engine](../adr/the-database-is-the-engine.md).
 A report is what a person, an agent or a running program says: a task, a review,
 a check, a claim, a post, an error or a span. `src/engine/extract` writes
-them to [the new store](store.md). The feeds of `eg serve --engine` do that.
+them to [the store](store.md), for the feeds of `eg serve` and for `eg ingest`.
 
 ## The feeds
 
-`engine::extract::feeds` has one function per feed. Each one keeps the format
-and the rules of the feed that `eg serve` has today, so a bad line fails the
-whole batch and nothing is written.
+`engine::extract::feeds` has one function per feed. A bad line fails the
+whole batch, and nothing is written.
 
 | Feed | Function | Format |
 |---|---|---|
@@ -33,7 +31,7 @@ whole batch and nothing is written.
 
 ## Where each record goes
 
-| `eg` | The new store |
+| Record | The store |
 |---|---|
 | `Task`, `GitHubIssue`, `PR` | `Task`, with its `handle` (`owner/repo#12`) and `url` |
 | `AcceptanceCriterion` | `Criterion`, contained by its `Task` |
@@ -51,7 +49,7 @@ whole batch and nothing is written.
 | Another kind, such as `Artifact`, `Preference`, `Retraction` or `PromoteCandidate` | `Note`, with its `kind` |
 
 - `ABOUT` goes from a report to the code, commit or report that it is about.
-  `relation` has the names of today, such as `FAILED_ON`. It stays when the code
+  `relation` has the names of the edges of a record, such as `FAILED_ON`. It stays when the code
   is deleted, because the claim was made. A `Note` has none: its links are only in the
   records that it and the other report keep.
 - A report says all of its links each time. A link that it no longer says ends.

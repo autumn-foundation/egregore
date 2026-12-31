@@ -6,6 +6,8 @@ Accepted, 2026-12-22 (issue #638). Extends [ADR 0015](0015-head-view-history-rea
 and [ADR 0016](0016-history-windows-and-budgets.md), which covered `eg query`,
 to the `egregored` query verbs.
 
+> **Update:** the daemon is gone, replaced by [The Database Is the Engine](the-database-is-the-engine.md).
+
 ## Context
 
 A `scan-history` ingest stores one commit's changes per commit (ADR 0009). The

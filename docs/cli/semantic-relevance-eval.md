@@ -1,7 +1,7 @@
 # `eg audit semantic-relevance` — labeled relevance gate (issue #106)
 
 Makes the "find code by **meaning**, not by name" claim falsifiable and
-gate-able. Runs a labeled query corpus against an `--embed` embedded store,
+gate-able. Runs a labeled query corpus against a store,
 computes standard IR retrieval metrics, and fails the build when relevance drops
 below an agreed floor — so regressions are caught in CI, not in agent sessions.
 
@@ -18,7 +18,7 @@ eg audit semantic-relevance --corpus corpus/semantic_relevance_corpus.json --dat
 eg audit semantic-relevance --data-dir .egregore --min-hit-rate-5 0.95 --min-mrr 0.80
 ```
 
-The store must have been ingested with embeddings (`--embed`). Only `File` and
+Only `File` and
 `Symbol` nodes are scored; agent-memory nodes that share the vector index
 (issue #91) are filtered out before scoring, exactly like `eg query semantic`.
 
@@ -26,7 +26,7 @@ The store must have been ingested with embeddings (`--embed`). Only `File` and
 
 - `--corpus <path>` — labeled corpus JSON (default
   `corpus/semantic_relevance_corpus.json`).
-- `--data-dir <dir>` — the embedded store to score against.
+- `--data-dir <dir>` — the store to score against.
 - `--min-hit-rate-5 <f>` — override the hit-rate@5 floor (default `0.90`).
 - `--min-mrr <f>` — override the MRR floor (default `0.70`).
 - `--fp-threshold <f>` — ambiguous-query false-positive score threshold

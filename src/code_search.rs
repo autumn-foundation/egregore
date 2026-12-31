@@ -1,6 +1,6 @@
 //! Search for code by meaning, over vectors that live only in memory.
 //!
-//! The daemon keeps one small vector for each symbol that is worth a search
+//! The server keeps one small vector for each symbol that is worth a search
 //! (ADR `vectors-beside-the-store`). A static model makes them: a table of
 //! token vectors with a mean over the tokens, so a symbol takes a fraction of
 //! a millisecond and no network layer runs. The vectors are a cache of the
@@ -259,15 +259,18 @@ impl CodeModel {
 #[cfg(feature = "embeddings")]
 fn weights_hash() -> String {
     let repository = format!("models--{}", MODEL_NAME.replace('/', "--"));
-    let snapshots = crate::reembed::hf_hub_cache_dir()
+    let snapshots = crate::model_cache::hf_hub_cache_dir()
         .join(repository)
         .join("snapshots");
-    weights_in(&snapshots, crate::reembed::cached_hub_revision(MODEL_NAME))
-        .and_then(|weights| std::fs::read(weights).ok())
-        .map_or_else(
-            || "unknown".to_owned(),
-            |bytes| blake3::hash(&bytes).to_hex().to_string(),
-        )
+    weights_in(
+        &snapshots,
+        crate::model_cache::cached_hub_revision(MODEL_NAME),
+    )
+    .and_then(|weights| std::fs::read(weights).ok())
+    .map_or_else(
+        || "unknown".to_owned(),
+        |bytes| blake3::hash(&bytes).to_hex().to_string(),
+    )
 }
 
 /// The weights of `revision`, or those of the only snapshot.

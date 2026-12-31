@@ -164,9 +164,9 @@ fn accepted_versions(domain: &str) -> Option<Vec<u32>> {
     Some((min..=current).collect())
 }
 
-/// Legacy cross-domain node placements the daemon documents for importer
+/// Legacy cross-domain node placements the write path documents for importer
 /// records (see the `LEGACY_DOMAIN_OVERRIDES`-style comment in
-/// `src/daemon.rs`): old trajectory importers wrote these kinds into the
+/// `src/memory_rules.rs`): old trajectory importers wrote these kinds into the
 /// `agent_memory` domain, and importer diagnostics land in `project`.
 const CROSS_DOMAIN_NODES: &[(&str, &str)] = &[
     ("agent_memory", "PatchArtifact"),
@@ -732,7 +732,7 @@ fn specialize(base: &Value, spec: &SchemaRef) -> Option<Value> {
     }
     if spec.kind == "Failure" && spec.record_type == RecordType::Node {
         // `docs/schema/agent-memory.md` §4a: importer provenance XOR the
-        // daemon-write provenance set. (`domain` is not a persisted field;
+        // write-path provenance set. (`domain` is not a persisted field;
         // the importer set is identified by the other four.)
         all_of.push(json!({"anyOf": [
             {"required": ["importer_id", "importer_version", "source_artifact_path", "source_artifact_hash"]},

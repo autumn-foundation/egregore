@@ -142,6 +142,37 @@ fn make_candidate_valid(candidate: &mut GraphRecord, records: &mut Vec<GraphReco
     records.push(obs3);
 }
 
+/// A store with the code that the observations of a test are about.
+#[cfg(feature = "embedded-aletheiadb")]
+struct CodeStore {
+    code: crate::stored::Code,
+    symbol: String,
+    commit: String,
+}
+
+#[cfg(feature = "embedded-aletheiadb")]
+impl CodeStore {
+    fn new() -> Self {
+        let (code, commit) =
+            crate::stored::Code::in_git(&[("src/lib.rs", "pub fn my_symbol() {}\n")]);
+        let symbol = code.id("src/lib.rs", "my_symbol");
+        Self {
+            code,
+            symbol,
+            commit,
+        }
+    }
+
+    /// The lines of a graph, with the symbol and the commit of this store for
+    /// those that the test made up.
+    fn about_its_symbol(&self, graph: &Graph) -> String {
+        let lines = graph.to_jsonl().unwrap();
+        let lines = lines.replace("codegraph:v1:rust:symbol:cli_test", &self.symbol);
+        let lines = lines.replace("codegraph:v1:rust:symbol:1", &self.symbol);
+        lines.replace("abcdef123456", &self.commit)
+    }
+}
+
 fn make_candidate_valid_in_graph(candidate: &mut GraphRecord, graph: &mut Graph) {
     let mut records = Vec::new();
     make_candidate_valid(candidate, &mut records);
@@ -5510,54 +5541,6 @@ fn test_active_policy_requires_valid_approval_chain() {
     assert!(active.is_empty());
 }
 
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn test_copied_evidence_record_validation() {
-    use aletheia_egregore::daemon::validate_agent_memory_record_for_cli;
-
-    let obs_id = "agent_memory:v1:obs-invalid".to_owned();
-    let mut observation = GraphRecord::node(
-        obs_id.clone(),
-        NodeKind::Observation,
-        None,
-        None,
-        None,
-        "Observation node".to_owned(),
-    );
-    if let GraphRecord::Node {
-        ref mut schema_version,
-        ref mut domain,
-        ref mut agent_id,
-        ref mut agent_kind,
-        ref mut session_id,
-        ref mut observed_at,
-        ref mut ingested_at,
-        ..
-    } = observation
-    {
-        *schema_version = AGENT_MEMORY_SCHEMA_VERSION;
-        *domain = Some("agent_memory".into());
-        *agent_id = Some("agent_1".into());
-        *agent_kind = Some("claude-code".into());
-        *session_id = Some("session_1".into());
-        *observed_at = Some("2026-06-01T12:00:00Z".into());
-        *ingested_at = Some("2026-06-01T12:00:00Z".into());
-    }
-
-    let records = vec![observation.clone()];
-    let temp = tempfile::tempdir().unwrap();
-    let sink = aletheia_egregore::adapters::EmbeddedAletheiaSink::open(temp.path()).unwrap();
-
-    let result = validate_agent_memory_record_for_cli(&observation, &records, &sink);
-    assert!(result.is_err());
-    let err_msg = result.err().unwrap().to_string();
-    assert!(
-        err_msg.contains("confidence")
-            || err_msg.contains("text")
-            || err_msg.contains("evidence_links")
-    );
-}
-
 #[test]
 fn test_decide_revocation_requires_approved_policy() {
     use aletheia_egregore::decide::{DecideRequest, decide_candidate};
@@ -5710,7 +5693,8 @@ fn test_audit_trail_validates_active_from_match() {
 fn test_decide_copies_superseded_rejection_lineage() {
     let temp = tempfile::tempdir().unwrap();
     let graph_path = temp.path().join("lineage.jsonl");
-    let db_path = temp.path().join("store");
+    let store = CodeStore::new();
+    let db_path = store.code.dir();
 
     let cand_a_id = user_context_stable_id(&["candidate", "cand_a"]);
     let cand_b_id = user_context_stable_id(&["candidate", "cand_b"]);
@@ -6032,7 +6016,7 @@ fn test_decide_copies_superseded_rejection_lineage() {
     for o in observations {
         graph.push(o);
     }
-    fs::write(&graph_path, graph.to_jsonl().unwrap()).unwrap();
+    fs::write(&graph_path, store.about_its_symbol(&graph)).unwrap();
 
     egregore()
         .args([
@@ -6048,8 +6032,7 @@ fn test_decide_copies_superseded_rejection_lineage() {
         .assert()
         .success();
 
-    let sink = aletheia_egregore::adapters::EmbeddedAletheiaSink::open(&db_path).unwrap();
-    let records = sink.read_all_records().unwrap();
+    let records = crate::stored::records(&db_path);
 
     assert!(records.iter().any(|r| r.id() == cand_a_id));
     assert!(records.iter().any(|r| r.id() == cand_b_id));
@@ -6425,7 +6408,8 @@ fn test_decide_rejects_if_any_prior_decision_terminal() {
 fn test_decide_copies_revocation_target_approval_chain() {
     let temp = tempfile::tempdir().unwrap();
     let graph_path = temp.path().join("revocation_graph.jsonl");
-    let db_path = temp.path().join("store");
+    let store = CodeStore::new();
+    let db_path = store.code.dir();
 
     let target_pref_id = user_context_stable_id(&["preference", "target_pref"]);
     let target_dec_id = user_context_stable_id(&["decision", "target_dec"]);
@@ -6743,7 +6727,7 @@ fn test_decide_copies_revocation_target_approval_chain() {
     graph.push(revoke_obs2.clone());
     graph.push(revoke_obs3.clone());
 
-    fs::write(&graph_path, graph.to_jsonl().unwrap()).unwrap();
+    fs::write(&graph_path, store.about_its_symbol(&graph)).unwrap();
 
     egregore()
         .args([
@@ -6759,8 +6743,7 @@ fn test_decide_copies_revocation_target_approval_chain() {
         .assert()
         .success();
 
-    let sink = aletheia_egregore::adapters::EmbeddedAletheiaSink::open(&db_path).unwrap();
-    let db_records = sink.read_all_records().unwrap();
+    let db_records = crate::stored::records(&db_path);
 
     assert!(db_records.iter().any(|r| r.id() == revoke_cand_id));
     assert!(db_records.iter().any(|r| r.id() == target_pref_id));
@@ -7607,7 +7590,8 @@ fn test_decide_rightmost_resolution_prefers_redacted() {
 fn test_cli_decide_copies_references_for_redacted_candidate() {
     let temp = tempfile::tempdir().unwrap();
     let graph_path = temp.path().join("graph.jsonl");
-    let db_path = temp.path().join("store");
+    let store = CodeStore::new();
+    let db_path = store.code.dir();
 
     let cand_id = user_context_stable_id(&["candidate", "redacted_cand_cli"]);
     let mut cand = GraphRecord::node(
@@ -7644,7 +7628,7 @@ fn test_cli_decide_copies_references_for_redacted_candidate() {
     for r in records {
         graph.push(r);
     }
-    fs::write(&graph_path, graph.to_jsonl().unwrap()).unwrap();
+    fs::write(&graph_path, store.about_its_symbol(&graph)).unwrap();
 
     egregore()
         .args([
@@ -7660,8 +7644,7 @@ fn test_cli_decide_copies_references_for_redacted_candidate() {
         .assert()
         .success();
 
-    let sink = aletheia_egregore::adapters::EmbeddedAletheiaSink::open(&db_path).unwrap();
-    let db_records = sink.read_all_records().unwrap();
+    let db_records = crate::stored::records(&db_path);
 
     // Verify candidate references (evidence observations) were copied
     for i in 1..=3 {
@@ -8070,7 +8053,8 @@ fn test_audit_trail_fails_for_missing_durable_kind_specific_fields() {
 fn test_cli_decide_copies_agent_memory_evidence_edges() {
     let temp = tempfile::tempdir().unwrap();
     let graph_path = temp.path().join("graph.jsonl");
-    let db_path = temp.path().join("store");
+    let store = CodeStore::new();
+    let db_path = store.code.dir();
 
     let cand_id = user_context_stable_id(&["candidate", "agent_memory_edge_cand"]);
     let mut cand = GraphRecord::node(
@@ -8148,7 +8132,7 @@ fn test_cli_decide_copies_agent_memory_evidence_edges() {
     for r in records {
         graph.push(r);
     }
-    fs::write(&graph_path, graph.to_jsonl().unwrap()).unwrap();
+    fs::write(&graph_path, store.about_its_symbol(&graph)).unwrap();
 
     egregore()
         .args([
@@ -8164,19 +8148,13 @@ fn test_cli_decide_copies_agent_memory_evidence_edges() {
         .assert()
         .success();
 
-    let sink = aletheia_egregore::adapters::EmbeddedAletheiaSink::open(&db_path).unwrap();
-    let db_records = sink.read_all_records().unwrap();
+    let db_records = crate::stored::records(&db_path);
 
     // Verify the observation node was copied
     assert!(db_records.iter().any(|r| r.id() == obs_id));
 
     // Verify the synthesized OBSERVES edge exists and carries the correct metadata
-    let expected_edge_id = agent_memory_stable_id(&[
-        "edge",
-        "OBSERVES",
-        &obs_id,
-        "codegraph:v1:rust:symbol:cli_test",
-    ]);
+    let expected_edge_id = agent_memory_stable_id(&["edge", "OBSERVES", &obs_id, &store.symbol]);
     let db_edge = db_records
         .iter()
         .find(|r| r.id() == expected_edge_id)
@@ -8193,12 +8171,12 @@ fn test_cli_decide_copies_agent_memory_evidence_edges() {
     {
         assert_eq!(label, &EdgeLabel::Observes);
         assert_eq!(source, &obs_id);
-        assert_eq!(target, "codegraph:v1:rust:symbol:cli_test");
+        assert_eq!(*target, store.symbol);
         assert_eq!(confidence.as_deref(), Some("0.85"));
         let temp_meta = temporal
             .as_ref()
             .expect("Missing temporal metadata on synthesized edge");
-        assert_eq!(temp_meta.git_commit, "abcdef123456");
+        assert_eq!(temp_meta.git_commit, store.commit);
     } else {
         panic!("Expected an Edge record");
     }

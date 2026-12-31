@@ -6,14 +6,12 @@ Retrieve evidence-backed context for a task starting from a task ID or source ha
 
 ```text
 eg query task <ID_OR_HANDLE> --graph <PATH> [--at-head | --all-history]
-eg query task <ID_OR_HANDLE> --data-dir <DIR> [--daemon] [--at-head | --all-history]
+eg query task <ID_OR_HANDLE> --data-dir <DIR> [--at-head | --all-history]
 ```
 
 This command accepts either:
 - `--graph <PATH>` — read from a JSONL file.
 - `--data-dir <DIR>` — read from an embedded AletheiaDB store.
-
-Additionally, when using `--data-dir`, you can specify `--daemon` to query through a running local Egregore daemon.
 
 ## Handle Resolution
 

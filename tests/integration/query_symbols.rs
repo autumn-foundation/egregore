@@ -444,40 +444,6 @@ fn query_symbols_output_is_byte_identical_across_runs() {
 // --data-dir (structural embedded store, no --embed required)
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn query_symbols_data_dir_matches_without_embeddings() {
-    let (_temp_graph, graph) = fixture_graph();
-    let temp_db = tempfile::tempdir().expect("temp dir");
-    let data_dir = temp_db.path().join("store");
-
-    egregore()
-        .arg("ingest")
-        .arg(&graph)
-        .args(["--adapter", "embedded", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success();
-
-    let output = egregore()
-        .args(["query", "symbols", "handle_", "--data-dir"])
-        .arg(&data_dir)
-        .assert()
-        .success()
-        .get_output()
-        .stdout
-        .clone();
-    let stdout = String::from_utf8(output).expect("utf8");
-    let names: Vec<String> = stdout
-        .lines()
-        .map(|l| {
-            let v: serde_json::Value = serde_json::from_str(l).expect("valid JSON");
-            v["name"].as_str().expect("name").to_owned()
-        })
-        .collect();
-    assert_eq!(names, vec!["handle_input", "handle_request"]);
-}
-
 // ---------------------------------------------------------------------------
 // Matcher unit behavior (library surface)
 // ---------------------------------------------------------------------------

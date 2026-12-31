@@ -18,7 +18,7 @@ label).
 > time falls **inside** a run's execution window — *overlapping in time is never
 > proof that the run produced the error, caused it, or is at fault.*
 
-Fully offline and filesystem-local: no network, no embeddings, no daemon. Output
+Fully offline and filesystem-local: no network, no embeddings. Output
 is deterministic and byte-identical across runs; raw log / transcript / command
 text never enters the graph.
 

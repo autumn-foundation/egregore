@@ -393,7 +393,7 @@ type Bound<'a> = (chrono::DateTime<chrono::FixedOffset>, &'a str);
 
 /// `graph` with each record once. Two lines of one batch share records,
 /// such as the agent of two runs or the author of two posts. Each copy is
-/// the same record, and the daemon refuses a batch that repeats an ID.
+/// the same record, and the write path refuses a batch that repeats an ID.
 fn unique(graph: &Graph) -> Graph {
     let mut seen = BTreeSet::new();
     let mut out = Graph::new();

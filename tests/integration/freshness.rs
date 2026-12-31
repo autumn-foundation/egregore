@@ -329,12 +329,10 @@ fn freshness_is_read_only_for_graph() {
 #[test]
 fn freshness_is_read_only_for_data_dir() {
     let fx = Fixture::committed();
-    fx.scan();
 
     let data_dir = fx.data_dir();
-    eg().args(["ingest"])
-        .arg(fx.graph())
-        .args(["--adapter", "embedded"])
+    eg().args(["init"])
+        .arg(fx.repo())
         .arg("--data-dir")
         .arg(&data_dir)
         .assert()
@@ -513,12 +511,10 @@ fn freshness_does_not_write_git_index() {
 #[test]
 fn refresh_restamps_snapshot_so_store_is_fresh() {
     let fx = Fixture::committed();
-    fx.scan();
 
     let data_dir = fx.data_dir();
-    eg().args(["ingest"])
-        .arg(fx.graph())
-        .args(["--adapter", "embedded"])
+    eg().args(["init"])
+        .arg(fx.repo())
         .arg("--data-dir")
         .arg(&data_dir)
         .assert()
@@ -862,7 +858,7 @@ fn repeated_in_tree_scan_does_not_stamp_dirty() {
     );
 }
 
-/// F: after `eg scan . --out graph.jsonl && eg ingest graph.jsonl --data-dir .egregore`
+/// F: after `eg scan . --out graph.jsonl && eg init . --data-dir .egregore`,
 /// `eg freshness --data-dir` must report `fresh`. The documented workflow expects the
 /// project's `.gitignore` to cover `*.jsonl` so `git status` never sees the
 /// intermediate graph file (the egregore repo ships this rule; the fixture below
@@ -885,9 +881,8 @@ fn in_tree_graph_not_counted_when_checking_data_dir() {
         .assert()
         .success();
 
-    eg().args(["ingest"])
-        .arg(&in_tree_graph)
-        .args(["--adapter", "embedded"])
+    eg().args(["init"])
+        .arg(fx.repo())
         .arg("--data-dir")
         .arg(&data_dir)
         .assert()
@@ -917,13 +912,11 @@ fn in_tree_graph_not_counted_when_checking_data_dir() {
 #[test]
 fn refresh_excludes_in_tree_data_dir_from_dirty_probe() {
     let fx = Fixture::committed();
-    fx.scan();
 
     // Ingest into the repository (in-tree store, like the documented workflow).
     let in_tree_data_dir = fx.repo().join(".egregore");
-    eg().args(["ingest"])
-        .arg(fx.graph())
-        .args(["--adapter", "embedded"])
+    eg().args(["init"])
+        .arg(fx.repo())
         .arg("--data-dir")
         .arg(&in_tree_data_dir)
         .assert()
@@ -1038,9 +1031,8 @@ fn scan_excludes_in_tree_egregore_data_dir() {
         .arg(&in_tree_graph)
         .assert()
         .success();
-    eg().args(["ingest"])
-        .arg(&in_tree_graph)
-        .args(["--adapter", "embedded"])
+    eg().args(["init"])
+        .arg(fx.repo())
         .arg("--data-dir")
         .arg(&in_tree_data_dir)
         .assert()
@@ -1065,68 +1057,6 @@ fn scan_excludes_in_tree_egregore_data_dir() {
         repo_node["source_snapshot"]["dirty"],
         Value::Bool(false),
         "in-tree .egregore must not stamp dirty=true on the snapshot: {repo_node}"
-    );
-}
-
-/// Finding 7: custom `--cache` path must be excluded from the refresh dirty probe
-/// at stamp time (PR #186 follow-up). A pre-existing cache does not stamp dirty=true
-/// on the refreshed Repository snapshot. Uses an in-repo cache path to exercise the
-/// exclusion; the data-dir is out-of-repo so the check-time probe stays clean.
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn refresh_excludes_custom_cache_from_dirty_probe() {
-    let fx = Fixture::committed();
-    fx.scan();
-    // data-dir lives outside the repo (work dir) so check-time sees it as ignored.
-    let data_dir = fx.data_dir();
-    // cache lives inside the repo (untracked) to exercise stamp-time exclusion.
-    let custom_cache = fx.repo().join("my-cache.json");
-
-    eg().args(["ingest"])
-        .arg(fx.graph())
-        .args(["--adapter", "embedded"])
-        .arg("--data-dir")
-        .arg(&data_dir)
-        .assert()
-        .success();
-
-    // First refresh creates the custom cache (in-tree, untracked).
-    eg().args(["refresh"])
-        .arg(fx.repo())
-        .arg("--data-dir")
-        .arg(&data_dir)
-        .arg("--cache")
-        .arg(&custom_cache)
-        .assert()
-        .success();
-
-    // Second refresh: custom cache already exists (in-tree, untracked).
-    // Must stamp dirty=false on the snapshot (stamp-time fix).
-    eg().args(["refresh"])
-        .arg(fx.repo())
-        .arg("--data-dir")
-        .arg(&data_dir)
-        .arg("--cache")
-        .arg(&custom_cache)
-        .assert()
-        .success();
-
-    // Verify stamp-time: stored_snapshot.dirty must be false (the cache was excluded).
-    // The check-time probe sees my-cache.json as untracked (F-class limitation; fix
-    // the gap by gitignoring the custom cache in production use).
-    let out = eg()
-        .args(["freshness"])
-        .arg(fx.repo())
-        .arg("--data-dir")
-        .arg(&data_dir)
-        .args(["--format", "json"])
-        .assert()
-        .success();
-    let report: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
-    assert_eq!(
-        report["stored_snapshot"]["dirty"],
-        Value::Bool(false),
-        "custom cache must not stamp dirty=true on the refreshed snapshot: {report}"
     );
 }
 
@@ -1784,21 +1714,17 @@ fn freshness_ignores_unignored_nested_target_build_output() {
 }
 
 /// MM1: `eg refresh --data-dir <out-of-tree>` must exclude an unignored default
-/// in-tree `.egregore` store left by a prior ingest from the dirty probe, so the
+/// in-tree `.egregore` store left by a prior `eg init` from the dirty probe, so the
 /// re-stamped snapshot is not `dirty=true` and a later freshness check is not
 /// spuriously `stale_dirty`.
 #[cfg(feature = "embedded-aletheiadb")]
 #[test]
 fn refresh_ignores_untracked_default_egregore_store_dir() {
     let fx = Fixture::committed();
-    fx.scan();
 
-    // Establish the out-of-tree refresh target via the documented scan→ingest
-    // workflow (`eg refresh` requires a prior ingest into the data-dir).
     let out_of_tree = fx.work.path().join("store");
-    eg().args(["ingest"])
-        .arg(fx.graph())
-        .args(["--adapter", "embedded"])
+    eg().args(["init"])
+        .arg(fx.repo())
         .arg("--data-dir")
         .arg(&out_of_tree)
         .assert()
@@ -1932,11 +1858,9 @@ fn query_symbol_repo_path_stamps_freshness_on_history_graph() {
 #[test]
 fn refresh_reports_stale_dirty_when_tree_has_uncommitted_edits() {
     let fx = Fixture::committed();
-    fx.scan();
     let data_dir = fx.work.path().join("store");
-    eg().args(["ingest"])
-        .arg(fx.graph())
-        .args(["--adapter", "embedded"])
+    eg().args(["init"])
+        .arg(fx.repo())
         .arg("--data-dir")
         .arg(&data_dir)
         .assert()
@@ -1975,8 +1899,8 @@ fn refresh_reports_stale_dirty_when_tree_has_uncommitted_edits() {
     );
 }
 
-/// RR1: `eg freshness --data-dir` cannot name the sibling `graph.jsonl` produced
-/// by the documented scan→ingest workflow, so an untracked, non-gitignored
+/// RR1: `eg freshness --data-dir` cannot name a `graph.jsonl` that a
+/// scan left beside the source, so an untracked, non-gitignored
 /// companion graph output must not make the store read `stale_dirty`. JSONL
 /// outputs are never indexed as Rust source, so they are excluded from the probe.
 #[cfg(feature = "embedded-aletheiadb")]
@@ -1992,9 +1916,8 @@ fn freshness_data_dir_ignores_untracked_companion_graph_jsonl() {
         .assert()
         .success();
     let data_dir = fx.repo().join(".egregore");
-    eg().args(["ingest"])
-        .arg(&in_tree_graph)
-        .args(["--adapter", "embedded"])
+    eg().args(["init"])
+        .arg(fx.repo())
         .arg("--data-dir")
         .arg(&data_dir)
         .assert()
@@ -2306,50 +2229,6 @@ fn freshness_unknown_for_wrong_explicit_override_in_single_repo_store() {
     assert_eq!(
         report["freshness"], "unknown",
         "a wrong explicit override must report unknown, not borrow the sole repo's snapshot: {report}"
-    );
-}
-
-/// `XX1`: a custom in-tree `--cache` path outside `--data-dir` (which the
-/// follow-up `eg freshness --data-dir` cannot name) must not make the store read
-/// `stale_dirty`. A cache file is never indexed source, so the dirty probe ignores
-/// every non-`.rs` artifact regardless of name.
-#[cfg(feature = "embedded-aletheiadb")]
-#[test]
-fn freshness_data_dir_ignores_untracked_custom_cache() {
-    let fx = Fixture::committed();
-    fx.scan();
-    let data_dir = fx.repo().join(".egregore");
-    eg().args(["ingest"])
-        .arg(fx.graph())
-        .args(["--adapter", "embedded"])
-        .arg("--data-dir")
-        .arg(&data_dir)
-        .assert()
-        .success();
-
-    // Custom cache placed in-tree, OUTSIDE data_dir, deliberately not gitignored.
-    let custom_cache = fx.repo().join("my-refresh-cache.json");
-    eg().args(["refresh"])
-        .arg(fx.repo())
-        .arg("--data-dir")
-        .arg(&data_dir)
-        .arg("--cache")
-        .arg(&custom_cache)
-        .assert()
-        .success();
-
-    let out = eg()
-        .args(["freshness"])
-        .arg(fx.repo())
-        .arg("--data-dir")
-        .arg(&data_dir)
-        .args(["--format", "json"])
-        .assert()
-        .success();
-    let report: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
-    assert_eq!(
-        report["freshness"], "fresh",
-        "an untracked custom refresh cache must not make the store read stale_dirty: {report}"
     );
 }
 

@@ -43,12 +43,12 @@ pub const EDGE_SOURCE_KIND_VIOLATION: &str = "edge_source_kind_violation";
 ///
 /// The finer companion to `edge_source_kind_violation`: that category constrains
 /// the source *node kind*, while this one constrains the importer-origin
-/// `source_kind` STRING the node carries. The daemon's `validate_project_edge`
+/// `source_kind` STRING the node carries. The write path's `validate_project_edge`
 /// gates `REVIEWED_BY` on a `github_review` Review source and
 /// `REQUESTED_REVIEW_FROM` on a `github_pr` Task source via
 /// `require_project_edge_source_kind`; a kind-correct but mis-attributed source
 /// (e.g. a `github_issue` Task, or a hand-authored Review with no `source_kind`)
-/// is a binding the daemon rejects, so the offline pre-ingest gate must reject
+/// is a binding the write path rejects, so the offline pre-ingest gate must reject
 /// it too. Fires only when the source node kind is already valid for the
 /// relation, so a wrong-kind source is reported once as
 /// `edge_source_kind_violation`, never doubly.
@@ -56,10 +56,10 @@ pub const EDGE_SOURCE_KIND_ATTRIBUTION_VIOLATION: &str = "edge_source_kind_attri
 /// Stable defect category: a node carries an inline `evidence_links` entry
 /// whose relation does not allow the node's kind as its source (issue #549).
 ///
-/// The daemon's write gate (`validate_evidence_endpoint_constraints`) refuses
+/// The write path's write gate (`validate_evidence_endpoint_constraints`) refuses
 /// such a batch, for example an `AgentTurn` carrying an `OBSERVES` link; the
 /// offline gate reads the same `EdgeLabel::evidence_link_source_kinds` table,
-/// so `eg validate` and the daemon agree on every inline link. The diagnostic
+/// so `eg validate` and the write path agree on every inline link. The diagnostic
 /// names the carrying node in `record_id`/`kind`, the link's `relation`, its
 /// target ID when set, and the relation's `allowed_kinds`.
 pub const EVIDENCE_LINK_SOURCE_KIND_VIOLATION: &str = "evidence_link_source_kind_violation";
@@ -212,7 +212,7 @@ const fn allowed_target_kinds(label: EdgeLabel) -> Option<&'static [NodeKind]> {
         EdgeLabel::Imports => Some(&[NodeKind::Import, NodeKind::Module, NodeKind::File]),
         // The commit-anchor project edges terminate at a `Commit` only: a PR
         // `Task —MERGED_AS→ Commit` (issue #333) and its review-side mirror
-        // `Review —REVIEWS_COMMIT→ Commit` (issue #334), matching the daemon's
+        // `Review —REVIEWS_COMMIT→ Commit` (issue #334), matching the write path's
         // `validate_project_edge` target rule (issue #386).
         EdgeLabel::MergedAs | EdgeLabel::ReviewsCommit => Some(&[NodeKind::Commit]),
         // ── Log-signature domain (issues #319 / #322 / #327) ─────────────────
@@ -292,7 +292,7 @@ const fn allowed_source_kinds(label: EdgeLabel) -> Option<&'static [NodeKind]> {
         // reviewed). Task-source edges: `Task —REQUESTED_REVIEW_FROM→
         // ExternalIdentity` (only the PR `Task` requests a review) and `Task
         // —MERGED_AS→ Commit` (only the PR `Task` records its merge commit). The
-        // schema and daemon frame every edge directionally, so a schema-correct
+        // schema and write path frame every edge directionally, so a schema-correct
         // target reached from a wrong-kind source is invalid attribution the
         // pre-ingest gate must reject (issue #386). The Review-source and
         // Task-source labels are each combined because the source set is
@@ -342,7 +342,7 @@ const fn allowed_source_kinds_for_target(
 }
 
 /// The importer `source_kind` an importer-only project edge requires on its
-/// SOURCE node (issues #369, #386), matching the daemon's
+/// SOURCE node (issues #369, #386), matching the write path's
 /// `require_project_edge_source_kind` gate in `validate_project_edge`.
 ///
 /// Distinct from `allowed_source_kinds`, which constrains the source NODE KIND:
@@ -350,7 +350,7 @@ const fn allowed_source_kinds_for_target(
 /// carries (`github_review` / `github_pr`), so a kind-correct but mis-attributed
 /// source can never mint a reviewer-identity (`REVIEWED_BY` /
 /// `REQUESTED_REVIEW_FROM`, #335) or commit-anchor (`MERGED_AS` #333 /
-/// `REVIEWS_COMMIT` #334) binding the daemon would reject. Only those four edges
+/// `REVIEWS_COMMIT` #334) binding the write path would reject. Only those four edges
 /// are constrained; every other label returns `None` (unconstrained) via the
 /// `_ => None` arm.
 const fn required_source_kind(label: EdgeLabel) -> Option<&'static str> {
@@ -363,7 +363,7 @@ const fn required_source_kind(label: EdgeLabel) -> Option<&'static str> {
         // A `github_pr` PR Task source: `Task —REQUESTED_REVIEW_FROM→
         // ExternalIdentity` (issue #335) and `Task —MERGED_AS→ Commit` (issue
         // #333) must both originate from a `github_pr` PR Task — never a
-        // `github_issue` Task. The daemon's `require_project_edge_source_kind`
+        // `github_issue` Task. The write path's `require_project_edge_source_kind`
         // gates all four, so the offline gate must too (issues #369, #386). Each
         // group is combined because the required value is identical (clippy
         // `match_same_arms`).
@@ -535,24 +535,24 @@ struct GraphIndex<'a> {
     /// Every kind observed per node ID.
     node_kinds: BTreeMap<&'a str, BTreeSet<NodeKind>>,
     /// The resolved importer `source_kind` per record ID (issue #369), by
-    /// last-write-wins to match the daemon's `lookup_node_source_kind` (which
+    /// last-write-wins to match the write path's `lookup_node_source_kind` (which
     /// reverse-scans the batch, so the LAST record for an ID over the same
     /// forward record sequence shadows the earlier ones). Every record — of any
     /// variant — overwrites via [`GraphRecord::source_kind_ref`], so the stored
     /// value is an `Option`: a trailing record whose attribution is absent (a
     /// node with no `source_kind`, or a non-node record sharing the ID) resolves
-    /// to `None` and thus SHADOWS an earlier attribution, exactly as the daemon
+    /// to `None` and thus SHADOWS an earlier attribution, exactly as the write path
     /// does. A node ID recurring across history commits with the SAME
     /// `source_kind` still resolves to that value; only the adversarial
     /// conflicting-or-cleared case differs from a set.
     node_source_kinds: BTreeMap<&'a str, Option<&'a str>>,
     /// The resolved node kind per record ID (issue #391), by last-write-wins to
-    /// match the daemon's `lookup_node_kind` (which reverse-scans the batch, so
+    /// match the write path's `lookup_node_kind` (which reverse-scans the batch, so
     /// the LAST record for an ID over the same forward record sequence shadows
     /// the earlier ones). Every record — of any variant — overwrites via
     /// [`GraphRecord::node_kind_ref`], so the stored value is an `Option`: a
     /// trailing non-node record sharing the ID resolves to `None` and thus
-    /// SHADOWS an earlier node kind, exactly as the daemon does. A node ID
+    /// SHADOWS an earlier node kind, exactly as the write path does. A node ID
     /// recurring across history commits with the SAME kind still resolves to
     /// that kind; only the adversarial conflicting-or-shadowed case differs from
     /// a set. Distinct from [`node_kinds`](Self::node_kinds), which retains EVERY
@@ -575,17 +575,17 @@ impl<'a> GraphIndex<'a> {
         let mut index = Self::default();
         for record in records {
             // Last-write-wins over forward order == first-match in reverse
-            // order, the daemon's in-batch `lookup_node_source_kind` scan. Every
+            // order, the write path's in-batch `lookup_node_source_kind` scan. Every
             // record (any variant) overwrites through the shared classifier, so a
             // trailing record with no attribution shadows an earlier one exactly
-            // as the daemon resolves it (issue #369).
+            // as the write path resolves it (issue #369).
             index
                 .node_source_kinds
                 .insert(record.id(), record.source_kind_ref());
             // Same last-write-wins discipline for the node kind (issue #391): the
-            // unconditional per-record insert in forward order == the daemon's
+            // unconditional per-record insert in forward order == the write path's
             // in-batch `lookup_node_kind` reverse scan, so a trailing non-node
-            // record shadows an earlier node kind to `None`, exactly as the daemon
+            // record shadows an earlier node kind to `None`, exactly as the write path
             // resolves it.
             index
                 .node_last_kind
@@ -653,7 +653,7 @@ fn check_target_conditioned_source_kind(
         // any-matching the historical `node_kinds` SET. A source re-emitted as a
         // wrong kind after a valid one has its earlier valid kind SHADOWED, and a
         // source shadowed by a trailing non-node record resolves to `None` — both
-        // fire the gate, matching the daemon's `lookup_node_kind` reverse scan. A
+        // fire the gate, matching the write path's `lookup_node_kind` reverse scan. A
         // node ID recurring across history commits with the SAME kind still
         // resolves to that kind, so the normal single-kind case is unchanged.
         let resolved = index.node_last_kind.get(source).copied().flatten();
@@ -751,10 +751,10 @@ fn check_edges<'a>(
 /// record — its id appears only as a non-node record (an edge's own id, a
 /// tombstone) — is reported ONCE as `dangling_edge_endpoint` by the caller, never
 /// doubly as a kind violation (issue #391). For a present node the kind is
-/// resolved by LAST-write to match the daemon's `lookup_node_kind` reverse scan:
+/// resolved by LAST-write to match the write path's `lookup_node_kind` reverse scan:
 /// an earlier valid kind never masks a trailing wrong-or-non-node one, and a node
 /// shadowed by a trailing non-node record resolves to `None` — still firing the
-/// gate, matching the daemon's "target not found" rejection.
+/// gate, matching the write path's "target not found" rejection.
 fn check_edge_target_kind(
     index: &GraphIndex<'_>,
     edge_id: &str,
@@ -817,10 +817,10 @@ fn check_edge_source_kind(
 }
 
 /// Gate (c): reviewer-identity source-kind attribution check (issue #369). The
-/// daemon's `require_project_edge_source_kind` gates `REVIEWED_BY` on a
+/// write path's `require_project_edge_source_kind` gates `REVIEWED_BY` on a
 /// `github_review` Review source and `REQUESTED_REVIEW_FROM` on a `github_pr` Task
 /// source; the offline validator previously checked only the coarse source node
-/// kind, green-lighting bindings the daemon rejects. Guarded on ACTUAL NODE
+/// kind, green-lighting bindings the write path rejects. Guarded on ACTUAL NODE
 /// PRESENCE (`node_kinds`) like gates (a)/(b) (issue #391). Runs only when the
 /// present source's LAST-write node kind is already valid for the relation (issue
 /// #391, resolved via the same last-write accessor as gate (b), so a wrong-kind
@@ -866,11 +866,11 @@ fn check_edge_source_kind_attribution(
 }
 
 /// Inline evidence-link source-kind gate (issue #549). Every node's
-/// `evidence_links` entry is a cross-domain edge the daemon synthesizes from
-/// that node, so the node is the edge's source. The daemon refuses a link whose
+/// `evidence_links` entry is a cross-domain edge the write path synthesizes from
+/// that node, so the node is the edge's source. The write path refuses a link whose
 /// relation does not allow the node's kind; this gate reads the same
 /// `EdgeLabel::evidence_link_source_kinds` table so `eg validate` reports the
-/// same batch as defective. An unknown relation string is left to the daemon,
+/// same batch as defective. An unknown relation string is left to the write path,
 /// which rejects it with its own error.
 fn check_evidence_link_source_kinds(
     records: &[GraphRecord],
@@ -1642,7 +1642,7 @@ mod tests {
     fn scan_coverage_container_source_shadowed_to_file_is_rejected() {
         // Issue #391 / PR #400 Codex P2: the container source `n:x` is emitted
         // first as a valid `Repository`, then re-emitted as a `File`. Under
-        // LAST-write-wins the CURRENT kind is `File`, so the daemon-parity
+        // LAST-write-wins the CURRENT kind is `File`, so the write-path parity
         // resolution the sibling source-kind gates use must catch it: the
         // historical `node_kinds` SET still contains `Repository`, but the current
         // kind is not `Repository`. Two complementary defects follow —
@@ -2552,7 +2552,7 @@ mod tests {
     fn reviewer_identity_edges_with_correct_source_kind_are_clean() {
         // Issue #369: a REVIEWED_BY from a `github_review` Review and a
         // REQUESTED_REVIEW_FROM from a `github_pr` Task carry the importer
-        // source_kind the daemon requires, so both pass the parity check.
+        // source_kind the write path requires, so both pass the parity check.
         let records = vec![
             node_with_source_kind("n:review", NodeKind::Review, "github_review"),
             node_with_source_kind("n:task", NodeKind::Task, "github_pr"),
@@ -2572,7 +2572,7 @@ mod tests {
     fn reviewed_by_from_non_github_review_source_kind_is_rejected() {
         // Issue #369: a REVIEWED_BY whose source is a node-kind-correct but
         // non-`github_review` Review (here: no importer source_kind at all —
-        // a generic/hand-authored Review) is a binding the daemon rejects, so
+        // a generic/hand-authored Review) is a binding the write path rejects, so
         // the offline gate must reject it too. The node-kind check passes
         // (source is a Review), so the attribution defect is the only one.
         let records = vec![
@@ -2605,7 +2605,7 @@ mod tests {
     fn requested_review_from_github_issue_task_is_rejected() {
         // Issue #369: the issue's canonical example — a `github_issue` Task
         // (node-kind-correct for REQUESTED_REVIEW_FROM, wrong source_kind) is a
-        // binding the daemon rejects, so the offline validator must too.
+        // binding the write path rejects, so the offline validator must too.
         let records = vec![
             node_with_source_kind("n:task", NodeKind::Task, "github_issue"),
             node("n:id", NodeKind::ExternalIdentity),
@@ -2628,10 +2628,10 @@ mod tests {
 
     #[test]
     fn requested_review_from_shadowed_by_later_github_issue_is_rejected() {
-        // Issue #369 parity: the daemon resolves a node's `source_kind` via
+        // Issue #369 parity: the write path resolves a node's `source_kind` via
         // last-write-wins (`lookup_node_source_kind` reverse-scans the batch),
         // so two Task records sharing one id — first `github_pr`, then
-        // `github_issue` — resolve to `github_issue`, and the daemon rejects a
+        // `github_issue` — resolve to `github_issue`, and the write path rejects a
         // REQUESTED_REVIEW_FROM off it. The offline validator must resolve the
         // same single value, not any-match over the set.
         let records = vec![
@@ -2660,7 +2660,7 @@ mod tests {
         // Issue #369 parity: two Review records sharing one id — first
         // `github_review`, then a non-`github_review` attribution — resolve to
         // the later value under last-write-wins, so REVIEWED_BY off it is a
-        // binding the daemon rejects and the offline validator must too.
+        // binding the write path rejects and the offline validator must too.
         let records = vec![
             node_with_source_kind("n:review", NodeKind::Review, "github_review"),
             node_with_source_kind("n:review", NodeKind::Review, "local_jsonl"),
@@ -2706,12 +2706,12 @@ mod tests {
     fn requested_review_from_cleared_by_later_absent_source_kind_is_rejected() {
         // Issue #369 headline parity case: two Task records share one id — first
         // `github_pr`, then a same-id Task carrying NO importer source_kind. The
-        // daemon's `lookup_node_source_kind` reverse-scans the batch and returns
+        // write path's `lookup_node_source_kind` reverse-scans the batch and returns
         // the LAST record's `source_kind` verbatim — here `None` — so
         // `require_project_edge_source_kind` REJECTS the REQUESTED_REVIEW_FROM.
         // The offline validator previously kept the earlier `github_pr` (a
         // later absent value did not shadow) and PASSED, diverging from the
-        // daemon. It must now resolve the same `None` and reject.
+        // write path. It must now resolve the same `None` and reject.
         let records = vec![
             node_with_source_kind("n:task", NodeKind::Task, "github_pr"),
             node("n:task", NodeKind::Task),
@@ -2738,7 +2738,7 @@ mod tests {
         assert_eq!(defect.record_id.as_deref(), Some("n:task"));
         assert_eq!(defect.required_source_kind, Some("github_pr"));
         // Resolved value is the cleared (absent) attribution, not the shadowed
-        // `github_pr` — proving None-shadowing parity with the daemon.
+        // `github_pr` — proving None-shadowing parity with the write path.
         assert_eq!(defect.source_kind, None);
     }
 
@@ -2773,7 +2773,7 @@ mod tests {
     fn merged_as_and_reviews_commit_with_correct_source_and_target_are_clean() {
         // Issue #386: MERGED_AS from a `github_pr` Task and REVIEWS_COMMIT from a
         // `github_review` Review, each anchored to a Commit, carry the importer
-        // source_kind and node kinds the daemon requires, so both pass every gate.
+        // source_kind and node kinds the write path requires, so both pass every gate.
         let records = vec![
             node_with_source_kind("n:pr", NodeKind::Task, "github_pr"),
             node_with_source_kind("n:review", NodeKind::Review, "github_review"),
@@ -2794,7 +2794,7 @@ mod tests {
     #[test]
     fn merged_as_from_github_issue_task_is_rejected() {
         // Issue #386: MERGED_AS must originate from a `github_pr` Task; a
-        // node-kind-correct but `github_issue` Task is a binding the daemon
+        // node-kind-correct but `github_issue` Task is a binding the write path
         // rejects via require_project_edge_source_kind, so the offline gate must
         // too. The node-kind check passes (source is a Task), so the attribution
         // defect is the only source-side one.
@@ -2828,7 +2828,7 @@ mod tests {
     fn reviews_commit_from_review_without_source_kind_is_rejected() {
         // Issue #386: REVIEWS_COMMIT must originate from a `github_review`
         // Review; a node-kind-correct Review carrying no importer source_kind (a
-        // generic/hand-authored Review) is a binding the daemon rejects, so the
+        // generic/hand-authored Review) is a binding the write path rejects, so the
         // offline gate must too. The node-kind check passes (source is a Review).
         let records = vec![
             node("n:review", NodeKind::Review),
@@ -2904,7 +2904,7 @@ mod tests {
     #[test]
     fn merged_as_to_wrong_target_is_rejected() {
         // Issue #386: MERGED_AS must terminate at a `Commit`; a `Symbol` target
-        // is a target-kind violation (the daemon requires the Commit target too).
+        // is a target-kind violation (the write path requires the Commit target too).
         let records = vec![
             node_with_source_kind("n:pr", NodeKind::Task, "github_pr"),
             node("n:sym", NodeKind::Symbol),
@@ -2920,7 +2920,7 @@ mod tests {
 
     /// One same-node-ID batch shape for the `source_kind` resolution parity
     /// tests: a name, the forward sequence of per-record importer attributions
-    /// for node ID `n:task`, and the value both the validator and the daemon
+    /// for node ID `n:task`, and the value both the validator and the write path
     /// must resolve (issue #369).
     type SourceKindPermutation = (
         &'static str,
@@ -2974,9 +2974,9 @@ mod tests {
         // Issue #369 differential parity: the validator's per-ID last-write-wins
         // index (`GraphIndex::node_source_kinds`) must resolve a node ID to the
         // SAME value as `GraphRecord::resolve_source_kind_in_batch` — the shared
-        // helper the daemon's `lookup_node_source_kind` delegates its in-batch
-        // scan to (`src/daemon.rs`). Because the daemon delegates to that helper,
-        // matching the helper IS matching the daemon. Future drift in either
+        // helper the write path's `lookup_node_source_kind` delegates its in-batch
+        // scan to (`src/memory_rules.rs`). Because the write path delegates to that helper,
+        // matching the helper IS matching the write path. Future drift in either
         // resolution path becomes a test failure here, not a new bug report.
         for (name, sequence, expected) in source_kind_resolution_permutations() {
             let records = batch_from_source_kinds(&sequence);
@@ -2986,7 +2986,7 @@ mod tests {
             let index = GraphIndex::build(&records);
             let validator_resolved = index.node_source_kinds.get("n:task").copied().flatten();
 
-            // Shared helper resolution (== the daemon's in-batch scan). Outer
+            // Shared helper resolution (== the write path's in-batch scan). Outer
             // Some proves the id is present in the batch; the inner Option is the
             // resolved attribution.
             let helper_outcome = GraphRecord::resolve_source_kind_in_batch("n:task", &records);
@@ -3009,15 +3009,15 @@ mod tests {
     }
 
     #[test]
-    fn gated_edge_source_kind_requirements_match_daemon() {
-        // Issue #386 differential parity: for every project edge the daemon's
+    fn gated_edge_source_kind_requirements_match_the_write_path() {
+        // Issue #386 differential parity: for every project edge the write path's
         // `validate_project_edge` gates through `require_project_edge_source_kind`,
         // the offline validator's `required_source_kind` and `allowed_source_kinds`
         // helpers must encode the SAME (source node kind, importer source_kind)
-        // pair the daemon's arm hard-codes (`src/daemon.rs`
+        // pair the write path's arm hard-codes (`src/memory_rules.rs`
         // MergedAs|ReviewsCommit and ReviewedBy|RequestedReviewFrom arms). Any
         // future drift on either surface becomes a failure here, not a new bug.
-        // The expected column mirrors the daemon's literals verbatim.
+        // The expected column mirrors the write path's literals verbatim.
         let expected: &[(EdgeLabel, NodeKind, &str)] = &[
             (EdgeLabel::MergedAs, NodeKind::Task, "github_pr"),
             (EdgeLabel::ReviewsCommit, NodeKind::Review, "github_review"),
@@ -3028,13 +3028,13 @@ mod tests {
             assert_eq!(
                 required_source_kind(label),
                 Some(from_source_kind),
-                "{} required source_kind must match the daemon",
+                "{} required source_kind must match the write path",
                 label.as_str()
             );
             assert_eq!(
                 allowed_source_kinds(label),
                 Some([from_kind].as_slice()),
-                "{} allowed source node kind must match the daemon",
+                "{} allowed source node kind must match the write path",
                 label.as_str()
             );
         }
@@ -3112,9 +3112,9 @@ mod tests {
         // Issue #391 differential parity: the validator's per-ID last-write-wins
         // node-kind index (`GraphIndex::node_last_kind`) must resolve a record ID
         // to the SAME value as `GraphRecord::resolve_node_kind_in_batch` — the
-        // shared helper the daemon's `lookup_node_kind` delegates its in-batch
-        // scan to (`src/daemon.rs`). Because the daemon delegates to that helper,
-        // matching the helper IS matching the daemon. A trailing non-node record
+        // shared helper the write path's `lookup_node_kind` delegates its in-batch
+        // scan to (`src/memory_rules.rs`). Because the write path delegates to that helper,
+        // matching the helper IS matching the write path. A trailing non-node record
         // must SHADOW an earlier node kind to `None`.
         for (name, sequence, expected) in node_kind_resolution_permutations() {
             let records = batch_from_node_kinds(&sequence);
@@ -3125,7 +3125,7 @@ mod tests {
             let index = GraphIndex::build(&records);
             let validator_resolved = index.node_last_kind.get("n:x").copied();
 
-            // Shared helper resolution (== the daemon's in-batch scan).
+            // Shared helper resolution (== the write path's in-batch scan).
             let helper_outcome = GraphRecord::resolve_node_kind_in_batch("n:x", &records);
             assert_eq!(
                 helper_outcome, expected,
@@ -3147,11 +3147,11 @@ mod tests {
     fn merged_as_source_shadowed_by_later_wrong_kind_is_rejected() {
         // Issue #391 headline case: record id `n:pr` is emitted first as a valid
         // Task carrying `github_pr`, then re-emitted as a Symbol that ALSO carries
-        // the required `github_pr` source_kind. The daemon's `lookup_node_kind`
+        // the required `github_pr` source_kind. The write path's `lookup_node_kind`
         // reverse-scans the batch and resolves Symbol ∉ [Task], so
         // `validate_project_edge_kinds` rejects the MERGED_AS edge. The offline
         // validator previously any-matched the {Task, Symbol} set and found Task,
-        // green-lighting a binding the daemon rejects; it must now resolve the
+        // green-lighting a binding the write path rejects; it must now resolve the
         // same single last-write kind and reject.
         let records = vec![
             node_with_source_kind("n:pr", NodeKind::Task, "github_pr"),
@@ -3179,7 +3179,7 @@ mod tests {
     fn merged_as_target_shadowed_by_later_wrong_kind_is_rejected() {
         // Issue #391 target-kind mirror: the target `n:commit` is emitted first as
         // a valid Commit, then re-emitted as a Symbol. `lookup_node_kind` resolves
-        // Symbol ∉ [Commit], so the daemon rejects; the offline validator must
+        // Symbol ∉ [Commit], so the write path rejects; the offline validator must
         // resolve the same last-write kind rather than any-matching the set.
         let records = vec![
             node_with_source_kind("n:pr", NodeKind::Task, "github_pr"),
@@ -3207,7 +3207,7 @@ mod tests {
         // Issue #391 reviewer-identity case: the source `n:review` is a valid
         // Review first, then re-emitted as a Symbol still carrying
         // `github_review`. `lookup_node_kind` resolves Symbol ∉ [Review], so the
-        // daemon rejects REVIEWED_BY at the node-kind gate; the offline validator
+        // write path rejects REVIEWED_BY at the node-kind gate; the offline validator
         // must resolve the same last-write kind and flag the coarse node-kind
         // violation, never any-matching the set through to the attribution check.
         let records = vec![
@@ -3316,7 +3316,7 @@ mod tests {
         // already reports it `dangling_edge_endpoint`; the target-kind gate must
         // NOT ALSO fire `edge_target_kind_violation` on the trailing non-node's
         // shadowed `None` kind. Exactly one defect for this endpoint — matching
-        // the daemon, which rejects a not-found target exactly once. The kind
+        // the write path, which rejects a not-found target exactly once. The kind
         // gate is guarded on ACTUAL NODE PRESENCE (`node_kinds`), not on
         // `node_last_kind`'s unconditional per-record presence.
         let records = vec![
@@ -3355,7 +3355,7 @@ mod tests {
         // endpoint-existence loop already reports it `dangling_edge_endpoint`; the
         // source-kind gate must NOT ALSO fire `edge_source_kind_violation` on the
         // trailing non-node's shadowed `None` kind. Exactly one defect for this
-        // endpoint — matching the daemon's single not-found rejection.
+        // endpoint — matching the write path's single not-found rejection.
         let records = vec![
             node("n:target", NodeKind::Symbol),
             // `n:sig` appears only as this edge's own id, never as a node.
@@ -3388,7 +3388,7 @@ mod tests {
         // Issue #391 last-write shadow case: the MERGED_AS target `n:commit` is a
         // present Commit node, then re-emitted as a non-node record (an edge whose
         // own id is `n:commit`). Last-write resolves the kind to `None`, so the
-        // daemon's `lookup_node_kind` returns `None` and rejects (target not
+        // write path's `lookup_node_kind` returns `None` and rejects (target not
         // found). Offline `validate` must likewise FIRE the target-kind gate
         // (`resolved == None` is not an allowed kind) and, because a node record
         // IS present, must NOT emit `dangling_edge_endpoint` for it. Exactly one
@@ -3416,7 +3416,7 @@ mod tests {
         );
         assert_eq!(about_commit[0].code, EDGE_TARGET_KIND_VIOLATION);
         // The cited kind is the resolved last-write kind: `None` in the shadow
-        // case, matching the daemon's `lookup_node_kind` returning `None`.
+        // case, matching the write path's `lookup_node_kind` returning `None`.
         assert_eq!(about_commit[0].target_kind, None);
         let codes: Vec<_> = report.diagnostics.iter().map(|d| d.code).collect();
         assert!(
@@ -3527,7 +3527,7 @@ mod tests {
 
     #[test]
     fn decision_explaining_a_commit_is_clean() {
-        // §6a lists Decision as an EXPLAINS_CHANGE source; the daemon gate now
+        // §6a lists Decision as an EXPLAINS_CHANGE source; the write path gate now
         // agrees (issue #549).
         let records = vec![
             node("n:commit", NodeKind::Commit),
@@ -3539,7 +3539,7 @@ mod tests {
 
     #[test]
     fn observes_from_a_wrong_source_kind_is_a_defect() {
-        // Issue #549: the daemon refuses an AgentTurn carrying OBSERVES, so the
+        // Issue #549: the write path refuses an AgentTurn carrying OBSERVES, so the
         // offline gate must report it instead of `defects: 0`.
         let records = vec![
             node("n:sym", NodeKind::Symbol),

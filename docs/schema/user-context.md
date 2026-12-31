@@ -27,10 +27,8 @@ proposals, never policy. The agent-policy query helpers reserved by issues #2
 and #10 MUST exclude `PromoteCandidate` records by default.
 
 `Preference`, `WorkflowRule`, `NamingDecision`, and `Constraint` records MAY
-exist only when an approved `PromotionDecision` references them. The daemon write
-applier is the enforcement point and rejects direct writes to durable
-user-context kinds without a referenced approval using
-`unapproved_durable_user_context`.
+exist only when an approved `PromotionDecision` references them. `eg decide` writes them so.
+`eg ingest` does not check it, so a file of another writer is on trust.
 
 `Preference`, `WorkflowRule`, `NamingDecision`, and `Constraint` records MAY exist only when an approved `PromotionDecision` references them.
 
@@ -97,8 +95,7 @@ PromoteCandidate record shape
 | `evidence_quality` | enum | yes | `verbatim`, `summarized`, `referenced_only` from issue #11. |
 | provenance fields | see §2 | yes | Agent-memory provenance fields. |
 
-The daemon rejects a `PromoteCandidate` with fewer than the configured evidence
-threshold using `insufficient_promotion_evidence`.
+A writer MUST NOT make a `PromoteCandidate` with less evidence than the threshold.
 
 ---
 
@@ -188,7 +185,7 @@ Same shape as `Preference`, plus:
 | `enforcement_level` | enum | yes | `advisory` or `blocking`. |
 | approval/lifecycle fields | see `Preference` | yes | Same approval and lifecycle fields. |
 
-`blocking` constraints MUST be evaluable by the daemon at write time. For
+`blocking` constraints MUST be evaluable at write time. For
 example, "no `unwrap()` in production code" cannot be a blocking constraint
 enforced at observation-write time; it can be advisory. The evaluator contract
 is reserved for a later slice.
@@ -264,8 +261,7 @@ queue.
 `Preference` -> `PromotionDecision` -> `PromotionPrompt` -> `PromoteCandidate`
 -> `Observation[]`
 
-These three verbs are reserved for the daemon `/v1/query` set from issue #10.
-They are not implemented by this schema slice.
+These three verbs are reserved from issue #10. They are not implemented by this schema slice.
 
 ---
 
@@ -339,12 +335,9 @@ Requires `/v2/`:
   verbs ship.
 - **Issue #4 (redaction):** the user-context field names in §8 are reserved by
   this schema.
-- **Issue #5 (daemon wire):** `insufficient_promotion_evidence` and
-  `unapproved_durable_user_context` are daemon error-code enum values.
 - **Issue #6 (agent memory):** the edge rows in §11 extend the cross-domain
   registry; the `user_context` domain enum value is now load-bearing.
 - **Issue #9 (`.traj` importer):** the importer MAY emit `Observation` records
   with preference-shaped text but MUST NOT directly emit `PromoteCandidate`.
-  Candidate creation is a daemon-write-applier concern.
-- **Issue #10 (`/v1/query`):** `agent_policy_for`, `pending_candidates`, and
+- **Issue #10:** `agent_policy_for`, `pending_candidates`, and
   `audit_trail_for` are reserved against this schema for a later slice.

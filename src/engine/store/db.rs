@@ -4,6 +4,7 @@ mod plan;
 pub mod question;
 pub mod read;
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::path::Path;
@@ -15,6 +16,9 @@ use aletheiadb::{
     AletheiaDB, EdgeId, NodeId, PropertyMap, PropertyValue, QueryResults, StorageError, Timestamp,
 };
 
+use crate::encrypted_store::{
+    AUTHORITY_FILE, STORE_MARKER_FILE, classify_encrypted_open_error, resolve_encryption_config,
+};
 use crate::engine::store::batch::{Batch, EdgeRef, NodeRef};
 use crate::engine::store::error::StoreError;
 use crate::engine::store::schema::{EdgeLabel, Index, KEY, LIVE, NodeLabel, SINCE};
@@ -166,10 +170,9 @@ impl Store {
     #[must_use]
     pub fn can_begin_in(dir: &Path) -> bool {
         match fs::read_dir(dir) {
-            Ok(mut entries) => entries.all(|entry| {
-                // A start that stopped half way leaves only the draft.
-                entry.is_ok_and(|entry| entry.file_name() == LAYOUT_DRAFT)
-            }),
+            Ok(mut entries) => {
+                entries.all(|entry| entry.is_ok_and(|entry| is_of_a_start(&entry.file_name())))
+            }
             Err(error) => error.kind() == std::io::ErrorKind::NotFound,
         }
     }
@@ -185,7 +188,21 @@ impl Store {
         // that an agent reads page by page needs more than the default of 30 s.
         config.query_limits.default_timeout_ms = config.query_limits.max_timeout_ms;
         config.query_limits.default_max_memory_bytes = MOST_QUERY_MEMORY;
-        let db = AletheiaDB::with_unified_config(config)?;
+        let resolved = resolve_encryption_config(dir)?;
+        config.encryption = resolved.config;
+        let db = AletheiaDB::with_unified_config(config).map_err(|error| {
+            let locked = matches!(
+                error,
+                aletheiadb::Error::Storage(StorageError::DatabaseLocked { .. })
+            );
+            match &resolved.key_source {
+                // The key loaded, so it is another key.
+                Some(key) if !locked => {
+                    classify_encrypted_open_error(dir, key, &error.to_string()).into()
+                }
+                _ => StoreError::from(error),
+            }
+        })?;
         // Backups and replicas do not carry index definitions, so each start
         // asks for all of them. That does nothing when they are there.
         for label in NodeLabel::ALL {
@@ -551,14 +568,21 @@ fn claim(dir: &Path) -> Result<(), StoreError> {
         Err(error) => return Err(io(&file)(error)),
     }
     for entry in fs::read_dir(dir).map_err(io(dir))? {
-        // A start that stopped half way leaves only the draft.
-        if entry.map_err(io(dir))?.file_name() != LAYOUT_DRAFT {
+        if !is_of_a_start(&entry.map_err(io(dir))?.file_name()) {
             return Err(StoreError::NotAStore(dir.to_path_buf()));
         }
     }
     let draft = dir.join(LAYOUT_DRAFT);
     fs::write(&draft, format!("{LAYOUT}\n")).map_err(io(&draft))?;
     fs::rename(&draft, &file).map_err(io(&file))
+}
+
+/// Whether a store that nobody wrote to yet can have this file: the draft of a
+/// start that stopped half way, or what says that the store is encrypted.
+fn is_of_a_start(name: &OsStr) -> bool {
+    [LAYOUT_DRAFT, AUTHORITY_FILE, STORE_MARKER_FILE]
+        .iter()
+        .any(|file| name == *file)
 }
 
 fn damaged(node: &NodeRef, reason: &'static str) -> StoreError {

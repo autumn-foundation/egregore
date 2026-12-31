@@ -9,8 +9,7 @@
 //! in the checked-in config, which repo-relative paths are in scope.
 //!
 //! Semantics, applied identically by every path that enumerates source:
-//! working-tree discovery (`eg scan`, `refresh`, `init`, `verify-scan`, the
-//! incremental cache) and Git history replay (`eg scan-history`):
+//! working-tree discovery (`eg scan`, `refresh`, `init`, `verify-scan`) and Git history replay (`eg scan-history`):
 //!
 //! * Patterns are globs over the repo-relative, `/`-separated path. `*` and
 //!   `?` never cross a `/`; `**` matches any number of directories.
