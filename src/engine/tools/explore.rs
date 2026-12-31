@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::engine::store::pack::Span;
+use crate::engine::store::pack::{Span, unpack_records};
 use crate::engine::store::question::Cell;
 use crate::engine::store::read::{Entry, Way};
 use crate::engine::store::{EdgeLabel, NodeLabel, Store, ValidTime, Value as Stored};
@@ -10,7 +10,7 @@ use crate::explore::{
     BROWSE_DEFAULT_LIMIT, BROWSE_MAX_LIMIT, BrowseQuery, DISCLAIMER, FIELD_MAX_CHARS,
     NEIGHBORS_DEFAULT_LIMIT, NEIGHBORS_MAX_LIMIT, ROW_SUMMARY_MAX_CHARS,
 };
-use crate::ir::NodeKind;
+use crate::query::is_verification_domain_record;
 use serde_json::{Map, Value, json};
 
 use crate::engine::tools::error::ToolError;
@@ -56,15 +56,19 @@ pub const fn domain(label: NodeLabel) -> &'static str {
 
 /// The domain of the record of `eg` that stands for a node.
 ///
-/// `eg write command-evidence` lets an agent give the exit code itself, so such
-/// a check is agent memory. No claim is verified by it.
+/// A check can be a command in the transcript of an agent, or one whose exit
+/// code the agent gave (#591). Only the agent vouches for those, so they are
+/// agent memory and verify no claim. The record that the check keeps has an ID
+/// that tells. A check without one is not trusted.
 pub fn domain_of(entry: &Entry) -> &'static str {
-    let said = entry.label == NodeLabel::Check
-        && entry.stored.text("kind") == Some(NodeKind::CommandEvidence.as_str());
-    if said {
-        "agent_memory"
-    } else {
-        domain(entry.label)
+    if entry.label != NodeLabel::Check {
+        return domain(entry.label);
+    }
+    let kept = entry.stored.bytes("record").map(unpack_records);
+    // The record of the check itself is the first one.
+    match kept.as_ref().and_then(|kept| kept.as_ref().ok()?.first()) {
+        Some(own) if is_verification_domain_record(own) => "verification",
+        _ => "agent_memory",
     }
 }
 

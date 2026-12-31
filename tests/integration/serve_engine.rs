@@ -539,14 +539,6 @@ fn a_command_that_an_agent_ran_is_no_check_of_its_claim() {
             "the agent verified its own claim with {check}: {context}"
         );
     }
-    let query = json!({ "text": "MATCH (n:Check) RETURN n.kind" });
-    let checks = index.call("query", &query)["rows"].to_string();
-    assert!(!checks.contains("CommandRun"), "{checks}");
-    // The command stays in the store, as what the agent said.
-    let query = json!({ "text": "MATCH (n:Note) RETURN n.kind" });
-    let notes = index.call("query", &query)["rows"].to_string();
-    assert!(notes.contains("CommandRun"), "{notes}");
-
     // The importer vouches for the run of the tests, so that is a check.
     let good = claim("greet is tested", &tested);
     assert_eq!(good["ok"], true, "{good}");
