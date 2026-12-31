@@ -169,7 +169,8 @@ pub struct Deleted {
     pub deletions: BTreeMap<String, crate::query::SymbolDeletion>,
 }
 
-/// The repository with this record ID, also when somebody removed it.
+/// The repository with this record ID, also when somebody removed it. It is then
+/// as it was last: `eg forget-repo` must know it again.
 ///
 /// # Errors
 ///
@@ -177,7 +178,15 @@ pub struct Deleted {
 pub fn repository(store: &Store, id: &str) -> Result<Option<GraphRecord>, ToolError> {
     let mut repos = questions::REPOS.ask(store, &[])?;
     repos.retain(|repo| record_key(id) == Some(repo.key()));
-    Ok(repos.first().map(|repo| make::repository(repo, id)))
+    let Some(mut repo) = repos.pop() else {
+        return Ok(None);
+    };
+    if repo.is_erased()
+        && let Some(last) = store.past(repo.id())?.into_iter().rfind(|then| then.live)
+    {
+        repo = last;
+    }
+    Ok(Some(make::repository(&repo, id)))
 }
 
 /// The deleted code that `selectors` name by ID, name or path, or all of it.

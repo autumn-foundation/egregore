@@ -1,6 +1,6 @@
 //! What one commit or one report says.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::engine::store::error::StoreError;
@@ -81,6 +81,8 @@ pub struct Batch {
     pub(in crate::engine::store) times: BTreeMap<NodeRef, ValidTime>,
     /// `None` for a node that must be gone.
     pub(in crate::engine::store) nodes: BTreeMap<NodeRef, Option<Properties>>,
+    /// Those of the nodes that must be gone whose content goes too.
+    pub(in crate::engine::store) erased: BTreeSet<NodeRef>,
     /// `None` for an edge that must be gone.
     pub(in crate::engine::store) edges: BTreeMap<EdgeRef, Option<Properties>>,
 }
@@ -102,6 +104,7 @@ impl Batch {
             corrects: false,
             times: BTreeMap::new(),
             nodes: BTreeMap::new(),
+            erased: BTreeSet::new(),
             edges: BTreeMap::new(),
         }
     }
@@ -152,6 +155,20 @@ impl Batch {
     /// When the batch names the node already.
     pub fn remove(&mut self, node: NodeRef) -> Result<&mut Self, StoreError> {
         self.node(node, None)
+    }
+
+    /// The node is gone, as after [`Batch::remove`], and so is its last content.
+    /// That is for what somebody took back or forgot. No read of the current
+    /// state finds it, also not by a filter: only the key is left. The versions
+    /// of the past keep it.
+    ///
+    /// # Errors
+    ///
+    /// When the batch names the node already.
+    pub fn erase(&mut self, node: NodeRef) -> Result<&mut Self, StoreError> {
+        self.node(node.clone(), None)?;
+        self.erased.insert(node);
+        Ok(self)
     }
 
     /// What the batch says of the node is true from `at`. Reports of many

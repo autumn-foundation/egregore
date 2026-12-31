@@ -61,13 +61,14 @@ use crate::redaction::RedactionTally;
 
 pub use error::ExtractError;
 pub use history::Replayed;
-pub use reports::{Dangling, Reported, Unlinked, find, write_reports};
+pub use reports::{Dangling, Reported, Unlinked, erase_leftovers, find, write_reports};
 
 use parsed::Parsed;
 use wants::{Tree, Wants, package, whole};
 
-/// Removes the code, the commits and the logs of the repository with this
-/// record ID. A call for one that is not there does nothing.
+/// Erases the code, the commits and the logs of the repository with this
+/// record ID, also the code that a commit deleted before. A call for one that
+/// is not there does nothing.
 ///
 /// # Errors
 ///

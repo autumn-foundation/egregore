@@ -314,12 +314,16 @@ macro_rules! of_each_label {
             }
         }
 
-        /// How many nodes a label has, deleted ones too.
+        /// How many nodes a label of code has, deleted ones too, without those
+        /// that were [erased](crate::engine::store::Batch::erase). Each label of
+        /// code has one of these properties on every other node.
         #[must_use]
-        pub const fn count_all(label: NodeLabel) -> Question {
+        pub const fn count_kept(label: NodeLabel) -> Question {
             let text = match label {
                 $(NodeLabel::$label => concat!(
-                    "MATCH (n:", stringify!($label), ") RETURN count(n)",
+                    "MATCH (n:", stringify!($label),
+                    ") WHERE n.name IS NOT NULL OR n.path IS NOT NULL OR n.time IS NOT NULL",
+                    " RETURN count(n)",
                 ),)+
             };
             Question {
@@ -410,7 +414,7 @@ pub fn all() -> Vec<Question> {
             page(label),
             any(label),
             count(label),
-            count_all(label),
+            count_kept(label),
             every(label),
         ]);
     }

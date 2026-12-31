@@ -155,12 +155,20 @@ takes it out of each report that keeps it, with its links. So a criterion whose 
 forgotten is `unverified`, because no link to the check is left. It refuses one hour of a kind of
 span: forget the span signature.
 
+The node of a forgotten report keeps its key and nothing else
+([store.md](store.md#how-a-write-works)), so the tools cannot read it either. A place in the code
+that only a forgotten error named goes too. An older `eg` kept the content: the
+same `eg forget` again, or any other, erases it.
+
 ### `forget-repo`
 
 The code, the commits and the
 logs of the repository go from the store (`src/cli/engine_forget.rs`), and the event stays.
-`temporal_snapshots_retained` is always empty, and `--at` no longer finds its commits. The bytes stay in the versions of the past. A refresh brings the repository
-back.
+`temporal_snapshots_retained` is always empty, and `--at` no longer finds its commits. The bytes stay in the versions of the past. The nodes of the repository keep
+their keys and nothing else, also those of code that a commit deleted before. A refresh brings the
+repository back. A claim that a tool wrote names code by its key, and goes with it like one of
+`eg write`. An older `eg` kept the content of the code, but not in an answer of
+`eg query`: the same `eg forget-repo --confirm` again erases it.
 
 ### `inspect`
 

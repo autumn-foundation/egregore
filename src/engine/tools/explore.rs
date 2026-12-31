@@ -54,9 +54,10 @@ pub const fn domain(label: NodeLabel) -> &'static str {
 }
 
 /// Whether an answer shows a node. Deleted code stays, so that a person can
-/// find it. Another node that is deleted was taken back.
+/// find it, unless its repository was forgotten. Another node that is deleted
+/// was taken back.
 fn shows(entry: &Entry) -> bool {
-    entry.live || domain(entry.label) == "codegraph"
+    entry.live || domain(entry.label) == "codegraph" && !entry.is_erased()
 }
 
 /// The matches of a question, as the nodes go by.
@@ -128,7 +129,7 @@ pub fn browse_nodes(store: &Store, query: &BrowseQuery<'_>) -> Result<Value, Too
     if needle.is_none() && scope.is_none() {
         for label in labels() {
             let question = if domain(label) == "codegraph" {
-                questions::count_all(label)
+                questions::count_kept(label)
             } else {
                 questions::count(label)
             };

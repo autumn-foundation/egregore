@@ -14,7 +14,9 @@ audit trail is one event, not one decision per fact.
 
 Eviction is **logical**, exactly like `eg forget`: the bytes stay in the store
 for bi-temporal history views, while every current-state read/serving lane drops
-the repository. There is no physical delete (the `aletheiadb` API exposes none).
+the repository. There is no physical delete (the `aletheiadb` API exposes none). The
+MCP tools of `eg mcp` and `eg serve` drop it as well: the `query` tool finds nodes with their keys
+and no content, unless it asks for a time in the past with `AS OF`.
 
 ## Synopsis
 

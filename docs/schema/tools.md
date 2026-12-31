@@ -83,6 +83,8 @@ not read the index that it names.
 - It is `refresh` only when the store took a working tree with changes that are not
   committed. `eg serve` never does.
 - There is no `tombstone_record_id`, because this store has no tombstones.
+- Code of a repository that `eg forget-repo` removed is not deleted code: no tool shows its
+  content, and a handle of it has a row without a name or a place.
 - `failure_history` answers `stale_handle` for deleted code.
 
 **`failure_history`, `task_evidence`**
@@ -191,6 +193,8 @@ A new tool. An agent asks its own question in Cypher or AQL.
   node.
 - An AQL query without `RETURN` gives each node as the column `result`.
 - Rows hold deleted nodes too. Ask for `live = true` to leave them out.
+- What somebody forgot is a node with only its key, `live = false` and `since`. A question with
+  `AS OF` or `BETWEEN` reads the versions of the past, and those have its content still.
 - AletheiaDB does not aggregate over a pattern with two nodes, and
   compares text with its case. It says so in `query_refused`.
 

@@ -47,6 +47,8 @@ pub(crate) fn forget_cmd(
         }
         crate::forget::ForgetOutcome::AlreadyRetracted { event } => ("already_retracted", event),
     };
+    // Also after nothing new: an older `eg` kept the content.
+    store.finish_forgetting()?;
 
     let envelope = serde_json::json!({
         "ok": true,

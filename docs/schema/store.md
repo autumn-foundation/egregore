@@ -41,6 +41,8 @@ A `Batch` says what must be there and what must be gone, from one moment.
 | Deleted | Content | A version, on the same node |
 | Live | Gone | A version with `live: false`. Its edges end, but not the `ABOUT` of a report on it |
 | Nothing, or deleted | Gone | None |
+| Live, or deleted with content | Erased | A version with `live: false` and only the key. Its edges end as with `Gone` |
+| Nothing, or erased | Erased | None |
 
 This table is `rule::choose`, and Verus proves what follows from it
 ([formal/verus](../../formal/verus/README.md)).
@@ -55,6 +57,10 @@ This table is `rule::choose`, and Verus proves what follows from it
   stays in the database at the time when it was written, so a correction removes
   no secret. What was missing starts at the time of the correction, and what
   should not be there ends then.
+- `Gone` is for code that a commit deleted: it stays searchable with its last
+  content. `Erased` is for what somebody took back: a report after `eg forget`, and all of a
+  repository after `eg forget-repo`. The current state then has no text of it, so no query finds
+  it, also not by a filter or a count. The versions of the past keep it.
 - An edge that ends stays readable at the times before its end.
 - A batch that changes what an earlier one wrote needs a later time. A commit
   whose date is not later takes the time of the commit before it and one

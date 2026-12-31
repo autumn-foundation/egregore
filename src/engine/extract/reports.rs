@@ -11,6 +11,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::engine::store::pack::{Hour, pack_moments, pack_records, pack_spans, unpack_spans};
+use crate::engine::store::read::{Entry, Way};
 use crate::engine::store::{
     Batch, EdgeLabel, EdgeRef, Found, NodeLabel, NodeRef, Properties, Receipt, Store, ValidTime,
     Value,
@@ -226,12 +227,49 @@ fn remove_parts(store: &Store, gone: &BTreeSet<&str>) -> Result<Receipt, Extract
             };
             let Some(left) = left else {
                 // A link of its own.
-                batch.remove(node.clone())?;
+                batch.erase(node.clone())?;
                 continue;
             };
             let mut properties = version.properties;
             properties.insert(RECORD, Value::Bytes(left.clone()));
             batch.put(node.clone(), properties)?;
+        }
+        let done = store.apply(&batch)?;
+        receipt.nodes.add(done.nodes);
+        receipt.edges.add(done.edges);
+    }
+    Ok(receipt)
+}
+
+/// Erases what a report left behind: a place in the code that no error names any
+/// more, and a report that an older `eg` removed and kept with its content.
+///
+/// # Errors
+///
+/// When the store refuses. The same call again erases the rest.
+pub fn erase_leftovers(store: &Store) -> Result<Receipt, ExtractError> {
+    let is_report = |label: &NodeLabel| label.properties().iter().any(|own| own.name == RECORD);
+    let reports = NodeLabel::ALL.into_iter().filter(is_report);
+    let reports = reports.filter(|label| *label != NodeLabel::Repo);
+    let mut left = Vec::new();
+    for label in reports.chain([NodeLabel::Frame, NodeLabel::SpanHour]) {
+        store.visit(questions::every(label).text, &[], |entry| {
+            let names = |entry: &Entry| store.degree(entry.id(), Way::In, EdgeLabel::Mentions);
+            let is_left = if entry.live {
+                label == NodeLabel::Frame && names(&entry) == 0
+            } else {
+                !entry.is_erased()
+            };
+            if is_left {
+                left.push(entry.node());
+            }
+        })?;
+    }
+    let mut receipt = Receipt::default();
+    for part in left.chunks(MOST_NODES) {
+        let mut batch = Batch::new(ValidTime::now());
+        for node in part {
+            batch.erase(node.clone())?;
         }
         let done = store.apply(&batch)?;
         receipt.nodes.add(done.nodes);
@@ -780,7 +818,8 @@ impl Writer<'_> {
             batch.date(node.clone(), time);
             match properties {
                 Some(properties) => batch.put(node, properties)?,
-                None => batch.remove(node)?,
+                // Somebody took it back.
+                None => batch.erase(node)?,
             };
         }
         self.apply(batch, joined)

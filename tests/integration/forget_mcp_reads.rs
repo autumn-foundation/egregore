@@ -304,7 +304,8 @@ fn a_claim_that_a_tool_wrote_goes_with_its_repository() {
         "--confirm",
     ];
     let done = eg(&store, &forget);
-    assert_eq!(done["planned"]["by_domain"]["agent_memory"], 1, "{done}");
+    // The claim and its two links. The agent stays: it has another claim.
+    assert_eq!(done["planned"]["by_domain"]["agent_memory"], 3, "{done}");
 
     let mut agent = Agent::on(&store);
     let live = agent.rows("MATCH (o:Observation) WHERE o.live = true RETURN o.text");

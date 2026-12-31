@@ -15,6 +15,18 @@ use crate::engine::store::schema::{EdgeLabel, KEY, LIVE, SINCE};
 use crate::engine::store::time::ValidTime;
 use crate::engine::store::value::Properties;
 
+/// The properties that the store adds to each node: the key, the state and the
+/// time.
+pub(super) const OWN: usize = 3;
+
+/// What a batch says of a node.
+#[derive(Debug, Clone, Copy)]
+enum Says<'b> {
+    There(&'b Properties),
+    Gone,
+    Erased,
+}
+
 /// The end of an edge: a node of the store, or one that this plan makes.
 #[derive(Debug, Clone, Copy)]
 enum End {
@@ -93,7 +105,12 @@ impl Plan {
         let mut ended = Ended::new();
         for (node, wanted) in &batch.nodes {
             let asked = batch.times.get(node).copied();
-            plan.node(&mut seen, &mut ended, (node, asked), wanted.as_ref(), now)?;
+            let says = match wanted {
+                Some(properties) => Says::There(properties),
+                None if batch.erased.contains(node) => Says::Erased,
+                None => Says::Gone,
+            };
+            plan.node(&mut seen, &mut ended, (node, asked), says, now)?;
         }
         for (edge, wanted) in &batch.edges {
             let asked = batch.edge_time(edge);
@@ -114,9 +131,14 @@ impl Plan {
         seen: &mut Seen<'a>,
         ended: &mut Ended,
         (node, asked): (&'a NodeRef, Option<ValidTime>),
-        wanted: Option<&Properties>,
+        says: Says<'_>,
         now: ValidTime,
     ) -> Result<(), StoreError> {
+        let (wanted, state_wanted) = match says {
+            Says::There(properties) => (Some(properties), Wanted::Present),
+            Says::Gone => (None, Wanted::Gone),
+            Says::Erased => (None, Wanted::Erased),
+        };
         let db = &seen.store.db;
         let id = seen.store.id(node)?;
         let before = id.map(|id| db.get_node(id)).transpose()?;
@@ -148,14 +170,14 @@ impl Plan {
                 }
             }
         }
-        let same = match (&before, wanted) {
-            // The stored map also has the key, the state and the time.
-            (Some(before), Some(wanted)) => equal(wanted, &before.properties, 3),
+        let same = match (&before, says) {
+            (Some(before), Says::There(wanted)) => equal(wanted, &before.properties, OWN),
+            (Some(before), Says::Erased) => before.properties.len() == OWN,
             _ => false,
         };
         let asked = asked.map_or_else(|| self.at.wallclock(), ValidTime::micros);
-        let at = self.time(stored, wanted_state(wanted), (asked, now), since);
-        let action = choose(stored, wanted_state(wanted), same);
+        let at = self.time(stored, state_wanted, (asked, now), since);
+        let action = choose(stored, state_wanted, same);
         count(&mut self.receipt.nodes, action);
         match (action, id, wanted) {
             (Action::Create, _, Some(wanted)) => {
@@ -175,10 +197,11 @@ impl Plan {
             }
             (Action::Delete, Some(id), _) => {
                 if let Some(before) = before {
-                    let properties = PropertyMapBuilder::from_map(before.properties)
-                        .insert(LIVE, false)
-                        .insert(SINCE, at.micros())
-                        .build();
+                    let kept = match says {
+                        Says::Erased => PropertyMapBuilder::new().insert(KEY, node.key.as_str()),
+                        _ => PropertyMapBuilder::from_map(before.properties),
+                    };
+                    let properties = kept.insert(LIVE, false).insert(SINCE, at.micros()).build();
                     self.changed_nodes
                         .push((id, node.label.name(), properties, at.stamp()));
                 }

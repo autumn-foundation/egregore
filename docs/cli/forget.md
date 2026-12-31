@@ -68,9 +68,11 @@ re-run repairs the retraction by re-issuing the tombstone
 After retraction, no transaction-time-current read surface returns the
 record's content: `query symbol`, `file`, `semantic`, `context`, `task`,
 `memory`, `audit`, `failures`, `changes`, `inspect`, and the MCP tools
-(`inspect_store`, `symbol_context`, `task_evidence`) all exclude it, and so does a
-search by meaning. Its bytes stay in the versions of
-the past in the database. A forgotten record that a later `eg ingest` or feed sends again stays
+(`inspect_store`, `symbol_context`, `task_evidence`, `browse_nodes`, `node_neighbors`) all
+exclude it, and so does a search by meaning. The `query` tool finds a node with its key and no
+content. Its bytes stay in the versions of
+the past in the database: a `query` that asks for a time in the past with `AS OF` still reads
+them. A forgotten record that a later `eg ingest` or feed sends again stays
 hidden from `eg export`.
 
 A report keeps some records in its own node, such as the session of a run. `eg forget` of one
