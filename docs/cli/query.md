@@ -94,6 +94,8 @@ eg query lock-order       --graph <PATH>    [--repo <SELECTOR>] [--under <PREFIX
 eg query lock-order       --data-dir <DIR>  [--repo <SELECTOR>] [--under <PREFIX>] [--lock <NAME|RECORD_ID>] [--verdict cycle,relock,same_declaration,consistent] [--max-depth N] [--include-ambiguous] [--include-tests] [--edition 2021|2024] [--limit N] [--format json|text]
 eg query who-matches <ENUM> --graph <PATH>    [--repo <SELECTOR>] [--under <PREFIX>] [--outcome absorbed,unclear,returns_error,panics,unmatched,stops_compiling] [--names <VARIANT>] [--include-tests] [--limit N] [--format json|text]
 eg query who-matches <ENUM> --data-dir <DIR>  [--repo <SELECTOR>] [--under <PREFIX>] [--outcome absorbed,unclear,returns_error,panics,unmatched,stops_compiling] [--names <VARIANT>] [--include-tests] [--limit N] [--format json|text]
+eg query swapped-args     --graph <PATH>    [--repo <SELECTOR>] [--callee <FUNCTION>] [--under <PREFIX>] [--include-explained] [--include-ambiguous] [--include-tests] [--limit N] [--format json|text]
+eg query swapped-args     --data-dir <DIR>  [--repo <SELECTOR>] [--callee <FUNCTION>] [--under <PREFIX>] [--include-explained] [--include-ambiguous] [--include-tests] [--limit N] [--format json|text]
 eg query dropped-errors   --graph <PATH>    [--repo <SELECTOR>] [--under <PREFIX>] [--effect fs_write,process,network,fs_read,fs_remove] [--loss silent|replaced] [--from <SYMBOL>] [--max-depth N] [--include-ambiguous] [--include-tests] [--limit N] [--format json|text]
 eg query dropped-errors   --data-dir <DIR>  [--repo <SELECTOR>] [--under <PREFIX>] [--effect fs_write,process,network,fs_read,fs_remove] [--loss silent|replaced] [--from <SYMBOL>] [--max-depth N] [--include-ambiguous] [--include-tests] [--limit N] [--format json|text]
 eg query test-hazards     --graph <PATH>    [--repo <SELECTOR>] [--hazard env_write,network,sleep,random,clock,env_read,process] [--also HAZARD=PATH]... [--under <PREFIX>] [--test <NAME>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
@@ -348,6 +350,11 @@ Evidence-backed audit subcommands have their own pages:
   compiling, and those that say nothing, because a catch-all arm takes the new
   variant or `matches!`, `if let` and `==` say no
   ([who-matches.md](who-matches.md)).
+- `eg query swapped-args` — **does a call pass two arguments in each other's
+  place?** `copy(dst, src)` for `fn copy(src, dst)` compiles when both have one
+  type, and only the names give it away. `--callee` lists every call of one
+  function with a verdict, for use after its parameters changed places
+  ([swapped-args.md](swapped-args.md)).
 - `eg query dropped-errors` — **which code throws an error away, and what was
   the failed call doing?** `let _ = save(..)`, `.ok()`, `unwrap_or_default()`,
   `Err(_) => {}` and the like, kept when the call writes or reads files, starts
