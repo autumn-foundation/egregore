@@ -67,8 +67,9 @@ in source order, and the row has a `call_span`. Otherwise one of the calls goes 
 something that the graph does not know. Then a call is bound when the name has one
 function and all its calls are written alike, or when its path names the type or the
 module, as `fs::copy(..)`; the row says
-`call_span_absent_reason: graph_has_no_place_for_this_call`. A call that neither rule
-binds is counted in `coverage.unproven_call_count`.
+`call_span_absent_reason: graph_has_no_place_for_this_call`. A name that the calling
+function may declare itself, as in `let copy = |a, b| ..`, is not bound this way. A call
+that neither rule binds is counted in `coverage.unproven_call_count`.
 
 A method on a value of unknown type is linked to every method of that name. Such
 calls are counted in `coverage.ambiguous_call_count`. `--include-ambiguous` reads the

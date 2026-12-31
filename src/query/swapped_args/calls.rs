@@ -142,7 +142,7 @@ impl Signature {
 }
 
 /// `source` without what the redaction and the storing did to its syntax.
-fn readable(source: &str) -> String {
+pub(super) fn readable(source: &str) -> String {
     spaced(&source.replace(REDACTION_MARKER, "_masked")).into_owned()
 }
 

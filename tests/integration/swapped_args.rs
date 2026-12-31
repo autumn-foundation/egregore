@@ -472,6 +472,29 @@ fn a_function_that_cannot_take_the_call_has_no_row_for_it() {
 }
 
 #[test]
+fn a_call_of_a_local_closure_is_not_a_call_of_the_function() {
+    let copies = |body: &str| {
+        lines_with(
+            &format!(
+                "pub struct S; impl S {{ pub fn copy(src: u8, dst: u8) {{}} }}\n\
+                 pub fn copy(src: u8, dst: u8) {{}}\n\
+                 pub fn f(src: u8, dst: u8) {{ {body} }}\n"
+            ),
+            &SwappedArgsOptions {
+                include_ambiguous: true,
+                ..EVERY
+            },
+        )
+    };
+    let closure = "let copy = |dst: u8, src: u8| {}; copy(dst, src);";
+    assert!(copies(closure).is_empty());
+    assert!(copies(&format!("copy(0, 0); {closure}")).is_empty());
+    let local_type = "struct S; impl S { fn copy(dst: u8, src: u8) {} } S::copy(dst, src);";
+    assert!(copies(&format!("{{ S::copy(0, 0); }} {{ {local_type} }}")).is_empty());
+    assert_eq!(copies("copy(dst, src);").len(), 1);
+}
+
+#[test]
 fn test_code_is_counted_unless_asked_for() {
     let source = "pub fn copy(src: &str, dst: &str) {}\n\
          #[test]\nfn swaps() { let (src, dst) = (\"a\", \"b\"); copy(dst, src); }\n";

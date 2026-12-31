@@ -24,11 +24,11 @@ use std::collections::BTreeMap;
 
 use tree_sitter::Tree;
 
-use self::calls::{BodyCalls, Signature, WrittenCall};
+use self::calls::{BodyCalls, Signature, WrittenCall, readable};
 pub use self::names::SwapStrength;
 use self::names::{PairVerdict, judge_pair, reverses_by_name};
 use super::async_blocking::regions::last_name;
-use super::effects::Function;
+use super::effects::{Function, declares_type, may_be_shadowed};
 use super::hash_order::types::owner_name;
 use super::near_clones::rust_parser;
 use super::panic_reach::ReachGraph;
@@ -466,10 +466,18 @@ impl<'a> Lane<'a> {
         }
         let is_written_alike =
             body.spellings.one_path(name) && calls.iter().all(|at| body.calls[*at].path.is_some());
+        let mut is_local: BTreeMap<&str, bool> = BTreeMap::new();
         calls
             .iter()
             .map(|at| {
                 let call = &body.calls[*at];
+                if let Some(path) = &call.path
+                    && *is_local
+                        .entry(path)
+                        .or_insert_with(|| self.may_be_local(caller, path))
+                {
+                    return Binding::Unproven;
+                }
                 match (named.resolved.as_slice(), &call.path) {
                     ([], _) => self.guess(call, &named.ambiguous),
                     ([only], Some(_)) if is_written_alike => Binding::resolved(*only, None),
@@ -478,6 +486,16 @@ impl<'a> Lane<'a> {
                 }
             })
             .collect()
+    }
+
+    /// Whether `caller` may declare what `path` starts with, as in
+    /// `let copy = |a, b| ..; copy(x, y)`. The graph has no edge for such a call.
+    fn may_be_local(&self, caller: &str, path: &str) -> bool {
+        let function = &self.functions[caller];
+        match path.split_once("::") {
+            Some((head, _)) => declares_type(function, head),
+            None => may_be_shadowed(function.body.map(readable).as_deref(), path),
+        }
     }
 
     /// The one function that `path` names by its type or module.
