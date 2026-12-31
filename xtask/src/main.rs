@@ -7,6 +7,7 @@
 //! The argument lists are built by plain functions in [`plan`] and
 //! [`release`], which carry the unit tests. The functions here only run them.
 
+mod changelog;
 mod merge_trial;
 mod plan;
 mod release;
@@ -123,6 +124,15 @@ enum Task {
         #[arg(long)]
         asset: Option<String>,
     },
+    /// Print the entries in `changelog.d/` as one section of the changelog.
+    ///
+    /// With `--release-on`, move them to `CHANGELOG.md` as the section of the
+    /// version in `Cargo.toml`. See `docs/ci/releasing.md`.
+    Changelog {
+        /// The date of the release, as `YYYY-MM-DD`.
+        #[arg(long, value_name = "DATE")]
+        release_on: Option<String>,
+    },
     /// Check that a `v*` tag is the version in `Cargo.toml` and has notes in
     /// `CHANGELOG.md`, and print the notes.
     ReleaseNotes {
@@ -194,6 +204,13 @@ fn run(task: Task, root: &Path) -> Result<()> {
         Task::Orient { eg } => orient(root, eg),
         Task::MergeTrial(args) => merge_trial::run(&args),
         Task::Dist { asset } => dist(root, asset),
+        Task::Changelog { release_on: None } => {
+            println!("{}", changelog::unreleased(root)?);
+            Ok(())
+        }
+        Task::Changelog {
+            release_on: Some(date),
+        } => changelog::release(root, &crate_version(root)?, &date),
         Task::ReleaseNotes { tag } => {
             let tag = arg_or_env(tag, "GITHUB_REF_NAME")?;
             println!("{}", release_notes(root, &tag)?);
@@ -399,12 +416,17 @@ fn dist(root: &Path, asset: Option<String>) -> Result<()> {
     sh::cmd(&shipped).arg("--version").dir(root).echo().run()
 }
 
-fn release_notes(root: &Path, tag: &str) -> Result<String> {
+fn crate_version(root: &Path) -> Result<String> {
     let manifest = fs::read_string(root.join("Cargo.toml"))?;
-    let version =
-        release::crate_version(&manifest).context("Cargo.toml has no `[package]` version")?;
+    release::crate_version(&manifest)
+        .map(str::to_owned)
+        .context("Cargo.toml has no `[package]` version")
+}
+
+fn release_notes(root: &Path, tag: &str) -> Result<String> {
+    let version = crate_version(root)?;
     let changelog = fs::read_string(root.join("CHANGELOG.md"))?;
-    release::notes_for_tag(tag, version, &changelog)
+    release::notes_for_tag(tag, &version, &changelog)
 }
 
 fn publish(root: &Path, target: PublishTarget) -> Result<()> {

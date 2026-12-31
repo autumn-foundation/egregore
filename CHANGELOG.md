@@ -9,11 +9,7 @@ The section of a version is also the text of its GitHub release.
 
 ## [Unreleased]
 
-### Added
-
-- The `freshness` of each MCP answer has `repositories`: the commit of each repository that the
-  answer is about, and the time of its last scan. A served index has no working tree to compare
-  with, so its verdict is always `unknown`.
+Each change since the last release is a file in [changelog.d](changelog.d/README.md).
 
 ## [0.1.0] - 2026-12-31
 
