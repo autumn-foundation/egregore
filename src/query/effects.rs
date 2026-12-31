@@ -34,6 +34,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use tree_sitter::Node;
+
 use super::near_clones::{rust_parser, stored_body};
 use super::panic_reach::{PanicWitnessStep, ReachGraph, is_test_symbol, walk, witness_chain};
 use super::who_imports::{is_segment_prefix, parse_query_path};
@@ -733,9 +735,12 @@ pub(super) fn may_be_shadowed(body: Option<&str>, name: &str) -> bool {
         return true;
     };
     let root = syntax.tree.root_node();
-    if root.has_error() {
-        return true;
-    }
+    root.has_error() || may_be_rebound(root, body, name)
+}
+
+/// [`may_be_shadowed`] for a `body` that is parsed already: `root` is the root
+/// of its tree, which has no error.
+pub(super) fn may_be_rebound(root: Node<'_>, body: &str, name: &str) -> bool {
     let mut pending = vec![root];
     while let Some(node) = pending.pop() {
         match node.kind() {
@@ -772,27 +777,38 @@ pub(super) fn may_be_shadowed(body: Option<&str>, name: &str) -> bool {
 /// or of its `impl` (whose header is part of a method's name), or an item in
 /// the body.
 pub(super) fn declares_type(function: &Function<'_>, name: &str) -> bool {
-    // Any mention in the header counts: a miss is counted, a guess is not.
-    let owner = function
-        .name
-        .rsplit_once("::")
-        .map_or("", |(owner, _)| owner);
-    let in_impl_header = owner.split_once("impl<").is_some_and(|(_, header)| {
-        header
-            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-            .any(|word| word == name)
-    });
-    if in_impl_header {
+    if is_in_impl_header(function, name) {
         return true;
     }
     let Some(body) = function.body else {
         return false;
     };
-    let Some(syntax) = rust_parser().and_then(|mut parser| parse_rust(&mut parser, body)) else {
-        return false;
-    };
-    let mut pending = vec![syntax.tree.root_node()];
-    while let Some(node) = pending.pop() {
+    rust_parser()
+        .and_then(|mut parser| parse_rust(&mut parser, body))
+        .is_some_and(|syntax| declared_types(syntax.tree.root_node(), body).contains(name))
+}
+
+/// Whether the header of the `impl` that holds `function` mentions `name`. Any
+/// mention counts: a miss is counted, a guess is not.
+pub(super) fn is_in_impl_header(function: &Function<'_>, name: &str) -> bool {
+    let owner = function
+        .name
+        .rsplit_once("::")
+        .map_or("", |(owner, _)| owner);
+    owner.split_once("impl<").is_some_and(|(_, header)| {
+        header
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .any(|word| word == name)
+    })
+}
+
+/// The name of every type parameter, type and module declared at or below
+/// `root`, a node of the tree of `source`. The tokens of a macro declare none.
+pub(super) fn declared_types<'s>(root: Node<'_>, source: &'s str) -> BTreeSet<&'s str> {
+    let mut names = BTreeSet::new();
+    let mut cursor = root.walk();
+    loop {
+        let node = cursor.node();
         let declared = match node.kind() {
             "type_parameter"
             | "constrained_type_parameter"
@@ -805,16 +821,18 @@ pub(super) fn declares_type(function: &Function<'_>, name: &str) -> bool {
             | "mod_item" => node
                 .child_by_field_name("name")
                 .or_else(|| node.child_by_field_name("left")),
-            "token_tree" => continue,
             _ => None,
         };
-        if declared.is_some_and(|node| node.utf8_text(body.as_bytes()) == Ok(name)) {
-            return true;
+        names.extend(declared.and_then(|name| name.utf8_text(source.as_bytes()).ok()));
+        if node.kind() != "token_tree" && cursor.goto_first_child() {
+            continue;
         }
-        let mut cursor = node.walk();
-        pending.extend(node.children(&mut cursor));
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return names;
+            }
+        }
     }
-    false
 }
 
 /// One unresolved call: the calling function, the edge, the callee marker.
@@ -1213,6 +1231,59 @@ mod tests {
         let body = "fn f(s: S) { let S { #[cfg(x)] a } = s; spawn(a) }";
         assert!(!may_be_shadowed(Some(body), "spawn"));
         assert!(may_be_shadowed(Some(body), "a"));
+    }
+
+    /// The names that a function can declare, and those it only mentions.
+    #[test]
+    fn declared_types_are_the_names_that_items_and_parameters_introduce() {
+        let body = "fn f<A, B: Bound, const N: usize>(x: Used) -> Out {\n\
+             struct S<T = Fallback>(T); enum E { Variant } union U { a: u8 }\n\
+             trait Tr { type Assoc; } type Alias = Target; mod m { struct Deep; }\n\
+             let c = || { struct InClosure; }; mac!(struct InMacro;); Path::call(x) }";
+        let names = |body: &str| -> Vec<String> {
+            let syntax = parse_rust(&mut rust_parser().expect("grammar"), body).expect("tree");
+            declared_types(syntax.tree.root_node(), body)
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        };
+        let declared = [
+            "A",
+            "Alias",
+            "B",
+            "Deep",
+            "E",
+            "InClosure",
+            "S",
+            "T",
+            "Tr",
+            "U",
+            "m",
+        ];
+        assert_eq!(names(body), declared);
+        assert!(names("fn f() {}").is_empty());
+
+        let function = |name, body| Function {
+            name,
+            path: "src/lib.rs",
+            span: None,
+            role: None,
+            is_test: false,
+            body,
+        };
+        for name in declared {
+            assert!(declares_type(&function("f", Some(body)), name), "{name}");
+        }
+        for name in [
+            "Used", "Bound", "Out", "Target", "Variant", "InMacro", "Path",
+        ] {
+            assert!(!declares_type(&function("f", Some(body)), name), "{name}");
+        }
+        assert!(declares_type(
+            &function("Holder<P> for impl<P>::f", None),
+            "P"
+        ));
+        assert!(!declares_type(&function("f", None), "P"));
     }
 
     #[test]
