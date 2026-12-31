@@ -455,6 +455,23 @@ fn a_candidate_that_cannot_take_the_call_is_no_candidate() {
 }
 
 #[test]
+fn a_function_that_cannot_take_the_call_has_no_row_for_it() {
+    let source = "pub struct A; pub struct B;\n\
+         impl A { pub fn link(&self, from: u8, to: u8) {} }\n\
+         impl B { pub fn link(&self, from: u8, to: u8, more: u8) {} }\n\
+         pub fn f(it: &impl Any, from: u8, to: u8) { it.link(to, from) }\n";
+    let asked = |handle| {
+        let options = SwappedArgsOptions {
+            include_ambiguous: true,
+            ..calls_of(handle)
+        };
+        ask(&[("src/lib.rs", source)], &options).map(|report| report.rows.len())
+    };
+    assert_eq!(asked("A::link").unwrap(), 1);
+    assert_eq!(asked("B::link").unwrap_err().code(), "no_calls");
+}
+
+#[test]
 fn test_code_is_counted_unless_asked_for() {
     let source = "pub fn copy(src: &str, dst: &str) {}\n\
          #[test]\nfn swaps() { let (src, dst) = (\"a\", \"b\"); copy(dst, src); }\n";

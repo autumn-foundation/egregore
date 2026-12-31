@@ -425,6 +425,8 @@ struct Lane<'a> {
     functions: Functions<'a>,
     signatures: BTreeMap<&'a str, Signature>,
     include_ambiguous: bool,
+    /// The one function whose calls are asked for.
+    callee: Option<&'a str>,
 }
 
 impl<'a> Lane<'a> {
@@ -489,7 +491,8 @@ impl<'a> Lane<'a> {
         }
     }
 
-    /// The first of several candidates, when they all take the same.
+    /// One of several candidates, when all that can take the call take the
+    /// same: the one asked for if it is among them, else the first.
     fn guess(&self, call: &WrittenCall, candidates: &[CallEdge<'a>]) -> Binding<'a> {
         if !self.include_ambiguous {
             return Binding::Ambiguous;
@@ -498,14 +501,19 @@ impl<'a> Lane<'a> {
             let signature = self.signatures.get(edge.target)?;
             signature.arguments(call).map(|_| (edge, signature))
         });
-        let Some((first, signature)) = fitting.next() else {
+        let Some((mut chosen, signature)) = fitting.next() else {
             return Binding::Unproven;
         };
-        if fitting.any(|(_, other)| other != signature) {
-            return Binding::Unproven;
+        for (edge, other) in fitting {
+            if other != signature {
+                return Binding::Unproven;
+            }
+            if self.callee == Some(edge.target) {
+                chosen = edge;
+            }
         }
         Binding::To(Bound {
-            edge: *first,
+            edge: *chosen,
             resolution: CallResolution::Ambiguous,
             span: None,
         })
@@ -660,7 +668,6 @@ struct Reader<'r, 'a> {
     lane: &'r Lane<'a>,
     index: &'r RepositoryIndex,
     options: &'r SwappedArgsOptions<'r>,
-    callee: Option<&'a str>,
     coverage: SwappedArgsCoverage,
     rows: Vec<(Rank, SwappedArgsRow)>,
 }
@@ -669,7 +676,7 @@ impl<'a> Reader<'_, 'a> {
     /// Whether an edge of these can give a row.
     fn is_relevant(&self, named: &NamedEdges<'a>) -> bool {
         named.resolved.iter().chain(&named.ambiguous).any(|edge| {
-            self.lane.can_swap(edge.target) && self.callee.is_none_or(|it| it == edge.target)
+            self.lane.can_swap(edge.target) && self.lane.callee.is_none_or(|it| it == edge.target)
         })
     }
 
@@ -702,7 +709,7 @@ impl<'a> Reader<'_, 'a> {
                 match binding {
                     Binding::To(bound) => {
                         let siblings = &calls_to[bound.edge.target];
-                        self.read_call(id, &body, (*at, siblings), named, bound);
+                        self.read_call(id, &body, (*at, siblings), bound);
                     }
                     Binding::Unproven => self.coverage.unproven_call_count += 1,
                     Binding::Ambiguous => self.coverage.ambiguous_call_count += 1,
@@ -718,13 +725,10 @@ impl<'a> Reader<'_, 'a> {
         id: &'a str,
         body: &BodyCalls,
         (at, siblings): (usize, &[usize]),
-        named: &NamedEdges<'a>,
         bound: Bound<'a>,
     ) {
         let target = bound.edge.target;
-        let is_guess = bound.resolution == CallResolution::Ambiguous;
-        // One of several candidates stands for all of them.
-        if self.callee.is_some_and(|it| it != target && !is_guess) {
+        if self.lane.callee.is_some_and(|it| it != target) {
             return;
         }
         let signature = &self.lane.signatures[target];
@@ -732,8 +736,7 @@ impl<'a> Reader<'_, 'a> {
             return;
         };
         let function = &self.lane.functions[id];
-        let cited = self.callee.unwrap_or(target);
-        let callee = &self.lane.functions[cited];
+        let callee = &self.lane.functions[target];
         let is_swap = judged.verdict == Verdict::Swapped;
         if is_swap
             && judged.explained_by.is_none()
@@ -745,7 +748,7 @@ impl<'a> Reader<'_, 'a> {
         }
         self.coverage.judged_call_count += 1;
         self.coverage.unclear_call_count += usize::from(judged.verdict == Verdict::Unclear);
-        if self.callee.is_none() {
+        if self.lane.callee.is_none() {
             if !is_swap {
                 return;
             }
@@ -758,11 +761,6 @@ impl<'a> Reader<'_, 'a> {
             self.coverage.test_row_count += 1;
             return;
         }
-        let edge = named
-            .ambiguous
-            .iter()
-            .find(|edge| is_guess && edge.target == cited)
-            .unwrap_or(&bound.edge);
         self.rows.push((
             (judged.verdict, judged.explained_by, judged.strength),
             SwappedArgsRow {
@@ -771,8 +769,8 @@ impl<'a> Reader<'_, 'a> {
                 explained_by: judged.explained_by.map(Explanation::as_str),
                 arguments: judged.arguments,
                 parameter_type: judged.parameter_type,
-                callee: cite(cited, callee),
-                call_edge_record_id: edge.id.to_owned(),
+                callee: cite(target, callee),
+                call_edge_record_id: bound.edge.id.to_owned(),
                 resolution: bound.resolution.as_str(),
                 call_span: bound.span,
                 call_span_absent_reason: bound
@@ -860,6 +858,7 @@ pub fn swapped_args(
         functions,
         signatures,
         include_ambiguous: options.include_ambiguous,
+        callee,
     };
     if let Some(id) = callee
         && !lane.can_swap(id)
@@ -873,7 +872,6 @@ pub fn swapped_args(
         lane: &lane,
         index,
         options,
-        callee,
         coverage: SwappedArgsCoverage::default(),
         rows: Vec::new(),
     };
