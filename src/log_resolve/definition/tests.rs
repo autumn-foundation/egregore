@@ -108,6 +108,43 @@ fn types_fit_as_the_compiler_prints_them() {
         ("std::io::error::Error", "io::Error", Fit::Exact),
         ("std::io::error::Error", "std::fmt::Error", Fit::Unknown),
         ("app::Ref", "Ref<'_>", Fit::Exact),
+        ("fn(app::Pool)", "fn(Pool)", Fit::Exact),
+        ("fn(app::Pool)", "fn(T)", Fit::General),
+        ("fn(app::a::P)", "fn(b::P)", Fit::Unknown),
+        ("fn(u8)", "fn(size: u8,) -> ()", Fit::Exact),
+        ("fn(app::Pool)", "fmt::Pool<T>", Fit::No),
+        ("extern \"C\" fn()", "extern fn()", Fit::Exact),
+        ("fn()", "extern \"Rust\" fn()", Fit::Exact),
+        (
+            "extern \"C.unwind\" fn()",
+            "extern \"C-unwind\" fn()",
+            Fit::Exact,
+        ),
+        ("&'a dyn app::Job + 'a", "&'a (dyn Job + 'a)", Fit::Bare),
+        (
+            "(&dyn app::Job + 'a, u8)",
+            "(&(dyn Job + 'a), u8)",
+            Fit::Bare,
+        ),
+        (
+            "(&dyn app::Job + 'a, u8)",
+            "(&(dyn Job + 'a), u16)",
+            Fit::No,
+        ),
+        ("dyn app::Sub<Item = u8>", "dyn Sub", Fit::Unknown),
+        (
+            "dyn dep::Send + core::marker::Send",
+            "dyn std::marker::Send + dep::Send",
+            Fit::Exact,
+        ),
+        (
+            "dyn dep::Send + core::marker::Send",
+            "dyn dep::Send + dep::Sync",
+            Fit::No,
+        ),
+        ("app::Pool", "(Pool)", Fit::Exact),
+        ("(app::Pool,)", "(Pool)", Fit::No),
+        ("std::fmt::Error", "::std::fmt::Error", Fit::Exact),
     ] {
         assert_eq!(fit(shown, written), expected, "{shown} and {written}");
     }
