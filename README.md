@@ -18,9 +18,10 @@ curl -LO https://github.com/autumn-foundation/egregore/releases/latest/download/
 curl -LO https://github.com/autumn-foundation/egregore/releases/latest/download/eg-x86_64-unknown-linux-gnu.sha256
 sha256sum -c eg-x86_64-unknown-linux-gnu.sha256
 install -m 755 eg-x86_64-unknown-linux-gnu ~/.local/bin/eg
+ln -s eg ~/.local/bin/egregore
 ```
 
-The binary is `eg`, the short name of `egregore`. [CHANGELOG.md](CHANGELOG.md) says what each
+`eg` is the short name of `egregore`; both work the same. [CHANGELOG.md](CHANGELOG.md) says what each
 release has. On other systems, build it:
 
 ### 1. Prerequisites
