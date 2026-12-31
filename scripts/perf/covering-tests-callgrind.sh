@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Deterministic-counter harness for `eg query tests --graph` (Ledger).
 #
-# "Which tests cover X?" is the covering-tests question CLAUDE.md's
+# "Which tests cover X?" is the covering-tests question AGENTS.md's
 # dogfooding table answers with `query tests <name> --graph G`. A plain
 # `eg scan` graph carries a `<graph>.idx` sidecar index (issue #447) that
 # `transitive-callers` already walks for the handle's inbound reach; `query

@@ -104,7 +104,7 @@ enum Task {
     /// Builds the release `eg` (unless `--eg` names one), scans the repository
     /// root into `target/egregore/self.graph.jsonl` (honoring `egregore.toml`),
     /// and prints `eg query orient --depth 2`. Query the graph afterwards with
-    /// `--graph target/egregore/self.graph.jsonl`; see CLAUDE.md.
+    /// `--graph target/egregore/self.graph.jsonl`; see AGENTS.md.
     Orient {
         /// An `eg` binary to use instead of building one (an `edge` release,
         /// say).
@@ -370,7 +370,7 @@ fn orient(root: &Path, eg: Option<PathBuf>) -> Result<()> {
         .run()?;
     println!("\ngraph: {graph}");
     println!(
-        "next: eg query <lane> ... --graph {graph} (lanes: eg query --help; CLAUDE.md lists the common ones)"
+        "next: eg query <lane> ... --graph {graph} (lanes: eg query --help; AGENTS.md lists the common ones)"
     );
     Ok(())
 }

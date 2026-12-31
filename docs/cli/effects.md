@@ -37,7 +37,7 @@ lane joins the two and classifies the result.
 
 Over this repository, `--from scan_repository` reaches 219 functions and
 exactly one process start, `git_command::git`, at hop 5, and no file write:
-two rules from `CLAUDE.md`, read off the call graph.
+two rules from `AGENTS.md`, read off the call graph.
 
 ## Kinds
 
