@@ -436,8 +436,37 @@ impl Store {
         let Some(id) = self.id(source)? else {
             return Ok(Vec::new());
         };
+        self.edge_refs(source, self.db.get_outgoing_edges(id))
+    }
+
+    /// The edges out of a node now that have one of `labels`, sorted. It does
+    /// not read the others: an error has one to each hour of its past.
+    ///
+    /// # Errors
+    ///
+    /// When the store is damaged.
+    pub fn links_of(
+        &self,
+        source: &NodeRef,
+        labels: &[EdgeLabel],
+    ) -> Result<Vec<EdgeRef>, StoreError> {
+        let Some(id) = self.id(source)? else {
+            return Ok(Vec::new());
+        };
+        let edges = labels
+            .iter()
+            .flat_map(|label| self.db.get_outgoing_edges_with_label(id, label.name()));
+        self.edge_refs(source, edges)
+    }
+
+    /// The edges with these IDs, sorted. All of them are out of `source`.
+    fn edge_refs(
+        &self,
+        source: &NodeRef,
+        edges: impl IntoIterator<Item = EdgeId>,
+    ) -> Result<Vec<EdgeRef>, StoreError> {
         let mut links = Vec::new();
-        for id in self.db.get_outgoing_edges(id) {
+        for id in edges {
             let edge = self.db.get_edge(id)?;
             let target = self.db.get_node(edge.target)?;
             let unknown = |reason| StoreError::Damaged {

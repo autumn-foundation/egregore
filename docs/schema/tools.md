@@ -16,7 +16,6 @@ find. No tool loads the code to filter it.
 `questions::all()` lists every fixed query, with what it reads:
 
 - `Index(property)`: the nodes that an index gives.
-- `Few`: the repositories, all of them.
 - `WholeCode(why)`: a whole label. Only `browse_nodes` does this, to count the
   nodes or to find a text or a repository.
 

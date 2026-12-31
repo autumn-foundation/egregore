@@ -770,9 +770,10 @@ impl Writer<'_> {
         let mut batch = Batch::new(first);
         for (node, (time, properties)) in nodes {
             // A report says all of its links each time.
-            for edge in self.store.links(&node)? {
+            let labels = [EdgeLabel::About, EdgeLabel::Mentions];
+            for edge in self.store.links_of(&node, &labels)? {
                 let said = joined.contains_key(&edge) || self.later.0.contains_key(&edge);
-                if matches!(edge.label, EdgeLabel::About | EdgeLabel::Mentions) && !said {
+                if !said {
                     batch.unlink(edge)?;
                 }
             }

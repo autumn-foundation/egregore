@@ -387,6 +387,31 @@ fn an_error_names_the_places_of_its_backtrace() {
 }
 
 #[test]
+fn a_task_loses_the_link_that_it_no_longer_says() {
+    let (_dir, store) = open();
+    let time = "2026-09-16T05:30:00Z";
+    let other = task("open", time).replace("\"fix\"", "\"other\"");
+    let named = |status, time, others: &str| {
+        let task = task(status, time);
+        let start = task.strip_suffix('}').unwrap();
+        format!("{start},\"depends_on\":[{others}]}}")
+    };
+    let links = |lines: &[&str]| {
+        feeds::project(&store, &lines.join("\n")).unwrap();
+        let handle = ".egregore%2Ftasks%2Fdemo.jsonl:fix";
+        let (node, _) = one(&store, NodeLabel::Task, "handle", handle);
+        let links = store.links(&node).unwrap();
+        links.iter().map(|edge| edge.label).collect::<Vec<_>>()
+    };
+    let first = named("open", time, "\"other\"");
+    let both = [EdgeLabel::Contains, EdgeLabel::About];
+    assert_eq!(links(&[HEADER, &first, &other, CRITERION]), both);
+    let second = named("in_progress", "2026-09-17T05:30:00Z", "");
+    // The criterion says that it is in the task, so a task without it keeps it.
+    assert_eq!(links(&[HEADER, &second, &other]), [EdgeLabel::Contains]);
+}
+
+#[test]
 fn a_task_keeps_each_state_that_a_project_file_has() {
     let (_dir, store) = open();
     let first = task("open", "2026-09-16T05:30:00Z");

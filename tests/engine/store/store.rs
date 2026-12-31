@@ -738,6 +738,41 @@ fn the_links_of_a_node_are_those_that_are_there_now() {
 }
 
 #[test]
+fn the_links_of_some_labels_are_those_among_all() {
+    let (_dir, store) = pair();
+    let other = |label, to| EdgeRef::new(symbol("a"), label, symbol(to));
+    let mut batch = Batch::new(at(1));
+    batch.put(symbol("c"), content("c", "one")).unwrap();
+    for edge in [
+        calls("a", "c"),
+        other(EdgeLabel::References, "b"),
+        other(EdgeLabel::Constructs, "c"),
+    ] {
+        batch.link(edge, Properties::new()).unwrap();
+    }
+    store.apply(&batch).unwrap();
+
+    let of = |labels: &[EdgeLabel]| store.links_of(&symbol("a"), labels).unwrap();
+    let all = store.links(&symbol("a")).unwrap();
+    assert_eq!(all.len(), 4);
+    assert_eq!(of(&EdgeLabel::ALL), all);
+    assert_eq!(of(&[EdgeLabel::Calls]), [calls("a", "b"), calls("a", "c")]);
+    // In the order of `links`, whatever the order of the labels.
+    let two = [EdgeLabel::References, EdgeLabel::Calls];
+    let mut among = all;
+    among.retain(|edge| two.contains(&edge.label));
+    assert_eq!(of(&two), among);
+    assert_eq!(of(&[EdgeLabel::Implements]), []);
+    assert_eq!(of(&[]), []);
+    let none = store.links_of(&symbol("none"), &two).unwrap();
+    assert_eq!(none, []);
+
+    remove(&store, 2, "b");
+    let two = store.links_of(&symbol("a"), &two).unwrap();
+    assert_eq!(two, [calls("a", "c")]);
+}
+
+#[test]
 fn a_lookup_by_a_property_leaves_deleted_nodes_out() {
     let (_dir, store) = pair();
     let path = Value::from("repo/src/lib.rs");
