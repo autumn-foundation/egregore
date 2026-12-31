@@ -207,4 +207,6 @@
 /// the edge to the last one only. The same version covers a bare call behind a
 /// glob import: a function under a `cfg` leaves other candidates, and a struct,
 /// `const` or `static` is the callee itself (issue #867). Caches must rebuild.
-pub(crate) const CACHE_SCHEMA_VERSION: u32 = 54;
+/// 54 -> 55: redaction masks the login in `https://user:password@host`. A cache
+/// written before would replay the password; caches must rebuild.
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 55;
