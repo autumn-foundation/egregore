@@ -149,6 +149,7 @@ mod near_clones;
 mod not_a_store;
 mod onramp_bounded_history;
 mod onramp_mcp_registration;
+mod onramp_readme_journey;
 mod onramp_skill_recipes;
 mod open_receiver_calls;
 mod panic_reach;

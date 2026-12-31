@@ -46,10 +46,10 @@ const PATTERNS: &str = include_str!("../../skills/egregore/references/query-patt
 const DOCS: [(&str, &str); 2] = [("SKILL.md", SKILL), ("query-patterns.md", PATTERNS)];
 
 /// One command of a fenced block, continuation lines joined.
-struct Recipe {
+pub struct Recipe {
     doc: &'static str,
-    section: String,
-    command: String,
+    pub section: String,
+    pub command: String,
     /// Under a `###` heading marked "optional", so later recipes cannot rely
     /// on it.
     #[cfg_attr(
@@ -61,10 +61,15 @@ struct Recipe {
     unportable: Option<&'static str>,
 }
 
-/// Every command in the documents' `powershell` blocks, in reading order.
+/// Every command of the skill, in reading order.
 fn recipes() -> Vec<Recipe> {
+    recipes_in(&DOCS)
+}
+
+/// Every command in the `powershell` blocks of `docs`, in reading order.
+pub fn recipes_in(docs: &[(&'static str, &str)]) -> Vec<Recipe> {
     let mut recipes: Vec<Recipe> = Vec::new();
-    for (doc, text) in DOCS {
+    for &(doc, text) in docs {
         let mut section = String::new();
         let mut optional = false;
         let mut in_block = false;
