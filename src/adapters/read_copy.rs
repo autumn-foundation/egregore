@@ -249,8 +249,38 @@ mod tests {
         temp.path().join("copies")
     }
 
+    /// Runs a test of this module in a child copy of this test binary, with
+    /// nothing else running. `true` in that child, which then does the test.
+    ///
+    /// In the shared test process, other tests spawn processes. A fork shares
+    /// the open lock descriptions until its `exec`, and so holds a slot lock
+    /// that was just dropped for a moment.
+    fn alone(test: &str) -> bool {
+        const CHILD: &str = "EGREGORE_READ_COPY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .arg("--exact")
+            .arg(format!("adapters::read_copy::tests::{test}"))
+            .args(["--test-threads=1", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .expect("run the isolated child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "isolated run failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
     #[test]
     fn sequential_reads_of_one_store_reuse_the_same_slot() {
+        if !alone("sequential_reads_of_one_store_reuse_the_same_slot") {
+            return;
+        }
         let temp = tempfile::tempdir().expect("temp");
         let store = temp.path().join("store");
         let first = ReadCopyDir::claim_in(&parent(&temp), &store).expect("claim");
@@ -267,31 +297,10 @@ mod tests {
     /// so a skipped slot made `semantic_index_unreadable`'s
     /// byte-identical-refusal test fail in CI (`…-0/` vs `…-1/`).
     ///
-    /// Runs in a child copy of this test binary with nothing else running:
-    /// in the shared test process, other tests spawn processes, and a fork
-    /// briefly shares the open lock descriptions until its `exec`, which
-    /// holds a just-dropped slot lock for a moment (a process-wide effect of
-    /// `flock`, not the probe race this test is about).
+    /// Runs [`alone`], so this is about that probe and not about a fork.
     #[test]
     fn another_stores_reclaim_never_bumps_a_sequential_read_off_its_slot() {
-        const CHILD: &str = "EGREGORE_READ_COPY_PROBE_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
-                .args([
-                    "--exact",
-                    "adapters::read_copy::tests::another_stores_reclaim_never_bumps_a_sequential_read_off_its_slot",
-                    "--test-threads=1",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .output()
-                .expect("run the isolated child");
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && stdout.contains("1 passed"),
-                "isolated run failed:\n{stdout}\n{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+        if !alone("another_stores_reclaim_never_bumps_a_sequential_read_off_its_slot") {
             return;
         }
         let temp = tempfile::tempdir().expect("temp");

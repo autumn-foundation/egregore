@@ -258,19 +258,33 @@ impl CodeModel {
 /// The BLAKE3 hash of the cached weights, or `unknown`.
 #[cfg(feature = "embeddings")]
 fn weights_hash() -> String {
-    crate::reembed::cached_hub_revision(MODEL_NAME)
-        .map(|revision| {
-            crate::reembed::hf_hub_cache_dir()
-                .join(format!("models--{}", MODEL_NAME.replace('/', "--")))
-                .join("snapshots")
-                .join(revision)
-                .join("model.safetensors")
-        })
+    let repository = format!("models--{}", MODEL_NAME.replace('/', "--"));
+    let snapshots = crate::reembed::hf_hub_cache_dir()
+        .join(repository)
+        .join("snapshots");
+    weights_in(&snapshots, crate::reembed::cached_hub_revision(MODEL_NAME))
         .and_then(|weights| std::fs::read(weights).ok())
         .map_or_else(
             || "unknown".to_owned(),
             |bytes| blake3::hash(&bytes).to_hex().to_string(),
         )
+}
+
+/// The weights of `revision`, or those of the only snapshot.
+///
+/// The Hub client empties `refs/main` and writes it again after each file
+/// that it downloads. Another process that reads the reference at that moment
+/// sees no revision, but the snapshot is there.
+#[cfg(feature = "embeddings")]
+fn weights_in(snapshots: &std::path::Path, revision: Option<String>) -> Option<std::path::PathBuf> {
+    let snapshot = if let Some(revision) = revision {
+        snapshots.join(revision)
+    } else {
+        let mut all = std::fs::read_dir(snapshots).ok()?.flatten();
+        let only = all.next()?.path();
+        all.next().is_none().then_some(only)?
+    };
+    Some(snapshot.join("model.safetensors"))
 }
 
 #[cfg(feature = "embeddings")]

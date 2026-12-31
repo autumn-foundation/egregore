@@ -453,22 +453,30 @@ fn an_edge_needs_live_ends() {
 }
 
 #[test]
-fn a_fixed_property_never_changes() {
+fn a_fixed_property_never_changes_in_a_life() {
     let (_dir, store) = pair();
-    remove(&store, 5, "b");
-    for name in ["a", "b"] {
-        let mut moved = content(name, "one");
-        moved.insert("path", Value::from("repo/src/other.rs"));
+    let moved = |name| {
+        let mut content = content(name, "one");
+        content.insert("path", Value::from("repo/src/other.rs"));
         let mut batch = Batch::new(at(10));
-        batch.put(symbol(name), moved).unwrap();
-        assert!(matches!(
-            store.apply(&batch),
-            Err(StoreError::FixedProperty {
-                property: "path",
-                ..
-            })
-        ));
-    }
+        batch.put(symbol(name), content).unwrap();
+        batch
+    };
+    assert!(matches!(
+        store.apply(&moved("a")),
+        Err(StoreError::FixedProperty {
+            property: "path",
+            ..
+        })
+    ));
+    // A deleted node that comes back starts another life.
+    remove(&store, 5, "b");
+    store.apply(&moved("b")).unwrap();
+    let found = store.get(&symbol("b")).unwrap().unwrap().live().unwrap();
+    assert_eq!(
+        found.properties.get("path"),
+        Some(&Value::from("repo/src/other.rs"))
+    );
 }
 
 #[test]

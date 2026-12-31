@@ -113,3 +113,19 @@ fn a_vector_that_points_nowhere_is_not_kept() {
     index.put(&id(3), &[1.0, 1.0, 1.0]);
     assert_eq!(index.rank(&[1.0, 1.0, 1.0], 1).len(), 1);
 }
+
+/// Another process empties the reference to the revision for a moment after
+/// each file that it downloads.
+#[cfg(feature = "embeddings")]
+#[test]
+fn the_weights_are_found_while_the_reference_is_written() {
+    let snapshots = tempfile::tempdir().unwrap();
+    assert_eq!(weights_in(snapshots.path(), None), None);
+    let weights = |revision: &str| snapshots.path().join(revision).join("model.safetensors");
+    std::fs::create_dir(snapshots.path().join("one")).unwrap();
+    assert_eq!(weights_in(snapshots.path(), None), Some(weights("one")));
+    std::fs::create_dir(snapshots.path().join("two")).unwrap();
+    assert_eq!(weights_in(snapshots.path(), None), None);
+    let two = Some("two".to_owned());
+    assert_eq!(weights_in(snapshots.path(), two), Some(weights("two")));
+}

@@ -7,9 +7,15 @@
 //!
 //! Numbers are LEB128. A signed one is zigzag encoded first.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::ir::GraphRecord;
+
+/// The zstd level of [`pack_records`].
+const RECORD_LEVEL: i32 = 3;
 
 /// Packed data that cannot be read, or facts that cannot be packed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -74,6 +80,12 @@ pub enum Mark {
         /// The text after it.
         note: String,
     },
+    /// Text that the parser could not read. A file has one of these, at the
+    /// first such place.
+    Broken {
+        /// How many places the parser could not read.
+        places: u64,
+    },
 }
 
 /// Packs the place of each symbol of a file.
@@ -119,6 +131,32 @@ pub fn find_line(lines: &[u8], key: &str) -> Result<Option<Span>, PackError> {
         }
     }
     Ok(None)
+}
+
+/// The place of each symbol of a file, for many questions.
+#[derive(Debug, Clone, Default)]
+pub struct Places(HashMap<u64, Span>);
+
+impl Places {
+    /// Reads what [`pack_lines`] wrote.
+    ///
+    /// # Errors
+    ///
+    /// When the data is damaged.
+    pub fn unpack(lines: &[u8]) -> Result<Self, PackError> {
+        let mut input = Reader(lines);
+        let mut places = HashMap::new();
+        while !input.0.is_empty() {
+            places.insert(input.tag()?, input.span()?);
+        }
+        Ok(Self(places))
+    }
+
+    /// The place of the symbol with this key.
+    #[must_use]
+    pub fn of(&self, key: &str) -> Option<Span> {
+        self.0.get(&tag(key)).copied()
+    }
 }
 
 /// Packs the places where the source of an edge uses its target. `start` is
@@ -182,6 +220,10 @@ pub fn pack_marks(marks: impl IntoIterator<Item = (Span, Mark)>) -> Vec<u8> {
                 out.text(&category);
                 out.text(&note);
             }
+            Mark::Broken { places } => {
+                out.0.push(8);
+                out.number(places);
+            }
         }
     }
     out.0
@@ -218,6 +260,9 @@ pub fn unpack_marks(marks: &[u8]) -> Result<Vec<(Span, Mark)>, PackError> {
                     inner: kind & 2 != 0,
                 }
             }
+            8 => Mark::Broken {
+                places: input.number()?,
+            },
             _ => return Err(PackError::Damaged),
         };
         found.push((span, mark));
@@ -319,6 +364,36 @@ pub fn unpack_spans(
         found.insert(key.to_owned(), hour);
     }
     Ok(found)
+}
+
+/// Packs the records of one report, the report first.
+///
+/// # Errors
+///
+/// When a record cannot be written as JSON.
+pub fn pack_records<'r>(
+    records: impl IntoIterator<Item = &'r GraphRecord>,
+) -> Result<Vec<u8>, PackError> {
+    let mut lines = Vec::new();
+    for record in records {
+        serde_json::to_writer(&mut lines, record).map_err(|_| PackError::Damaged)?;
+        lines.push(b'\n');
+    }
+    zstd::encode_all(lines.as_slice(), RECORD_LEVEL).map_err(|_| PackError::Damaged)
+}
+
+/// Reads what [`pack_records`] wrote.
+///
+/// # Errors
+///
+/// When the data is damaged.
+pub fn unpack_records(packed: &[u8]) -> Result<Vec<GraphRecord>, PackError> {
+    let lines = zstd::decode_all(packed).map_err(|_| PackError::Damaged)?;
+    let lines = std::str::from_utf8(&lines).map_err(|_| PackError::Damaged)?;
+    lines
+        .lines()
+        .map(|line| GraphRecord::from_json_str(line).map_err(|_| PackError::Damaged))
+        .collect()
 }
 
 /// Stands for a key inside one file (FNV-1a). It is a quarter of the size.
@@ -497,4 +572,53 @@ impl<'a> Reader<'a> {
             columns,
         })
     }
+}
+
+/// A commit that a merge brought in. It is not on the line of first parents, so
+/// the store has what Git says of it and not its code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergedCommit {
+    /// Its SHA.
+    pub sha: String,
+    /// The SHA of each parent.
+    pub parents: Vec<String>,
+    /// When it was committed, in seconds.
+    pub committed: i64,
+    /// When it was written, in seconds.
+    pub authored: i64,
+    /// The name of who wrote it.
+    pub author: String,
+    /// Their address.
+    pub email: String,
+    /// The first line of its message.
+    pub summary: String,
+    /// `A path`, `M path` or `D path` for each file that differs from the first
+    /// parent.
+    pub changed: String,
+}
+
+impl MergedCommit {
+    /// `A`, `M` or `D`, and the path, for each file that it changed.
+    pub fn changes(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.changed.lines().filter_map(|line| line.split_once(' '))
+    }
+}
+
+/// Packs the commits that one merge brought in. A node for each of them would
+/// take about 4 KB of memory.
+///
+/// # Errors
+///
+/// Never for these fields. It is the error of the writer of JSON.
+pub fn pack_merged(commits: &[MergedCommit]) -> Result<String, PackError> {
+    serde_json::to_string(commits).map_err(|_| PackError::Damaged)
+}
+
+/// Reads what [`pack_merged`] wrote.
+///
+/// # Errors
+///
+/// When the data is damaged.
+pub fn unpack_merged(merged: &str) -> Result<Vec<MergedCommit>, PackError> {
+    serde_json::from_str(merged).map_err(|_| PackError::Damaged)
 }

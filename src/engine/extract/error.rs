@@ -31,6 +31,9 @@ pub enum ExtractError {
         /// The reason.
         source: PackError,
     },
+    /// The commits that a merge brought in cannot be packed.
+    #[error("the commits of a merge: {0}")]
+    Merged(PackError),
     /// A report has no time.
     #[error("record {0} has no time")]
     NoTime(String),

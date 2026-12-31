@@ -1,3 +1,5 @@
+#[cfg(feature = "embedded-aletheiadb")]
+use super::engine_write::WriteStore;
 #[cfg_attr(not(feature = "embedded-aletheiadb"), allow(unused_imports))]
 use super::*;
 
@@ -17,12 +19,11 @@ pub(crate) fn forget_cmd(
     retracted_by: String,
     transaction_time: Option<String>,
 ) -> Result<()> {
-    validate_existing_embedded_store(data_dir)?;
-    let mut sink = EmbeddedAletheiaSink::open(data_dir)
-        .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
-    let records = sink
-        .read_all_records()
-        .map_err(|e| anyhow::anyhow!("failed to read from embedded store: {e}"))?;
+    let mut store = WriteStore::open(data_dir)?;
+    let records = store.records()?;
+    if let WriteStore::New(store) = &store {
+        store.can_forget(handle)?;
+    }
 
     let req = crate::forget::ForgetRequest {
         handle: handle.to_owned(),
@@ -43,16 +44,7 @@ pub(crate) fn forget_cmd(
             event,
             records: generated,
         } => {
-            let report = ingest_records(&generated, &mut sink);
-            if !report.is_success() {
-                for failure in &report.failures {
-                    eprintln!("{}: {}", failure.record_id, failure.message);
-                }
-                anyhow::bail!("failed to write retraction records to store");
-            }
-            sink.persist_indexes().with_context(|| {
-                format!("failed to persist embedded store {}", data_dir.display())
-            })?;
+            store.write(&generated, "retraction records")?;
             ("retracted", event)
         }
         crate::forget::ForgetOutcome::AlreadyRetracted { event } => ("already_retracted", event),

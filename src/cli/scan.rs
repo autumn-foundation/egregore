@@ -498,32 +498,32 @@ pub(crate) fn resumed_history_graph(
 #[derive(Debug, Serialize)]
 pub(crate) struct RefreshReport {
     /// Repository-relative paths of files that were re-extracted in this refresh.
-    rebuilt_files: Vec<String>,
+    pub(crate) rebuilt_files: Vec<String>,
     /// Number of rebuilt files.
-    rebuilt_count: usize,
+    pub(crate) rebuilt_count: usize,
     /// Repository-relative paths of files whose cached records were reused unchanged.
-    reused_files: Vec<String>,
+    pub(crate) reused_files: Vec<String>,
     /// Number of reused files.
-    reused_count: usize,
+    pub(crate) reused_count: usize,
     /// Repository-relative paths of files that were tombstoned because they no longer exist.
-    tombstoned_files: Vec<String>,
+    pub(crate) tombstoned_files: Vec<String>,
     /// Number of tombstoned files.
-    tombstoned_count: usize,
+    pub(crate) tombstoned_count: usize,
     /// Stale working-tree records retired from the store itself because the
     /// refresh ran with no cache to diff against (a store bootstrapped by
     /// `eg init` or `eg scan` + `eg ingest`, or a deleted cache). Always 0
     /// when a cache was present: the per-file diff covers those.
-    cold_cache_retired_records: usize,
+    pub(crate) cold_cache_retired_records: usize,
     /// HEAD-stamped history records retired because the working tree no
     /// longer has them: a commit the history catch-up (or a cold refresh)
     /// found added them, and an uncommitted edit removed them again.
-    head_stale_retired_records: usize,
+    pub(crate) head_stale_retired_records: usize,
     /// Total records submitted to the ingest adapter.
-    ingest_attempted: usize,
+    pub(crate) ingest_attempted: usize,
     /// Records successfully written.
-    ingest_succeeded: usize,
+    pub(crate) ingest_succeeded: usize,
     /// Records that failed to write.
-    ingest_failed: usize,
+    pub(crate) ingest_failed: usize,
     /// Semantic embedding state after this refresh.
     ///
     /// `"not_requested"` — `--embed` was not passed; structural records are current
@@ -532,7 +532,7 @@ pub(crate) struct RefreshReport {
     ///
     /// `"refreshed"` — `--embed` was passed; embeddings for all changed nodes were
     /// regenerated as part of this refresh.
-    embed_status: String,
+    pub(crate) embed_status: String,
     /// Freshness of the store with respect to the working tree after this refresh.
     ///
     /// The verdict `eg freshness --data-dir` would report for the rebuilt store:
@@ -540,7 +540,7 @@ pub(crate) struct RefreshReport {
     /// refresh captured uncommitted `.rs` edits (the store reflects an uncommitted
     /// state). This is the write counterpart to the read-only staleness signal
     /// (issue #82) and stays consistent with a follow-up freshness check (OO1).
-    freshness_after_refresh: String,
+    pub(crate) freshness_after_refresh: String,
     /// What the history catch-up did (auto-refresh): see
     /// `docs/cli/refresh.md#history-catch-up`.
     pub(crate) history: crate::cli::refresh_history::HistoryCatchUpReport,
@@ -617,6 +617,10 @@ pub(crate) struct RefreshOptions {
     pub(crate) raw_literals: bool,
     /// Catch the store's history up to `HEAD` (off with `--no-history`).
     pub(crate) history: bool,
+    /// The most commits of the main line that a first read of the history takes.
+    pub(crate) newest: Option<usize>,
+    /// The identity of the repository, before that of `egregore.toml`.
+    pub(crate) repo_id_override: Option<String>,
 }
 
 /// Handles `eg refresh <repo_path> --data-dir <dir> [--cache <path>] [--format json|text]`.
@@ -658,6 +662,9 @@ pub(crate) fn scan_refresh_cmd(options: &RefreshOptions, format: OutputFormat) -
 #[cfg(feature = "embedded-aletheiadb")]
 #[allow(clippy::too_many_lines)]
 pub(crate) fn refresh_once(options: &RefreshOptions) -> Result<RefreshReport> {
+    if options.data_dir.exists() && engine_write::is_or_becomes_new(&options.data_dir) {
+        return engine_refresh::refresh(options);
+    }
     let repo_path = options.repo_path.as_path();
     let data_dir = options.data_dir.as_path();
     let cache = options.cache.as_deref();

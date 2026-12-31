@@ -15,7 +15,7 @@
 //!    `bounded_history` with the command that adds the new commits.
 //! 2. Tip equals `HEAD`: nothing to do (`current`).
 //! 3. Resume from the frontier kept beside the store
-//!    (`<data-dir>/history-frontier.jsonl`, written by `eg init` and by every
+//!    (`<data-dir>/history-frontier.jsonl`, written by every
 //!    catch-up) when its tip is the store's tip: replay only `tip..HEAD`
 //!    (`advanced`). When the tip is no longer an ancestor of `HEAD` (a branch
 //!    switch, rebase or force push), nothing is replayed (`diverged`): the
@@ -98,6 +98,20 @@ impl HistoryCatchUpReport {
             processed_commits: 0,
             records_written: 0,
             message: message.map(|message| bounded(&message)),
+        }
+    }
+
+    /// The report of a catch-up that wrote `records` for `commits`.
+    pub(crate) fn of(
+        status: &'static str,
+        tip: Option<&str>,
+        commits: usize,
+        records: usize,
+    ) -> Self {
+        Self {
+            processed_commits: commits,
+            records_written: records,
+            ..Self::status(status, tip.map(str::to_owned), None)
         }
     }
 
@@ -287,7 +301,7 @@ fn try_catch_up(
     let (lines, _) = crate::serve_feed::write_new_lines(&previous, next.path(), delta.path())
         .map_err(|error| anyhow::anyhow!("failed to diff the history frontier: {error}"))?;
     if let Some(snapshot) = tree_snapshot {
-        super::init::align_history_snapshot(delta.path(), snapshot)?;
+        align_history_snapshot(delta.path(), snapshot)?;
     }
     let records_written = ingest_tip_last(delta.path(), lines, data_dir, &repository_id)?;
     next.persist(&frontier)
@@ -459,7 +473,7 @@ fn windowed_history_report(
         HISTORY_BOUNDED,
         Some(newest.newest_commit_sha.clone()),
         Some(format!(
-            "this store holds a bounded history, which a refresh does not extend; to add the new commits, run `eg init{flags}` again with this repository and data directory"
+            "this store holds a bounded history, which a refresh does not extend; to have the new commits, run `eg init{flags}` with this repository and a new data directory"
         )),
     )
 }
@@ -643,25 +657,86 @@ fn bounded(text: &str) -> String {
     }
 }
 
-/// Keeps the frontier of a full-history `eg init` replay beside the store,
-/// so the first history catch-up resumes instead of replaying everything.
-///
-/// Best-effort: an encrypted store gets none, and a failure only costs the
-/// first catch-up a full replay. Tries a rename first (the replay is a
-/// temporary file), then a copy across file systems.
-pub(crate) fn keep_init_frontier(history_jsonl: &Path, data_dir: &Path) {
-    if !matches!(crate::encrypted_store::read_marker(data_dir), Ok(None)) {
-        return;
-    }
-    let frontier = data_dir.join(HISTORY_FRONTIER_FILE);
-    if std::fs::rename(history_jsonl, &frontier).is_err()
-        && let Err(error) = std::fs::copy(history_jsonl, &frontier)
+/// Rewrites every `Repository` record of the history graph at
+/// `history_jsonl` to carry `tree_snapshot`, in place, and answers how many
+/// it rewrote. For the history catch-up of `eg refresh`
+/// (whose delta may hold no Repository record at all).
+#[cfg(feature = "embedded-aletheiadb")]
+fn align_history_snapshot(
+    history_jsonl: &Path,
+    tree_snapshot: &crate::ir::SourceSnapshotPayload,
+) -> Result<usize> {
+    // Streamed line by line (issue #519): the history graph holds one copy
+    // of the tree per commit, so it is never loaded whole. Every record is
+    // re-serialized in file order exactly as before; only Repository nodes
+    // change. The rewrite goes to a sibling file renamed over the original.
+    let dir = history_jsonl
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut staged =
+        tempfile::NamedTempFile::new_in(dir).context("failed to stage aligned history graph")?;
+    let input = std::io::BufReader::new(std::fs::File::open(history_jsonl).with_context(|| {
+        format!(
+            "failed to read graph JSONL from {}",
+            history_jsonl.display()
+        )
+    })?);
+    let mut aligned = 0;
     {
-        let _ = std::fs::remove_file(&frontier);
-        eprintln!(
-            "init: could not keep the history frontier ({error}); the first refresh after a new commit replays the full history"
-        );
+        use std::io::{BufRead as _, Write as _};
+        let mut out = std::io::BufWriter::new(staged.as_file_mut());
+        for (index, line) in input.lines().enumerate() {
+            let line = line.with_context(|| {
+                format!(
+                    "failed to read graph JSONL from {}",
+                    history_jsonl.display()
+                )
+            })?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let mut record = match crate::schema_version::read_record_line(&line) {
+                Ok(crate::schema_version::RecordLineRead::Record(record)) => *record,
+                Ok(crate::schema_version::RecordLineRead::UnknownSchemaVersion(unknown)) => {
+                    return Err(anyhow::Error::new(
+                        crate::adapters::AdapterError::UnknownSchemaVersion {
+                            line: Some(index + 1),
+                            version: unknown.version,
+                        },
+                    ))
+                    .context("failed to parse graph JSONL");
+                }
+                Err(error) => {
+                    return Err(anyhow::Error::new(crate::adapters::AdapterError::Parse {
+                        line: index + 1,
+                        message: error.to_string(),
+                    }))
+                    .context("failed to parse graph JSONL");
+                }
+            };
+            if let GraphRecord::Node {
+                kind: crate::ir::NodeKind::Repository,
+                source_snapshot,
+                ..
+            } = &mut record
+            {
+                *source_snapshot = Some(Box::new(tree_snapshot.clone()));
+                aligned += 1;
+            }
+            serde_json::to_writer(&mut out, &record)
+                .context("failed to serialize aligned history record")?;
+            out.write_all(b"\n")
+                .context("failed to write aligned history graph")?;
+        }
+        out.flush()
+            .context("failed to write aligned history graph")?;
     }
+    staged
+        .persist(history_jsonl)
+        .map_err(|error| error.error)
+        .context("failed to write aligned history graph")?;
+    Ok(aligned)
 }
 
 #[cfg(test)]

@@ -47,6 +47,7 @@ mod failure_history;
 mod failure_hotspots;
 mod file_at_point;
 mod hash_order;
+mod held;
 mod hidden_coupling;
 mod hotspots;
 mod implementors;
@@ -264,6 +265,7 @@ pub use call_habits::*;
 pub use clone_divergence::*;
 pub use complexity::*;
 pub use hash_order::*;
+pub use held::Held;
 pub use hidden_coupling::*;
 pub use hotspots::*;
 // Appended (issue #161); kept at the end to minimize cross-lane merge conflicts.

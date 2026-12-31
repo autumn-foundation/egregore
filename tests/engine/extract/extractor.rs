@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 
 use aletheia_egregore::engine::extract::{Extractor, Report, Repository, Snapshot};
-use aletheia_egregore::engine::store::pack::find_line;
+use aletheia_egregore::engine::store::pack::{find_line, unpack_merged};
 use aletheia_egregore::engine::store::{
     EdgeLabel, EdgeRef, Found, NodeLabel, NodeRef, Properties, Receipt, Store, ValidTime, Value,
 };
@@ -893,6 +893,23 @@ mod history {
         assert_eq!(commits.len(), 4);
         assert_eq!(commits[3]["summary"], Value::from("merged"));
         assert_eq!(commits[3]["changed"], Value::from("A src/greet.rs"));
+        let Value::Text(packed) = &commits[3]["merged"] else {
+            panic!("a merge keeps what it brought in");
+        };
+        let merged = unpack_merged(packed).unwrap();
+        let said: Vec<_> = merged
+            .iter()
+            .map(|commit| (&*commit.summary, commit.committed, &*commit.changed))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ("on the side", 400, "A src/greet.rs"),
+                ("still there", 410, "")
+            ]
+        );
+        assert_eq!(merged[1].parents, [merged[0].sha.clone()]);
+        assert!(!commits[2].contains_key("merged"));
     }
 
     #[test]

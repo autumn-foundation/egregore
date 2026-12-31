@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::held::{Held, Snaps};
 use super::{CommitOrder, RepositoryIndex};
 use crate::ir::{EdgeLabel, GraphRecord, NodeKind, SourceSpan};
 
@@ -263,7 +264,7 @@ impl<'a> ResolvedCommitRange<'a> {
     /// visibility surface for #157).
     pub(super) fn introducing(
         &self,
-        per_commit: &BTreeMap<&str, &'a GraphRecord>,
+        per_commit: &Snaps<'_, &'a GraphRecord>,
         class: RangeDeltaClass,
         modified_key: impl Fn(&GraphRecord) -> &str,
     ) -> Option<&'a str> {
@@ -271,15 +272,15 @@ impl<'a> ResolvedCommitRange<'a> {
             let parents: &[&str] = self.parent_map.get(sha).map_or(&[], Vec::as_slice);
             match class {
                 RangeDeltaClass::Added => {
-                    if per_commit.contains_key(sha)
-                        && parents.iter().all(|p| !per_commit.contains_key(p))
+                    if per_commit.get(sha).is_some()
+                        && parents.iter().all(|p| per_commit.get(p).is_none())
                     {
                         return Some(sha);
                     }
                 }
                 RangeDeltaClass::Removed => {
-                    if !per_commit.contains_key(sha)
-                        && parents.iter().any(|p| per_commit.contains_key(p))
+                    if per_commit.get(sha).is_none()
+                        && parents.iter().any(|p| per_commit.get(p).is_some())
                     {
                         return Some(sha);
                     }
@@ -625,12 +626,13 @@ pub(super) fn resolve_commit_range<'a>(
 
 /// Snapshot index for one node kind: stable record ID → (commit SHA →
 /// snapshot record). Shared by the range queries (issues #118 and #157).
-pub(super) fn temporal_snapshot_index<'a>(
+pub(super) fn temporal_snapshot_index<'h, 'a: 'h>(
     records: &'a [GraphRecord],
+    stands: &'h Held,
     kind: NodeKind,
     in_scope: &dyn Fn(&str) -> bool,
-) -> BTreeMap<&'a str, BTreeMap<&'a str, &'a GraphRecord>> {
-    let mut snaps: BTreeMap<&str, BTreeMap<&str, &'a GraphRecord>> = BTreeMap::new();
+) -> BTreeMap<&'a str, Snaps<'h, &'a GraphRecord>> {
+    let mut snaps: BTreeMap<&str, Snaps<'h, &'a GraphRecord>> = BTreeMap::new();
     for r in records {
         if let GraphRecord::Node {
             id,
@@ -644,7 +646,7 @@ pub(super) fn temporal_snapshot_index<'a>(
             }
             snaps
                 .entry(id.as_str())
-                .or_default()
+                .or_insert_with(|| Snaps::new(stands, id))
                 .insert(t.git_commit.as_str(), r);
         }
     }
@@ -672,9 +674,29 @@ pub(super) fn temporal_snapshot_index<'a>(
 /// Returns a [`RangeDeltasError`] when the history is empty, a commit handle
 /// is missing or ambiguous, the endpoints are identical, the range is
 /// reversed, or no ancestor path connects the endpoints.
-#[allow(clippy::missing_panics_doc)]
 pub fn range_deltas<'a>(
     records: &'a [GraphRecord],
+    base_prefix: &str,
+    head_prefix: &str,
+    repo_scope: Option<&str>,
+) -> Result<RangeDeltas<'a>, RangeDeltasError> {
+    range_deltas_held(
+        records,
+        &Held::default(),
+        base_prefix,
+        head_prefix,
+        repo_scope,
+    )
+}
+
+/// [`range_deltas`] of snapshots that can stand for several commits.
+///
+/// # Errors
+///
+/// As [`range_deltas`].
+pub fn range_deltas_held<'a>(
+    records: &'a [GraphRecord],
+    stands: &Held,
     base_prefix: &str,
     head_prefix: &str,
     repo_scope: Option<&str>,
@@ -692,11 +714,11 @@ pub fn range_deltas<'a>(
     let head_sha = range.head_sha;
 
     // ── snapshot index: record id → (commit sha → snapshot record) ──────────
-    let file_snaps = temporal_snapshot_index(records, NodeKind::File, &in_scope);
-    let symbol_snaps = temporal_snapshot_index(records, NodeKind::Symbol, &in_scope);
+    let file_snaps = temporal_snapshot_index(records, stands, NodeKind::File, &in_scope);
+    let symbol_snaps = temporal_snapshot_index(records, stands, NodeKind::Symbol, &in_scope);
 
     let introducing =
-        |per_commit: &BTreeMap<&str, &'a GraphRecord>, class: RangeDeltaClass| -> Option<&'a str> {
+        |per_commit: &Snaps<'_, &'a GraphRecord>, class: RangeDeltaClass| -> Option<&'a str> {
             range.introducing(per_commit, class, range_delta_node_summary)
         };
 
@@ -705,7 +727,7 @@ pub fn range_deltas<'a>(
     let build_item = |record: &'a GraphRecord,
                       class_label: &'static str,
                       class: RangeDeltaClass,
-                      per_commit: &BTreeMap<&str, &'a GraphRecord>,
+                      per_commit: &Snaps<'_, &'a GraphRecord>,
                       is_symbol: bool,
                       unresolved: &mut Vec<RangeDeltaDiagnostic>|
      -> Option<RangeDeltaItem<'a>> {
@@ -763,7 +785,7 @@ pub fn range_deltas<'a>(
         })
     };
 
-    let classify = |snaps: &BTreeMap<&str, BTreeMap<&str, &'a GraphRecord>>,
+    let classify = |snaps: &BTreeMap<&str, Snaps<'_, &'a GraphRecord>>,
                     is_symbol: bool,
                     labels: [&'static str; 3],
                     unresolved: &mut Vec<RangeDeltaDiagnostic>|

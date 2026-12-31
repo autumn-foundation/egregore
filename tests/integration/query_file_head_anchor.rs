@@ -217,7 +217,7 @@ fn query_file_all_history_keeps_a_file_that_a_refresh_retired() {
                 .output()
                 .expect("eg should run")
         };
-        assert!(eg(&["init", "--no-embed"], Some(&repo)).status.success());
+        assert!(eg(&["init"], Some(&repo)).status.success());
         fs::remove_file(repo.join("old.rs")).expect("remove");
         if committed {
             git(&repo, &["commit", "-qam", "remove"]);

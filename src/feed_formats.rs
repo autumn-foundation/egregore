@@ -702,7 +702,7 @@ fn push_post(graph: &mut Graph, number: usize, post: &PostLine) -> Result<(), Fe
 mod spans;
 pub use spans::{
     MAX_HISTOGRAM_INDEX, SPAN_FORMAT, VALID_TIME_SOURCE_SPAN_HOUR, import_span_rollups,
-    pick_name_ok, pick_repository_id, span_bucket_id, span_signature_id,
+    pick_name_ok, pick_repository_id, span_bucket_id, span_bucket_records, span_signature_id,
 };
 
 #[cfg(test)]

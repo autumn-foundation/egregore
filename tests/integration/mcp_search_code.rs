@@ -84,7 +84,7 @@ fn empty_query_returns_missing_argument_envelope() {
     for query in [None, Some(String::new())] {
         let raw = server.search_code(Parameters(SearchCodeArgs {
             query,
-            data_dir: Some("/nonexistent-data-dir".to_owned()),
+            data_dir: Some(super::old_layout::unserved().display().to_string()),
             limit: None,
             repo_path: None,
             tx_as_of: None,
@@ -145,7 +145,7 @@ fn missing_daemon_returns_stable_daemon_envelope() {
     let server = EgregoreMcpServer::new(PathBuf::from(".egregore-mcp-search-code-test"));
     let raw = server.search_code(Parameters(SearchCodeArgs {
         query: Some("where is the retry loop".to_owned()),
-        data_dir: Some("/nonexistent-data-dir-search-code".to_owned()),
+        data_dir: Some(super::old_layout::unserved().display().to_string()),
         limit: None,
         repo_path: None,
         tx_as_of: None,
@@ -969,7 +969,7 @@ fn search_code_method_rejects_malformed_tx_as_of_first() {
     let server = EgregoreMcpServer::new(PathBuf::from(".egregore"));
     let raw = server.search_code(Parameters(SearchCodeArgs {
         query: Some("retry loop".to_owned()),
-        data_dir: Some("/nonexistent-data-dir-tx".to_owned()),
+        data_dir: Some(super::old_layout::unserved().display().to_string()),
         limit: None,
         repo_path: None,
         tx_as_of: Some("not-a-time".to_owned()),

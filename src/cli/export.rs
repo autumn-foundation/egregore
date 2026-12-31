@@ -56,6 +56,9 @@ pub(crate) fn export(data_dir: &Path, out: &Path) -> Result<()> {
 /// `--data-dir` fails with a diagnostic naming the path before any write.
 #[cfg(feature = "embedded-aletheiadb")]
 pub(crate) fn export_embedded_store(data_dir: &Path, out: &Path) -> Result<()> {
+    if let Some(read) = super::engine_read::selected(data_dir) {
+        return export_new_store(read.load(data_dir, false)?.0, out);
+    }
     // Validate BEFORE opening the engine or touching the output file: a missing,
     // empty, or unreadable data dir fails naming the path and writes nothing.
     validate_existing_embedded_store(data_dir)?;
@@ -146,6 +149,38 @@ pub(crate) fn export_embedded_store(data_dir: &Path, out: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Writes what a new store holds: the commits, the code of now and the reports.
+/// What somebody forgot stays out, as in the export of an old store.
+#[cfg(feature = "embedded-aletheiadb")]
+fn export_new_store(mut records: Vec<GraphRecord>, out: &Path) -> Result<()> {
+    let forgotten = super::engine_forget::forgotten_ids(&records)?;
+    records.retain(|record| is_shown(record, &forgotten));
+    let class = |record: &GraphRecord| match record {
+        GraphRecord::Edge { .. } => 0,
+        GraphRecord::Node { .. } => 1,
+        GraphRecord::Tombstone { .. } => 2,
+    };
+    // The versions of one ID keep their order, and the last one is current.
+    records.sort_by(|a, b| (class(a), a.id()).cmp(&(class(b), b.id())));
+    let mut content = String::new();
+    let mut last = String::new();
+    let mut count = 0_usize;
+    for record in &records {
+        let line = serde_json::to_string(record)
+            .with_context(|| format!("failed to serialize record {}", record.id()))?;
+        if line != last {
+            content.push_str(&line);
+            content.push('\n');
+            count += 1;
+            last = line;
+        }
+    }
+    fs::write(out, &content)
+        .with_context(|| format!("failed to write export to {}", out.display()))?;
+    println!("exported {count} records to {}", out.display());
+    Ok(())
+}
+
 /// Whether export writes `version`, given the IDs that `eg forget` and
 /// `eg forget-repo` hid.
 #[cfg(feature = "embedded-aletheiadb")]
@@ -158,13 +193,19 @@ fn is_exported(version: &StoredVersion, suppressed: &std::collections::BTreeSet<
     let StoredVersionBody::Known(record) = &version.body else {
         return true;
     };
+    is_shown(record, suppressed)
+}
+
+/// Whether neither the record nor an end of it is suppressed.
+#[cfg(feature = "embedded-aletheiadb")]
+fn is_shown(record: &GraphRecord, suppressed: &std::collections::BTreeSet<String>) -> bool {
     if suppressed.contains(record.id()) {
         return false;
     }
     // An edge into a suppressed record would strand on a vanished node and
     // fail `eg validate`.
     !matches!(
-        record.as_ref(),
+        record,
         GraphRecord::Edge { source, target, .. }
             if suppressed.contains(source) || suppressed.contains(target)
     )

@@ -113,6 +113,34 @@ impl SymbolDeletion {
             note: DeletionBasis::Commit.note(),
         }
     }
+
+    /// The deletion by a scan of a working tree on top of `head`, in a store
+    /// that keeps no tombstones.
+    #[must_use]
+    pub const fn by_scan(head: Option<String>) -> Self {
+        Self {
+            basis: DeletionBasis::Refresh,
+            deleted_in_commit: None,
+            deleted_at: None,
+            scanned_head_commit: head,
+            tombstone_record_id: None,
+            note: DeletionBasis::Refresh.note(),
+        }
+    }
+
+    /// The code at `HEAD` does not have it, and no commit is known to have
+    /// removed it.
+    #[must_use]
+    pub const fn absent_at_head() -> Self {
+        Self {
+            basis: DeletionBasis::AbsentAtHead,
+            deleted_in_commit: None,
+            deleted_at: None,
+            scanned_head_commit: None,
+            tombstone_record_id: None,
+            note: DeletionBasis::AbsentAtHead.note(),
+        }
+    }
 }
 
 /// A deleted symbol, or another deleted code node: its last recorded version
@@ -336,22 +364,12 @@ fn committed_deletion(
         .and_then(|line| code_lifeline(records, index, kind, id, owner, Some(line)).ok())
         .and_then(|events| events.into_iter().last())
         .filter(|event| event.event_type == super::LifelineEventKind::Removed);
-    removal.map_or(
-        SymbolDeletion {
-            basis: DeletionBasis::AbsentAtHead,
-            deleted_in_commit: None,
-            deleted_at: None,
-            scanned_head_commit: None,
-            tombstone_record_id: None,
-            note: DeletionBasis::AbsentAtHead.note(),
-        },
-        |event| SymbolDeletion {
-            basis: DeletionBasis::Commit,
-            deleted_in_commit: Some(event.commit),
-            deleted_at: Some(event.valid_time).filter(|vt| !vt.is_empty()),
-            scanned_head_commit: None,
-            tombstone_record_id: None,
-            note: DeletionBasis::Commit.note(),
-        },
-    )
+    removal.map_or(SymbolDeletion::absent_at_head(), |event| SymbolDeletion {
+        basis: DeletionBasis::Commit,
+        deleted_in_commit: Some(event.commit),
+        deleted_at: Some(event.valid_time).filter(|vt| !vt.is_empty()),
+        scanned_head_commit: None,
+        tombstone_record_id: None,
+        note: DeletionBasis::Commit.note(),
+    })
 }

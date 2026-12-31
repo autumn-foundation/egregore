@@ -2,18 +2,18 @@
 
 Serves the `eg mcp` tools over streamable HTTP, for a fleet of agents on
 other machines (ADR 0008). `eg mcp` stays the stdio path for one local
-agent. Both are clients of the local daemon, so start `eg daemon` for the
-store first.
+agent.
 
 ```sh
 export EGREGORE_SERVE_TOKEN="$(openssl rand -hex 32)"
-eg daemon start --data-dir /data/.egregore
-eg serve --data-dir /data/.egregore --listen 127.0.0.1:8080 \
+eg serve --embed --data-dir /data/.egregore --listen 127.0.0.1:8080 \
   --repo-path /data/checkout --allowed-host eg.example.com
 ```
 
-With [`--engine`](#one-service---engine) it opens the store itself and needs no
-daemon.
+In a new directory, or over a [store of the new layout](../schema/store.md), it opens the store
+itself and needs no daemon. `--engine` says so in words, and makes a store of the old layout an
+error ([One service](#one-service---engine)). Over a store of the old layout without `--engine`
+it is a client of the local daemon, so start `eg daemon` for that store first.
 
 On start it prints one line, `{"listening":"127.0.0.1:8080"}`. With
 `--listen 127.0.0.1:0` the line names the port the OS chose.
@@ -39,9 +39,9 @@ and the tools ask it. This is step 5 of ADR
 of this page is about both ways, unless a section names the daemon. These are
 the differences:
 
-- **The directory.** `--data-dir` names a new directory, or one that `--engine`
-  made. A store of the daemon is refused, and stays as it is. No other `eg`
-  command reads the new layout yet.
+- **The directory.** `--data-dir` names a new directory, or a store of the new layout, such as
+  that of [`eg init`](init.md). A store of the daemon is refused, and stays as it is. While it is
+  served, other `eg` commands can read it and not write to it.
 - **The tools.** They answer as [tools.md](../schema/tools.md) says. A fifteenth
   tool, `query`, takes a question in Cypher or AQL. A server without `--engine`
   does not list it, and answers `query_unavailable` to a call.

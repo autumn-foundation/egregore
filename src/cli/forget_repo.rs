@@ -29,6 +29,10 @@ pub(crate) fn forget_repo_cmd(
         transaction_time,
     };
 
+    if engine_write::is_new(data_dir) {
+        return engine_forget::forget_repo(&req, data_dir, confirm);
+    }
+
     if !confirm {
         // Dry-run: strictly read-only. Read a throwaway snapshot copy (the same
         // mechanism `eg inspect --data-dir` uses) so no write lease is taken and

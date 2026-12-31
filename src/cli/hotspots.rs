@@ -11,7 +11,7 @@ pub(crate) fn query_hotspots_cmd(
     limit: usize,
     format: OutputFormat,
 ) -> Result<()> {
-    let report = match query::symbol_hotspots(records, repo_id, limit) {
+    let report = match query::symbol_hotspots_held(records, &held_snapshots(), repo_id, limit) {
         Ok(report) => report,
         Err(err) => {
             let code = match err {

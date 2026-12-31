@@ -186,8 +186,8 @@ fn rank_similar_matches(matches: &mut Vec<SemanticMatch>, anchor_id: &str, limit
 /// unreadable. Unlike `eg query semantic`, there is no model-identity gate:
 /// the anchor's stored vector is the query, so no query-side model exists to
 /// compare against.
-fn check_similar_index_ready(sink: &EmbeddedAletheiaSink, data_dir: &Path) -> Result<()> {
-    match sink.embedding_index_state() {
+fn check_similar_index_ready(vectors: &meaning::Vectors, data_dir: &Path) -> Result<()> {
+    match vectors.state() {
         VectorIndexState::Loaded { .. } => Ok(()),
         VectorIndexState::Absent => Err(report_similar_error(
             semantic::SEMANTIC_INDEX_ABSENT_CODE,
@@ -222,11 +222,10 @@ pub(crate) fn query_similar_cmd(
             None,
         ));
     }
-    validate_existing_embedded_store(data_dir)?;
     // Read-only: matches the other query lanes' lease-free store open.
-    let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)?;
-    check_similar_index_ready(&sink, data_dir)?;
-    let records = sink.read_all_records()?;
+    let vectors = meaning::Vectors::open(data_dir, meaning::Topic::Code)?;
+    check_similar_index_ready(&vectors, data_dir)?;
+    let records = vectors.records()?;
     let anchor = resolve_similar_anchor(&records, handle).map_err(|error| {
         let extra = match &error {
             SimilarAnchorError::AmbiguousHandle { candidates } => {
@@ -242,7 +241,7 @@ pub(crate) fn query_similar_cmd(
         )
     })?;
     let anchor_id = anchor.id().to_owned();
-    let Some(anchor_vector) = sink.stored_embedding_vector(anchor) else {
+    let Some(anchor_vector) = vectors.vector_of(anchor)? else {
         return Err(report_similar_error(
             SIMILAR_ANCHOR_NOT_EMBEDDED_CODE,
             handle.trim(),
@@ -254,7 +253,7 @@ pub(crate) fn query_similar_cmd(
         ));
     };
     // The anchor's stored vector is the query: no model load, no re-scan.
-    let mut matches = sink.semantic_search(&anchor_vector, records.len().max(1))?;
+    let mut matches = vectors.search(&records, &anchor_vector, records.len().max(1))?;
     let total_matches = rank_similar_matches(&mut matches, &anchor_id, limit);
     if matches.is_empty() {
         eprintln!(
@@ -267,7 +266,8 @@ pub(crate) fn query_similar_cmd(
     // Issue #121: the top-`limit` cut narrows the scored pool — stamp every row.
     let completeness = RowCompleteness::capped(total_matches, limit);
     for m in &matches {
-        print_result(&SemanticResult::from_match(m, &index, completeness), format)?;
+        let row = SemanticResult::from_match(m, &index, completeness);
+        print_result(&row.judged(vectors.floors()), format)?;
     }
     Ok(())
 }

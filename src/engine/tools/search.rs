@@ -14,9 +14,7 @@ use crate::code_search::{
 use crate::embeddings::embedding_provenance;
 use crate::engine::store::read::Entry;
 use crate::engine::store::{NodeLabel, NodeRef, Store, ValidTime, Value as Stored};
-use crate::semantic_confidence::{
-    SEMANTIC_SELECTION_BASIS, SemanticConfidence, SemanticConfidenceVerdict,
-};
+use crate::semantic_confidence::{SEMANTIC_SELECTION_BASIS, SemanticConfidenceVerdict};
 use serde_json::{Value, json};
 use thiserror::Error;
 
@@ -252,7 +250,9 @@ impl CodeVectors {
             "limit": limit,
             "matches": matches,
             "embedding_provenance": provenance,
-            "confidence": best.map(|best| verdict(best, symbols)),
+            "confidence": best.map(|best| {
+                SemanticConfidenceVerdict::judged(best, symbols, CONFIDENT_THRESHOLD, WEAK_THRESHOLD)
+            }),
             "compatibility_note": "the query was embedded with the model that made the vectors, \
                                    so the two always match",
             "coverage": { "state": state, "symbols": symbols, "ranked": ranked },
@@ -302,21 +302,4 @@ fn found(
     found["selection_threshold"] = json!(CONFIDENT_THRESHOLD);
     found["selection_basis"] = json!(SEMANTIC_SELECTION_BASIS);
     Ok(found)
-}
-
-fn verdict(best: f32, candidates: usize) -> SemanticConfidenceVerdict {
-    SemanticConfidenceVerdict {
-        verdict: if best >= CONFIDENT_THRESHOLD {
-            SemanticConfidence::Confident
-        } else if best >= WEAK_THRESHOLD {
-            SemanticConfidence::Weak
-        } else {
-            SemanticConfidence::Abstain
-        },
-        best_score: best,
-        total_candidates: candidates,
-        confident_threshold: CONFIDENT_THRESHOLD,
-        weak_threshold: WEAK_THRESHOLD,
-        selection_basis: SEMANTIC_SELECTION_BASIS.to_owned(),
-    }
 }

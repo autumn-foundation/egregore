@@ -24,12 +24,6 @@ const SIDE: usize = 400;
 /// and takes under 1,200,000 now.
 const LIMIT_KIB: usize = 1_600_000;
 
-/// The same in one file, where the graph has no edge for such a call. The
-/// pairs were listed all the same: 2,500 × 2,500 took over 2,000,000 KiB, and
-/// their sets take under 500,000 (issue #748).
-const ONE_FILE_SIDE: usize = 2_500;
-const ONE_FILE_LIMIT_KIB: usize = 1_000_000;
-
 /// `side` types with a method `f`, and `side` functions that call an `f`.
 fn types_and_callers(side: usize) -> (String, String) {
     let (mut types, mut callers) = (String::new(), String::new());
@@ -71,19 +65,10 @@ fn scan_under(limit_kib: usize, files: &[(&str, &str)]) -> String {
     fs::read_to_string(&out).expect("a graph")
 }
 
-#[test]
-fn a_scan_does_not_hold_its_graph_several_times() {
-    let (types, callers) = types_and_callers(SIDE);
-    let graph = scan_under(
-        LIMIT_KIB,
-        &[
-            ("lib.rs", "pub mod d;pub mod c;\n"),
-            ("d.rs", &types),
-            ("c.rs", &callers),
-        ],
-    );
-
-    // The memory is not saved by writing less: every ambiguous edge is there.
+/// Scans `files`, which hold the callers and the types, and checks that the
+/// memory is not saved by writing less: every ambiguous edge is there.
+fn assert_every_pair(files: &[(&str, &str)]) {
+    let graph = scan_under(LIMIT_KIB, files);
     let edges = graph
         .lines()
         .filter(|line| line.contains("\"CALLS\"") && line.contains("\"ambiguous\""))
@@ -93,12 +78,18 @@ fn a_scan_does_not_hold_its_graph_several_times() {
 }
 
 #[test]
-fn a_scan_does_not_list_the_pairs_that_get_no_edge() {
-    let (types, callers) = types_and_callers(ONE_FILE_SIDE);
-    let graph = scan_under(ONE_FILE_LIMIT_KIB, &[("lib.rs", &(types + &callers))]);
-    let callers = graph
-        .lines()
-        .filter(|line| line.contains("\"symbol_kind\":\"function\""))
-        .count();
-    assert_eq!(callers, ONE_FILE_SIDE);
+fn a_scan_does_not_hold_its_graph_several_times() {
+    let (types, callers) = types_and_callers(SIDE);
+    assert_every_pair(&[
+        ("lib.rs", "pub mod d;pub mod c;\n"),
+        ("d.rs", &types),
+        ("c.rs", &callers),
+    ]);
+}
+
+/// One file costs what two files cost (issue #853).
+#[test]
+fn a_scan_of_one_file_does_not_hold_its_graph_several_times() {
+    let (types, callers) = types_and_callers(SIDE);
+    assert_every_pair(&[("lib.rs", &(types + &callers))]);
 }

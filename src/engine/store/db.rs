@@ -1,5 +1,6 @@
 //! The store: one directory, one `AletheiaDB` database, one write function.
 
+mod columns;
 mod plan;
 pub mod question;
 pub mod read;
@@ -160,6 +161,18 @@ impl Store {
     #[must_use]
     pub fn is_in(dir: &Path) -> bool {
         dir.join(LAYOUT_FILE).is_file()
+    }
+
+    /// Whether a store can begin in `dir`: it is not there, or it is empty.
+    #[must_use]
+    pub fn can_begin_in(dir: &Path) -> bool {
+        match fs::read_dir(dir) {
+            Ok(mut entries) => entries.all(|entry| {
+                // A start that stopped half way leaves only the draft.
+                entry.is_ok_and(|entry| entry.file_name() == LAYOUT_DRAFT)
+            }),
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        }
     }
 
     fn open_with(dir: &Path, save_on_close: bool) -> Result<Self, StoreError> {

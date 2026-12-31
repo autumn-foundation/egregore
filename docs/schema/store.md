@@ -1,11 +1,11 @@
 # The new store
 
 The store of ADR [the-database-is-the-engine](../adr/the-database-is-the-engine.md),
-in `src/engine/store`. `eg serve --engine` writes it, and [some lanes of `eg query`](lanes.md) read
-it. [The
-extractor](extractor.md) writes code to it, the feeds write
-[reports](reports.md), and [the tools](tools.md) read both. For the other commands `--data-dir` means a store
-of the old layout ([schema-versioning.md](schema-versioning.md)).
+in `src/engine/store`. [`eg init`](../cli/init.md), `eg refresh`, `eg watch` and `eg serve` make it
+in a new directory. [The extractor](extractor.md) writes code to it, the feeds and `eg ingest`
+write [reports](reports.md), and [the tools](tools.md) and [the lanes of `eg query`](lanes.md) read
+both. A directory that an earlier `eg` made keeps the old layout
+([schema-versioning.md](schema-versioning.md)).
 
 ## What it holds
 
@@ -23,7 +23,10 @@ The store adds three properties to each node:
 
 Properties marked `fixed` never change in the life of a node. Property indexes
 hold the current state only, so a question about the past finds the node by a
-fixed property and then reads it at the time.
+fixed property and then reads it at the time. A node that was deleted and comes
+back starts another life, and its fixed properties can differ. Then a lookup by
+the old value no longer finds the first life. Only a repository that somebody
+forgot and scanned again has such nodes: its commits.
 
 ## How a write works
 
@@ -72,7 +75,8 @@ This table is `rule::choose`, and Verus proves what follows from it
   `visit` does the same and gives them one at a time. `explain` returns the plan.
 - `Store::question` runs a text that a person or an agent wrote, in Cypher or
   AQL. It refuses each clause that writes, and returns an open iterator, so a
-  large answer takes no memory until somebody reads it.
+  large answer takes no memory until somebody reads it. `db/columns.rs` names the
+  columns and applies `DISTINCT` where AletheiaDB 0.6.0 does not.
 - Every query stops at 300 s or 256 MB of its own memory.
 
 ## The directory

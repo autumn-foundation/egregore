@@ -27,6 +27,16 @@ pub(crate) fn load_query_records(
     }
 }
 
+/// For which commits the snapshots that this command loaded stand. Only a read
+/// of the new store has one for several commits.
+pub(crate) fn held_snapshots() -> query::Held {
+    #[cfg(feature = "embedded-aletheiadb")]
+    let held = engine_read::held();
+    #[cfg(not(feature = "embedded-aletheiadb"))]
+    let held = query::Held::default();
+    held
+}
+
 /// Loads the head view of a history graph (ADR 0015) whatever read the
 /// command selected: for a lane that joins a narrow history rebuild with the
 /// code facts at `HEAD` (`hidden-coupling`). A snapshot store reads as is.
@@ -34,6 +44,12 @@ pub(crate) fn load_head_view_records(
     graph: Option<&Path>,
     data_dir: Option<&Path>,
 ) -> Result<Vec<GraphRecord>> {
+    #[cfg(feature = "embedded-aletheiadb")]
+    if let (None, Some(dir)) = (graph, data_dir)
+        && engine_read::selected(dir).is_some()
+    {
+        return Ok(engine_read::EngineRead::Whole.load(dir, false)?.0);
+    }
     load_records_with_view(graph, data_dir, HistoryView::Head, None)
 }
 
@@ -74,6 +90,11 @@ pub(crate) fn load_blast_radius_records(
     all_history: bool,
 ) -> Result<Vec<GraphRecord>> {
     let selected = load_query_records(graph, data_dir)?;
+    // The new store gives all of these records at once.
+    #[cfg(feature = "embedded-aletheiadb")]
+    if data_dir.is_some_and(|dir| engine_read::selected(dir).is_some()) {
+        return Ok(join_snapshots(selected, Vec::new()));
+    }
     if (all_history && !range) || selected_history_read().is_none() {
         return Ok(join_snapshots(selected, Vec::new()));
     }
@@ -290,6 +311,49 @@ fn command_history_read() -> Option<HistoryRead> {
         .lock()
         .ok()
         .and_then(|selected| selected.clone())
+}
+
+/// The most records that this command may rebuild.
+#[cfg(feature = "embedded-aletheiadb")]
+pub(super) fn history_budget() -> usize {
+    command_history_read().map_or(usize::MAX, |read| read.budget)
+}
+
+/// The commits that the window flag of this command keeps, among those that
+/// `commits` gives, each with its repository. `None` when there is no flag, or
+/// when the query reads only the commits that it names.
+#[cfg(feature = "embedded-aletheiadb")]
+pub(super) fn windowed_commits(
+    commits: impl FnOnce() -> Result<Vec<GraphRecord>>,
+) -> Result<Option<std::collections::HashSet<(String, String)>>> {
+    let Some(read) = command_history_read() else {
+        return Ok(None);
+    };
+    let Some(check) = &read.window else {
+        return Ok(None);
+    };
+    let commits = commits()?;
+    check_window(&commits, &read)?;
+    if check.targeted {
+        return Ok(None);
+    }
+    history_window::note_coverage(crate::history_delta::window_coverage(&commits, &read.view));
+    let kept = crate::history_delta::window_commits(&commits, &check.commits);
+    Ok(Some(kept))
+}
+
+/// The refusal of a read that stopped at the budget. It counted no further, so
+/// it says one more than the budget.
+#[cfg(feature = "embedded-aletheiadb")]
+pub(super) fn over_budget() -> anyhow::Error {
+    let budget = history_budget();
+    HistoryReadOverBudget {
+        emitted: budget.saturating_add(1),
+        budget,
+        advice: "ask about one symbol or file, pin a commit with --at <sha>, or raise \
+                 --history-budget",
+    }
+    .into()
 }
 
 /// Whether this command's query names a commit or an instant
@@ -1075,9 +1139,9 @@ pub(crate) struct RetiredCode {
     pub nodes: Vec<GraphRecord>,
     /// See `EmbeddedAletheiaSink::tombstoned_record_parents`.
     pub parents: BTreeMap<String, String>,
-    /// The commit that deleted a node, and its time, by record ID. Only the
-    /// new store knows it without the history of the node.
-    pub commits: BTreeMap<String, (String, String)>,
+    /// What deleted a node, by record ID. Only the new store knows it without
+    /// the history of the node.
+    pub deletions: BTreeMap<String, crate::query::SymbolDeletion>,
 }
 
 /// [`load_records_selected`] plus, when `want_retired`, the [`RetiredCode`]
@@ -1132,7 +1196,7 @@ fn load_records_with_retired_from_db(
             RetiredCode {
                 nodes: sink.read_retired_code_nodes().map_err(read_err)?,
                 parents: sink.tombstoned_record_parents().map_err(read_err)?,
-                commits: BTreeMap::new(),
+                deletions: BTreeMap::new(),
             }
         } else {
             RetiredCode::default()
@@ -1160,6 +1224,10 @@ pub(crate) fn load_tombstoned_record_parents_from_db(
 ) -> Result<BTreeMap<String, String>> {
     #[cfg(feature = "embedded-aletheiadb")]
     {
+        // The new store has no tombstones in its records.
+        if engine_read::selected(data_dir).is_some() {
+            return Ok(BTreeMap::default());
+        }
         validate_existing_embedded_store(data_dir)?;
         let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
             .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
@@ -1194,7 +1262,9 @@ pub(crate) fn readonly_audit_store(
 ) -> Result<(PathBuf, Option<ReadOnlyStoreGuard>)> {
     #[cfg(feature = "embedded-aletheiadb")]
     {
-        validate_existing_embedded_store(data_dir)?;
+        if engine_read::selected(data_dir).is_none() {
+            validate_existing_embedded_store(data_dir)?;
+        }
         let temp = crate::adapters::read_copy::ReadCopyDir::claim(data_dir)
             .context("failed to create temporary read-only store copy")?;
         let copy_root = temp.path().join("store");
@@ -1244,6 +1314,9 @@ pub(crate) fn load_records_from_data_dir_readonly(data_dir: &Path) -> Result<Vec
 pub(crate) fn load_records_from_db_log_retained(data_dir: &Path) -> Result<Vec<GraphRecord>> {
     #[cfg(feature = "embedded-aletheiadb")]
     {
+        if let Some(read) = engine_read::selected(data_dir) {
+            return Ok(read.load(data_dir, false)?.0);
+        }
         validate_existing_embedded_store(data_dir)?;
         let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
             .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
@@ -1271,8 +1344,7 @@ pub(crate) fn load_records_from_data_dir_log_retained_readonly(
 ) -> Result<Vec<GraphRecord>> {
     #[cfg(feature = "embedded-aletheiadb")]
     {
-        validate_existing_embedded_store(data_dir)?;
-        // The base loader already reads a private copy (`open_read_snapshot`).
+        // The base loader checks the store and reads a private copy.
         load_records_from_db_log_retained(data_dir)
     }
     #[cfg(not(feature = "embedded-aletheiadb"))]
@@ -1314,6 +1386,9 @@ pub(crate) fn load_query_records_history(
 pub(crate) fn load_records_from_db_history(data_dir: &Path) -> Result<Vec<GraphRecord>> {
     #[cfg(feature = "embedded-aletheiadb")]
     {
+        if let Some(read) = engine_read::selected(data_dir) {
+            return Ok(read.load(data_dir, false)?.0);
+        }
         validate_existing_embedded_store(data_dir)?;
         let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
             .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
@@ -1339,8 +1414,7 @@ pub(crate) fn load_records_from_db_history(data_dir: &Path) -> Result<Vec<GraphR
 pub(crate) fn load_records_from_db_history_readonly(data_dir: &Path) -> Result<Vec<GraphRecord>> {
     #[cfg(feature = "embedded-aletheiadb")]
     {
-        validate_existing_embedded_store(data_dir)?;
-        // The base loader already reads a private copy (`open_read_snapshot`).
+        // The base loader checks the store and reads a private copy.
         load_records_from_db_history(data_dir)
     }
     #[cfg(not(feature = "embedded-aletheiadb"))]
@@ -1365,6 +1439,9 @@ pub(crate) fn load_records_from_db_history_log_retained(
 ) -> Result<Vec<GraphRecord>> {
     #[cfg(feature = "embedded-aletheiadb")]
     {
+        if let Some(read) = engine_read::selected(data_dir) {
+            return Ok(read.load(data_dir, false)?.0);
+        }
         validate_existing_embedded_store(data_dir)?;
         let sink = EmbeddedAletheiaSink::open_read_snapshot(data_dir)
             .with_context(|| format!("failed to open embedded store {}", data_dir.display()))?;
@@ -1396,8 +1473,7 @@ pub(crate) fn load_records_from_db_history_log_retained_readonly(
 ) -> Result<Vec<GraphRecord>> {
     #[cfg(feature = "embedded-aletheiadb")]
     {
-        validate_existing_embedded_store(data_dir)?;
-        // The base loader already reads a private copy (`open_read_snapshot`).
+        // The base loader checks the store and reads a private copy.
         load_records_from_db_history_log_retained(data_dir)
     }
     #[cfg(not(feature = "embedded-aletheiadb"))]

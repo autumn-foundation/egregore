@@ -1907,6 +1907,14 @@ pub fn window_coverage(
     coverage_of(&Chains::build(records)?, view)
 }
 
+/// The commits that `window` keeps, each with the ID of its repository.
+#[must_use]
+pub fn window_commits(records: &[GraphRecord], window: &CommitFilter) -> HashSet<(String, String)> {
+    collect_chain_nodes(records)
+        .map(|chains| window::kept(window, &chains.nodes))
+        .unwrap_or_default()
+}
+
 fn coverage_of(chains: &Chains, view: &HistoryView) -> Option<Vec<RepositoryCoverage>> {
     match view {
         HistoryView::Window(window) => Some(window::coverage(window, chains)),

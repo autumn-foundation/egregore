@@ -163,7 +163,7 @@ fn lanes_answer_trunk_from_versioned_history_beside_a_branch() {
 }
 
 /// The `(basis, removing commit, commit of the version shown)` of `name`.
-fn deletion(fx: &Fixture, name: &str, source: &[&str]) -> (String, Option<String>, String) {
+fn deletion(fx: &Fixture, name: &str, source: &[&str]) -> (String, Option<String>, Option<String>) {
     let run = run_on(fx, &["symbol", name], source, false);
     let row = run
         .lines()
@@ -174,7 +174,7 @@ fn deletion(fx: &Fixture, name: &str, source: &[&str]) -> (String, Option<String
     (
         text(&row["deletion"]["basis"]).expect("a basis"),
         text(&row["deletion"]["deleted_in_commit"]),
-        text(&row["git_commit"]).expect("a commit"),
+        text(&row["git_commit"]),
     )
 }
 
@@ -233,7 +233,11 @@ fn assert_removals_are_of_trunk(branch_removes: bool, flags: &[&str]) {
     for source in [["--data-dir", utf8(&store)], ["--graph", utf8(&appended)]] {
         assert_eq!(
             deletion(&fx, "gone::old", &source),
-            ("commit".to_owned(), Some(removed.clone()), base.clone()),
+            (
+                "commit".to_owned(),
+                Some(removed.clone()),
+                Some(base.clone())
+            ),
             "{source:?}"
         );
         let (basis, commit, _) = deletion(&fx, "wip::wip", &source);
@@ -286,7 +290,7 @@ fn a_refresh_on_another_line_names_no_commit_of_the_branch() {
         commit_file(&repo, "src/wip.rs", "pub fn wip() {}\n", DAY);
         commit_file(&repo, "src/wip.rs", "//\n", DAY);
         let (repo_arg, store_arg) = (utf8(&repo), utf8(&store));
-        eg(&["init", repo_arg, "--no-embed", "--data-dir", store_arg]);
+        eg(&["init", repo_arg, "--data-dir", store_arg]);
         git(&repo, &["checkout", "-q", "trunk"], LATER);
         if trunk_moves {
             commit_file(&repo, "src/more.rs", "pub fn more() {}\n", LATER);

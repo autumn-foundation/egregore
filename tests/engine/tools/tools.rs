@@ -912,6 +912,199 @@ mod the_explorer {
 mod an_own_question {
     use super::*;
 
+    fn rows(answer: &Value) -> Vec<Value> {
+        assert_eq!(answer["ok"], true, "{answer}");
+        answer["rows"].as_array().unwrap().clone()
+    }
+
+    fn ask_aql(demo: &Demo, text: &str) -> Value {
+        let asked = Asked {
+            text: Some(text),
+            language: Some("aql"),
+            ..Asked::default()
+        };
+        Cursors::default().query(&demo.store, &asked).unwrap()
+    }
+
+    #[test]
+    fn a_row_has_only_the_columns_of_the_question() {
+        let demo = Demo::new();
+        let hello = "MATCH (s:Symbol) WHERE s.name = 'hello' RETURN ";
+        let path = "demo/src/lib.rs";
+        for (columns, row) in [
+            ("s.path", json!({ "s.path": path })),
+            ("s.path AS p", json!({ "p": path })),
+            (
+                "s.path AS p, s.name",
+                json!({ "p": path, "s.name": "hello" }),
+            ),
+            ("(s.path)", json!({ "s.path": path })),
+            ("s.nothing", json!({ "s.nothing": null })),
+        ] {
+            let answer = demo.query(&format!("{hello}{columns}"));
+            assert_eq!(rows(&answer), [row], "{columns}");
+        }
+        let calls = "MATCH (a:Symbol {name: 'hello'})-[:CALLS]->(b:Symbol) RETURN b.name";
+        assert_eq!(
+            rows(&demo.query(calls)),
+            [json!({ "b.name": "helper::polite" })]
+        );
+        let with = "MATCH (s:Symbol) WHERE s.name = 'hello' WITH s AS t RETURN t.name";
+        assert_eq!(rows(&demo.query(with)), [json!({ "t.name": "hello" })]);
+    }
+
+    #[test]
+    fn a_whole_node_has_the_name_of_its_column() {
+        let demo = Demo::new();
+        for (columns, name) in [("s", "s"), ("s AS it", "it"), ("*", "s")] {
+            let answer = demo.query(&format!(
+                "MATCH (s:Symbol) WHERE s.name = 'hello' RETURN {columns}"
+            ));
+            let rows = rows(&answer);
+            assert_eq!(rows.len(), 1, "{answer}");
+            assert_eq!(rows[0].as_object().unwrap().len(), 1, "{answer}");
+            assert_eq!(rows[0][name]["name"], "hello", "{answer}");
+        }
+        let both = demo.query("MATCH (s:Symbol) WHERE s.name = 'hello' RETURN s, s.name AS n");
+        let both = rows(&both);
+        assert_eq!(both[0]["s"]["name"], "hello", "{both:?}");
+        assert_eq!(both[0]["n"], "hello", "{both:?}");
+        let none = demo.query(
+            "MATCH (s:Symbol) WHERE s.name = 'lonely' OPTIONAL MATCH (s)-[:CALLS]->(b) RETURN b",
+        );
+        assert_eq!(rows(&none), [json!({ "b": null })]);
+    }
+
+    #[test]
+    fn distinct_compares_the_columns() {
+        let demo = Demo::new();
+        let of = |answer: &Value, name: &str| -> Vec<String> {
+            let rows = rows(answer).into_iter();
+            rows.map(|row| row[name].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let every = of(&demo.query("MATCH (s:Symbol) RETURN s.path"), "s.path");
+        let paths: Vec<String> = BTreeSet::from_iter(every.clone()).into_iter().collect();
+        assert!(paths.len() > 2 && every.len() > paths.len(), "{every:?}");
+
+        let distinct = "MATCH (s:Symbol) RETURN DISTINCT s.path";
+        let mut found = of(&demo.query(distinct), "s.path");
+        found.sort();
+        assert_eq!(found, paths);
+        // `SKIP` and `LIMIT` count the rows that are left.
+        for (page, expected) in [
+            ("", &paths[..]),
+            (" SKIP 1", &paths[1..]),
+            (" LIMIT 2", &paths[..2]),
+            (" SKIP 1 LIMIT 1", &paths[1..2]),
+            (" LIMIT 0", &[]),
+        ] {
+            let text = format!("{distinct} AS p ORDER BY p{page}");
+            assert_eq!(of(&demo.query(&text), "p"), expected, "{text}");
+            let text = format!("{distinct} ORDER BY s.path{page}");
+            assert_eq!(of(&ask_aql(&demo, &text), "s.path"), expected, "{text}");
+        }
+        // Two nodes are two rows, even when a column of both is the same.
+        let nodes = demo.query("MATCH (s:Symbol) RETURN DISTINCT s, s.path");
+        assert_eq!(rows(&nodes).len(), every.len());
+    }
+
+    #[test]
+    fn distinct_goes_on_over_the_pages() {
+        let demo = Demo::new();
+        let text = "MATCH (s:Symbol) RETURN DISTINCT s.path";
+        let all = rows(&demo.query(text));
+        let cursors = Cursors::default();
+        let mut found = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let asked = Asked {
+                text: cursor.is_none().then_some(text),
+                cursor: cursor.as_deref(),
+                limit: Some(1),
+                ..Asked::default()
+            };
+            let page = cursors.query(&demo.store, &asked).unwrap();
+            found.extend(rows(&page));
+            cursor = page["cursor"].as_str().map(str::to_owned);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(found, all);
+    }
+
+    #[test]
+    fn aql_names_its_columns_too() {
+        let demo = Demo::new();
+        let hello = "MATCH (s:Symbol {name: 'hello'}) RETURN ";
+        let path = "demo/src/lib.rs";
+        let answer = ask_aql(&demo, &format!("{hello}s.path AS p, s.name"));
+        assert_eq!(rows(&answer), [json!({ "p": path, "s.name": "hello" })]);
+        let node = rows(&ask_aql(&demo, &format!("{hello}s")));
+        assert_eq!(node[0]["s"]["name"], "hello", "{node:?}");
+        let calls = "MATCH (a:Symbol {name: 'hello'})-[r:CALLS]->(b:Symbol) RETURN ";
+        let row = rows(&ask_aql(&demo, &format!("{calls}a.name")));
+        assert_eq!(row, [json!({ "a.name": "hello" })]);
+        let row = rows(&ask_aql(&demo, &format!("{calls}a.name, b.name AS b")));
+        assert_eq!(row, [json!({ "a.name": "hello", "b": "helper::polite" })]);
+        let link = rows(&ask_aql(&demo, &format!("{calls}r")));
+        assert_eq!(link[0]["r"]["label"], "CALLS", "{link:?}");
+        let count = rows(&ask_aql(&demo, "MATCH (f:File) RETURN COUNT(*)"));
+        assert_eq!(count, [json!({ "count": 3 })]);
+        let all = rows(&ask_aql(&demo, "MATCH (f:File)"));
+        assert_eq!(all.len(), 3);
+        assert_eq!(
+            code(&ask_aql(&demo, &format!("{hello}score"))),
+            "query_refused"
+        );
+    }
+
+    #[test]
+    fn a_column_that_no_row_can_have_is_refused() {
+        let demo = Demo::new();
+        for text in [
+            // The database would read these from another node, or leave them out.
+            "MATCH (s:Symbol) RETURN x.name",
+            "MATCH (s:Symbol) RETURN x",
+            "MATCH (s:Symbol) RETURN x.name, count(s)",
+            "MATCH (s:Symbol) RETURN toLower(s.name)",
+            "MATCH (s:Symbol) RETURN 1",
+            "MATCH (a:Symbol)-[:CALLS]->(b:Symbol) RETURN *",
+            "MATCH (a:Symbol) OPTIONAL MATCH (a)-[:CALLS]->(b) RETURN a.name",
+            "MATCH (a:Symbol) OPTIONAL MATCH (a)-[:CALLS]->(b) RETURN a.name, count(b)",
+            // Two columns, one name.
+            "MATCH (s:Symbol) RETURN s.name AS x, s.path AS x",
+        ] {
+            let answer = demo.query(text);
+            assert_eq!(answer["ok"], false, "{text}: {answer}");
+            assert_eq!(code(&answer), "query_refused", "{text}");
+        }
+    }
+
+    #[test]
+    fn the_rows_that_the_database_names_stay_as_they_were() {
+        let demo = Demo::new();
+        let count = demo.query("MATCH (s:Symbol) RETURN s.path, count(s) AS n ORDER BY n DESC");
+        let first = &rows(&count)[0];
+        assert!(
+            first["s.path"].is_string() && first["n"].is_i64(),
+            "{first}"
+        );
+        let two =
+            "MATCH (a:Symbol)-[r:CALLS]->(b:Symbol) WHERE a.name = 'hello' RETURN a, r, b.name";
+        let two = &rows(&demo.query(two))[0];
+        assert_eq!(two["a"]["name"], "hello", "{two}");
+        assert_eq!(two["r"]["label"], "CALLS", "{two}");
+        assert_eq!(two["b.name"], "helper::polite", "{two}");
+        let list = rows(&demo.query("UNWIND [1, 1, 2] AS x RETURN DISTINCT x"));
+        assert_eq!(list, [json!({ "x": 1 }), json!({ "x": 2 })]);
+        let plan = demo.query("EXPLAIN MATCH (s:Symbol) RETURN s.name");
+        assert!(rows(&plan)[0]["plan"].is_string(), "{plan}");
+        let unnamed = rows(&demo.query("MATCH (:File) RETURN count(*) AS n"));
+        assert_eq!(unnamed, [json!({ "n": 3 })]);
+    }
+
     #[test]
     fn it_returns_values_and_nodes() {
         let demo = Demo::new();
@@ -1081,6 +1274,30 @@ mod an_own_question {
             code(&ask(Some(text), Some(&first))),
             "unsupported_combination"
         );
+    }
+
+    /// `eg mcp` opens a new copy after a change of the store.
+    #[test]
+    fn a_cursor_of_an_old_copy_reads_nothing_from_a_new_one() {
+        let demo = Demo::new();
+        let start = |cursors: &Cursors, text| {
+            let asked = Asked {
+                text: Some(text),
+                limit: Some(1),
+                ..Asked::default()
+            };
+            let answer = cursors.query(&demo.store, &asked).unwrap();
+            answer["cursor"].as_str().unwrap().to_owned()
+        };
+        let (old, new) = (Cursors::default(), Cursors::default());
+        let first = start(&old, "MATCH (s:Symbol) RETURN s.key");
+        start(&new, "MATCH (f:File) RETURN f.key");
+        let asked = Asked {
+            cursor: Some(&first),
+            ..Asked::default()
+        };
+        let answer = new.query(&demo.store, &asked).unwrap();
+        assert_eq!(code(&answer), "cursor_gone", "{answer}");
     }
 
     #[test]

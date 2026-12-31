@@ -33,6 +33,7 @@
 
 use std::collections::BTreeMap;
 
+use super::held::{Held, Snaps};
 use super::liveness::Liveness;
 use super::window_anchor::{CommitFacts, HistoryLine, IndexedCommits, history_lines, is_zero};
 use super::{CommitOrder, RepositoryIndex};
@@ -193,6 +194,20 @@ pub fn symbol_hotspots(
     repo_id: Option<&str>,
     limit: usize,
 ) -> Result<HotspotReport, HotspotError> {
+    symbol_hotspots_held(records, &Held::default(), repo_id, limit)
+}
+
+/// [`symbol_hotspots`] of snapshots that can stand for several commits.
+///
+/// # Errors
+///
+/// As [`symbol_hotspots`].
+pub fn symbol_hotspots_held(
+    records: &[GraphRecord],
+    stands: &Held,
+    repo_id: Option<&str>,
+    limit: usize,
+) -> Result<HotspotReport, HotspotError> {
     let index = RepositoryIndex::build(records);
     let is_owned =
         |id: &str| -> bool { repo_id.is_none_or(|r_id| index.owner_of(id) == Some(r_id)) };
@@ -205,7 +220,7 @@ pub fn symbol_hotspots(
 
     let mut parent_map: BTreeMap<&str, &[String]> = BTreeMap::new();
     let mut commits_by_owner: BTreeMap<Option<&str>, IndexedCommits<'_>> = BTreeMap::new();
-    let mut symbol_snaps: BTreeMap<&str, BTreeMap<&str, Snap>> = BTreeMap::new();
+    let mut symbol_snaps: BTreeMap<&str, Snaps<'_, Snap>> = BTreeMap::new();
 
     for record in records {
         let GraphRecord::Node {
@@ -236,7 +251,8 @@ pub fn symbol_hotspots(
                     .insert(t.git_commit.as_str(), CommitFacts::from(&**t));
             }
             NodeKind::Symbol => {
-                symbol_snaps.entry(id.as_str()).or_default().insert(
+                let snaps = symbol_snaps.entry(id.as_str());
+                snaps.or_insert_with(|| Snaps::new(stands, id)).insert(
                     t.git_commit.as_str(),
                     Snap {
                         body: summary.as_str(),
@@ -277,7 +293,7 @@ pub fn symbol_hotspots(
         let Some(line) = lines.get(&owner) else {
             continue;
         };
-        snaps.retain(|sha, _| line.contains(sha));
+        snaps.retain(|sha| line.contains(sha));
         // Live means present at the anchor: history replay writes no
         // tombstone for a deletion between commits.
         let Some(head) = snaps.get(line.anchor) else {
@@ -291,8 +307,8 @@ pub fn symbol_hotspots(
 
         let mut changes: Vec<&str> = snaps
             .iter()
-            .filter(|(sha, snap)| body_changed(parent_map.get(*sha).copied(), snap.body, &*snaps))
-            .map(|(sha, _)| *sha)
+            .filter(|(sha, snap)| body_changed(parent_map.get(sha).copied(), snap.body, &*snaps))
+            .map(|(sha, _)| sha)
             .collect();
         changes.sort_by(by_rank);
         let Some(&last_change) = changes.last() else {
@@ -301,8 +317,8 @@ pub fn symbol_hotspots(
         let change_count = u32::try_from(changes.len()).unwrap_or(u32::MAX);
 
         let introduced_complexity = snaps
-            .keys()
-            .copied()
+            .iter()
+            .map(|(sha, _)| sha)
             .min_by(by_rank)
             .and_then(|sha| snaps.get(sha))
             .and_then(|s| s.complexity)
@@ -370,7 +386,7 @@ pub fn symbol_hotspots(
 /// Whether a snapshot is a change: at least one parent snapshot exists and the
 /// body differs from every parent snapshot that exists. No parent snapshot
 /// means the commit introduced the symbol, which is not a change.
-fn body_changed(parents: Option<&[String]>, body: &str, snaps: &BTreeMap<&str, Snap>) -> bool {
+fn body_changed(parents: Option<&[String]>, body: &str, snaps: &Snaps<'_, Snap>) -> bool {
     let mut present = parents
         .unwrap_or_default()
         .iter()

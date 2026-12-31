@@ -70,7 +70,13 @@ mod drift_reach;
 mod dropped_errors;
 mod effects;
 #[cfg(feature = "embedded-aletheiadb")]
+mod engine_forget;
+#[cfg(feature = "embedded-aletheiadb")]
 mod engine_read;
+#[cfg(feature = "embedded-aletheiadb")]
+mod engine_refresh;
+#[cfg(feature = "embedded-aletheiadb")]
+pub(crate) mod engine_write;
 mod error_context;
 mod error_owners;
 mod eval;
@@ -200,6 +206,8 @@ mod diagram;
 mod suppressions;
 // Appended (issue #154); kept at the end to minimize cross-lane merge conflicts.
 mod similar;
+// Search by meaning over either kind of store.
+mod meaning;
 
 pub(crate) use advisories::*;
 pub(crate) use advisory_paths::*;
@@ -1268,29 +1276,15 @@ pub(crate) enum Commands {
         /// Graph JSONL path to index.
         graph: PathBuf,
     },
-    /// Bootstrap a repository into an embedded store in one command (issue #229).
+    /// Make a store of a repository, or bring it up to date (issue #229).
     ///
-    /// Runs the current-tree scan, embedded ingest with semantic embeddings
-    /// (on by default; pass `--no-embed` to skip loudly), Git history replay,
-    /// and history ingest end-to-end into a single embedded `AletheiaDB` data
-    /// directory, then prints a machine-readable bootstrap report. This is
-    /// the one-command equivalent of the manual onboarding sequence:
-    /// `eg scan` → `eg ingest --embed` → `eg scan-history` → `eg ingest`.
-    /// Fully offline except for the one-time embedding-model download.
+    /// Writes the commits of the main line, the oldest first, and then what the
+    /// working tree has besides them. It only reads Git. Each `eg query` lane,
+    /// `eg mcp` and `eg serve` read the store. `--data-dir` names a new directory
+    /// or a store that `eg init` made.
     ///
-    /// History replay reads Git objects read-only and never mutates the
-    /// working tree or Git state. Intermediate graph JSONL lives in a system
-    /// temporary directory, never in the repository being bootstrapped.
-    ///
-    /// Idempotent: a second `init` on an unchanged repository converges to a
-    /// no-op, exits with code 3, and reports `status: "already_current"`.
-    /// Optional stages (embeddings, history) may be skipped or partially
-    /// fail — the report names every stage and the store stays non-corrupt —
-    /// while required-stage failures print the report before exiting 1.
-    /// A refusal before any write (embedding-index identity
-    /// conflict) exits 2 and leaves the store untouched.
-    ///
-    /// See `docs/cli/init.md`.
+    /// A second call writes what changed. When nothing did, it exits with code 3
+    /// and reports `status: "already_current"`. See `docs/cli/init.md`.
     Init {
         /// Working-tree path of the repository to bootstrap.
         #[arg(default_value = ".")]
@@ -1301,30 +1295,17 @@ pub(crate) enum Commands {
         /// Output format for the bootstrap report.
         #[arg(long, default_value = "json")]
         format: OutputFormat,
-        /// Skip semantic embedding generation (loudly reported in the report).
+        /// No effect: a search by meaning makes its own vectors. Older scripts
+        /// pass it.
         #[cfg(feature = "embeddings")]
-        #[arg(long)]
+        #[arg(long, hide = true)]
         no_embed: bool,
-        /// Embedding model identifier.
-        ///
-        /// Precedence: `--embed-model` \> `[embeddings].model` in
-        /// `egregore.toml` \> built-in default. The resolved model is recorded
-        /// in the store's vector-index identity; a store whose index was
-        /// built by a different model refuses the bootstrap (issue #104).
-        #[cfg(feature = "embeddings")]
-        #[arg(long)]
-        embed_model: Option<String>,
         /// Override the auto-detected repository identity.
         #[arg(long)]
         repo_id_override: Option<String>,
-        /// Include raw literal values in scanned records.
-        #[arg(long)]
+        /// Refused: the store never keeps a secret in the source.
+        #[arg(long, hide = true)]
         raw_literals: bool,
-        /// Keep one node per code record and branch, with a version for each
-        /// change, instead of a copy per change (ADR 0025). Opt-in, for a
-        /// new store only; `eg refresh` then goes on the same way.
-        #[arg(long)]
-        history_versions: bool,
         /// Replay only the N most-recent commits reachable from HEAD
         /// (issue #519; same flag as `eg scan-history`). Without any window
         /// flag `init` replays full history.
@@ -1887,8 +1868,9 @@ pub(crate) enum Commands {
     ///
     /// Processes JSON-RPC 2.0 messages from stdin (one per line) and writes
     /// responses to stdout. `tools/list` names every tool: evidence reads,
-    /// search, blast radius, and the `record_*` write tools. Requires a
-    /// running `eg daemon`. Documented in `docs/cli/mcp.md`.
+    /// search, blast radius, and the `record_*` write tools. It reads a copy
+    /// of the store, so several servers and an `eg serve` can use one store.
+    /// Documented in `docs/cli/mcp.md`.
     ///
     /// Agent hosts start the server from their own directory, so register it
     /// with absolute paths:
@@ -1911,19 +1893,19 @@ pub(crate) enum Commands {
     /// the token comes from `EGREGORE_SERVE_TOKEN` (32 characters or more).
     /// The store and working tree are pinned. A write needs the
     /// `Egregore-Author: agent=<name>; session=<id>` header. `/health`
-    /// answers without a token. Requires a running local daemon for the
-    /// store, or `--engine`. Documented in `docs/cli/serve.md`.
+    /// answers without a token. A store of the old layout needs its running
+    /// daemon. Documented in `docs/cli/serve.md`.
     #[cfg(feature = "embedded-aletheiadb")]
     Serve {
         /// Open the store in this process, in the new layout, and run without
-        /// a daemon. `--data-dir` names a new directory or one that `--engine`
-        /// made; a store of the daemon is refused.
+        /// a daemon. Without this, a new directory and a store of that layout
+        /// are served so too, and a store of the daemon through its daemon.
         #[arg(long)]
         engine: bool,
         /// Make a vector for each function and type, so that `search_code`
-        /// answers. With `--engine` only: a daemon has its own `--embed`.
+        /// answers. Not for a store of a daemon, which has its own `--embed`.
         #[cfg(feature = "embeddings")]
-        #[arg(long, requires = "engine")]
+        #[arg(long)]
         embed: bool,
         /// Copy the reports of an old store once: decisions, failures,
         /// observations and all else that is not code. The old store is only
@@ -8215,12 +8197,32 @@ pub fn run() -> Result<()> {
     run_cli(parse_args())
 }
 
+/// Whether a command reads a whole store and never writes to one. `write` makes
+/// a file, and reads the store to check what its record replaces.
+#[cfg(feature = "embedded-aletheiadb")]
+const fn reads_all(command: &Commands) -> bool {
+    matches!(
+        command,
+        Commands::Audit { .. }
+            | Commands::Brief { .. }
+            | Commands::Bundle { .. }
+            | Commands::Export { .. }
+            | Commands::Freshness { .. }
+            | Commands::Repos { .. }
+            | Commands::Write { .. }
+    )
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn run_cli(cli: Cli) -> Result<()> {
     // `eg risk` takes its scope and rules from the base commit, never from the
     // config in the working tree, which the reviewed change may have edited.
     if !matches!(cli.command, Commands::Risk { .. }) {
         apply_scan_scope()?;
+    }
+    #[cfg(feature = "embedded-aletheiadb")]
+    if reads_all(&cli.command) {
+        engine_read::select_all();
     }
     match cli.command {
         Commands::Scan {
@@ -8523,28 +8525,19 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             repo_path,
             data_dir,
             format,
-            #[cfg(feature = "embeddings")]
-            no_embed,
-            #[cfg(feature = "embeddings")]
-            embed_model,
             repo_id_override,
             raw_literals,
-            history_versions,
             max_commits,
             since,
             from,
             to,
+            ..
         } => init_cmd(&InitArgs {
             repo_path,
             data_dir,
             format,
-            #[cfg(feature = "embeddings")]
-            no_embed,
-            #[cfg(feature = "embeddings")]
-            embed_model,
             repo_id_override,
             raw_literals,
-            history_versions,
             max_commits,
             since,
             from,
@@ -8855,10 +8848,13 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             feed_max_steps,
         } => crate::serve::run_serve(&crate::serve::ServeConfig {
             owner: match engine {
-                false => crate::serve::StoreOwner::Daemon,
+                // A store of the new kind needs no word for it.
+                false if !engine_write::is_or_becomes_new(&data_dir) => {
+                    crate::serve::StoreOwner::Daemon
+                }
                 #[cfg(feature = "embeddings")]
-                true if embed => crate::serve::StoreOwner::EngineWithVectors,
-                true => crate::serve::StoreOwner::Engine,
+                _ if embed => crate::serve::StoreOwner::EngineWithVectors,
+                _ => crate::serve::StoreOwner::Engine,
             },
             copy_from,
             feeds_dir: feeds_dir.unwrap_or_else(|| crate::serve::default_feeds_dir(&data_dir)),
@@ -8914,6 +8910,8 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
                 embed_model,
                 raw_literals,
                 history: !no_history,
+                newest: None,
+                repo_id_override: None,
             };
             if watch {
                 refresh_watch_cmd::refresh_watch_cmd(
@@ -9358,6 +9356,14 @@ impl<'a> SemanticResult<'a> {
             completeness,
         }
     }
+
+    /// The same row, judged by the floors of the model that made the vectors.
+    pub(crate) const fn judged(mut self, floors: meaning::Floors) -> Self {
+        let is_strong = self.score >= floors.confident;
+        self.confidence_band = if is_strong { "strong" } else { "weak" };
+        self.selection_threshold = floors.confident;
+        self
+    }
 }
 
 /// The query outcome containing info on who last changed a given symbol.
@@ -9383,7 +9389,9 @@ pub(crate) struct WhoResult<'a> {
     freshness: Option<&'a str>,
     /// `at_or_before_window_start` when the commit changed the file but its
     /// parent is outside the indexed history, so the symbol itself may have
-    /// last changed earlier. Absent when the last change is known.
+    /// last changed earlier. `last_in_merge` when several commits of one merge
+    /// changed the file, and this is the last of them. Absent when the last
+    /// change is known.
     #[serde(skip_serializing_if = "Option::is_none")]
     last_change_basis: Option<&'static str>,
     /// Corpus this answer was read from (issue #427): `commit_pinned` under
@@ -11095,6 +11103,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
 
                     let (corpus_mode, corpus_mode_source, corpus_disclaimer) =
                         disclose_head_anchored_corpus(&records, at.is_some() || as_of.is_some());
+                    let window_start = at_window_start.then_some(query::RECENCY_BASIS_WINDOW_START);
                     let result = WhoResult {
                         symbol_name: &name,
                         commit_sha,
@@ -11103,8 +11112,8 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                         valid_time,
                         repo_relative_path,
                         freshness,
-                        last_change_basis: at_window_start
-                            .then_some(query::RECENCY_BASIS_WINDOW_START),
+                        last_change_basis: window_start
+                            .or_else(|| held_snapshots().basis(commit_sha)),
                         corpus_mode,
                         corpus_mode_source,
                         corpus_disclaimer,

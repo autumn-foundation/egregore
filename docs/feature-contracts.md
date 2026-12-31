@@ -94,8 +94,7 @@ store is created — and records provider `huggingface`/`local`, the resolved id
 (`local/<slug>` for a directory), and the BLAKE3 of its weights. Before the fix
 every write recorded the built-in scheme under any name, so querying a store with
 the exact non-default model that built it refused with exit 10; such a store is
-rewritten in place by `eg re-embed --model <it>`. `eg init`'s pre-scan name
-checks compare the canonical `reembed::canonical_model_name`, not the raw spec.) `--daemon`
+rewritten in place by `eg re-embed --model <it>`.) `--daemon`
 applies the same gate (#59/#53). Read the indexed identity with `eg inspect --data-dir` (new
 `semantic_index` block: `index_present`, `index_status`, `index_artifacts`,
 `index_dimensions`, `identity_recorded`, `indexed_models`). See
@@ -455,7 +454,7 @@ the store, so `eg inspect --data-dir` never reports stale
 `scan-history` re-extracts the whole tree at every commit. Neither producing nor
 ingesting its output loads it whole any more: replay streams commit by commit through
 a disk-backed external sort (`docs/cli/scan-history.md`), and an embedded ingest without `--embed`
-(including `eg init`'s history batch) streams the file in 20,000-record chunks with the
+streams the file in 20,000-record chunks with the
 same writes and summary as a whole-batch ingest (`docs/cli/ingest.md`). Graphs out of
 canonical ID order, or carrying checked evidence citations, keep the whole-batch path.
 The daemon adapter streams an eligible graph too, as requests of at most 20,000 records
@@ -498,16 +497,15 @@ routing limit.
 
 ### Code history as versions (ADR 0025)
 
-`eg ingest --history-versions` and `eg init --history-versions` store a `scan-history`
-replay as AletheiaDB versions: one node or edge per record and line of first parents,
+`eg ingest --history-versions` stores a `scan-history` replay as AletheiaDB versions: one node or edge per record and line of first parents,
 one version per change, valid from the commit. A line that rests on another commit is a
 namespace and stores only what differs. Deleted is a version with `deleted: true`.
 
 Contract: `read_all_records_physical` gives the records of the ingested delta stream, so
 every reader answers as over a store of copies. Pinned by
 `src/adapters/aletheiadb/versions/tests.rs` (branched and random repositories, growth,
-cut-off ingests, past views) and `tests/integration/history_versions.rs` (lanes, `init`,
-`refresh`, `export`, `repair`). The placement model is specified and tested against a
+cut-off ingests, past views) and `tests/integration/history_versions.rs` (lanes, `refresh`,
+`export`, `repair`). The placement model is specified and tested against a
 whole-state model in `src/history_lines.rs`. A store has one layout for good; what the
 layout does not take is refused with `history_versions_refused` (exit 1), never stored in
 part as copies. A query lane reads only the versions that its view shows
@@ -850,9 +848,9 @@ On this repository `ambiguous` edges fell from 677,792 to 369,338, records from
 874,942 to 579,737 and the graph file from 710 MB to 494 MB.
 
 Honest limits: a function that a macro generates is not in the graph, so its
-callers keep the old fan-out. A function under a `#[cfg]` is `resolved` even when a
-glob import supplies the name in the other configuration. No record shape
-changed, so `SCHEMA_VERSION` is unchanged; `CACHE_SCHEMA_VERSION` went 42 → 43.
+callers keep the old fan-out. A function under a `#[cfg]` in a module with a glob
+import follows the rules of #867 below. No record shape changed, so
+`SCHEMA_VERSION` is unchanged; `CACHE_SCHEMA_VERSION` went 42 → 43.
 Tests: `tests/integration/call_callee_identity.rs`.
 
 ### A declared name is no call (#738)
@@ -912,8 +910,7 @@ import alias. On this repository 199 `resolved` edges are new.
 
 Honest limits: `super::f()` in an out-of-line `tests.rs` reaches another file, so
 it stays `ambiguous` among all functions named `f`. A receiver of unproven type
-still links only the last same-named method of its own file. No record shape
-changed, so `SCHEMA_VERSION` is unchanged; `CACHE_SCHEMA_VERSION` went
+has the rule of #853 below. No record shape changed, so `SCHEMA_VERSION` is unchanged; `CACHE_SCHEMA_VERSION` went
 51 → 52.
 Tests: `tests/integration/call_callee_identity.rs`.
 
@@ -936,8 +933,19 @@ to the file's last definition named `load`, a method included. Now:
 A private function passes only the globs inside the module that can see it (#728). The
 older `ambiguous` answer stays when there are several globs and one on the way, a
 module that it opens, or the function itself is under a `cfg`. It also stays when a module on the way imports the
-name or has a `const`, `static` or `extern` item of it, and when the glob is in a
-block.
+name or has an `extern` item of it, and when the glob is in a block.
+
+Two items hide a glob in a special way (#867):
+
+- A function under a `#[cfg]` hides the globs of its module only while the `cfg` is
+  on. What they bring in is a candidate too, and both edges are `ambiguous`. When such
+  a glob opens another file or crate, every function of the name is a candidate. The
+  function stays the only callee when the caller is under the same `cfg`, or when a
+  second one of its name has the opposite `cfg` (`unix` and `not(unix)`). The same holds
+  for a function of the caller's own module. Two modules of one name are `cfg`
+  alternatives, so an item of one does not hide the globs of the other.
+- A `const`, a `static` and the constructor of a tuple or unit struct are the callee
+  themselves. The call has an edge to that item and none to a function of the name.
 
 Measured with `eg scan` before and after (2026-12-30), `CALLS` edges:
 
@@ -954,9 +962,48 @@ tokio, one test lost its seven candidates and has no `CALLS` edge now: it calls
 `REFERENCES` edge, as it does for a function of the caller's own module.
 
 Honest limits: `use super::*` in an out-of-line `tests.rs` opens another file, so its
-calls stay `ambiguous`. A function that a macro generates is not in the graph. No
-record shape changed, so `SCHEMA_VERSION` is unchanged; `CACHE_SCHEMA_VERSION` went
-52 → 53. Tests: `tests/integration/call_callee_identity.rs`.
+calls stay `ambiguous`. A function that a macro generates is not in the graph. A
+`const` or a struct under a `cfg` leaves the callee open, so a single function of the
+name in the repository can still be `resolved`. No record shape changed, so
+`SCHEMA_VERSION` is unchanged; `CACHE_SCHEMA_VERSION` went 52 → 53. Tests: `tests/integration/call_callee_identity.rs`.
+
+### A receiver of unknown type means every method of the name, in its own file too (#853)
+
+`make().go()` can call each method `go`, and the `resolution` contract gives each one
+an `ambiguous` edge. In the caller's own file only the last definition named `go` got
+one, so `transitive-callers A::go` could answer `total=0` for a method that is called.
+Now the repo-wide pass owns such a call when the file has several methods of the name,
+or when its last definition of the name is no method:
+
+- Each method of the name gets its edge, wherever the caller is.
+- `x.go()` and `self.go()` never have an edge to a free function `go`. The text pass
+  made one when the function was the file's last `go`.
+- A receiver of known type still means that type's method only (#441, #739).
+
+There is no limit on the candidates. #748 decided that no edge is dropped, and code in
+two files always had all of them, so one file now costs what two files cost. Measured
+with `eg scan` before and after (2026-12-30), release build:
+
+| Repository | records before | after | new `ambiguous` edges | wrong edges gone | peak memory |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| this repository | 756,938 | 758,466 | 1,658 | 130 | 2,086 → 2,085 MB |
+| tokio 1.53.4 | 144,895 | 145,294 | 505 | 106 | 414 → 417 MB |
+| regex-automata 0.4.19 | 41,856 | 42,640 | 804 | 20 | 155 → 157 MB |
+| hashbrown 0.17.1 | 20,828 | 22,879 | 2,066 | 15 | 107 → 112 MB |
+| clap_builder 4.6.0 | 14,601 | 15,017 | 418 | 2 | 85 → 86 MB |
+| serde_json 1.0.157 | 11,793 | 12,068 | 279 | 4 | 75 → 77 MB |
+| aho-corasick 1.1.4 | 10,473 | 10,754 | 288 | 7 | 74 → 72 MB |
+| bstr 1.12.1 | 5,141 | 5,285 | 148 | 4 | 59 → 57 MB |
+| syn 3.0.10 | 86,039 | 157,899 | 73,355 | 1,495 | 274 → 454 MB |
+| 1,000 types × 1,000 calls, one file | 11,006 | 1,010,006 | 999,000 | 0 | 85 → 2,541 MB |
+
+syn is the shape that grows: generated files with hundreds of `impl`s of one method.
+
+Honest limits: a receiver whose type is a type alias (`input: ParseStream` in syn) is
+narrowed to the alias, which has no methods, so it has no edge. No record shape
+changed, so `SCHEMA_VERSION` is unchanged; `CACHE_SCHEMA_VERSION` went 53 → 54.
+Tests: `tests/integration/call_callee_identity.rs`,
+`tests/integration/scan_memory_peak.rs`.
 
 ### Attribute-macro route registration (#445)
 
@@ -3384,14 +3431,16 @@ pull-only, per-named-repo — no polling, no webhooks. See
 
 ### Auto-refresh: history catch-up and `eg refresh --watch` (ADR 0012)
 
+The catch-up below is that of a store of the old layout. In a new one, a refresh writes the
+commits that the store does not have (`docs/schema/lanes.md`).
+
 `eg refresh` appends the commits since the store's `HistoryReplayTip` to the
 history after refreshing the tree, resuming from `<data-dir>/history-frontier.jsonl`
-(kept by a full-history `eg init` and by each catch-up) and ingesting only the
+(kept by each catch-up) and ingesting only the
 lines the frontier lacks. The report's `history.status` is a stable code:
 `advanced`, `bootstrapped`, `current`, `no_history`, `bounded_history`
 (a windowed store behind `HEAD`; `message` names the `eg init` remedy, #676), `diverged`,
-`skipped_encrypted_store`, `not_requested`, `head_unchanged`, `failed`. A
-caught-up store converges with a fresh `eg init` (`already_current`, exit 3).
+`skipped_encrypted_store`, `not_requested`, `head_unchanged`, `failed`.
 A tip that is not an ancestor of `HEAD` is `diverged`, never a silent full
 replay. `--no-history` keeps the tree-only refresh. `failed` exits 1 after the
 tree refresh is written.
@@ -3412,17 +3461,13 @@ that refresh only. Ctrl-C/SIGTERM stop after the refresh in progress. Exit 2:
 `watch_requires_repository_root` (a subdirectory scan walks untracked files
 the tracked-only probe cannot see).
 On a dirty tree, a refresh whose catch-up wrote history (or a cold refresh),
-and `eg init`, replay the HEAD commit alone (`incremental::replay_head_state`,
-bounded to one commit) and tombstone every HEAD record of a tree-shaped
+replays the HEAD commit alone (`incremental::replay_head_state`,
+bounded to one commit) and tombstones every HEAD record of a tree-shaped
 kind (`NodeKind::is_working_tree_scan_kind`, exhaustive) that the working
 tree no longer produces: a symbol a commit added and an uncommitted edit
 removed answers `status: deleted`, not live (`head_stale_retired_records`;
 `incremental::head_stale_tombstones`). History-only records and the
 `Repository` node are never retired; commit-pinned reads are unchanged.
-A repeated `eg init` tombstones the live working-tree records its scan no
-longer produces (`incremental::live_working_tree_ids` /
-`stale_working_tree_tombstones`, the cold-refresh rule) and deletes the data
-directory's file cache, so renamed code is never answered as live (#676).
 In the embedded store only a later current-state write supersedes a tombstone;
 a commit observation of the same ID does not, so replaying history after a
 deletion never revives a deleted edge, and a stored observation of a retired

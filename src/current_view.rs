@@ -12,6 +12,8 @@
 //! front of the head view ([`join_snapshots`]), so the version at `HEAD` still
 //! speaks for an ID.
 
+#[cfg(feature = "embedded-aletheiadb")]
+use crate::graph_index::Selector;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::history_delta::{
@@ -234,6 +236,17 @@ impl SpanPins {
     #[must_use]
     pub fn commits(&self) -> CommitFilter {
         CommitFilter::Pinned(self.revisions.iter().cloned().collect())
+    }
+
+    /// The commits that the spans name, each with the code that they name.
+    #[cfg(feature = "embedded-aletheiadb")]
+    pub(crate) fn selectors(&self) -> impl Iterator<Item = (String, Vec<Selector>)> + '_ {
+        let paths = self.paths.iter().cloned().map(Selector::ByPath);
+        let names = self.names.iter().cloned().map(Selector::ByName);
+        let selectors: Vec<Selector> = paths.chain(names).collect();
+        self.revisions
+            .iter()
+            .map(move |revision| (revision.clone(), selectors.clone()))
     }
 
     /// The view that rebuilds the code at those commits.

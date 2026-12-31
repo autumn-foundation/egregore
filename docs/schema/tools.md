@@ -60,6 +60,9 @@ An answer keeps the fields of [mcp.md](mcp.md) §4. These are the differences:
 - A list has at most 200 rows. `counts` has the totals.
 - A `range` reads the files that its commits list, at both ends, and no others.
   A merge counts as one commit. Today its second parent counts too.
+- The anchors of a `range` are live. A symbol or a file that the range removed is
+  in `range.removed_symbols` or `range.removed_files` only, because its links ended
+  with it. Today it is an anchor too.
 - Tasks, attempts, errors and spans come from the whole radius. A group has at
   most 200 rows, and `truncations` says when it has more. `counts` has the totals.
 - A task also comes in through a link that an observation itself gives. Today only
@@ -70,6 +73,24 @@ An answer keeps the fields of [mcp.md](mcp.md) §4. These are the differences:
   store. Spans also count when the code of their repository is not in the store.
 - `edge_record_id` of an error is its link to the place in the backtrace.
 - `drift_history` and `policy` are empty. Step 6 brings what they need.
+
+**Deleted code** (`error.deleted` of `symbol_context` and `failure_history`, and
+`source_facts` of `task_evidence`)
+
+- The row has the fields of [mcp.md](mcp.md) §5.8. `span` and `git_commit` are
+  those of the last change of its content or its place.
+- `deletion.basis` is `commit` when a commit that the current `HEAD` comes from
+  removed the code. The commits are the first parents of the default branch, so a
+  merge is one commit.
+  When a push replaced the commit that removed it, the row names the commit of the
+  new line that did.
+- It is `absent_at_head` when no such commit did: only another line had the code, or
+  a newer `eg` no longer extracts it. It then names no commit.
+- It is `refresh` only when the store took a working tree with changes that are not
+  committed. `eg serve --engine` never does.
+- There is no `tombstone_record_id`, because this store has no tombstones.
+- `failure_history` answers `stale_handle` for deleted code. Today it can be
+  `no_match`.
 
 **`symbol_context`**: the same source facts and the same sections, with the
 differences above.
@@ -171,6 +192,16 @@ A new tool. An agent asks its own question in Cypher or AQL.
 - The rows of a page have at most 200,000 characters. A row that does not fit
   starts the next page. A row that is larger than a page is the error
   `row_too_large`, and the query ends.
+- A row has the columns that `RETURN` names, and no others: `s.path`, or `p` for
+  `s.path AS p`. A whole node or link is one column, such as `s`, with its
+  properties and its `id`. A property that a node does not have is null.
+- `DISTINCT` compares the columns, and `SKIP` and `LIMIT` count the rows that it
+  leaves.
+- `RETURN` holds variables, properties and aggregates. Another function, two
+  columns with one name, or a variable that the row does not hold is
+  `query_refused`. After `OPTIONAL MATCH` or `WITH`, a row holds only the last
+  node.
+- An AQL query without `RETURN` gives each node as the column `result`.
 - Rows hold deleted nodes too. Ask for `live = true` to leave them out.
 - AletheiaDB 0.6.0 does not aggregate over a pattern with two nodes, and
   compares text with its case. It says so in `query_refused`.
@@ -179,7 +210,8 @@ A new tool. An agent asks its own question in Cypher or AQL.
 
 - `cargo xtask store` asks each tool about 200 symbols of
   this repository, next to 2,000 tasks, 6,000 claims, 500 kinds of error and
-  84,000 span hours. It fails past 600 MB or 2 s for an answer.
+  84,000 span hours. It fails past 650 MB or 2 s for an answer.
+  It takes 602 MB, of which 28 MB are the kept records of the reports.
 - A test compares each tool with a scan of a small repository. To compare
   another one:
 

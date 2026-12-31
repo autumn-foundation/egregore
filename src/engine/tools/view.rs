@@ -9,20 +9,30 @@ use std::rc::Rc;
 
 use crate::engine::extract::find;
 use crate::engine::store::pack::{Span, find_line};
-use crate::engine::store::read::{Entry, EntryId, Way};
+use crate::engine::store::read::{Arrow, Entry, EntryId, Parameters, Way};
 use crate::engine::store::{EdgeLabel, NodeLabel, Store, ValidTime, Value};
 
 use crate::engine::tools::error::ToolError;
+use crate::engine::tools::gone::Lines;
 use crate::engine::tools::questions;
+
+/// The links of a node at a time, each with its label.
+type Links = Rc<[(EdgeLabel, Arrow)]>;
 
 /// The store as one answer sees it.
 pub struct View<'s> {
     pub store: &'s Store,
+    /// The time that the answer is about. `None` for now.
+    at: Option<ValidTime>,
+    /// The links at that time. No index has the labels of the past, so the
+    /// view reads all links of a node together.
+    links: RefCell<HashMap<(EntryId, Way), Links>>,
     /// The live repositories, by name.
     repos: Vec<Entry>,
     entries: RefCell<HashMap<EntryId, Rc<Entry>>>,
     files: RefCell<HashMap<String, Rc<[Entry]>>>,
     commits: RefCell<HashMap<(ValidTime, String), Option<String>>>,
+    pub(super) lines: RefCell<Lines>,
 }
 
 /// A failed choice of a repository.
@@ -49,11 +59,69 @@ impl<'s> View<'s> {
         repos.sort_by(|a, b| (repo_name(a), a.key()).cmp(&(repo_name(b), b.key())));
         Ok(Self {
             store,
+            at: None,
+            links: RefCell::default(),
             repos,
             entries: RefCell::default(),
             files: RefCell::default(),
             commits: RefCell::default(),
+            lines: RefCell::default(),
         })
+    }
+
+    /// One repository as it was `at` a time, or as it is now. The repository
+    /// itself is as it is now.
+    pub fn of_past(store: &'s Store, repo: &str, at: Option<ValidTime>) -> Result<Self, ToolError> {
+        let mut view = Self::new(store)?;
+        view.repos.retain(|own| own.key() == repo);
+        view.at = at;
+        Ok(view)
+    }
+
+    /// A node as it was at the time of the view. `None` when it was not there
+    /// yet.
+    pub fn then(&self, entry: Entry) -> Result<Option<Entry>, ToolError> {
+        match self.at {
+            Some(at) if entry.label != NodeLabel::Repo => {
+                // A version that began before that time is the one of that time.
+                if entry.since <= at {
+                    return Ok(Some(entry));
+                }
+                Ok(self.store.entry_at(&entry.node(), at, None)?)
+            }
+            _ => Ok(Some(entry)),
+        }
+    }
+
+    /// The nodes that answer a question. It must not ask for something that
+    /// changes with time: an index has the nodes of now.
+    pub fn ask(
+        &self,
+        question: &questions::Question,
+        with: Parameters<'_>,
+    ) -> Result<Vec<Entry>, ToolError> {
+        let mut found = Vec::new();
+        for entry in question.ask(self.store, with)? {
+            found.extend(self.then(entry)?);
+        }
+        Ok(found)
+    }
+
+    /// The links of a node with a label.
+    pub fn arrows(&self, id: EntryId, way: Way, label: EdgeLabel) -> Result<Vec<Arrow>, ToolError> {
+        let Some(at) = self.at else {
+            return Ok(self.store.arrows(id, way, label)?);
+        };
+        let known = self.links.borrow().get(&(id, way)).cloned();
+        let links = if let Some(links) = known {
+            links
+        } else {
+            let links: Links = self.store.all_arrows_at(id, way, at)?.into();
+            self.links.borrow_mut().insert((id, way), Rc::clone(&links));
+            links
+        };
+        let own = links.iter().filter(|(own, _)| *own == label);
+        Ok(own.map(|(_, arrow)| arrow.clone()).collect())
     }
 
     pub fn repos(&self) -> &[Entry] {
@@ -64,7 +132,12 @@ impl<'s> View<'s> {
         if let Some(entry) = self.entries.borrow().get(&id) {
             return Ok(Rc::clone(entry));
         }
-        let entry = Rc::new(self.store.read_entry(id)?);
+        let mut entry = self.store.read_entry(id)?;
+        match self.then(entry.clone())? {
+            Some(then) => entry = then,
+            None => entry.live = false,
+        }
+        let entry = Rc::new(entry);
         self.entries.borrow_mut().insert(id, Rc::clone(&entry));
         Ok(entry)
     }
@@ -134,7 +207,7 @@ impl<'s> View<'s> {
         for _ in 0..64 {
             let above = match at {
                 Some(at) => self.store.arrows_at(id, Way::In, EdgeLabel::Contains, at)?,
-                None => self.store.arrows(id, Way::In, EdgeLabel::Contains)?,
+                None => self.arrows(id, Way::In, EdgeLabel::Contains)?,
             };
             let Some(above) = above.into_iter().map(|arrow| arrow.other).min() else {
                 return Ok(None);
@@ -149,10 +222,19 @@ impl<'s> View<'s> {
 
     /// The path of a node in its repository.
     pub fn path<'e>(&self, entry: &'e Entry) -> Result<Option<&'e str>, ToolError> {
+        self.path_at(entry, None)
+    }
+
+    /// The path of a node that was live `at` a time, or that is live now.
+    pub fn path_at<'e>(
+        &self,
+        entry: &'e Entry,
+        at: Option<ValidTime>,
+    ) -> Result<Option<&'e str>, ToolError> {
         let Some(path) = entry.stored.text("path") else {
             return Ok(None);
         };
-        let owner = self.owner(entry)?;
+        let owner = self.owner_at(entry, at)?;
         Ok(Some(
             owner.and_then(|repo| inside(repo, path)).unwrap_or(path),
         ))
@@ -164,7 +246,7 @@ impl<'s> View<'s> {
             return Ok(Rc::clone(files));
         }
         let with = [("path", Value::from(path))];
-        let files: Rc<[Entry]> = questions::FILE_AT.ask(self.store, &with)?.into();
+        let files: Rc<[Entry]> = self.ask(&questions::FILE_AT, &with)?.into();
         self.files
             .borrow_mut()
             .insert(path.to_owned(), Rc::clone(&files));
@@ -200,26 +282,49 @@ impl<'s> View<'s> {
 
     /// The commit whose code a version comes from, where the store knows it.
     pub fn commit(&self, entry: &Entry) -> Result<Option<String>, ToolError> {
-        let owner = self.owner(entry)?.map(Entry::key).unwrap_or_default();
-        let at = (entry.since, owner.to_owned());
+        let Some(repo) = self.owner(entry)? else {
+            return Ok(None);
+        };
+        self.commit_at(repo, entry.since)
+    }
+
+    /// The commit whose code the store has from this time on.
+    pub fn commit_at(&self, repo: &Entry, time: ValidTime) -> Result<Option<String>, ToolError> {
+        let at = (time, repo.key().to_owned());
         if let Some(commit) = self.commits.borrow().get(&at) {
             return Ok(commit.clone());
         }
-        let time = [("time", Value::from(entry.since.micros()))];
-        let find = |question: questions::Question, property| {
-            let found = question.ask(self.store, &time)?;
-            let mut own = found
-                .iter()
-                .filter(|found| found.live && found.stored.text("repo") == Some(owner));
-            let commit = own.find_map(|found| found.stored.text(property));
-            Ok::<_, ToolError>(commit.map(str::to_owned))
+        let text = |found: Option<Entry>, property| {
+            found.and_then(|found| found.stored.text(property).map(str::to_owned))
         };
-        let commit = match find(questions::COMMITTED_AT, "sha")? {
+        let commit = match text(self.committed(repo, time)?, "sha") {
             Some(sha) => Some(sha),
-            None => find(questions::WRITTEN_AT, "commit")?,
+            None => text(self.written(repo, time)?, "commit"),
         };
         self.commits.borrow_mut().insert(at, commit.clone());
         Ok(commit)
+    }
+
+    /// The commit of a repository at this time.
+    pub fn committed(&self, repo: &Entry, time: ValidTime) -> Result<Option<Entry>, ToolError> {
+        self.at(questions::COMMITTED_AT, repo, time)
+    }
+
+    /// The run that wrote a repository at this time.
+    pub fn written(&self, repo: &Entry, time: ValidTime) -> Result<Option<Entry>, ToolError> {
+        self.at(questions::WRITTEN_AT, repo, time)
+    }
+
+    fn at(
+        &self,
+        question: questions::Question,
+        repo: &Entry,
+        time: ValidTime,
+    ) -> Result<Option<Entry>, ToolError> {
+        let time = [("time", Value::from(time.micros()))];
+        let found = question.ask(self.store, &time)?;
+        let own = |found: &Entry| found.live && found.stored.text("repo") == Some(repo.key());
+        Ok(found.into_iter().find(own))
     }
 }
 
@@ -229,7 +334,7 @@ pub fn inside<'p>(repo: &Entry, path: &'p str) -> Option<&'p str> {
 }
 
 /// The place of the symbol with this key, in the one of `files` that has it.
-fn place(files: &[Entry], key: &str) -> Result<Option<Span>, ToolError> {
+pub fn place(files: &[Entry], key: &str) -> Result<Option<Span>, ToolError> {
     for file in files {
         if let Some(lines) = file.stored.bytes("lines")
             && let Some(span) = find_line(lines, key)?
@@ -258,6 +363,12 @@ pub fn by_id(store: &Store, id: &str) -> Result<Option<Entry>, ToolError> {
         Some(node) => Ok(store.entry(&node)?),
         None => Ok(None),
     }
+}
+
+/// Whether the code that the store has of a repository is that of its commit,
+/// without edits of the working tree.
+pub fn is_clean(repo: &Entry) -> bool {
+    repo.stored.flag("dirty") == Some(false) && repo.stored.flag("edited") != Some(true)
 }
 
 /// The key in a record ID of the old store, such as `codegraph:v12:<hash>`.

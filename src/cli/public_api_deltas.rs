@@ -18,7 +18,14 @@ pub(crate) fn query_public_api_deltas_cmd(
 ) -> Result<()> {
     let index = query::RepositoryIndex::build(records);
     let repo_scope = resolve_repo_scope(&index, repo);
-    match query::public_api_deltas(records, base, head, repo_scope.as_deref(), options) {
+    match query::public_api_deltas_held(
+        records,
+        &held_snapshots(),
+        base,
+        head,
+        repo_scope.as_deref(),
+        options,
+    ) {
         Ok(report) => {
             match format {
                 OutputFormat::Json => {
