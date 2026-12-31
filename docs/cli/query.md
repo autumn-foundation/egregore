@@ -1088,6 +1088,24 @@ entries carry no `trust` — labelling an absence would be fabrication. The
 `excluded` diagnostics section does carry `trust`, since those entries name real
 records the answer chose to withhold.
 
+### Claims about code that is not here
+
+`eg query context` and `eg query subsystem` add `unjoined_claims` when the store has claims
+(`Observation`, `Decision`, `Failure`) that cite code by record ID, and none of that code is
+here. A symbol that was renamed, moved or deleted leaves such claims behind. They are in no
+section of any symbol, so an empty section does not mean that nobody wrote about the code.
+
+```json
+"unjoined_claims": { "count": 2, "record_ids": ["agent_memory:v1:…"], "note": "…" }
+```
+
+- It is about the whole store, not about the symbol: nothing says which code the claim would
+  be about now. `eg audit evidence-links` lists what each claim cites.
+- `count` has all of them, and `record_ids` the first 5 by ID. The field is not there when there is none.
+- `eg query context --all-history` never has the field, because it reads only the code of its symbol.
+- A claim that has at least one live target is not counted. Its other targets are in
+  `unresolved` where the claim is shown.
+
 ---
 
 ## Store freshness (`--repo-path`, issue #82)
@@ -1422,7 +1440,8 @@ The JSON envelope carries `ok`, `prefix`, and the trust-separated sections
 `source_facts`, `topology_edges`, `observations`, `project_state`, `artifacts`,
 `verification_evidence`, `semantic_drift`, `log_signatures`, `unresolved`, and
 `excluded`. `log_signatures` and `unresolved` are **always present** (`[]` when
-empty); `topology_edges` and `excluded` are omitted when empty.
+empty); `topology_edges` and `excluded` are omitted when empty. So is
+[`unjoined_claims`](#claims-about-code-that-is-not-here).
 
 ### Policy (issue #169)
 

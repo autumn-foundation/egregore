@@ -4,8 +4,11 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use aletheia_egregore::engine::extract::{Extractor, Repository, find};
+use aletheia_egregore::engine::extract::{Extractor, Repository, feeds, find};
 use aletheia_egregore::engine::store::{Store, ValidTime};
+use aletheia_egregore::engine::tools::{
+    Author, Evidence, Failure, Observation, record_failure, record_observation,
+};
 use aletheia_egregore::ir::{GraphRecord, NodeKind};
 use serde_json::Value;
 
@@ -530,4 +533,131 @@ fn a_report_about_a_commit_without_the_code_is_refused() {
         assert!(!has("early"));
         assert_eq!(has("right"), kept);
     }
+}
+
+/// What the tools of `eg mcp` write joins its code in the lanes, as what
+/// `eg ingest` writes does. The two name one symbol differently.
+#[test]
+fn a_claim_of_a_tool_joins_its_code_in_the_lanes() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("src")).unwrap();
+    let file = root.path().join("src/lib.rs");
+    std::fs::write(&file, "pub fn helper() {}\npub fn other() {}\n").unwrap();
+    let pair = Pair::of(&[(root.path(), "demo")]);
+    let helper = symbol(&pair.scan, "helper");
+    let author = Author {
+        agent: "vesper",
+        kind: "other",
+        session: "s-1",
+        observed_at: AT,
+        source: "notes",
+    };
+    let about = [Evidence {
+        id: &helper,
+        domain: "codegraph",
+        commit: None,
+    }];
+    let said = Observation {
+        author,
+        text: "helper does nothing",
+        confidence: Some(0.9),
+        evidence: &about,
+    };
+    let said = record_observation(&pair.store, &said).unwrap();
+    assert_eq!(said["ok"], true, "{said}");
+    let tasks = r#"{"kind":"header","schema_version":1,"project_slug":"demo","created_at":"2026-12-20T10:00:00Z"}
+{"kind":"task","local_id":"fix","title":"Fix it","body":"Now.","status":"open","priority":"high","assignees":[],"labels":[],"created_at":"2026-12-20T10:00:00Z","updated_at":"2026-12-20T10:00:00Z"}"#;
+    feeds::project(&pair.store, tasks).unwrap();
+    let reports = aletheia_egregore::engine::records::reports(&pair.store).unwrap();
+    let task = id_of(&reports.records, NodeKind::Task);
+    let (on, tasks) = ([helper.as_str()], [task.as_str()]);
+    let failed = Failure {
+        author,
+        kind: "assumption_rejected",
+        text: "helper is not pure",
+        failed_on: &on,
+        tasks: &tasks,
+        ..Failure::default()
+    };
+    let failed = record_failure(&pair.store, &failed).unwrap();
+    assert_eq!(failed["ok"], true, "{failed}");
+
+    let both = Both::of(pair);
+    let ask = |lane: &[&str]| -> Value {
+        let (status, said) = Both::ask("--data-dir", &both.store, lane);
+        assert_eq!(status, Some(0), "{lane:?}: {said:?}");
+        serde_json::from_str(&said.concat()).unwrap()
+    };
+    let count = |answer: &Value, section: &str| answer[section].as_array().unwrap().len();
+    for lane in [&["context", "helper"][..], &["subsystem", "src"]] {
+        let answer = ask(lane);
+        assert_eq!(count(&answer, "observations"), 2, "{lane:?}: {answer}");
+        assert_eq!(
+            answer["project_state"][0]["record_id"], *task,
+            "{lane:?}: {answer}"
+        );
+        let link = &answer["observations"][0]["evidence_links"][0];
+        assert_eq!(link["target_record_id"], *helper, "{lane:?}: {answer}");
+        assert_eq!(answer.get("unjoined_claims"), None, "{lane:?}: {answer}");
+    }
+    let failures = ask(&["failures", "helper"]);
+    assert_eq!(count(&failures, "agent_failures"), 1, "{failures}");
+    assert_eq!(ask(&["eg", "audit", "evidence-links"])["ok"], true);
+    // Nobody wrote about this one, and nothing is missing.
+    let other = ask(&["context", "other"]);
+    assert_eq!(count(&other, "observations"), 0, "{other}");
+    assert_eq!(other.get("unjoined_claims"), None, "{other}");
+
+    // The symbol gets another name. Its claims stay with the old one.
+    std::fs::write(&file, "pub fn renamed() {}\npub fn other() {}\n").unwrap();
+    let store = Store::open(&both.store).unwrap();
+    Extractor::new(&store, Repository::of(root.path(), Some("demo")))
+        .scan(root.path(), ValidTime::from_seconds(9))
+        .unwrap();
+    store.save().unwrap();
+    drop(store);
+    for lane in [
+        &["context", "renamed"][..],
+        &["context", "renamed", "--max-tokens", "4000"],
+        &["subsystem", "src"],
+    ] {
+        let answer = ask(lane);
+        assert_eq!(count(&answer, "observations"), 0, "{lane:?}: {answer}");
+        assert_eq!(answer["unjoined_claims"]["count"], 2, "{lane:?}: {answer}");
+    }
+}
+
+/// A graph file with an index is read in part. The claims about code that is not
+/// there are still counted over all of it.
+#[test]
+fn an_indexed_graph_counts_the_claims_without_code() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("lib.rs"), "pub fn a() {}\npub fn b() {}\n").unwrap();
+    let pair = Pair::of(&[(root.path(), "demo")]);
+    let mut made = Made {
+        dir: tempfile::tempdir().unwrap(),
+        batches: Vec::new(),
+    };
+    let gone = format!("codegraph:v12:{HASH}");
+    for target in [&symbol(&pair.scan, "b"), &gone] {
+        made.write(
+            "observation",
+            AT,
+            &format!("--text|seen|--confidence|0.9|--evidence-target|{target}"),
+        );
+    }
+    let graph = made.dir.path().join("graph.jsonl");
+    let all = pair.scan.iter().chain(made.batches.iter().flatten());
+    std::fs::write(&graph, lines_of(all)).unwrap();
+    let ask = || Both::ask("--graph", &graph, &["context", "a"]);
+    let whole = ask();
+    let graph_file = graph.to_str().unwrap();
+    let index = Command::new(env!("CARGO_BIN_EXE_eg"))
+        .args(["index", graph_file])
+        .output()
+        .unwrap();
+    assert!(index.status.success(), "{index:?}");
+    assert_eq!(ask(), whole);
+    let answer: Value = serde_json::from_str(&whole.1.concat()).unwrap();
+    assert_eq!(answer["unjoined_claims"]["count"], 1, "{answer}");
 }

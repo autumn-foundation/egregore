@@ -355,7 +355,7 @@ fn emit_no_match_candidate(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn query_context_cmd(
     records: &[GraphRecord],
     retired: &RetiredCode,
@@ -366,6 +366,8 @@ pub(crate) fn query_context_cmd(
     all_history: bool,
     max_records: Option<usize>,
     store_coverage: query::StoreCoverage,
+    // Every claim, when `records` are only a part of the graph.
+    all_claims: Option<&[GraphRecord]>,
     candidate: Option<&str>,
     // Size budget (issue #131): `Some` renders a token/byte-bounded pack via
     // `context_pack::emit_context_pack` instead of the full answer; `None`
@@ -444,6 +446,9 @@ pub(crate) fn query_context_cmd(
         .collect();
 
     let corpus_disclaimer = corpus_mode.disclaimer().to_owned();
+    // With `--all-history`, a store gives only the code of this symbol.
+    let claims = (!all_history).then(|| all_claims.unwrap_or(records));
+    let unjoined_claims = claims.and_then(query::unjoined_claims);
 
     // Budgeted pack (issue #131): the same resolved sections, rendered
     // under a token/byte ceiling instead of the full answer.
@@ -469,6 +474,7 @@ pub(crate) fn query_context_cmd(
             corpus_mode_source,
             corpus_disclaimer,
             store_coverage,
+            unjoined_claims,
             pack_budget,
         );
     }
@@ -497,6 +503,7 @@ pub(crate) fn query_context_cmd(
         corpus_mode_source: corpus_mode_source.as_str(),
         corpus_disclaimer,
         store_coverage,
+        unjoined_claims,
     };
 
     let output =

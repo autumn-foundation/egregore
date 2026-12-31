@@ -9096,6 +9096,9 @@ pub(crate) struct ContextResponse<'a> {
     /// an empty section that means "domain absent from this store" apart from
     /// one that means "domain present, no records for this entity".
     store_coverage: query::StoreCoverage,
+    /// Claims that cite only code that is not here. Omitted when there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unjoined_claims: Option<query::UnjoinedClaims>,
 }
 
 /// Full task context query response envelope.
@@ -9238,6 +9241,9 @@ pub(crate) struct SubsystemResponse<'a> {
     corpus_mode_source: &'static str,
     /// One-line human description of the corpus that was read.
     corpus_disclaimer: String,
+    /// Claims that cite only code that is not here. Omitted when there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unjoined_claims: Option<query::UnjoinedClaims>,
 }
 
 // ---------------------------------------------------------------------------
@@ -11312,6 +11318,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                     _ => query::StoreCoverage::from_records(&records),
                 },
             );
+            let all_claims = graph.as_deref().and_then(claims_of_indexed_graph);
             query_context_cmd(
                 &records,
                 &retired,
@@ -11322,6 +11329,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 all_history,
                 max_records,
                 store_coverage,
+                all_claims.as_deref(),
                 candidate.as_deref(),
                 // Issue #131: clap's `conflicts_with_all` rules out two
                 // ceilings at once; fail closed rather than guess if one ever

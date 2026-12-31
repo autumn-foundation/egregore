@@ -72,6 +72,10 @@ running `eg serve`, and never writes.
 `--graph` still reads JSONL. The lane is the same function, so both give one
 answer.
 
+A claim that a tool of `eg serve` or `eg mcp` wrote names its target by the key of the node, twice
+(`codegraph:v1:<key><key>`). `src/engine/records/reports.rs` gives it the record ID of the target when it
+reads the claim, so it joins as a claim of `eg ingest` does.
+
 ## Lanes that read a file only
 
 `drift` and `drift-reach` need records that no `eg` command writes. They take `--graph`, and

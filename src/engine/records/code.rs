@@ -790,6 +790,18 @@ impl<'s> Code<'s> {
         Ok(None)
     }
 
+    /// The record ID of the node with this key, deleted or not.
+    pub fn id_of_key(&self, key: &str) -> Outcome<Option<Rc<str>>> {
+        for label in NODES {
+            if let Some(entry) = self.store.entry(&NodeRef::new(label, key))?
+                && self.view.owner(&entry)?.is_some()
+            {
+                return Ok(Some(self.id(&entry)?));
+            }
+        }
+        Ok(None)
+    }
+
     fn by_id(&self, id: &str) -> Outcome<Vec<u64>> {
         if let Some(offset) = self.offsets.borrow().get(id) {
             return Ok(vec![*offset]);
