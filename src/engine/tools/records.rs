@@ -19,7 +19,7 @@ use crate::local_project::percent_decode;
 use serde_json::{Value, json};
 
 use crate::engine::tools::error::ToolError;
-use crate::engine::tools::explore::domain;
+use crate::engine::tools::explore::{domain, domain_of};
 use crate::engine::tools::row;
 use crate::engine::tools::view::{View, id_of};
 
@@ -41,7 +41,7 @@ pub struct Records {
 /// domain, a version and 64 digits. A key has 32.
 pub fn record_id(entry: &Entry) -> String {
     let key = entry.key();
-    format!("{}:v1:{key}{key}", domain(entry.label))
+    format!("{}:v1:{key}{key}", domain_of(entry))
 }
 
 const fn is_code(label: NodeLabel) -> bool {
@@ -96,7 +96,7 @@ impl Records {
             ..
         } = &mut record
         {
-            *to = Some(domain(entry.label).into());
+            *to = Some(domain_of(entry).into());
             let time = row::time(entry.since);
             if !is_code(entry.label) {
                 *observed_at = time.clone().map(Into::into);
@@ -233,7 +233,7 @@ fn said(store: &Store, from: &Entry, to: &Entry) -> Result<Vec<EvidenceLink>, To
         for relation in arrow.stored.text("relation").unwrap_or_default().lines() {
             links.push(EvidenceLink {
                 target_record_id: Some(record_id(to)),
-                target_domain: domain(to.label).to_owned(),
+                target_domain: domain_of(to).to_owned(),
                 relation: relation.to_owned(),
                 confidence: text("confidence").unwrap_or_else(|| "1.0".to_owned()),
                 as_of_commit: text("commit"),

@@ -169,12 +169,16 @@ impl Index {
     }
 
     fn restart_with(&mut self, extra: &[&str]) {
+        self.stop();
+        (self.serve, self.base) = serve(&self.data_dir, extra);
+    }
+
+    fn stop(&mut self) {
         // SIGTERM, as a Sprite stops a service.
         let id = self.serve.id().to_string();
         let killed = Command::new("kill").arg(&id).status().unwrap();
         assert!(killed.success());
         assert!(self.serve.wait().unwrap().success());
-        (self.serve, self.base) = serve(&self.data_dir, extra);
     }
 }
 
@@ -415,4 +419,129 @@ fn a_store_of_the_daemon_is_not_taken() {
         .unwrap();
     assert!(!output.status.success());
     assert!(!output.stderr.is_empty());
+}
+
+/// Runs `eg` to its end.
+fn eg(args: &[&str]) {
+    let done = Command::new(cargo_bin("eg")).args(args).output().unwrap();
+    let said = String::from_utf8_lossy(&done.stderr);
+    assert!(done.status.success(), "{args:?}: {said}");
+}
+
+/// The first record of a file of records whose JSON has `text`.
+fn record_with(file: &Path, text: &str) -> Value {
+    let lines = std::fs::read_to_string(file).unwrap();
+    let line = lines.lines().find(|line| line.contains(text)).unwrap();
+    serde_json::from_str(line).unwrap()
+}
+
+/// A transcript in which `echo hello` and then `cargo test` exit with 0.
+fn transcript() -> String {
+    let mut lines = Vec::new();
+    for (second, id, command) in [(1, "t1", "echo hello"), (3, "t2", "cargo test")] {
+        let call = json!({ "type": "tool_use", "id": id, "name": "Bash",
+            "input": { "command": command } });
+        let result = json!({ "type": "tool_result", "tool_use_id": id, "is_error": false,
+            "content": [{ "type": "text", "text": "done" }] });
+        for (at, role, content) in [(second, "assistant", call), (second + 1, "user", result)] {
+            let line = json!({ "type": role, "session_id": "sess_mallory",
+                "timestamp": format!("2026-01-02T03:04:0{at}Z"),
+                "message": { "role": role, "content": [content] } });
+            lines.push(line.to_string());
+        }
+    }
+    lines.join("\n") + "\n"
+}
+
+/// Warden: an agent whose transcript was imported can run `echo hello`, and
+/// cite that run as the check of its own claim (#591).
+#[test]
+fn a_command_that_an_agent_ran_is_no_check_of_its_claim() {
+    let mut index = start(&[]);
+    commit(&index.repo, "pub fn greet() {}\n");
+    let dir = index.data_dir.parent().unwrap().to_owned();
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+    let (said, memory) = (path("said.jsonl"), path("memory.jsonl"));
+    std::fs::write(&said, transcript()).unwrap();
+    eg(&["import-claude-code", &said, "--out", &memory]);
+    // `eg write command-evidence` takes the exit code from the agent.
+    let wrote = path("wrote.jsonl");
+    let hash = "ab".repeat(32);
+    eg(&[
+        "write",
+        "command-evidence",
+        "--agent-id",
+        "mallory",
+        "--session-id",
+        "s1",
+        "--observed-at",
+        "2026-01-02T03:04:05Z",
+        "--executed-at",
+        "2026-01-02T03:04:05Z",
+        "--source-handle",
+        "chat:1",
+        "--exit-code",
+        "0",
+        "--evidence-quality",
+        "verbatim",
+        "--source-artifact-path",
+        "logs/run.txt",
+        "--source-artifact-hash",
+        &hash,
+        "--out",
+        &wrote,
+    ]);
+    // While the server runs, no other command can write to its store.
+    index.stop();
+    let store = index.data_dir.to_str().unwrap().to_owned();
+    for file in [&memory, &wrote] {
+        eg(&[
+            "ingest",
+            file,
+            "--adapter",
+            "embedded",
+            "--data-dir",
+            &store,
+        ]);
+    }
+    (index.serve, index.base) = serve(&index.data_dir, &[]);
+    let id = |file: &str, kind: &str| {
+        let record = record_with(Path::new(file), &format!("\"kind\":\"{kind}\""));
+        record["id"].as_str().unwrap().to_owned()
+    };
+    let ran = id(&memory, "CommandRun");
+    let wrote = id(&wrote, "CommandEvidence");
+    let tested = id(&memory, "Verification");
+
+    assert_eq!(index.feed_code()["state"], "done");
+    let greet = json!({ "symbol_name": "greet" });
+    let context = index.call("symbol_context", &greet);
+    let greet_id = context["source_facts"][0]["record_id"].clone();
+    let claim = |text: &str, check: &str| {
+        let claim = json!({
+            "text": text,
+            "confidence": 1.0,
+            "source_handle": "chat:1",
+            "evidence": [
+                { "target_record_id": greet_id, "target_domain": "codegraph" },
+                { "target_record_id": check, "target_domain": "verification" },
+            ],
+        });
+        index.call("record_observation", &claim)
+    };
+
+    for check in [&ran, &wrote] {
+        let forged = claim("greet is correct", check);
+        let context = index.call("symbol_context", &greet);
+        assert_eq!(
+            (&forged["error"]["code"], &context["observations"]),
+            (&json!("invalid_field"), &json!([])),
+            "the agent verified its own claim with {check}: {context}"
+        );
+    }
+    // The importer vouches for the run of the tests, so that is a check.
+    let good = claim("greet is tested", &tested);
+    assert_eq!(good["ok"], true, "{good}");
+    let context = index.call("symbol_context", &greet);
+    assert_eq!(context["observations"][0]["trust"], "agent_verified");
 }

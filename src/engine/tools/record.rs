@@ -17,6 +17,7 @@ use chrono::{SecondsFormat, Utc};
 use serde_json::{Value, json};
 
 use crate::engine::tools::error::ToolError;
+use crate::engine::tools::explore::domain_of;
 use crate::engine::tools::view::{View, by_id, id_of};
 use crate::engine::tools::{at, row};
 
@@ -217,11 +218,12 @@ impl Domain {
         }
     }
 
-    const fn has(self, label: NodeLabel) -> bool {
+    fn has(self, entry: &Entry) -> bool {
         match self {
-            Self::Code => matches!(label, NodeLabel::Symbol | NodeLabel::File),
-            Self::Project => matches!(label, NodeLabel::Task | NodeLabel::Criterion),
-            Self::Verification => matches!(label, NodeLabel::Check),
+            Self::Code => matches!(entry.label, NodeLabel::Symbol | NodeLabel::File),
+            Self::Project => matches!(entry.label, NodeLabel::Task | NodeLabel::Criterion),
+            // A check that only an agent vouches for proves no claim.
+            Self::Verification => domain_of(entry) == self.name(),
         }
     }
 }
@@ -256,8 +258,9 @@ impl<'s> Targets<'s> {
             let detail = format!("{field}: the store has no record {id}");
             return Ok(Err(Refused::Target(detail)));
         };
-        if !domain.has(entry.label) {
-            let expected = format!("a {} record, not a {}", domain.name(), entry.label.name());
+        if !domain.has(&entry) {
+            let (label, of) = (entry.label.name(), domain_of(&entry));
+            let expected = format!("a {} record, not a {label} of {of}", domain.name());
             return Ok(Err(ProvenanceError::invalid(field, expected).into()));
         }
         // A record ID ends with 64 digits. A key is the first 32 of them.
