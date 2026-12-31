@@ -87,6 +87,7 @@ fn hostile_repo(root: &Path) -> (String, String) {
          pub struct L { a: std::sync::Mutex<u8>, b: std::sync::Mutex<u8> }\n\
          pub fn hold(l: &L) { let _g = l.a.lock(); l.b.lock().unwrap(); }\n\
          pub enum Shade { Dark, Light }\npub fn dim(s: Shade) -> bool { s == Shade::Dark }\n\
+         pub fn cp(src: u8, dst: u8) {}\npub fn pc(src: u8, dst: u8) { cp(dst, src) }\n\
          pub fn stop() { std::process::exit(1) }\n\
          pub fn order(s: std::collections::HashSet<u8>) -> Vec<u8> { s.into_iter().collect() }\n\
          pub fn open() {}\npub fn check() {}\n\
@@ -114,6 +115,7 @@ fn hostile_repo(root: &Path) -> (String, String) {
          pub struct L { a: std::sync::Mutex<u8>, b: std::sync::Mutex<u8> }\n\
          pub fn hold(l: &L) { let _g = l.a.lock(); l.b.lock().unwrap(); }\n\
          pub enum Shade { Dark, Light }\npub fn dim(s: Shade) -> bool { s == Shade::Dark }\n\
+         pub fn cp(src: u8, dst: u8) {}\npub fn pc(src: u8, dst: u8) { cp(dst, src) }\n\
          pub fn stop() { std::process::exit(1) }\n\
          pub fn order(s: std::collections::HashSet<u8>) -> Vec<u8> { s.into_iter().collect() }\n\
          pub fn open() {}\npub fn check() {}\n\
@@ -227,6 +229,7 @@ fn text_renders_neutralize_control_characters_from_repository_content() {
         vec!["async-blocking", "--graph", graph_s],
         vec!["lock-order", "--graph", graph_s],
         vec!["who-matches", "Shade", "--graph", graph_s],
+        vec!["swapped-args", "--graph", graph_s],
         vec!["dropped-errors", "--graph", graph_s],
         vec!["effects", "--graph", graph_s],
         vec!["call-habits", "--min-support=2", "--graph", graph_s],

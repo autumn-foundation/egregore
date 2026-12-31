@@ -175,6 +175,7 @@ mod path;
 // Appended (issue #444); kept at the end to minimize cross-lane merge conflicts.
 mod who_imports;
 // Appended (issue #471); kept at the end to minimize cross-lane merge conflicts.
+mod swapped_args;
 mod who_constructs;
 mod who_matches;
 // Appended (issue #248); kept at the end to minimize cross-lane merge conflicts.
@@ -332,6 +333,7 @@ pub(crate) use path::*;
 // Appended (issue #444); kept at the end to minimize cross-lane merge conflicts.
 pub(crate) use who_imports::*;
 // Appended (issue #471); kept at the end to minimize cross-lane merge conflicts.
+pub(crate) use swapped_args::*;
 pub(crate) use who_constructs::*;
 pub(crate) use who_matches::*;
 // Appended (issue #248); kept at the end to minimize cross-lane merge conflicts.
@@ -6381,6 +6383,25 @@ pub(crate) enum QuerySubcommand {
     /// enum (`no_match`), no stored variants (`no_variants`), `--under` matches
     /// nothing (`scope_not_found`), or no place to list (`no_match_sites`).
     WhoMatches(WhoMatchesArgs),
+    /// List the calls in Rust code that pass two arguments of one type in each
+    /// other's place, such as `copy(dst, src)` for `fn copy(src, dst)`.
+    ///
+    /// Such a call compiles; only the names give it away. A row needs both
+    /// arguments to be named more like the other's parameter than like their
+    /// own. Swaps that the code itself explains are counted, not listed. With
+    /// `--callee <function>`, every call of that one function is listed with a
+    /// verdict: what to check after two of its parameters changed places.
+    ///
+    /// Leads, not proof (`disclaimer`): some calls swap on purpose. Read-only
+    /// and byte-identical across runs. Documented in `docs/cli/swapped-args.md`.
+    ///
+    /// Exit codes: 0 answer; 1 out-of-range bound or a name that several
+    /// functions share (`ambiguous_symbol`); 2 typed absence: no Rust function
+    /// (`no_rust_functions`), `--under` matches none (`scope_not_found`), no
+    /// such function (`no_match`), one whose parameters all differ in type
+    /// (`no_swappable_parameters`) or that nothing calls (`no_calls`), or no
+    /// swapped call (`no_swapped_arguments`).
+    SwappedArgs(SwappedArgsArgs),
     /// Digest the recent agent sessions recorded for one repository (issue #112).
     ///
     /// Answers "what did agents recently do in this repository?" from records
@@ -9763,6 +9784,7 @@ fn head_view_eligible(subcommand: &QuerySubcommand) -> bool {
         | Q::AsyncBlocking(_)
         | Q::LockOrder(_)
         | Q::WhoMatches(_)
+        | Q::SwappedArgs(_)
         | Q::DroppedErrors(_)
         | Q::Effects { .. }
         | Q::CallHabits { .. }
@@ -10904,6 +10926,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
         QuerySubcommand::AsyncBlocking(args) => query_async_blocking_cmd(&args),
         QuerySubcommand::LockOrder(args) => query_lock_order_cmd(&args),
         QuerySubcommand::WhoMatches(args) => query_who_matches_cmd(&args),
+        QuerySubcommand::SwappedArgs(args) => query_swapped_args_cmd(&args),
         QuerySubcommand::DroppedErrors(args) => query_dropped_errors_cmd(&args),
         QuerySubcommand::TestHazards {
             graph,

@@ -106,6 +106,9 @@ pub enum Kind {\n    Round,\n    Flat,\n}\n\
 \n\
 pub fn is_round(k: &Kind) -> bool {\n    match k {\n        Kind::Round => true,\n        _ => false,\n    }\n}\n\
 \n\
+pub fn blend(low: u32, high: u32) -> u32 {\n    low + high\n}\n\
+pub fn mixed(low: u32, high: u32) -> u32 {\n    blend(low, high)\n}\n\
+\n\
 pub struct Square {\n    pub side: u32,\n}\n\
 \n\
 impl Area for Square {\n    fn area(&self) -> u32 {\n        self.side * self.side\n    }\n}\n\
@@ -117,6 +120,9 @@ const SHAPES_V2: &str = "use crate::{leaf, Area, Widget};\n\
 pub enum Kind {\n    Round,\n    Flat,\n    Tall,\n}\n\
 \n\
 pub fn is_round(k: &Kind) -> bool {\n    match k {\n        Kind::Round => true,\n        Kind::Flat | Kind::Tall => false,\n    }\n}\n\
+\n\
+pub fn blend(low: u32, high: u32) -> u32 {\n    low + high\n}\n\
+pub fn mixed(low: u32, high: u32) -> u32 {\n    blend(high, low)\n}\n\
 \n\
 pub struct Square {\n    pub side: u32,\n}\n\
 \n\
@@ -259,6 +265,7 @@ pub const LANES: &[&[&str]] = &[
     &["async-blocking"],
     &["lock-order"],
     &["who-matches", "Kind"],
+    &["swapped-args"],
     &["dropped-errors"],
     &["effects"],
     &["call-habits", "--min-support", "2"],
