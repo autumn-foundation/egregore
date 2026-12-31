@@ -508,9 +508,23 @@ impl Scope<'_> {
         if shown.len() != written.len() {
             return Fit::No;
         }
-        let both = shown.iter().zip(written);
-        let fits = both.map(|(shown, written)| self.bound_fit(shown, written));
-        fits.min().unwrap_or(Fit::Exact)
+        let Some((first, others)) = shown.split_first() else {
+            return Fit::Exact;
+        };
+        // Two traits can have one name, as `core::marker::Send` and `dep::Send`.
+        let same_name = written
+            .iter()
+            .take_while(|bound| bound.name() == written[0].name());
+        let fits = same_name.enumerate().map(|(at, bound)| {
+            let fit = self.bound_fit(first, bound);
+            if fit == Fit::No {
+                return fit;
+            }
+            let mut left = written.to_vec();
+            left.remove(at);
+            fit.min(self.bounds_fit(others, &left))
+        });
+        fits.max().unwrap_or(Fit::No)
     }
 
     fn bound_fit(&self, shown: &Bound<'_>, written: &Bound<'_>) -> Fit {

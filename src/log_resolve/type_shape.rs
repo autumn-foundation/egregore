@@ -23,7 +23,7 @@ pub struct FnPointer<'t> {
 }
 
 /// One trait of a trait object.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Clone, Eq, PartialEq)]
 pub struct Bound<'t> {
     pub path: &'t str,
     pub args: Vec<String>,
@@ -73,11 +73,16 @@ pub fn bounds_of(text: &str) -> Option<Vec<Bound<'_>>> {
             found.push(Bound::parse(unwrapped(part))?);
         }
     }
-    found.sort_by_key(|bound| bound.path.rsplit("::").next());
+    found.sort_by_key(Bound::name);
     (!found.is_empty()).then_some(found)
 }
 
 impl<'t> Bound<'t> {
+    /// The last part of its path.
+    pub fn name(&self) -> &'t str {
+        self.path.rsplit("::").next().unwrap_or(self.path)
+    }
+
     fn parse(text: &'t str) -> Option<Self> {
         let Some(at) = text.find(['<', '(']) else {
             return Some(Self {

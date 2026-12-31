@@ -132,6 +132,16 @@ fn types_fit_as_the_compiler_prints_them() {
             Fit::No,
         ),
         ("dyn app::Sub<Item = u8>", "dyn Sub", Fit::Unknown),
+        (
+            "dyn dep::Send + core::marker::Send",
+            "dyn std::marker::Send + dep::Send",
+            Fit::Exact,
+        ),
+        (
+            "dyn dep::Send + core::marker::Send",
+            "dyn dep::Send + dep::Sync",
+            Fit::No,
+        ),
         ("app::Pool", "(Pool)", Fit::Exact),
         ("(app::Pool,)", "(Pool)", Fit::No),
         ("std::fmt::Error", "::std::fmt::Error", Fit::Exact),
