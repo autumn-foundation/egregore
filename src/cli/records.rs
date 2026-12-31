@@ -1117,6 +1117,10 @@ pub(crate) fn claims_of_indexed_graph(graph: &Path) -> Option<Vec<GraphRecord>> 
     let found = index.hydrate_many(&selectors).ok()??;
     let cited = query::cited_code(&found).into_iter();
     selectors.extend(cited.map(|id| Selector::Lineage(id.to_owned())));
+    let found = index.hydrate_many(&selectors).ok()??;
+    // An edge of `eg link-evidence` can still join one of these to its code.
+    let lost = query::unjoined_ids(&found).into_iter();
+    selectors.extend(lost.map(|id| Selector::Anchored(id.to_owned())));
     index.hydrate_many(&selectors).ok()?
 }
 

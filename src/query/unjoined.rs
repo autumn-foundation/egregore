@@ -54,9 +54,23 @@ fn cited(record: &GraphRecord) -> impl Iterator<Item = &str> {
 /// `records` must be a whole store: a part of one lacks code that is there.
 #[must_use]
 pub fn unjoined_claims(records: &[GraphRecord]) -> Option<UnjoinedClaims> {
+    let lost = unjoined_ids(records);
+    let first = lost.iter().take(MOST_NAMED);
+    (!lost.is_empty()).then(|| UnjoinedClaims {
+        count: lost.len(),
+        record_ids: first.map(|id| (*id).to_owned()).collect(),
+        note: "claims in this store that cite only code that is not here, such as a symbol that \
+               was renamed, moved or deleted; one of them can be about this code. \
+               `eg audit evidence-links` lists what each one cites",
+    })
+}
+
+/// The record IDs of the claims that [`unjoined_claims`] counts.
+#[must_use]
+pub fn unjoined_ids(records: &[GraphRecord]) -> BTreeSet<&str> {
     let wanted = cited_code(records);
     if wanted.is_empty() {
-        return None;
+        return BTreeSet::new();
     }
     let liveness = Liveness::new(records);
     let here: BTreeSet<&str> = records
@@ -75,7 +89,7 @@ pub fn unjoined_claims(records: &[GraphRecord]) -> Option<UnjoinedClaims> {
     }
     lost.retain(|_, joined| !*joined);
     if lost.is_empty() {
-        return None;
+        return BTreeSet::new();
     }
     // `eg link-evidence` joins a claim with an edge of its own.
     let code: BTreeSet<&str> = records
@@ -99,14 +113,7 @@ pub fn unjoined_claims(records: &[GraphRecord]) -> Option<UnjoinedClaims> {
             lost.remove(source.as_str());
         }
     }
-    let first = lost.keys().take(MOST_NAMED);
-    (!lost.is_empty()).then(|| UnjoinedClaims {
-        count: lost.len(),
-        record_ids: first.map(|id| (*id).to_owned()).collect(),
-        note: "claims in this store that cite only code that is not here, such as a symbol that \
-               was renamed, moved or deleted; one of them can be about this code. \
-               `eg audit evidence-links` lists what each one cites",
-    })
+    lost.into_keys().collect()
 }
 
 #[cfg(test)]

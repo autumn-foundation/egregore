@@ -9,7 +9,7 @@ use aletheia_egregore::engine::store::{Store, ValidTime};
 use aletheia_egregore::engine::tools::{
     Author, Evidence, Failure, Observation, record_failure, record_observation,
 };
-use aletheia_egregore::ir::{GraphRecord, NodeKind};
+use aletheia_egregore::ir::{EdgeLabel, GraphRecord, NodeKind};
 use serde_json::Value;
 
 use super::Pair;
@@ -646,8 +646,19 @@ fn an_indexed_graph_counts_the_claims_without_code() {
             &format!("--text|seen|--confidence|0.9|--evidence-target|{target}"),
         );
     }
+    // This one cites nothing that is there, and an edge joins it to `b`.
+    let args = format!("--text|linked|--confidence|0.9|--evidence-target|{gone}");
+    let linked = id_of(&made.write("observation", AT, &args), NodeKind::Observation);
+    let edge = GraphRecord::project_edge(
+        EdgeLabel::MentionsSymbol,
+        linked,
+        symbol(&pair.scan, "b"),
+        None,
+        "by link-evidence".to_owned(),
+    );
     let graph = made.dir.path().join("graph.jsonl");
     let all = pair.scan.iter().chain(made.batches.iter().flatten());
+    let all = all.chain([&edge]);
     std::fs::write(&graph, lines_of(all)).unwrap();
     let ask = || Both::ask("--graph", &graph, &["context", "a"]);
     let whole = ask();
