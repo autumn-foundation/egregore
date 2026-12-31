@@ -296,6 +296,7 @@ Nothing here blocks the build. It starts on 0.6.0, with no new release.
 |---|---|
 | No public call to resume a query at a position. The iterator of `execute_query` pages inside one process only | Not needed. Only a `query` cursor that outlives a restart would use it |
 | `STARTS WITH` takes no parameter in Cypher, and `IN` reads the whole label | Worked around: a range on the ordered index, and one lookup per value |
+| `RETURN` of properties of one node gives the whole node, and `DISTINCT` compares nodes | Worked around: the store reads `RETURN` and makes the row (#869) |
 | Property indexes do not serve `AS OF` | Worked around: find by a fixed property, then read at the time |
 | No index on edges, and none on two properties | Not needed. An edge is found from its node, and `path` holds the repository |
 | Backups and replicas do not carry index definitions | `eg serve` enables its indexes at each start, which does nothing when they exist |

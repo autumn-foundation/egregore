@@ -725,7 +725,7 @@ A question that the agent writes, in Cypher or AQL.
 | Field | Type | Tier | Notes |
 |---|---|---|---|
 | `ok` | `true` | stable | |
-| `rows` | array | stable | One object per row, named after the columns |
+| `rows` | array | stable | One object per row, named after the columns of `RETURN`: `s.path`, its alias, or `s` for a whole node |
 | `cursor` | string or null | stable | Null on the last page |
 | `store_changed` | boolean | stable | A write came since the query started |
 | `disclaimer` | string | stable | |

@@ -75,7 +75,8 @@ This table is `rule::choose`, and Verus proves what follows from it
   `visit` does the same and gives them one at a time. `explain` returns the plan.
 - `Store::question` runs a text that a person or an agent wrote, in Cypher or
   AQL. It refuses each clause that writes, and returns an open iterator, so a
-  large answer takes no memory until somebody reads it.
+  large answer takes no memory until somebody reads it. `db/columns.rs` names the
+  columns and applies `DISTINCT` where AletheiaDB 0.6.0 does not.
 - Every query stops at 300 s or 256 MB of its own memory.
 
 ## The directory
