@@ -629,7 +629,23 @@ fn freshness_schema() -> Value {
             },
             "current_head": snapshot_head_schema(),
             "current_dirty": bool_schema(),
-            "message": { "type": "string" }
+            "message": { "type": "string" },
+            "repositories": {
+                "description": "The last scan of each repository that the answer cites code of, or of every repository when it cites none.",
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "required": ["name", "head", "dirty", "repository_id", "scanned_at"],
+                    "properties": {
+                        "name": { "type": "string" },
+                        "head": snapshot_head_schema(),
+                        "dirty": bool_schema(),
+                        "repository_id": { "type": "string" },
+                        "scanned_at": { "type": "string" }
+                    }
+                }
+            }
         }
     })
 }
