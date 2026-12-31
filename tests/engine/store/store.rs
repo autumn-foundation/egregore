@@ -94,6 +94,51 @@ fn a_batch_is_there_after_a_reopen() {
     assert_eq!(store.edge(&calls("b", "a")).unwrap(), None);
 }
 
+/// The old versions of the store in `dir` that its open brings into memory.
+fn old_versions_in_memory(dir: &TempDir) -> usize {
+    let mut config = durable_config_for_data_dir(dir.path());
+    config.persistence.incremental_saves = true;
+    config.historical.enable_cold_storage_in(dir.path());
+    config.historical.auto_flush = false;
+    let db = AletheiaDB::with_unified_config(config).unwrap();
+    // What this flush moves was in memory.
+    db.flush_history().unwrap().versions_moved()
+}
+
+#[test]
+fn old_versions_leave_memory_and_answer_the_same() {
+    let (dir, store) = pair();
+    let one = symbol("a");
+    for second in 1..=40 {
+        put(&store, second, "a", &format!("version {second}"));
+    }
+    remove(&store, 50, "b");
+    let said = |store: &Store| {
+        let at_ten = store.get_at(&one, at(10)).unwrap();
+        let edge = store.edge_at(&calls("a", "b"), at(49)).unwrap();
+        (store.history(&one).unwrap(), doc(at_ten), edge)
+    };
+    let before = said(&store);
+    assert_eq!(before.0.len(), 41);
+    assert_eq!(before.1.as_deref(), Some("version 10"));
+    assert!(before.2.is_some());
+
+    store.save().unwrap();
+    assert_eq!(said(&store), before);
+    drop(store);
+    assert_eq!(old_versions_in_memory(&dir), 0);
+
+    // A write after the move adds to the history on disk.
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(said(&store), before);
+    put(&store, 60, "a", "new");
+    assert_eq!(store.history(&one).unwrap().len(), 42);
+    store.save().unwrap();
+    drop(store);
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(store.history(&one).unwrap().len(), 42);
+}
+
 #[test]
 fn an_equal_write_adds_no_version() {
     let (_dir, store) = pair();

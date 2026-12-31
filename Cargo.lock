@@ -123,9 +123,9 @@ dependencies = [
 
 [[package]]
 name = "aletheiadb"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "502ec92d5b0e1fabe8cbc213cf68e14b592ae583ab14594262200a2142e1de9b"
+checksum = "ea73c7510d375ed6c64f65b34d3a533d10c555d5ffe112e2a8324ec795b8b096"
 dependencies = [
  "aes-gcm",
  "arc-swap",

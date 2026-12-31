@@ -25,7 +25,7 @@ The primary binary is `egregore`; `eg` is also built as a short CLI alias.
 
 The surface map in CLAUDE.md names every command and its page in `docs/cli/`.
 
-Egregore links `AletheiaDB` 0.6.0. Do not downgrade a store: only 0.6.0 back to 0.5.0 is safe. See `docs/cli/store-upgrade.md`; CLAUDE.md carries the current dependency pins.
+Egregore links `AletheiaDB` 0.7.0. A store never goes back to an older version: the first open is one way. See `docs/cli/store-upgrade.md`; CLAUDE.md carries the current dependency pins.
 
 ## Check your own patch
 

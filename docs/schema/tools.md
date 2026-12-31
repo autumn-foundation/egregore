@@ -192,7 +192,7 @@ A new tool. An agent asks its own question in Cypher or AQL.
   node.
 - An AQL query without `RETURN` gives each node as the column `result`.
 - Rows hold deleted nodes too. Ask for `live = true` to leave them out.
-- AletheiaDB 0.6.0 does not aggregate over a pattern with two nodes, and
+- AletheiaDB does not aggregate over a pattern with two nodes, and
   compares text with its case. It says so in `query_refused`.
 
 ## The checks

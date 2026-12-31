@@ -3040,7 +3040,7 @@ The primary binary is `egregore`; `eg` is also built as a short CLI alias.
 
 ### AletheiaDB
 
-Egregore links **`AletheiaDB` 0.6.0** (`docs/cli/store-upgrade.md`). Two rules come from its
+Egregore links **`AletheiaDB` 0.7.0** (`docs/cli/store-upgrade.md`). Two rules come from its
 dependencies:
 
 - `hf-xet` 1.7 and later needs a newer Rust, so `Cargo.lock` pins `hf-xet`/`xet-*` to 1.6.0.

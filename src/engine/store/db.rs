@@ -11,6 +11,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use aletheiadb::config::durable_config_for_data_dir;
 use aletheiadb::{
@@ -38,6 +39,14 @@ const MOST_WRITES: usize = 50_000;
 
 /// The most memory, in bytes, that the engine takes for the rows of one query.
 const MOST_QUERY_MEMORY: usize = 256 * 1024 * 1024;
+
+/// Above this many bytes of history, current versions included, each background flush moves all
+/// old versions to disk. A replay of many commits then stays small.
+const MOST_HISTORY_MEMORY: usize = 64 * 1024 * 1024;
+
+/// The time between two background flushes. One without work takes microseconds. A replay
+/// writes thousands of versions in the default of 60 s.
+const FLUSH_EVERY: Duration = Duration::from_secs(5);
 
 /// One version of a node.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,6 +191,13 @@ impl Store {
         claim(dir)?;
         let mut config = durable_config_for_data_dir(dir);
         config.persistence.persist_on_shutdown = save_on_close;
+        // A save writes what changed and not the whole store.
+        config.persistence.incremental_saves = true;
+        // Old versions are on disk, and the current ones in memory.
+        config.historical.enable_cold_storage_in(dir);
+        config.historical.auto_flush = save_on_close;
+        config.historical.flush_interval = FLUSH_EVERY;
+        config.historical.max_hot_history_bytes = Some(MOST_HISTORY_MEMORY);
         // A read of a past moment stops at this many nodes and gives no error.
         // The default is 50,000.
         config.historical.max_schema_as_of_entities = usize::MAX;
@@ -502,14 +518,17 @@ impl Store {
         }
     }
 
-    /// Saves the indexes, so the next open does not replay the log. A write is
-    /// safe on disk without this.
+    /// Moves the old versions to disk and saves the indexes. So the next open
+    /// neither loads the old versions nor replays the log. A write is safe on
+    /// disk without this.
     ///
     /// # Errors
     ///
     /// When the disk refuses.
     pub fn save(&self) -> Result<(), StoreError> {
-        Ok(self.db.persist_indexes()?)
+        self.db.flush_history()?;
+        self.db.persist_indexes()?;
+        Ok(())
     }
 
     /// Finds a node by its key.

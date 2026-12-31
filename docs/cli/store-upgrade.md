@@ -30,6 +30,13 @@ that changes what it reads, the next `eg refresh` reads those files again. Repor
 
 ## `AletheiaDB`
 
-`eg` links `AletheiaDB` **0.6.0**. A store that 0.5.0 wrote opens in place, and 0.5.0 can open
-it again afterwards. A step back to 0.4.0 is not possible: copy a store that you cannot make
-again before you try another version on it.
+`eg` links `AletheiaDB` **0.7.0**. A store that 0.6.0 wrote opens in place.
+
+**There is no way back.** After the first open, an `eg` with 0.6.0 refuses the store with
+`Unsupported WAL version` and changes nothing in it. A copy of the store from before is the
+only way back, so make one if you cannot build the store again from Git and your reports.
+Read commands open a private copy, so they change nothing in the store itself.
+
+At the first save, old versions move to the files of the cold tier
+([store.md](../schema/store.md#old-versions-are-on-disk)). A copy of a store needs the whole
+directory.
