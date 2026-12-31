@@ -22,6 +22,7 @@ use crate::adapters::{
 };
 use crate::daemon::StoredLookup;
 use crate::engine::extract::{Dangling, Reported, write_reports};
+use crate::engine::local::Local;
 use crate::engine::records::{self, Past};
 use crate::engine::store::{Store, StoreError};
 use crate::engine::tools::Sightings;
@@ -110,6 +111,11 @@ pub(super) struct NewStore {
 /// Whether `data_dir` is a store of the new kind.
 pub(super) fn is_new(data_dir: &Path) -> bool {
     Store::is_in(data_dir)
+}
+
+/// Whether a command that makes a store makes one of the new kind here.
+pub(crate) fn is_or_becomes_new(data_dir: &Path) -> bool {
+    Store::is_in(data_dir) || Store::can_begin_in(data_dir)
 }
 
 impl NewStore {
@@ -218,6 +224,16 @@ impl StoredLookup for NewStore {
 /// Opens a new store to write to it.
 pub(super) fn open_store(data_dir: &Path) -> Result<Store> {
     Store::open(data_dir).map_err(|error| open_error(data_dir, error))
+}
+
+/// Writes reports of `eg watch`. `eg serve` can have the store open for a
+/// while, so this waits as a tool of `eg mcp` does.
+pub(crate) fn write_new(data_dir: &Path, records: &[GraphRecord]) -> Result<()> {
+    let written = Local::write(data_dir, |store| {
+        write_reports(store, records, None, Dangling::LeaveOut)
+    });
+    written.map_err(|error| open_error(data_dir, error))??;
+    Ok(())
 }
 
 /// `eg ingest` of reports.

@@ -38,7 +38,7 @@ egregore query who-imports crate::daemon --data-dir .egregore --format text
 egregore query file src/daemon.rs --data-dir .egregore --format text
 
 # Semantic neighbors (related concepts that might need updating too)
-egregore query semantic "daemon request handling" --data-dir .egregore-semantic --format text --limit 15
+egregore query semantic "daemon request handling" --data-dir .egregore --format text --limit 15
 ```
 
 Combine structural (exact imports/callers) with semantic (related concepts) to avoid missing implicit dependencies.
@@ -51,16 +51,16 @@ When exploring an unfamiliar codebase without knowing the symbol names:
 
 ```powershell
 # Find rate limiting / throttling code
-egregore query semantic "rate limiting request throttling" --data-dir .egregore-semantic --format text
+egregore query semantic "rate limiting request throttling" --data-dir .egregore --format text
 
 # Find error recovery / retry logic
-egregore query semantic "retry backoff error recovery" --data-dir .egregore-semantic --format text
+egregore query semantic "retry backoff error recovery" --data-dir .egregore --format text
 
 # Find authentication / authorization
-egregore query semantic "authentication token verification" --data-dir .egregore-semantic --format text
+egregore query semantic "authentication token verification" --data-dir .egregore --format text
 
 # Find database write path
-egregore query semantic "persist write commit transaction" --data-dir .egregore-semantic --format text
+egregore query semantic "persist write commit transaction" --data-dir .egregore --format text
 ```
 
 Once you have candidate symbol names from semantic search, use `query symbol` for exact location and `query file` to see their siblings.
@@ -80,7 +80,7 @@ egregore query file src/lib.rs --data-dir .egregore --format text
 egregore query public-api --data-dir .egregore
 
 # Find all error types
-egregore query semantic "error type definition" --data-dir .egregore-semantic --format text --limit 10
+egregore query semantic "error type definition" --data-dir .egregore --format text --limit 10
 ```
 
 ---
@@ -129,14 +129,11 @@ Suggested triggers:
 - After any change to a module's public API
 
 ```powershell
-# Structural store: changed files, deletions and new commits (~seconds)
+# Changed files, deletions and new commits (~seconds)
 egregore refresh . --data-dir .egregore
-
-# Semantic store: also re-embeds what changed (loads the model from cache)
-egregore refresh . --data-dir .egregore-semantic --embed
 ```
 
-For CI integration, run `egregore init . --data-dir .egregore --no-embed` on every PR and store the result as an artifact. Semantic ingest on merge to trunk.
+For CI integration, run `egregore init . --data-dir .egregore` on every PR and store the result as an artifact.
 
 ---
 

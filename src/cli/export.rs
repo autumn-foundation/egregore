@@ -150,8 +150,11 @@ pub(crate) fn export_embedded_store(data_dir: &Path, out: &Path) -> Result<()> {
 }
 
 /// Writes what a new store holds: the commits, the code of now and the reports.
+/// What somebody forgot stays out, as in the export of an old store.
 #[cfg(feature = "embedded-aletheiadb")]
 fn export_new_store(mut records: Vec<GraphRecord>, out: &Path) -> Result<()> {
+    let forgotten = super::engine_forget::forgotten_ids(&records)?;
+    records.retain(|record| is_shown(record, &forgotten));
     let class = |record: &GraphRecord| match record {
         GraphRecord::Edge { .. } => 0,
         GraphRecord::Node { .. } => 1,
@@ -190,13 +193,19 @@ fn is_exported(version: &StoredVersion, suppressed: &std::collections::BTreeSet<
     let StoredVersionBody::Known(record) = &version.body else {
         return true;
     };
+    is_shown(record, suppressed)
+}
+
+/// Whether neither the record nor an end of it is suppressed.
+#[cfg(feature = "embedded-aletheiadb")]
+fn is_shown(record: &GraphRecord, suppressed: &std::collections::BTreeSet<String>) -> bool {
     if suppressed.contains(record.id()) {
         return false;
     }
     // An edge into a suppressed record would strand on a vanished node and
     // fail `eg validate`.
     !matches!(
-        record.as_ref(),
+        record,
         GraphRecord::Edge { source, target, .. }
             if suppressed.contains(source) || suppressed.contains(target)
     )

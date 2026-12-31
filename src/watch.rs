@@ -91,6 +91,9 @@ fn derive_stable_session_id(path: &Path, agent_type: AgentType) -> String {
 fn ingest_batch(data_dir: &Path, records: &[crate::ir::GraphRecord], embed: bool) -> Result<()> {
     use crate::adapters::{EmbeddedAletheiaSink, ingest_records};
 
+    if crate::cli::engine_write::is_or_becomes_new(data_dir) {
+        return crate::cli::engine_write::write_new(data_dir, records);
+    }
     #[cfg_attr(not(feature = "embeddings"), allow(unused_mut))]
     let mut records = records.to_vec();
 

@@ -4,6 +4,7 @@
 //! The code and the logs go from the store itself, and not by a tombstone for
 //! each record.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -47,15 +48,7 @@ pub(super) fn forget_repo(req: &EvictionRequest, data_dir: &Path, confirm: bool)
 /// What goes. A request that names no one repository ends the command.
 fn plan(store: &Store, req: &EvictionRequest) -> Result<EvictionPlan> {
     let mut records = reports(store, &Beside::Whole, None)?;
-    for record in &mut records {
-        // A commit goes with its repository. No snapshot of it stays.
-        if let GraphRecord::Node { temporal, .. } | GraphRecord::Edge { temporal, .. } = record {
-            *temporal = None;
-        }
-    }
-    // The store keeps these links as fields of the report.
-    let links = missing_inline_evidence_edges(&records, &|_| false);
-    records.extend(links);
+    show_owners(&mut records);
     let mut known = records.clone();
     for record in &records {
         if let GraphRecord::Node {
@@ -77,6 +70,68 @@ fn plan(store: &Store, req: &EvictionRequest) -> Result<EvictionPlan> {
             std::process::exit(error.exit_code());
         }
     }
+}
+
+/// Brings `records` of the store to the form in which a plan finds what belongs
+/// to a repository.
+fn show_owners(records: &mut Vec<GraphRecord>) {
+    for record in &mut *records {
+        // A commit goes with its repository. No snapshot of it stays.
+        if let GraphRecord::Node { temporal, .. } | GraphRecord::Edge { temporal, .. } = record {
+            *temporal = None;
+        }
+    }
+    // The store keeps these links as fields of the report.
+    let links = missing_inline_evidence_edges(records, &|_| false);
+    records.extend(links);
+}
+
+/// The IDs that `eg forget` and `eg forget-repo` hid, also those that a later
+/// write brought back.
+///
+/// The store keeps one event for a repository, and no list of what went with
+/// it. So a report that comes back without its repository is not found.
+pub(super) fn forgotten_ids(records: &[GraphRecord]) -> Result<BTreeSet<String>> {
+    let mut forgotten = BTreeSet::new();
+    let mut returned = Vec::new();
+    for record in records {
+        if let GraphRecord::Node {
+            kind: NodeKind::Retraction,
+            source_handle: Some(target),
+            id,
+            ..
+        } = record
+        {
+            forgotten.insert(target.to_string());
+            if *id == eviction_event_id(target)
+                && records.iter().any(|record| record.id() == target.as_str())
+            {
+                returned.push(target.to_string());
+            }
+        }
+    }
+    if returned.is_empty() {
+        return Ok(forgotten);
+    }
+    let mut records = records.to_vec();
+    show_owners(&mut records);
+    for selector in returned {
+        let request = EvictionRequest {
+            selector,
+            reason: "export".to_owned(),
+            evicted_by: "export".to_owned(),
+            transaction_time: None,
+        };
+        let plan = plan_eviction(&records, &records, &request)
+            .map_err(|error| anyhow::anyhow!("{}", error.to_json()))
+            .context("failed to find the records of a forgotten repository")?;
+        for gone in eviction_records(&plan) {
+            if let GraphRecord::Tombstone { deleted_id, .. } = gone {
+                forgotten.insert(deleted_id);
+            }
+        }
+    }
+    Ok(forgotten)
 }
 
 /// Writes the event first, so that a second run can finish one that stopped.

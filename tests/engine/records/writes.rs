@@ -1,11 +1,12 @@
 //! Each command that writes reports does to the new store what it does to one
 //! of the old layout.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use aletheia_egregore::engine::extract::find;
-use aletheia_egregore::engine::store::Store;
+use aletheia_egregore::engine::extract::{Extractor, Repository, find};
+use aletheia_egregore::engine::store::{Store, ValidTime};
 use aletheia_egregore::ir::{GraphRecord, NodeKind};
 use serde_json::Value;
 
@@ -130,6 +131,42 @@ fn a_forgotten_report_is_gone_as_in_the_old_store() {
     let code = symbol(&stores.new.scan, "open");
     let (status, _) = stores.both(&["eg", "forget", &code, "--reason", "no"]);
     assert_eq!(status, Some(1));
+}
+
+/// The IDs in the export of a store.
+fn exported(stores: &Stores, store: &Path) -> BTreeSet<String> {
+    let out = stores.made.dir.path().join("export.jsonl");
+    let done = eg(&["export", "--out", out.to_str().unwrap()], store);
+    assert!(done.status.success(), "{done:?}");
+    let text = std::fs::read_to_string(out).unwrap();
+    let records = text.lines().map(serde_json::from_str::<GraphRecord>);
+    records
+        .map(|record| record.unwrap().id().to_owned())
+        .collect()
+}
+
+/// It was forgotten for what it says, so no file gets it again.
+#[test]
+fn a_forgotten_report_that_comes_back_stays_out_of_the_export() {
+    let stores = Stores::new();
+    let failure = stores.records(NodeKind::Failure);
+    let both = [stores.old.path(), &stores.new.store];
+    for store in both {
+        assert!(exported(&stores, store).contains(&failure));
+    }
+    let forget = ["eg", "forget", &failure, "--reason", "a secret"];
+    stores.both(&[&forget[..], &["--transaction-time", AT]].concat());
+    for (number, batch) in stores.made.batches.iter().enumerate() {
+        let file = stores.file(&format!("again{number}.jsonl"), batch);
+        for store in both {
+            assert!(Stores::ingest(&file, store).status.success());
+        }
+    }
+    let kept = stores.records(NodeKind::Observation);
+    for store in both {
+        let there = exported(&stores, store);
+        assert!(!there.contains(&failure) && there.contains(&kept));
+    }
 }
 
 /// A session has no node of its own: each of its reports keeps it.
@@ -407,6 +444,36 @@ fn a_forgotten_repository_is_gone_with_its_reports() {
     }
     let words = ["forget-repo", "nobody", "--reason", "x"];
     assert_eq!(eg(&words, &stores.new.store).status.code(), Some(2));
+}
+
+/// The repository is back, but its export says no more than before.
+#[test]
+fn a_forgotten_repository_that_comes_back_stays_out_of_the_export() {
+    let stores = Stores::new();
+    let words = ["forget-repo", "demo", "--reason", "done", "--confirm"];
+    let failure = stores.records(NodeKind::Failure);
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("src")).unwrap();
+    std::fs::write(root.path().join("src/lib.rs"), CODE).unwrap();
+    let scan = stores.file("scan.jsonl", &stores.new.scan);
+    for store in [stores.old.path(), &stores.new.store] {
+        assert!(exported(&stores, store).contains(&failure));
+        assert!(eg(&words, store).status.success());
+        if store == stores.old.path() {
+            assert!(Stores::ingest(&scan, store).status.success());
+        } else {
+            let store = Store::open(store).unwrap();
+            let demo = Repository::of(root.path(), Some("demo"));
+            let mut extractor = Extractor::new(&store, demo);
+            extractor.scan(root.path(), ValidTime::now()).unwrap();
+            store.save().unwrap();
+        }
+        for (number, batch) in stores.made.batches.iter().enumerate() {
+            let file = stores.file(&format!("again{number}.jsonl"), batch);
+            assert!(Stores::ingest(&file, store).status.success());
+        }
+        assert!(!exported(&stores, store).contains(&failure), "{store:?}");
+    }
 }
 
 /// A decision with another ID and links to one target.

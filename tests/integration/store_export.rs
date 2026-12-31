@@ -917,13 +917,7 @@ fn export_keeps_restored_code_live() {
     fs::create_dir(&repo).expect("repo dir");
     fs::write(repo.join("a.rs"), "pub fn f() { g(); }\n").expect("a.rs");
     fs::write(repo.join("b.rs"), "pub fn g() {}\n").expect("b.rs");
-    eg_ok(&[
-        "init",
-        text(&repo),
-        "--data-dir",
-        text(&store),
-        "--no-embed",
-    ]);
+    super::old_layout::fill(&repo, &store, &[]);
     fs::rename(repo.join("b.rs"), temp.path().join("b.rs")).expect("remove b.rs");
     eg_ok(&["refresh", text(&repo), "--data-dir", text(&store)]);
     fs::rename(temp.path().join("b.rs"), repo.join("b.rs")).expect("restore b.rs");
@@ -960,13 +954,7 @@ fn export_keeps_a_repeated_deletion_deleted() {
     fs::create_dir(&repo).expect("repo dir");
     fs::write(repo.join("a.rs"), "pub fn f() {}\n").expect("a.rs");
     fs::write(repo.join("b.rs"), "pub fn g() {}\n").expect("b.rs");
-    eg_ok(&[
-        "init",
-        text(&repo),
-        "--data-dir",
-        text(&store),
-        "--no-embed",
-    ]);
+    super::old_layout::fill(&repo, &store, &[]);
     for (from, to) in [("r/b.rs", "b.rs"), ("b.rs", "r/b.rs"), ("r/b.rs", "b.rs")] {
         fs::rename(temp.path().join(from), temp.path().join(to)).expect("move b.rs");
         eg_ok(&["refresh", text(&repo), "--data-dir", text(&store)]);
@@ -1025,13 +1013,7 @@ fn assert_edit_exports_the_current_version(before: &str, after: &str, git: bool)
         &["deps", "b"],
         &["transitive-callers", "f"],
     ];
-    eg_ok(&[
-        "init",
-        text(&repo),
-        "--data-dir",
-        text(&store),
-        "--no-embed",
-    ]);
+    super::old_layout::fill(&repo, &store, &[]);
     fs::write(repo.join("a.rs"), after).expect("a.rs");
     eg_ok(&["refresh", text(&repo), "--data-dir", text(&store)]);
     assert_export_answers_like_the_store(&temp.path().join("edited"), &store, queries);

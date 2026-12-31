@@ -164,6 +164,7 @@ mod memory_recall_corpus;
 mod mentions_contract;
 mod near_clones;
 mod not_a_store;
+mod old_layout;
 mod onramp_bounded_history;
 mod onramp_mcp_registration;
 mod onramp_skill_recipes;

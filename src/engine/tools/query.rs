@@ -9,6 +9,7 @@
 //! store changed since the query started.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -62,6 +63,11 @@ struct Open {
     used: Instant,
 }
 
+/// The number of the last cursor. All stores of the process share it, because
+/// `eg mcp` opens a new copy after a change. A cursor of the old copy must
+/// never be a cursor of the new one, which reads other rows.
+static LAST: AtomicU64 = AtomicU64::new(0);
+
 /// The open queries of a store. Each server keeps one of these.
 #[derive(Default)]
 pub struct Cursors {
@@ -70,7 +76,6 @@ pub struct Cursors {
 
 #[derive(Default)]
 struct Opened {
-    last: u64,
     queries: BTreeMap<u64, Open>,
 }
 
@@ -124,9 +129,7 @@ impl Cursors {
                     started: now,
                     used: now,
                 };
-                let mut opened = self.opened();
-                opened.last += 1;
-                (opened.last, open)
+                (LAST.fetch_add(1, Ordering::Relaxed) + 1, open)
             }
         };
         self.page(store, id, open, limit)
@@ -302,7 +305,8 @@ fn too_large(size: usize) -> Value {
 
 fn gone(cursor: &str) -> Value {
     let message = "the query behind this cursor has ended: it was read to its end, was open for \
-                   5 minutes, made place for a newer one, or the server restarted; ask again";
+                   5 minutes, made place for a newer one, the server restarted, or `eg mcp` read \
+                   the store again after a change; ask again";
     row::error(
         "cursor_gone",
         Some(message),

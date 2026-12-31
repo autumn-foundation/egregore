@@ -2,8 +2,8 @@
 
 `eg mcp` is the **primary way a coding agent talks to Egregore**: a stdio
 [Model Context Protocol](https://modelcontextprotocol.io/) server exposing
-ten **read-only**, citation-bearing tools backed by the running local
-daemon. Register it once in your agent host; the agent then calls Egregore's
+**read-only**, citation-bearing tools, and three that record what an agent says.
+Register it once in your agent host; the agent then calls Egregore's
 evidence tools over MCP instead of shelling out to `eg query …` per question —
 which keeps tool discovery, the structured-output contract, and the citation
 envelope intact.
@@ -21,15 +21,13 @@ envelope intact.
    # binaries: target/release/egregore and the short alias target/release/eg
    ```
 
-2. **Start the daemon** for the store you want the agent to read:
+2. **Make the store** that you want the agent to read:
 
    ```sh
-   eg daemon start --data-dir /abs/path/to/.egregore
-   eg daemon status --data-dir /abs/path/to/.egregore   # confirm it is up
+   eg init /abs/path/to/repo --data-dir /abs/path/to/.egregore
    ```
 
-   All ten read tools fail closed when no daemon answers for `--data-dir`
-   (see [Error envelope](#error-envelope) — gate on it, don't retry blindly).
+   It needs no daemon. See [How it uses the store](#how-it-uses-the-store).
 
 3. **Register the server** in your agent host with one of the copy-paste
    configs below (replace the absolute paths).
@@ -48,7 +46,7 @@ envelope intact.
    third must list exactly `inspect_store`, `symbol_context`, `task_evidence`,
    `store_freshness`, `failure_history`, `search_code`, `symbol_at`,
    `blast_radius`, `browse_nodes`, `node_neighbors`, `hot_paths`,
-   `record_observation`, `record_failure`, `record_decision`.
+   `record_observation`, `record_failure`, `record_decision`, and `query`.
    (This is the same handshake `tests/integration/mcp_stdio.rs` proves on
    every CI run.)
 
@@ -65,6 +63,26 @@ envelope intact.
    `record_id` plus a `repo_relative_path`/`span` citation handle — e.g.
    `"repo_relative_path": "src/daemon.rs"` with
    `"span": {"start_line": 1699, …}`.
+
+## How it uses the store
+
+One process at a time can have a store open, and several agents can each run an `eg mcp`.
+So the server does not keep the store of [`eg init`](init.md) open:
+
+- **A read** opens a private copy, and keeps it for the next calls. When another process
+  changed the store, the next call makes a new copy. Reads work next to a running
+  `eg serve`, `eg refresh` or a second `eg mcp`, and each sees what the others wrote. The copy
+  goes after two minutes without a call.
+- **A write** opens the store itself for as long as the write takes. It waits up to ten seconds
+  for another process that has it open, and then answers `store_contended`. An `eg serve` has
+  its store open all the time, so there an agent writes through its `/mcp`.
+- **`search_code`** makes the vectors of the code at its first call for a copy, and that call
+  waits for them. The first one of all downloads the model.
+- **`query`** takes a question in Cypher or AQL. The pages of an answer come from the copy that
+  gave the first one. They end when a later call read a changed store, or after two minutes.
+
+For a store of the old layout, each call asks the running daemon as before: start it with
+`eg daemon start --data-dir <dir>`. What this page says of the daemon is about such a store.
 
 ## Server registration
 
@@ -451,6 +469,15 @@ See [`docs/cli/freshness.md`](freshness.md) for the full contract.
 ## Error envelope
 
 ```jsonc
+// no store in this directory:
+{ "ok": false,
+  "error": { "code": "store_not_found",
+             "message": "… run `eg init <repository> --data-dir …` first" } }
+
+// another process keeps the store open, for a write:
+{ "ok": false,
+  "error": { "code": "store_contended", "message": "…" } }
+
 // daemon not reachable for this data dir:
 { "ok": false,
   "error": { "code": "daemon_not_running",
@@ -463,6 +490,8 @@ See [`docs/cli/freshness.md`](freshness.md) for the full contract.
 ```
 
 **Agent gating rule:** on `ok: false`, branch on `error.code`. For
+`store_not_found`, tell the operator to run `eg init`. `store_contended` can go away, so try
+the write again later. For
 `daemon_not_running` / `daemon_stale`, tell the operator to run
 `eg daemon start --data-dir <dir>` (or `eg doctor --data-dir <dir>` to
 diagnose) — do not retry the tool call in a loop, do not shell out to

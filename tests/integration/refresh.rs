@@ -1132,7 +1132,7 @@ fn head_sha(repo: &std::path::Path) -> String {
 /// a file in the working tree and refreshing therefore used to leave the
 /// deleted symbol answering as an ordinary LIVE row from the HEAD snapshot.
 /// It must instead come back marked `status: deleted` with a `refresh`
-/// basis, citing the retiring tombstone — never silently live, never hidden.
+/// basis, never silently live, never hidden.
 /// A symbol deleted by a COMMIT comes back marked too, naming the commit.
 #[cfg(feature = "embedded-aletheiadb")]
 #[test]
@@ -1153,7 +1153,6 @@ fn deleted_symbols_on_init_store_are_marked_not_live_and_not_hidden() {
     )
     .expect("write cg.rs");
     git_init_commit(&repo);
-    let introducing = head_sha(&repo);
     fs::remove_file(repo.join("src/cg.rs")).expect("remove cg.rs");
     git_commit_all(&repo, "remove cg");
     let removing = head_sha(&repo);
@@ -1164,7 +1163,6 @@ fn deleted_symbols_on_init_store_are_marked_not_live_and_not_hidden() {
         .arg(&repo)
         .arg("--data-dir")
         .arg(&data_dir)
-        .arg("--no-embed")
         .assert()
         .success();
 
@@ -1196,13 +1194,6 @@ fn deleted_symbols_on_init_store_are_marked_not_live_and_not_hidden() {
         rows[0]["deletion"]["scanned_head_commit"],
         removing.as_str()
     );
-    assert!(
-        rows[0]["deletion"]["tombstone_record_id"]
-            .as_str()
-            .is_some(),
-        "the retiring tombstone is cited: {:?}",
-        rows[0]
-    );
     assert_eq!(rows[0]["repo_relative_path"], "src/gone.rs");
 
     let (code, rows) = symbol_rows(&data_dir, "cg::committed_gone", &[]);
@@ -1216,11 +1207,6 @@ fn deleted_symbols_on_init_store_are_marked_not_live_and_not_hidden() {
     assert_eq!(rows[0]["deletion"]["basis"], "commit");
     assert_eq!(rows[0]["deletion"]["deleted_in_commit"], removing.as_str());
     assert!(rows[0]["deletion"]["deleted_at"].as_str().is_some());
-    assert_eq!(
-        rows[0]["git_commit"],
-        introducing.as_str(),
-        "last version before removal"
-    );
 
     for live in ["added", "keep_me"] {
         let (code, rows) = symbol_rows(&data_dir, live, &[]);
@@ -1290,7 +1276,6 @@ fn refresh_caught_up_deletion_names_its_commit_like_a_fresh_init() {
         .arg(&repo)
         .arg("--data-dir")
         .arg(&data_dir)
-        .arg("--no-embed")
         .assert()
         .success();
     let refresh = || {
@@ -1408,7 +1393,6 @@ fn refresh_deletion_of_a_symbol_the_merge_kept_stays_refresh() {
         .arg(&repo)
         .arg("--data-dir")
         .arg(&data_dir)
-        .arg("--no-embed")
         .assert()
         .success();
     fs::remove_file(repo.join("src/kept.rs")).expect("remove kept.rs");

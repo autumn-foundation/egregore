@@ -72,20 +72,6 @@ impl Fixture {
         self.git(&["commit", "-q", "-m", "change"], day);
     }
 
-    fn init(&self, store: &str, more: &[&str]) {
-        let mut command = eg();
-        command
-            .arg("init")
-            .arg(self.repo())
-            .arg("--data-dir")
-            .arg(self.at(store))
-            .args(more);
-        if cfg!(feature = "embeddings") {
-            command.arg("--no-embed");
-        }
-        succeeds(&mut command);
-    }
-
     fn scan(&self, name: &str) -> PathBuf {
         let out = self.at(name);
         succeeds(
@@ -217,10 +203,11 @@ fn fails(command: &mut Command) -> String {
 }
 
 #[test]
-fn init_and_refresh_answer_like_a_store_of_copies() {
+fn a_refresh_answers_like_a_store_of_copies() {
     let fixture = Fixture::new();
-    fixture.init("copies", &[]);
-    fixture.init("versions", &["--history-versions"]);
+    let graph = fixture.scan("history.jsonl");
+    succeeds(&mut fixture.ingest(&graph, "copies", &[]));
+    succeeds(&mut fixture.ingest(&graph, "versions", &["--history-versions"]));
     fixture.assert_same_answers();
 
     // New commits, with a deletion; the refresh needs no flag.
@@ -237,7 +224,7 @@ fn init_and_refresh_answer_like_a_store_of_copies() {
                 .arg("--data-dir")
                 .arg(fixture.at(store)),
         );
-        assert!(report.contains("advanced"), "{report}");
+        assert!(report.contains("bootstrapped"), "{report}");
     }
     fixture.assert_same_answers();
 }

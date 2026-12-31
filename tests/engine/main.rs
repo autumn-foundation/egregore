@@ -4,6 +4,7 @@
 #![cfg(feature = "embedded-aletheiadb")]
 
 mod extract;
+mod local;
 mod records;
 mod store;
 mod tools;

@@ -4,22 +4,16 @@
 //! `docs/cli/mcp.md` verbatim against a fresh Git repository:
 //!
 //! 1. `eg init . --data-dir .egregore` in the repository (README step 3);
-//! 2. `eg daemon start --data-dir <abs store>` (mcp.md step 2);
-//! 3. each copy-paste registration config in `docs/cli/mcp.md` (Claude Code,
+//! 2. each copy-paste registration config in `docs/cli/mcp.md` (Claude Code,
 //!    Codex CLI, Cursor) is read **from the doc itself**, its `/abs/path/to/…`
 //!    placeholders replaced, and spawned the way an agent host spawns it: from
 //!    the host's own working directory, which is not the repository;
-//! 4. the agent calls `store_freshness` with no arguments, as an agent that
+//! 3. the agent calls `store_freshness` with no arguments, as an agent that
 //!    read only the tool schema would.
 //!
 //! The checked outcome is the trust signal every tool answer carries: a store
 //! built from the current clean checkout must answer `fresh: true`. Every step
 //! is logged to stderr (`onramp step …`) so a failing run names the step.
-//!
-//! Deviations from the docs, recorded rather than hidden: `init` passes
-//! `--no-embed` (the model download needs the network and this harness runs
-//! offline; freshness does not depend on embeddings), and `daemon start`
-//! passes `--port 0` so parallel tests never race for the default port.
 //!
 //! Baseline (trunk b474492): 0 of 6 host spawns (3 configs × 2 host working
 //! directories) answered `fresh: true`. With the host in a non-Git directory
@@ -40,16 +34,14 @@ use std::{
     process::{Command, Output, Stdio},
     sync::mpsc,
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-use aletheia_egregore::daemon::active_metadata;
 use assert_cmd::cargo::cargo_bin;
 use serde_json::{Value, json};
 
 const MCP_DOC: &str = include_str!("../../docs/cli/mcp.md");
 const RESPONSE_TIMEOUT: Duration = Duration::from_mins(1);
-const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn git(repo: &Path, args: &[&str]) {
     let output = Command::new("git")
@@ -237,20 +229,6 @@ fn freshness_from_host(command: &str, args: &[String], host_cwd: &Path) -> Value
     payload["freshness"].clone()
 }
 
-fn wait_for_daemon(store: &Path, up: bool) {
-    let started = Instant::now();
-    while started.elapsed() < DAEMON_START_TIMEOUT {
-        if active_metadata(store).unwrap_or(None).is_some() == up {
-            return;
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    assert!(
-        !up,
-        "daemon did not publish metadata within {DAEMON_START_TIMEOUT:?}"
-    );
-}
-
 #[test]
 fn every_documented_registration_reports_a_fresh_store_from_the_host_cwd() {
     let temp = tempfile::tempdir().expect("temp dir should be created");
@@ -267,16 +245,8 @@ fn every_documented_registration_reports_a_fresh_store_from_the_host_cwd() {
     run(
         "1 (README §3)",
         &repo,
-        &["init", ".", "--data-dir", ".egregore", "--no-embed"],
+        &["init", ".", "--data-dir", ".egregore"],
     );
-    let store_arg = store.to_str().expect("utf-8 path");
-    run(
-        "2 (mcp.md step 2)",
-        &repo,
-        &["daemon", "start", "--data-dir", store_arg, "--port", "0"],
-    );
-    wait_for_daemon(&store, true);
-
     let configs = [
         ("Claude Code", json_server("Claude Code")),
         ("Codex CLI", toml_server("Codex CLI")),
@@ -292,7 +262,7 @@ fn every_documented_registration_reports_a_fresh_store_from_the_host_cwd() {
             let freshness = freshness_from_host(&command, &args, host_cwd);
             let fresh = freshness["fresh"] == true;
             eprintln!(
-                "onramp step 3-4 ({host}, host cwd {}): eg {} -> fresh={fresh} ({})",
+                "onramp step 2 ({host}, host cwd {}): eg {} -> fresh={fresh} ({})",
                 host_cwd.display(),
                 args.join(" "),
                 freshness["message"]
@@ -302,11 +272,6 @@ fn every_documented_registration_reports_a_fresh_store_from_the_host_cwd() {
             }
         }
     }
-
-    let _ = Command::new(cargo_bin("egregore"))
-        .args(["daemon", "stop", "--data-dir", store_arg])
-        .output();
-    wait_for_daemon(&store, false);
 
     eprintln!(
         "onramp result: {}/{spawns} documented host spawns answered fresh",

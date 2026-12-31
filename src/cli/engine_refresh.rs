@@ -35,11 +35,11 @@ pub(super) fn refresh(options: &RefreshOptions) -> Result<RefreshReport> {
         "a store of the new kind never keeps a secret in the source, so it takes no raw literals"
     );
     #[cfg(feature = "embeddings")]
-    anyhow::ensure!(
-        !options.embed,
-        "--embed is for a store of the old layout: see docs/schema/lanes.md"
-    );
+    if options.embed {
+        eprintln!("--embed has no effect here: a search by meaning makes its own vectors");
+    }
     let name = config.and_then(|config| config.repo_id_override.as_deref());
+    let name = options.repo_id_override.as_deref().or(name);
     let repository = Repository::of(root, name);
     let store = open_store(data_dir)?;
     let mut extractor = Extractor::new(&store, repository);
@@ -118,16 +118,16 @@ fn history(
         return Ok(HistoryCatchUpReport::not_requested());
     }
     let SnapshotHead::Commit { sha } = head else {
-        return Ok(HistoryCatchUpReport::of(HISTORY_NONE, None, 0));
+        return Ok(HistoryCatchUpReport::of(HISTORY_NONE, None, 0, 0));
     };
     let known = extractor.has_commit(sha)?;
     // The store has the commit with the edits of the working tree, and the
     // scan that follows compares with those.
     if known && edited {
-        return Ok(HistoryCatchUpReport::of(HISTORY_CURRENT, Some(sha), 0));
+        return Ok(HistoryCatchUpReport::of(HISTORY_CURRENT, Some(sha), 0, 0));
     }
     let done = extractor
-        .replay(&options.repo_path, None, |_| true)
+        .replay(&options.repo_path, options.newest, |_| true)
         .with_context(|| {
             let root = options.repo_path.display();
             format!("failed to read the history of {root}")
@@ -138,7 +138,13 @@ fn history(
         (_, true) => HISTORY_BOOTSTRAPPED,
         (_, false) => HISTORY_ADVANCED,
     };
-    Ok(HistoryCatchUpReport::of(status, Some(sha), done.written))
+    let records = crate::engine::service::versions(&done.receipt);
+    Ok(HistoryCatchUpReport::of(
+        status,
+        Some(sha),
+        done.written,
+        records,
+    ))
 }
 
 const fn add(to: &mut Receipt, other: &Receipt) {

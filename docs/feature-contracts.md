@@ -94,8 +94,7 @@ store is created — and records provider `huggingface`/`local`, the resolved id
 (`local/<slug>` for a directory), and the BLAKE3 of its weights. Before the fix
 every write recorded the built-in scheme under any name, so querying a store with
 the exact non-default model that built it refused with exit 10; such a store is
-rewritten in place by `eg re-embed --model <it>`. `eg init`'s pre-scan name
-checks compare the canonical `reembed::canonical_model_name`, not the raw spec.) `--daemon`
+rewritten in place by `eg re-embed --model <it>`.) `--daemon`
 applies the same gate (#59/#53). Read the indexed identity with `eg inspect --data-dir` (new
 `semantic_index` block: `index_present`, `index_status`, `index_artifacts`,
 `index_dimensions`, `identity_recorded`, `indexed_models`). See
@@ -455,7 +454,7 @@ the store, so `eg inspect --data-dir` never reports stale
 `scan-history` re-extracts the whole tree at every commit. Neither producing nor
 ingesting its output loads it whole any more: replay streams commit by commit through
 a disk-backed external sort (`docs/cli/scan-history.md`), and an embedded ingest without `--embed`
-(including `eg init`'s history batch) streams the file in 20,000-record chunks with the
+streams the file in 20,000-record chunks with the
 same writes and summary as a whole-batch ingest (`docs/cli/ingest.md`). Graphs out of
 canonical ID order, or carrying checked evidence citations, keep the whole-batch path.
 The daemon adapter streams an eligible graph too, as requests of at most 20,000 records
@@ -498,16 +497,15 @@ routing limit.
 
 ### Code history as versions (ADR 0025)
 
-`eg ingest --history-versions` and `eg init --history-versions` store a `scan-history`
-replay as AletheiaDB versions: one node or edge per record and line of first parents,
+`eg ingest --history-versions` stores a `scan-history` replay as AletheiaDB versions: one node or edge per record and line of first parents,
 one version per change, valid from the commit. A line that rests on another commit is a
 namespace and stores only what differs. Deleted is a version with `deleted: true`.
 
 Contract: `read_all_records_physical` gives the records of the ingested delta stream, so
 every reader answers as over a store of copies. Pinned by
 `src/adapters/aletheiadb/versions/tests.rs` (branched and random repositories, growth,
-cut-off ingests, past views) and `tests/integration/history_versions.rs` (lanes, `init`,
-`refresh`, `export`, `repair`). The placement model is specified and tested against a
+cut-off ingests, past views) and `tests/integration/history_versions.rs` (lanes, `refresh`,
+`export`, `repair`). The placement model is specified and tested against a
 whole-state model in `src/history_lines.rs`. A store has one layout for good; what the
 layout does not take is refused with `history_versions_refused` (exit 1), never stored in
 part as copies. A query lane reads only the versions that its view shows
@@ -3384,14 +3382,16 @@ pull-only, per-named-repo — no polling, no webhooks. See
 
 ### Auto-refresh: history catch-up and `eg refresh --watch` (ADR 0012)
 
+The catch-up below is that of a store of the old layout. In a new one, a refresh writes the
+commits that the store does not have (`docs/schema/lanes.md`).
+
 `eg refresh` appends the commits since the store's `HistoryReplayTip` to the
 history after refreshing the tree, resuming from `<data-dir>/history-frontier.jsonl`
-(kept by a full-history `eg init` and by each catch-up) and ingesting only the
+(kept by each catch-up) and ingesting only the
 lines the frontier lacks. The report's `history.status` is a stable code:
 `advanced`, `bootstrapped`, `current`, `no_history`, `bounded_history`
 (a windowed store behind `HEAD`; `message` names the `eg init` remedy, #676), `diverged`,
-`skipped_encrypted_store`, `not_requested`, `head_unchanged`, `failed`. A
-caught-up store converges with a fresh `eg init` (`already_current`, exit 3).
+`skipped_encrypted_store`, `not_requested`, `head_unchanged`, `failed`.
 A tip that is not an ancestor of `HEAD` is `diverged`, never a silent full
 replay. `--no-history` keeps the tree-only refresh. `failed` exits 1 after the
 tree refresh is written.
@@ -3412,17 +3412,13 @@ that refresh only. Ctrl-C/SIGTERM stop after the refresh in progress. Exit 2:
 `watch_requires_repository_root` (a subdirectory scan walks untracked files
 the tracked-only probe cannot see).
 On a dirty tree, a refresh whose catch-up wrote history (or a cold refresh),
-and `eg init`, replay the HEAD commit alone (`incremental::replay_head_state`,
-bounded to one commit) and tombstone every HEAD record of a tree-shaped
+replays the HEAD commit alone (`incremental::replay_head_state`,
+bounded to one commit) and tombstones every HEAD record of a tree-shaped
 kind (`NodeKind::is_working_tree_scan_kind`, exhaustive) that the working
 tree no longer produces: a symbol a commit added and an uncommitted edit
 removed answers `status: deleted`, not live (`head_stale_retired_records`;
 `incremental::head_stale_tombstones`). History-only records and the
 `Repository` node are never retired; commit-pinned reads are unchanged.
-A repeated `eg init` tombstones the live working-tree records its scan no
-longer produces (`incremental::live_working_tree_ids` /
-`stale_working_tree_tombstones`, the cold-refresh rule) and deletes the data
-directory's file cache, so renamed code is never answered as live (#676).
 In the embedded store only a later current-state write supersedes a tombstone;
 a commit observation of the same ID does not, so replaying history after a
 deletion never revives a deleted edge, and a stored observation of a retired

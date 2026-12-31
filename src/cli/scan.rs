@@ -617,6 +617,10 @@ pub(crate) struct RefreshOptions {
     pub(crate) raw_literals: bool,
     /// Catch the store's history up to `HEAD` (off with `--no-history`).
     pub(crate) history: bool,
+    /// The most commits of the main line that a first read of the history takes.
+    pub(crate) newest: Option<usize>,
+    /// The identity of the repository, before that of `egregore.toml`.
+    pub(crate) repo_id_override: Option<String>,
 }
 
 /// Handles `eg refresh <repo_path> --data-dir <dir> [--cache <path>] [--format json|text]`.
@@ -658,7 +662,7 @@ pub(crate) fn scan_refresh_cmd(options: &RefreshOptions, format: OutputFormat) -
 #[cfg(feature = "embedded-aletheiadb")]
 #[allow(clippy::too_many_lines)]
 pub(crate) fn refresh_once(options: &RefreshOptions) -> Result<RefreshReport> {
-    if engine_write::is_new(&options.data_dir) {
+    if options.data_dir.exists() && engine_write::is_or_becomes_new(&options.data_dir) {
         return engine_refresh::refresh(options);
     }
     let repo_path = options.repo_path.as_path();
