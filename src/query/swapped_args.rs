@@ -542,9 +542,10 @@ struct Judged {
 }
 
 /// Compares the arguments of the call at `at` with the parameters of
-/// `signature`. `None` when no two parameters can be told apart by name only,
-/// or when the call does not have as many arguments.
-fn judge(body: &BodyCalls, at: usize, signature: &Signature) -> Option<Judged> {
+/// `signature`; `siblings` are the calls of the same function. `None` when no
+/// two parameters have one type, or when the call does not have as many
+/// arguments.
+fn judge(body: &BodyCalls, at: usize, siblings: &[usize], signature: &Signature) -> Option<Judged> {
     let pairs = signature.swappable_pairs();
     let call = &body.calls[at];
     let arguments = signature.arguments(call)?;
@@ -589,13 +590,12 @@ fn judge(body: &BodyCalls, at: usize, signature: &Signature) -> Option<Judged> {
             parameter_type: None,
         });
     };
-    let in_other_order = |other: &WrittenCall| {
-        other.name == call.name
-            && signature
-                .arguments(other)
-                .is_some_and(|other| other[i] == arguments[j] && other[j] == arguments[i])
+    let in_other_order = |other: &usize| {
+        signature
+            .arguments(&body.calls[*other])
+            .is_some_and(|other| other[i] == arguments[j] && other[j] == arguments[i])
     };
-    let explained_by = if body.calls.iter().any(in_other_order) {
+    let explained_by = if siblings.iter().any(in_other_order) {
         Some(Explanation::BothOrders)
     } else if call.closure.as_deref().is_some_and(|parameters| {
         let [first, second] = parameters else {
@@ -692,9 +692,18 @@ impl<'a> Reader<'_, 'a> {
                 continue;
             };
             let bindings = self.lane.bind(id, &body, name, calls, named);
+            let mut calls_to: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+            for (at, binding) in calls.iter().zip(&bindings) {
+                if let Binding::To(bound) = binding {
+                    calls_to.entry(bound.edge.target).or_default().push(*at);
+                }
+            }
             for (at, binding) in calls.iter().zip(bindings) {
                 match binding {
-                    Binding::To(bound) => self.read_call(id, &body, *at, named, bound),
+                    Binding::To(bound) => {
+                        let siblings = &calls_to[bound.edge.target];
+                        self.read_call(id, &body, (*at, siblings), named, bound);
+                    }
                     Binding::Unproven => self.coverage.unproven_call_count += 1,
                     Binding::Ambiguous => self.coverage.ambiguous_call_count += 1,
                 }
@@ -702,12 +711,13 @@ impl<'a> Reader<'_, 'a> {
         }
     }
 
-    /// Judges one call and adds its row, or counts why it has none.
+    /// Judges the call at `at`, one of the `siblings` that go to the same
+    /// function, and adds its row, or counts why it has none.
     fn read_call(
         &mut self,
         id: &'a str,
         body: &BodyCalls,
-        at: usize,
+        (at, siblings): (usize, &[usize]),
         named: &NamedEdges<'a>,
         bound: Bound<'a>,
     ) {
@@ -718,7 +728,7 @@ impl<'a> Reader<'_, 'a> {
             return;
         }
         let signature = &self.lane.signatures[target];
-        let Some(mut judged) = judge(body, at, signature) else {
+        let Some(mut judged) = judge(body, at, siblings, signature) else {
             return;
         };
         let function = &self.lane.functions[id];

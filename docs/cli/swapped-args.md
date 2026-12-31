@@ -55,7 +55,7 @@ Some swaps are explained by the code itself. They are counted in
 
 | `explained_by` | When |
 | --- | --- |
-| `both_orders` | the same function also makes the call the other way round, as in `subset(a, b) \|\| subset(b, a)` |
+| `both_orders` | the same function also calls the same callee the other way round, as in `subset(a, b) \|\| subset(b, a)` |
 | `reversing_closure` | the closure around the call takes the two in the other order, as in `sort_by(\|a, b\| compare(b, a))` |
 | `named_reversal` | the function that calls or is called has a word such as `reverse`, `swap`, `inverse`, `transpose` or `symmetry` in its name |
 

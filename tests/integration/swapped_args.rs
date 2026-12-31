@@ -232,6 +232,14 @@ fn a_swap_that_the_code_explains_says_so() {
 }
 
 #[test]
+fn a_call_of_another_function_of_that_name_explains_nothing() {
+    let source = "pub mod a { pub fn copy(src: u8, dst: u8) {} }\n\
+         pub mod b { pub fn copy(src: u8, dst: u8) {} }\n\
+         pub fn f(src: u8, dst: u8) { a::copy(src, dst);\n b::copy(dst, src); }\n";
+    assert_eq!(lines(source), ["f:4 swapped/exact dst>src src>dst"]);
+}
+
+#[test]
 fn a_closure_with_other_parameters_explains_nothing() {
     let source = "pub fn below(low: u8, high: u8) -> bool { low < high }\n\
          pub fn f(low: u8, high: u8) { run(|n, m| below(high, low)); run(|high, low| below(high, low)); }\n\
