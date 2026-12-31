@@ -709,35 +709,8 @@ fn find_session_cookie(value: &str) -> Option<usize> {
 }
 
 fn find_api_token(value: &str) -> Option<usize> {
-    // Well-known API token prefixes
-    const PREFIXES: &[&str] = &[
-        "sk-",         // OpenAI and compatible providers
-        "sk_",         // Stripe live/test secret keys
-        "rk_",         // Stripe live/test restricted keys
-        "ghp_",        // GitHub personal access token (classic)
-        "ghs_",        // GitHub server-to-server token
-        "github_pat_", // GitHub fine-grained PAT
-        "glpat-",      // GitLab personal access token
-        "xoxb-",       // Slack bot token
-        "xoxp-",       // Slack user token
-    ];
-    for prefix in PREFIXES {
-        let mut search_from = 0_usize;
-        while let Some(rel) = value[search_from..].find(prefix) {
-            let abs = search_from + rel;
-            let after = &value[abs + prefix.len()..];
-            let len = after
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-                .count();
-            if len >= 20 {
-                return Some(abs);
-            }
-            search_from = abs + prefix.len();
-            if search_from >= value.len() {
-                break;
-            }
-        }
+    if let Some((start, _)) = find_api_prefix_span(value) {
+        return Some(start);
     }
     // Bearer token (HTTP Authorization header) — matched case-insensitively.
     // Scan ALL occurrences so a short example ("Bearer test") does not shadow
@@ -1265,40 +1238,83 @@ fn find_api_token_span_gated(value: &str, anchors: u16) -> Option<(usize, usize)
     earliest_whole(found).map(|(_, start, len)| (start, len))
 }
 
-/// The earliest well-known API token prefix followed by at least 20 token bytes.
+/// Well-known API token prefixes.
+const API_TOKEN_PREFIXES: &[&str] = &[
+    "sk-",         // OpenAI and compatible providers
+    "sk_",         // Stripe live/test secret keys
+    "rk_",         // Stripe live/test restricted keys
+    "ghp_",        // GitHub personal access token (classic)
+    "ghs_",        // GitHub server-to-server token
+    "github_pat_", // GitHub fine-grained PAT
+    "glpat-",      // GitLab personal access token
+    "xoxb-",       // Slack bot token
+    "xoxp-",       // Slack user token
+];
+
+/// The shortest run of token bytes after a prefix that counts as a token.
+const MIN_TOKEN_BYTES: usize = 20;
+
+/// The earliest well-known API token prefix followed by at least
+/// [`MIN_TOKEN_BYTES`] token bytes, unless it is part of a name
+/// ([`is_name_of_words`]).
 fn find_api_prefix_span(value: &str) -> Option<(usize, usize)> {
-    const PREFIXES: &[&str] = &[
-        "sk-",
-        "sk_",
-        "rk_",
-        "ghp_",
-        "ghs_",
-        "github_pat_",
-        "glpat-",
-        "xoxb-",
-        "xoxp-",
-    ];
     let mut best = None;
-    for prefix in PREFIXES {
+    for prefix in API_TOKEN_PREFIXES {
         let mut search_from = 0_usize;
         while let Some(rel) = value[search_from..].find(prefix) {
             let abs = search_from + rel;
             let after = &value[abs + prefix.len()..];
             let len = after
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
                 .count();
-            if len >= 20 {
+            if len >= MIN_TOKEN_BYTES && !is_name_of_words(&value[..abs], &after[..len]) {
                 keep_earlier(&mut best, (abs, prefix.len() + len));
                 break;
             }
             search_from = abs + prefix.len();
-            if search_from >= value.len() {
-                break;
-            }
         }
     }
     best
+}
+
+/// Whether a token prefix is only the end of a word in a name, as in
+/// `task_priority_queue_store`, `network_request_timeout` or `risk-based-review`.
+///
+/// Two things must hold, and in doubt the answer is no, so the text is masked:
+///
+/// - `before` ends in a lowercase letter that belongs to a word. In JSON text
+///   the `n` of a `\n` escape does not;
+/// - `tail`, the token bytes after the prefix, is all words ([`is_word`]). A
+///   generated key is not, also when it stands directly after a word.
+fn is_name_of_words(before: &str, tail: &str) -> bool {
+    let after_a_word = match before.as_bytes() {
+        [] | [.., b'\\', _] => false,
+        [.., last] => last.is_ascii_lowercase(),
+    };
+    after_a_word && tail.split(['_', '-', '.']).all(is_word)
+}
+
+/// Whether `part` of a name is a word: `queue`, `utf8`, `MAIN`, `2026`,
+/// `EventId`, or nothing (`a__b`). Digits stand at the end only, each capital of
+/// a mixed-case word starts a new one, and no word reaches
+/// [`MIN_TOKEN_BYTES`]. Random text breaks one of these within a few bytes.
+fn is_word(part: &str) -> bool {
+    let letters = part.trim_end_matches(|c: char| c.is_ascii_digit());
+    if part.len() - letters.len() >= MIN_TOKEN_BYTES {
+        return false;
+    }
+    if letters.bytes().all(|b| b.is_ascii_uppercase()) {
+        return letters.len() < MIN_TOKEN_BYTES;
+    }
+    letters
+        .split(|c: char| c.is_ascii_uppercase())
+        .enumerate()
+        .all(|(index, rest)| {
+            (index == 0 || !rest.is_empty())
+                && rest.len() < MIN_TOKEN_BYTES
+                && rest.bytes().all(|b| b.is_ascii_lowercase())
+        })
 }
 
 /// The earliest `bearer ` (any ASCII case) followed by at least 20 token bytes.
@@ -2829,7 +2845,7 @@ mod secret_anchor_gate_tests {
         ANCHOR_DATABASE_URL, ANCHOR_EMAIL, ANCHOR_ENV, ANCHOR_SESSION, ANCHOR_SSH, ANCHOR_WEBHOOK,
         CREDENTIAL_QUERY_KEYS, detect_secret, detect_secret_span, detect_secret_span_ungated,
         detect_secret_ungated, find_url_user_info_span, is_username_byte, redact_code_text,
-        redact_secret_spans, secret_anchors,
+        redact_secret_spans, redact_value, secret_anchors,
     };
 
     /// Fragments that build texts near every detector's edge: each anchor,
@@ -3082,6 +3098,62 @@ mod secret_anchor_gate_tests {
             assert_ne!(redacted, text, "{text:?}");
             assert!(counts.values().sum::<usize>() >= 1, "{text:?}");
         }
+    }
+
+    /// Names of ordinary code. Each one holds `sk_`, `rk_` or `sk-` at the end
+    /// of a word, and at least 20 token characters after it.
+    #[test]
+    fn a_word_that_ends_like_a_key_prefix_is_not_an_api_token() {
+        for text in [
+            "task_priority_queue_store",
+            "crate::task_render_control_chars::tests",
+            "tests/integration/task_render_control_chars.rs",
+            "network_request_timeout_is_reported",
+            "a_benchmark_reports_utf8_and_sha256_rates",
+            "see docs/risk-based-review-checklist-2026.md",
+            "fork_event.ForkSessionStartEvent.event_id",
+            "test_task_sets_main_name_MP_MAIN_FILE",
+            "disk__usage__of__every__volume",
+        ] {
+            assert_eq!(detect_secret(text), None, "{text:?}");
+            assert_eq!(detect_secret_span(text), None, "{text:?}");
+            assert_eq!(redact_value(text), text);
+            assert_eq!(redact_secret_spans(text), (text.to_owned(), 0));
+        }
+    }
+
+    /// A key stays a secret after a word, after an escape, and behind a name in
+    /// the same run of token characters. The keys are generated in the shapes
+    /// that providers issue.
+    #[test]
+    fn a_key_after_a_word_is_still_an_api_token() {
+        const BASE62: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        const HEX: &[u8] = b"0123456789abcdef";
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        for _ in 0..5_000 {
+            for (prefix, alphabet, len) in [
+                ("sk_live_", BASE62, 24),
+                ("rk_test_", BASE62, 24),
+                ("sk-proj-", BASE62, 48),
+                ("sk-", BASE62, 48),
+                ("sk_", HEX, 32),
+            ] {
+                let mut key = prefix.to_owned();
+                for _ in 0..len {
+                    let pick = usize::try_from(next(&mut state) >> 8).unwrap_or(0) % alphabet.len();
+                    key.push(char::from(alphabet[pick]));
+                }
+                for before in ["", "key: ", "my", "\\n", "task_", "task_priority_queue_"] {
+                    let text = format!("{before}{key} rest");
+                    assert!(detect_secret(&text).is_some(), "{text:?}");
+                    let (masked, _) = redact_secret_spans(&text);
+                    assert!(!masked.contains(&key[prefix.len()..]), "{text:?}");
+                }
+            }
+        }
+        // An escape is not a word, so a key of plain words after it is masked.
+        let plain = r#"{"text":"a\nsk-correct-horse-battery-staple"}"#;
+        assert!(detect_secret(plain).is_some(), "{plain:?}");
     }
 
     /// A login in a URL is masked whole for each password a URL can hold, and
