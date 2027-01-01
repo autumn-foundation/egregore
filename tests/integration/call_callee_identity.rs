@@ -2362,6 +2362,33 @@ fn receiver_typed_by_an_alias_within_one_file() {
     assert_eq!(scan.call("missing", "B::only"), None);
 }
 
+/// `impl Show for Plain {}` is an impl for the type behind the alias, so its
+/// trait default is in reach under each name of the type.
+#[test]
+fn trait_default_implemented_for_an_alias_is_found() {
+    let scan = scan(&[
+        ("src/lib.rs", "pub mod buffer;\npub mod user;\n"),
+        (
+            "src/buffer.rs",
+            "pub trait Show {\n    fn show(&self) {}\n}\npub trait Hide {\n    fn hide(&self) {}\n}\npub struct Buffer;\npub type Plain = Buffer;\npub type Chain = Plain;\nimpl Show for Plain {}\nimpl Hide for Buffer {}\n",
+        ),
+        (
+            "src/user.rs",
+            "use crate::buffer::{Buffer, Chain, Hide, Plain, Show};\n\npub fn alias(x: Plain) {\n    x.show();\n    x.hide();\n}\npub fn chain(x: &Chain) {\n    x.show();\n    x.hide();\n}\npub fn real(x: &Buffer) {\n    x.show();\n    x.hide();\n}\n",
+        ),
+    ]);
+    for caller in ["alias", "chain", "real"] {
+        let caller = format!("user::{caller}");
+        for callee in ["buffer::show", "buffer::hide"] {
+            assert_eq!(
+                scan.call(&caller, callee),
+                Some("resolved"),
+                "{caller} {callee}"
+            );
+        }
+    }
+}
+
 /// A method call never dereferences a raw pointer: `x.is_null()` is the
 /// pointer's own method, also behind a type alias.
 #[test]

@@ -445,6 +445,34 @@ impl<'facts> DefinitionIndex<'facts> {
         AliasedReceiver::Undecided
     }
 
+    /// The simple name of the type that `alias` stands for, when it is one type
+    /// of the alias's own crate and the only one of its name there.
+    pub(super) fn type_behind_alias(&self, alias: &super::ImplTargetFact) -> Option<String> {
+        let written = TypeIdentity::Local {
+            crate_root: alias.crate_root.clone(),
+            qualified_name: alias.qualified_name.clone(),
+            is_alias: true,
+        };
+        let AliasedReceiver::Type {
+            owner:
+                TypeIdentity::Local {
+                    crate_root,
+                    qualified_name,
+                    ..
+                },
+            ..
+        } = self.follow_alias(written, None)
+        else {
+            return None;
+        };
+        let leaf = qualified_leaf(&qualified_name);
+        (crate_root == alias.crate_root
+            && !self
+                .impl_index
+                .bare_simple_name_is_ambiguous(&crate_root, leaf))
+        .then(|| leaf.to_owned())
+    }
+
     /// Whether `candidate` is the only method that a receiver behind a type
     /// alias can mean; the rules are those of [`Self::owner_pins_callee`].
     pub(super) fn alias_pins_callee(

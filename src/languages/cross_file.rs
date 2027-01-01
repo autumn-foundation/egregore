@@ -3303,6 +3303,20 @@ fn construct_links(
     files
 }
 
+/// The [`crate_root_id`] of every file that holds a definition.
+fn crate_roots_by_path(facts_by_file: &BTreeMap<String, FileFacts>) -> BTreeMap<&str, String> {
+    let mut path_crate_roots: BTreeMap<&str, String> = BTreeMap::new();
+    for facts in facts_by_file.values() {
+        for definition in &facts.definitions {
+            let path = definition.repo_relative_path.as_str();
+            if !path_crate_roots.contains_key(path) {
+                path_crate_roots.insert(path, crate_root_id(path));
+            }
+        }
+    }
+    path_crate_roots
+}
+
 /// Builds the workspace crate-name → library-crate-root registry (issue #440)
 /// shared by the CALLS and CONSTRUCTS resolution passes: every crate directory
 /// the scanned file set reveals contributes its inferred name → library root
@@ -4451,6 +4465,7 @@ impl<'facts> DefinitionIndex<'facts> {
         // (a MISS, never a WRONG edge).
         let impl_index = ImplTargetIndex::build(facts_by_file);
         let mut implemented: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+        let mut implemented_for_aliases: Vec<(&ImplTargetFact, String)> = Vec::new();
         for facts in facts_by_file.values() {
             for relation in &facts.impl_trait_relations {
                 // Same-simple-name-type guard (issue #414): `impl_type` is a BARE
@@ -4508,21 +4523,14 @@ impl<'facts> DefinitionIndex<'facts> {
                         .entry((relation.crate_root.clone(), relation.impl_type.clone()))
                         .or_default()
                         .insert(target.qualified_name.clone());
+                    if type_def.alias_of.is_some() {
+                        implemented_for_aliases.push((type_def, target.qualified_name.clone()));
+                    }
                 }
             }
         }
 
-        let mut path_crate_roots: BTreeMap<&str, String> = BTreeMap::new();
-        for facts in facts_by_file.values() {
-            for definition in &facts.definitions {
-                let path = definition.repo_relative_path.as_str();
-                if !path_crate_roots.contains_key(path) {
-                    path_crate_roots.insert(path, crate_root_id(path));
-                }
-            }
-        }
-
-        Self {
+        let mut index = Self {
             imports_by_name: callee_owner::imports_by_name(facts_by_file, &aux_helper_roots),
             by_simple_name,
             block_locals_by_name,
@@ -4530,8 +4538,24 @@ impl<'facts> DefinitionIndex<'facts> {
             crate_name_roots,
             impl_index,
             aux_helper_roots,
-            path_crate_roots,
+            path_crate_roots: crate_roots_by_path(facts_by_file),
             track_reads: false,
+        };
+        index.implement_behind_aliases(implemented_for_aliases);
+        index
+    }
+
+    /// Notes each trait implemented for a type alias on the type behind it too:
+    /// `impl Show for Plain {}` with `type Plain = Buffer;` is an impl for
+    /// `Buffer`, and a receiver behind an alias is looked up as `Buffer`.
+    fn implement_behind_aliases(&mut self, implemented: Vec<(&ImplTargetFact, String)>) {
+        for (alias, trait_name) in implemented {
+            if let Some(real) = self.type_behind_alias(alias) {
+                self.implemented
+                    .entry((alias.crate_root.clone(), real))
+                    .or_default()
+                    .insert(trait_name);
+            }
         }
     }
 
