@@ -48,6 +48,8 @@ store open all the time, so its code feed does this work there.
 }
 ```
 
+- `moved_from` is there only when the repository got another identity: the names that it had in
+  the store before ([below](#a-repository-with-a-new-identity)).
 - `rebuilt_files` are new or changed, `reused_files` are as they were, `tombstoned_files` are
   gone.
 - `ingest_attempted` is the count of versions that the run wrote. A run without a change writes
@@ -72,6 +74,30 @@ Two runs on the same store and tree give the same lists.
 The history goes on from the commits that the store has, also after a change of the branch or a
 force push. A store that began with the newest commits only does not get older ones later: make
 a new store for those. The run reads Git objects and the working tree, and changes neither.
+
+## A repository with a new identity
+
+A repository without a remote is known by its first commit, and before that by its path
+([repository-identity.md](../schema/repository-identity.md)). After `git remote add` or the
+first commit, each of its records has another ID. The next refresh then moves the repository:
+
+1. It writes the code and the commits under the new identity, as far back as the store had them.
+   It does that also with `--no-history`, because the old commits go.
+2. Claims and other reports about the code are about the same code in the new one. The logs and
+   spans come too.
+3. The old copy is removed. Its code is no longer live, and no name matches twice.
+
+It says so on stderr, and in `moved_from`. A move that stops half way goes on with the next
+refresh. A store that has both copies from an earlier `eg` gets one again in the same way.
+
+- A claim about code that no commit of `HEAD` and no file has, such as an edit that was never
+  committed, stays in the store and keeps its old record ID.
+- An error whose text is longer than the 200 characters that its record shows gets an ID of its
+  own. The same error in a later log is then a second signature.
+- When the store has the earlier identity and its commit is not in this clone, it can be another
+  repository with the same first commit. Then nothing moves, and a note on stderr names it.
+  `eg forget-repo` removes it.
+- A changed or removed remote moves nothing.
 
 ## Uncommitted edits
 

@@ -4,6 +4,8 @@
 //! cache and no frontier. The new commits go first, and then what the working
 //! tree has besides them.
 
+use std::path::Path;
+
 use anyhow::{Context, Result};
 use serde::Serialize;
 
@@ -12,11 +14,15 @@ use super::config::note_scan_scope;
 use super::engine_write::open_store;
 use super::freshness_cmd::store_exclusions_including_egregore;
 use super::scan::{RefreshOptions, RefreshReport};
-use crate::engine::extract::{Extractor, Repository};
-use crate::engine::store::{Receipt, ValidTime};
+use crate::engine::extract::{Extractor, Former, Repository, former};
+use crate::engine::moved::move_repository;
+use crate::engine::store::{Receipt, Store, ValidTime};
 use crate::freshness;
-use crate::identity::{working_tree_has_edits, working_tree_snapshot_excluding};
-use crate::ir::{SnapshotHead, SourceSnapshotPayload};
+use crate::identity::{
+    RepositoryIdentity, compute_repository_identity, former_identities, working_tree_has_edits,
+    working_tree_snapshot_excluding,
+};
+use crate::ir::{IdentitySource, SnapshotHead, SourceSnapshotPayload};
 
 /// `--no-history` was passed.
 const HISTORY_NOT_REQUESTED: &str = "not_requested";
@@ -62,6 +68,74 @@ impl HistoryCatchUpReport {
     }
 }
 
+/// The copies of this repository that the store has under identities from before
+/// it got a remote or its first commit. Nothing would write to them again, and
+/// their code would stay live for good.
+#[derive(Default)]
+struct Formers(Vec<(Repository, Former)>);
+
+impl Formers {
+    fn find(store: &Store, root: &Path, now: &RepositoryIdentity) -> Result<Self> {
+        let mut found = Vec::new();
+        for identity in former_identities(root, now) {
+            // A clone whose remotes are all local paths has the first commit of
+            // the repository that it came from, and that one can still be in use.
+            let is_shared = now.payload.identity_source == IdentitySource::LocalPath
+                && identity.payload.identity_source == IdentitySource::LocalRootCommit;
+            let repository = Repository::from(identity);
+            let Some(former) = former(store, &repository, root)
+                .context("failed to look for an earlier identity of the repository")?
+            else {
+                continue;
+            };
+            if is_shared || !former.is_here {
+                let name = repository.name();
+                eprintln!(
+                    "note: the store also has {name}, which can be this repository from before \
+                     its identity changed. When no other checkout uses it, remove it with \
+                     `eg forget-repo {name}`"
+                );
+                continue;
+            }
+            found.push((repository, former));
+        }
+        Ok(Self(found))
+    }
+
+    /// The new identity gets as much of the history as the old one has. The old
+    /// one goes, so its commits must be in the new one also with `--no-history`.
+    fn adapt(&self, options: &RefreshOptions) -> RefreshOptions {
+        let mut options = options.clone();
+        let commits = self.0.iter().filter_map(|(_, former)| former.commits).max();
+        if let Some(commits) = commits {
+            options.history = true;
+            options.newest = Some(options.newest.map_or(commits, |own| own.max(commits)));
+        } else if options.newest.is_none() && self.0.iter().any(|(_, former)| former.has_head) {
+            // It was read without its history, and goes on from here.
+            options.newest = Some(1);
+        }
+        options
+    }
+
+    /// Moves what the store knows of the old copies to `to`, and removes them.
+    fn follow(self, store: &Store, to: &Repository, receipt: &mut Receipt) -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        for (from, _) in self.0 {
+            let (old, new) = (from.name(), to.name());
+            let moved = move_repository(store, &from, to)
+                .with_context(|| format!("failed to move {old} to {new}"))?;
+            add(receipt, &moved.receipt);
+            eprintln!(
+                "refresh: the identity of this repository changed: {old} is {new} now, with {} \
+                 links from reports",
+                moved.links
+            );
+            names.push(old.to_owned());
+        }
+        Ok(names)
+    }
+}
+
 /// Makes the store say what the repository says.
 pub(super) fn refresh(options: &RefreshOptions) -> Result<RefreshReport> {
     let (root, data_dir) = (options.repo_path.as_path(), options.data_dir.as_path());
@@ -82,9 +156,12 @@ pub(super) fn refresh(options: &RefreshOptions) -> Result<RefreshReport> {
     }
     let name = config.and_then(|config| config.repo_id_override.as_deref());
     let name = options.repo_id_override.as_deref().or(name);
-    let repository = Repository::of(root, name);
+    let identity = compute_repository_identity(root, name);
     let store = open_store(data_dir)?;
-    let mut extractor = Extractor::new(&store, repository);
+    let former = Formers::find(&store, root, &identity)?;
+    let options = &former.adapt(options);
+    let repository = Repository::from(identity);
+    let mut extractor = Extractor::new(&store, repository.clone());
     let before = extractor.files()?;
 
     let exclusions = store_exclusions_including_egregore(root, &[Some(data_dir)]);
@@ -107,6 +184,8 @@ pub(super) fn refresh(options: &RefreshOptions) -> Result<RefreshReport> {
             .with_context(|| format!("failed to scan repository {}", root.display()))?;
         add(&mut receipt, &report.receipt);
     }
+    // The store has all of the code under the new identity now.
+    let moved_from = former.follow(&store, &repository, &mut receipt)?;
     store.save().context("failed to save the indexes")?;
 
     let after = extractor.files()?;
@@ -142,6 +221,7 @@ pub(super) fn refresh(options: &RefreshOptions) -> Result<RefreshReport> {
             .code()
             .to_owned(),
         history,
+        moved_from,
     })
 }
 

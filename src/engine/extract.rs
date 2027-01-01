@@ -60,7 +60,7 @@ use crate::manifest_deps::{scan_dependency_records, scan_manifest_package_facts}
 use crate::redaction::RedactionTally;
 
 pub use error::ExtractError;
-pub use history::Replayed;
+pub use history::{Former, Replayed, former};
 pub use reports::{Dangling, Reported, Unlinked, find, write_reports};
 
 use parsed::Parsed;
@@ -101,6 +101,18 @@ impl Repository {
     #[must_use]
     pub fn node(&self) -> NodeRef {
         NodeRef::new(NodeLabel::Repo, self.key.as_str())
+    }
+
+    /// Its record ID, as `eg scan` gives it.
+    #[must_use]
+    pub fn record_id(&self) -> &str {
+        &self.id
+    }
+
+    /// Its name in the store.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     /// The node of a file.

@@ -518,6 +518,10 @@ pub(crate) struct RefreshReport {
     /// What the history catch-up did (auto-refresh): see
     /// `docs/cli/refresh.md#history-catch-up`.
     pub(crate) history: engine_refresh::HistoryCatchUpReport,
+    /// The names that the repository had in the store before its identity
+    /// changed. This refresh moved them to the identity of now.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) moved_from: Vec<String>,
 }
 
 /// A refresh refused before anything was written (exit 2).
@@ -647,6 +651,9 @@ pub(crate) fn print_refresh_report(
                 println!("tombstoned_file: {f}");
             }
             println!("history: {}", refresh_report.history.status);
+            for name in &refresh_report.moved_from {
+                println!("moved_from: {name}");
+            }
         }
     }
 

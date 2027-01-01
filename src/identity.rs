@@ -40,12 +40,7 @@ pub fn compute_repository_identity(
     repo_root: &Path,
     override_id: Option<&str>,
 ) -> RepositoryIdentity {
-    let basename = repo_root
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty())
-        .unwrap_or("repository")
-        .to_owned();
+    let basename = directory_name(repo_root);
 
     if let Some(override_str) = override_id {
         let id = stable_id(&["repository", "operator-override", override_str]);
@@ -94,21 +89,29 @@ pub fn compute_repository_identity(
     // Case 2: .git with commits and no remotes at all → use root commit SHA.
     // Skipped when all configured remotes are machine-local (all_local_remotes = true).
     if !all_local_remotes && let Some(root_sha) = git_root_commit_sha(repo_root) {
-        let id = stable_id(&["repository", "local-root-commit", &root_sha]);
-        let stable_basename = format!("commit-{}", root_sha.chars().take(12).collect::<String>());
-        return RepositoryIdentity {
-            id,
-            payload: RepositoryIdentityPayload {
-                identity_source: IdentitySource::LocalRootCommit,
-                remote_url: None,
-                root_commit_sha: Some(root_sha),
-                canonical_path: None,
-                basename: stable_basename,
-            },
-        };
+        return root_commit_identity(root_sha);
     }
 
     // Case 3: fallback to canonical absolute path.
+    local_path_identity(repo_root, basename)
+}
+
+fn root_commit_identity(root_sha: String) -> RepositoryIdentity {
+    let id = stable_id(&["repository", "local-root-commit", &root_sha]);
+    let stable_basename = format!("commit-{}", root_sha.chars().take(12).collect::<String>());
+    RepositoryIdentity {
+        id,
+        payload: RepositoryIdentityPayload {
+            identity_source: IdentitySource::LocalRootCommit,
+            remote_url: None,
+            root_commit_sha: Some(root_sha),
+            canonical_path: None,
+            basename: stable_basename,
+        },
+    }
+}
+
+fn local_path_identity(repo_root: &Path, basename: String) -> RepositoryIdentity {
     let canonical = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
     let canonical_str = canonical.to_string_lossy().into_owned();
     let id = stable_id(&["repository", "local-path", &canonical_str]);
@@ -122,6 +125,31 @@ pub fn compute_repository_identity(
             basename,
         },
     }
+}
+
+/// The identities that the repository at `repo_root` can have had before `now`.
+///
+/// Before it had a remote, that of its first commit counted, and before it had
+/// a commit, that of its path. An identity that somebody chose has none.
+#[must_use]
+pub fn former_identities(repo_root: &Path, now: &RepositoryIdentity) -> Vec<RepositoryIdentity> {
+    if now.payload.identity_source == IdentitySource::OperatorOverride {
+        return Vec::new();
+    }
+    let root_commit = git_root_commit_sha(repo_root).map(root_commit_identity);
+    let path = local_path_identity(repo_root, directory_name(repo_root));
+    let mut former: Vec<_> = root_commit.into_iter().chain([path]).collect();
+    former.retain(|identity| identity.id != now.id);
+    former
+}
+
+fn directory_name(repo_root: &Path) -> String {
+    repo_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("repository")
+        .to_owned()
 }
 
 /// Returns the canonicalized absolute path of `repo_root`'s git top-level,

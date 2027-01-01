@@ -29,6 +29,9 @@ pub struct View<'s> {
     links: RefCell<HashMap<(EntryId, Way), Links>>,
     /// The live repositories, by name.
     repos: Vec<Entry>,
+    /// The repositories that somebody removed, or that have another identity
+    /// now. Their deleted code can have the name of a live one.
+    removed: Vec<Entry>,
     entries: RefCell<HashMap<EntryId, Rc<Entry>>>,
     files: RefCell<HashMap<String, Rc<[Entry]>>>,
     commits: RefCell<HashMap<(ValidTime, String), Option<String>>>,
@@ -54,14 +57,15 @@ pub fn repo_name(repo: &Entry) -> &str {
 
 impl<'s> View<'s> {
     pub fn new(store: &'s Store) -> Result<Self, ToolError> {
-        let mut repos = questions::REPOS.ask(store, &[])?;
-        repos.retain(|repo| repo.live);
+        let repos = questions::REPOS.ask(store, &[])?;
+        let (mut repos, removed): (Vec<_>, Vec<_>) = repos.into_iter().partition(|repo| repo.live);
         repos.sort_by(|a, b| (repo_name(a), a.key()).cmp(&(repo_name(b), b.key())));
         Ok(Self {
             store,
             at: None,
             links: RefCell::default(),
             repos,
+            removed,
             entries: RefCell::default(),
             files: RefCell::default(),
             commits: RefCell::default(),
@@ -192,7 +196,10 @@ impl<'s> View<'s> {
             .iter()
             .filter(|repo| inside(repo, path).is_some());
         match (named.next(), named.next()) {
-            (first, None) => Ok(first),
+            (None, _) => Ok(None),
+            (first, None) if !self.removed.iter().any(|repo| inside(repo, path).is_some()) => {
+                Ok(first)
+            }
             _ => self.container(entry.id(), at),
         }
     }
