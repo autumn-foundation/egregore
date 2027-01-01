@@ -68,7 +68,7 @@ Every command is here; a test (`src/cli/doc_surface_map.rs`) fails when one is m
 | Served index | `serve` (`/mcp`, `/feed/code`, `/feed/github`, `/feed/runs`, `/feed/board`, `/feed/project`, `/feed/logs`, `/feed/status`), `mcp` | `docs/adr/0008-a-served-index.md` |
 | Verification: capture | `capture-tests`, `capture-bench`, `capture-coverage`, `capture-proof` | |
 | Verification: ask (eg query …) | `verification-coverage`, `verification-freshness`, `bench` (`query-bench.md`) | |
-| Change review | `risk`, `brief` | |
+| Change review | `risk`, `brief`, `mutants` | |
 | Audits (eg audit …) | `citations` (`citation-audit.md`), `token-cost`, `control-catalog`, `evidence-pack assemble` / `evidence-pack verify` (`evidence-pack.md`), `review-coverage`, `criteria-coverage`, `evidence-links` (`evidence-link-audit.md`), `memory-health`, `memory-evidence-health` | |
 | Quality gates of eg itself | `audit accuracy` (`accuracy.md`), `audit query-latency` (`query-latency.md`), `audit query-budget` (`query-budget.md`), `audit symbol-latency` (`symbol-latency.md`), `audit semantic-relevance` (`semantic-relevance-eval.md`), `eval-semantic` (`semantic-search-guidance.md`), `eval-memory-recall` (`semantic-memory-recall.md`), `eval-drift` (`drift-calibration.md`) | |
 | Protected artifacts | `protected capture` / `protected get` / `protected list` (`protected-artifacts.md`) | |

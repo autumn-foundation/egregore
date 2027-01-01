@@ -145,6 +145,7 @@ mod memory_health;
 mod memory_recall;
 mod memory_recall_corpus;
 mod mentions_contract;
+mod mutants;
 mod near_clones;
 mod not_a_store;
 mod onramp_bounded_history;

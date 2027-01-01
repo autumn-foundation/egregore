@@ -110,6 +110,7 @@ mod log_deltas;
 mod manifest_deps;
 mod memory;
 mod memory_audit;
+mod mutants;
 mod near_clones;
 mod orientation;
 mod origin;
@@ -273,6 +274,7 @@ pub(crate) use log_deltas::*;
 pub(crate) use manifest_deps::*;
 pub(crate) use memory::*;
 pub(crate) use memory_audit::*;
+pub(crate) use mutants::*;
 pub(crate) use near_clones::*;
 pub(crate) use orientation::*;
 pub(crate) use origin::*;
@@ -1124,6 +1126,43 @@ pub(crate) enum Commands {
         /// Graph JSONL already scanned from the base commit, to skip that scan.
         #[arg(long)]
         graph: Option<PathBuf>,
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+    },
+    /// List small breaks of a change, and write one patch to try them all.
+    ///
+    /// A test that runs a line does not always check it. To know, break the
+    /// line and see whether a test fails. This command finds the breaks
+    /// (mutants) in the Rust lines that uncommitted work adds, that a branch
+    /// adds (`--range BASE..HEAD`), or that are at a path (`--under PATH`), and
+    /// names the tests that reach each function.
+    ///
+    /// `--patch FILE` writes a change for `git apply` that holds every mutant
+    /// behind its own switch. One build then tries them all: set `EG_MUTANT` to
+    /// a number and run the tests. With the variable unset, the code does what
+    /// it did before.
+    ///
+    /// Nothing is built or run, and nothing but FILE is written. Answers are
+    /// leads, never proof. See `docs/cli/mutants.md`, which has the loop that
+    /// runs the tests.
+    Mutants {
+        /// Repository root (defaults to the current directory).
+        #[arg(default_value = ".")]
+        repo_path: PathBuf,
+        /// Break what HEAD adds since it left BASE, instead of uncommitted work.
+        #[arg(long, value_name = "BASE..HEAD", conflicts_with = "under")]
+        range: Option<String>,
+        /// Break all Rust code at or below this path of the working tree.
+        #[arg(long, value_name = "PATH")]
+        under: Option<String>,
+        /// Write the patch that holds the mutants to this file.
+        #[arg(long, value_name = "FILE")]
+        patch: Option<PathBuf>,
+        /// Leave this mutant out of the patch, for one that does not compile.
+        /// The others keep their numbers. Can be given more than once.
+        #[arg(long, value_name = "NUMBER")]
+        skip: Vec<usize>,
         /// Output format.
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
@@ -8092,6 +8131,21 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             graph,
             format,
         } => risk_cmd(&repo_path, range.as_deref(), graph.as_deref(), format),
+        Commands::Mutants {
+            repo_path,
+            range,
+            under,
+            patch,
+            skip,
+            format,
+        } => mutants_cmd(
+            &repo_path,
+            range.as_deref(),
+            under.as_deref(),
+            patch.as_deref(),
+            skip,
+            format,
+        ),
         Commands::Freshness {
             repo_path,
             graph,

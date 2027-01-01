@@ -132,6 +132,7 @@ mod memory_rules;
 #[cfg(feature = "embeddings")]
 pub mod model_cache;
 /// Order-preserving data parallelism for the history replay.
+pub(crate) mod mutants;
 pub(crate) mod parallel;
 /// Parser orchestration.
 pub mod parser;
