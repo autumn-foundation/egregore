@@ -79,7 +79,7 @@ agent-queryable.
    - Run `gh pr list --state merged --limit 10`.
    - Run `gh issue list --state open`.
    - Run `gh issue list --state closed --limit 10`.
-   - Read `README.md`, `CLAUDE.md`, `Cargo.toml`, `docs/prd/**`,
+   - Read `README.md`, `AGENTS.md`, `Cargo.toml`, `docs/prd/**`,
      `docs/adr/**`, and `docs/plans/**`.
    - Glob the source and test tree at a high level with `rg --files src tests`
      to understand surface area, but do not review implementation line by line.

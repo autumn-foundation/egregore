@@ -484,6 +484,10 @@ pub fn repeatable_node_id(
 /// gets a `References` edge. Self-references (body ID == target ID) and
 /// name-equality guard loops (name == body name) are skipped.
 ///
+/// `typed_calls` holds (body ID, simple name) pairs that the body calls with
+/// type arguments (issue #871). The heuristic does not see `load::<u8>()` or
+/// `load<number>()` as a call.
+///
 /// `suppressed_calls` holds (body ID, [`last_segment`]) pairs whose `Calls`
 /// edge is owned by a repo-wide resolution pass instead of this textual one
 /// (issue #267: trait-dispatch call pairs, same-file included — the cross-file
@@ -508,6 +512,7 @@ pub fn emit_reference_edges(
     graph: &mut Graph,
     definitions: &BTreeMap<String, String>,
     bodies: &[SymbolBody],
+    typed_calls: &BTreeSet<(String, String)>,
     suppressed_calls: &BTreeSet<(String, String)>,
     shadowed_names: &BTreeMap<String, Vec<String>>,
 ) {
@@ -530,7 +535,12 @@ pub fn emit_reference_edges(
             {
                 continue;
             }
-            if identifiers.looks_like_call(&body.text, name) {
+            let is_typed_call = || {
+                let simple_name = name.rsplit([':', '.']).next().unwrap_or(name);
+                !typed_calls.is_empty()
+                    && typed_calls.contains(&(body.id.clone(), simple_name.to_owned()))
+            };
+            if identifiers.looks_like_call(&body.text, name) || is_typed_call() {
                 // Issue #267: trait-dispatch pairs are repo-wide owned; the
                 // textual pass stays silent so it never shadows the owning
                 // pass's resolution-labeled edge with an unlabeled twin.
@@ -555,6 +565,36 @@ pub fn emit_reference_edges(
             }
         }
     }
+}
+
+/// The simple name of the callee when the call expression `node` has type
+/// arguments: `load` for `a::load::<u8>()` and `x.load<number>()`.
+#[must_use]
+pub fn call_with_type_arguments(node: Node<'_>, source: &str) -> Option<String> {
+    let mut callee = node.child_by_field_name("function")?;
+    if callee.kind() == "generic_function" {
+        callee = callee.child_by_field_name("function")?;
+    } else {
+        node.child_by_field_name("type_arguments")?;
+    }
+    let name = ["name", "field", "property"]
+        .iter()
+        .find_map(|field| callee.child_by_field_name(field))
+        .unwrap_or(callee);
+    identifier_text(name, source)
+}
+
+/// The [`call_with_type_arguments`] names in the body `node` of the symbol `id`,
+/// as `typed_calls` of [`emit_reference_edges`] holds them.
+pub fn typed_calls_in<'a>(
+    id: &'a str,
+    node: Node<'_>,
+    source: &'a str,
+) -> impl Iterator<Item = (String, String)> {
+    descendant_kinds(node, "call_expression")
+        .into_iter()
+        .filter_map(move |call| call_with_type_arguments(call, source))
+        .map(move |name| (id.to_owned(), name))
 }
 
 /// How `suppressed_calls` of [`emit_reference_edges`] names the key `name`:
@@ -1807,6 +1847,7 @@ mod tests {
                 &mut keyed,
                 &definitions,
                 &bodies,
+                &BTreeSet::new(),
                 &suppressed_calls,
                 &shadowed_names,
             );

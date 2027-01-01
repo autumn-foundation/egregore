@@ -709,35 +709,8 @@ fn find_session_cookie(value: &str) -> Option<usize> {
 }
 
 fn find_api_token(value: &str) -> Option<usize> {
-    // Well-known API token prefixes
-    const PREFIXES: &[&str] = &[
-        "sk-",         // OpenAI and compatible providers
-        "sk_",         // Stripe live/test secret keys
-        "rk_",         // Stripe live/test restricted keys
-        "ghp_",        // GitHub personal access token (classic)
-        "ghs_",        // GitHub server-to-server token
-        "github_pat_", // GitHub fine-grained PAT
-        "glpat-",      // GitLab personal access token
-        "xoxb-",       // Slack bot token
-        "xoxp-",       // Slack user token
-    ];
-    for prefix in PREFIXES {
-        let mut search_from = 0_usize;
-        while let Some(rel) = value[search_from..].find(prefix) {
-            let abs = search_from + rel;
-            let after = &value[abs + prefix.len()..];
-            let len = after
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-                .count();
-            if len >= 20 {
-                return Some(abs);
-            }
-            search_from = abs + prefix.len();
-            if search_from >= value.len() {
-                break;
-            }
-        }
+    if let Some((start, _)) = find_api_prefix_span(value) {
+        return Some(start);
     }
     // Bearer token (HTTP Authorization header) — matched case-insensitively.
     // Scan ALL occurrences so a short example ("Bearer test") does not shadow
@@ -758,7 +731,9 @@ fn find_api_token(value: &str) -> Option<usize> {
             break;
         }
     }
-    find_http_credential_span(value).map(|(start, _)| start)
+    find_http_credential_span(value)
+        .or_else(|| find_url_user_info_span(value))
+        .map(|(start, _)| start)
 }
 
 /// Keeps the earlier of the best span so far and a newly found one (ties keep `best`).
@@ -927,6 +902,47 @@ fn find_http_credential_span(value: &str) -> Option<(usize, usize)> {
         }
     }
     best
+}
+
+/// The earliest login in a URL: the `user:password` of `https://user:password@host`.
+fn find_url_user_info_span(value: &str) -> Option<(usize, usize)> {
+    let bytes = value.as_bytes();
+    memchr::memchr_iter(b':', bytes).find_map(|colon| url_user_info_at(bytes, colon))
+}
+
+/// The `(start, len)` of the login in the URL whose scheme ends before the `:`
+/// at `colon`, or `None` when that is no URL or its host has no login with a `:`.
+///
+/// Any scheme counts, so `amqps://`, `postgresql+psycopg2://` and a proxy URL
+/// need no list. The user name is masked with the password, because some hosts
+/// take the token as the user (`https://<token>:x-oauth-basic@host`). A login
+/// without a `:`, as in `ssh://git@host`, names an account and is no secret.
+///
+/// The login ends at the last `@` before the host ends, as browsers and curl
+/// read it, so an `@` in the password leaves no tail. The bytes read stop at the
+/// first `/`, so a text costs one pass however many URLs it holds. A letter
+/// outside ASCII is part of the login: people type a password as it is.
+fn url_user_info_at(bytes: &[u8], colon: usize) -> Option<(usize, usize)> {
+    // JSON text may escape each slash.
+    let start = [&b"://"[..], br":\/\/"]
+        .iter()
+        .find(|slashes| bytes[colon..].starts_with(slashes))
+        .map(|slashes| colon + slashes.len())?;
+    if colon == 0 || !bytes[colon - 1].is_ascii_alphanumeric() {
+        return None;
+    }
+    let authority = &bytes[start..];
+    let end = authority
+        .iter()
+        .position(|&byte| {
+            byte.is_ascii() && !is_http_credential_byte(byte)
+                || matches!(byte, b'/' | b'?' | b'#' | b'\\')
+        })
+        .unwrap_or(authority.len());
+    let len = memchr::memrchr(b'@', &authority[..end])?;
+    let login = &authority[..len];
+    let masked = memchr::memmem::find(login, REDACTION_MARKER.as_bytes()).is_some();
+    (login.len() > 1 && login.contains(&b':') && !masked).then_some((start, len))
 }
 
 fn find_env_secret(value: &str) -> Option<usize> {
@@ -1201,61 +1217,104 @@ fn find_api_token_span(value: &str) -> Option<(usize, usize)> {
 type SpanFinder = fn(&str) -> Option<(usize, usize)>;
 
 /// The API-token detector running only the parts whose anchor bit (see
-/// [`secret_anchors`]) is set in `anchors`; a skipped part cannot match. The
-/// parts are combined in a fixed order (prefix, bearer, HTTP credential), so
-/// the earliest match, a tie kept by the earlier part, is the same as with
-/// every part run.
+/// [`secret_anchors`]) is set in `anchors`; a skipped part cannot match, so the
+/// answer is the same as with every part run.
+///
+/// Two parts can match overlapping text: in `https://ghp_…:password@host` the
+/// user name is a token by itself. The span covers both, because the rest of a
+/// login is no longer seen without its start.
 fn find_api_token_span_gated(value: &str, anchors: u16) -> Option<(usize, usize)> {
-    let mut best = None;
-    let parts: [(u16, SpanFinder); 3] = [
+    let parts: [(u16, SpanFinder); 4] = [
         (ANCHOR_API_PREFIX, find_api_prefix_span),
         (ANCHOR_API_BEARER, find_bearer_token_span),
         (ANCHOR_API_HTTP, find_http_credential_span),
+        (ANCHOR_API_USER_INFO, find_url_user_info_span),
     ];
-    for (bit, find) in parts {
-        if anchors & bit != 0
-            && let Some(found) = find(value)
-        {
-            keep_earlier(&mut best, found);
-        }
-    }
-    best
+    let found = parts
+        .into_iter()
+        .filter(|(bit, _)| anchors & bit != 0)
+        .filter_map(|(_, find)| find(value))
+        .map(|(start, len)| (SecretClass::ApiToken, start, len));
+    earliest_whole(found).map(|(_, start, len)| (start, len))
 }
 
-/// The earliest well-known API token prefix followed by at least 20 token bytes.
+/// Well-known API token prefixes.
+const API_TOKEN_PREFIXES: &[&str] = &[
+    "sk-",         // OpenAI and compatible providers
+    "sk_",         // Stripe live/test secret keys
+    "rk_",         // Stripe live/test restricted keys
+    "ghp_",        // GitHub personal access token (classic)
+    "ghs_",        // GitHub server-to-server token
+    "github_pat_", // GitHub fine-grained PAT
+    "glpat-",      // GitLab personal access token
+    "xoxb-",       // Slack bot token
+    "xoxp-",       // Slack user token
+];
+
+/// The shortest run of token bytes after a prefix that counts as a token.
+const MIN_TOKEN_BYTES: usize = 20;
+
+/// The earliest well-known API token prefix followed by at least
+/// [`MIN_TOKEN_BYTES`] token bytes, unless it is part of a name
+/// ([`is_name_of_words`]).
 fn find_api_prefix_span(value: &str) -> Option<(usize, usize)> {
-    const PREFIXES: &[&str] = &[
-        "sk-",
-        "sk_",
-        "rk_",
-        "ghp_",
-        "ghs_",
-        "github_pat_",
-        "glpat-",
-        "xoxb-",
-        "xoxp-",
-    ];
     let mut best = None;
-    for prefix in PREFIXES {
+    for prefix in API_TOKEN_PREFIXES {
         let mut search_from = 0_usize;
         while let Some(rel) = value[search_from..].find(prefix) {
             let abs = search_from + rel;
             let after = &value[abs + prefix.len()..];
             let len = after
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
                 .count();
-            if len >= 20 {
+            if len >= MIN_TOKEN_BYTES && !is_name_of_words(&value[..abs], &after[..len]) {
                 keep_earlier(&mut best, (abs, prefix.len() + len));
                 break;
             }
             search_from = abs + prefix.len();
-            if search_from >= value.len() {
-                break;
-            }
         }
     }
     best
+}
+
+/// Whether a token prefix is only the end of a word in a name, as in
+/// `task_priority_queue_store`, `network_request_timeout` or `risk-based-review`.
+///
+/// Two things must hold, and in doubt the answer is no, so the text is masked:
+///
+/// - `before` ends in a lowercase letter that belongs to a word. In JSON text
+///   the `n` of a `\n` escape does not;
+/// - `tail`, the token bytes after the prefix, is all words ([`is_word`]). A
+///   generated key is not, also when it stands directly after a word.
+fn is_name_of_words(before: &str, tail: &str) -> bool {
+    let after_a_word = match before.as_bytes() {
+        [] | [.., b'\\', _] => false,
+        [.., last] => last.is_ascii_lowercase(),
+    };
+    after_a_word && tail.split(['_', '-', '.']).all(is_word)
+}
+
+/// Whether `part` of a name is a word: `queue`, `utf8`, `MAIN`, `2026`,
+/// `EventId`, or nothing (`a__b`). Digits stand at the end only, each capital of
+/// a mixed-case word starts a new one, and no word reaches
+/// [`MIN_TOKEN_BYTES`]. Random text breaks one of these within a few bytes.
+fn is_word(part: &str) -> bool {
+    let letters = part.trim_end_matches(|c: char| c.is_ascii_digit());
+    if part.len() - letters.len() >= MIN_TOKEN_BYTES {
+        return false;
+    }
+    if letters.bytes().all(|b| b.is_ascii_uppercase()) {
+        return letters.len() < MIN_TOKEN_BYTES;
+    }
+    letters
+        .split(|c: char| c.is_ascii_uppercase())
+        .enumerate()
+        .all(|(index, rest)| {
+            (index == 0 || !rest.is_empty())
+                && rest.len() < MIN_TOKEN_BYTES
+                && rest.bytes().all(|b| b.is_ascii_lowercase())
+        })
 }
 
 /// The earliest `bearer ` (any ASCII case) followed by at least 20 token bytes.
@@ -1548,8 +1607,10 @@ const ANCHOR_EMAIL: u16 = 1 << 6;
 const ANCHOR_ENV: u16 = 1 << 7;
 const ANCHOR_API_BEARER: u16 = 1 << 8;
 const ANCHOR_API_HTTP: u16 = 1 << 9;
-/// Any part of the API-token detector: it runs when one of its three parts can.
-const ANCHOR_API_TOKEN: u16 = ANCHOR_API_PREFIX | ANCHOR_API_BEARER | ANCHOR_API_HTTP;
+const ANCHOR_API_USER_INFO: u16 = 1 << 10;
+/// Any part of the API-token detector: it runs when one of its four parts can.
+const ANCHOR_API_TOKEN: u16 =
+    ANCHOR_API_PREFIX | ANCHOR_API_BEARER | ANCHOR_API_HTTP | ANCHOR_API_USER_INFO;
 
 /// Finds which detectors (of [`detect_secret`] and [`detect_secret_span`]) can
 /// possibly match `value`.
@@ -1574,8 +1635,10 @@ const ANCHOR_API_TOKEN: u16 = ANCHOR_API_PREFIX | ANCHOR_API_BEARER | ANCHOR_API
 ///   name (each of [`CREDENTIAL_HEADERS`] contains `api-key` or `-token`,
 ///   each of [`AUTHORIZATION_HEADERS`] contains `authorization`) or a `?`/`&`
 ///   directly followed by one of [`CREDENTIAL_QUERY_KEYS`], all in any ASCII
-///   case. A prefix such as `sk_` also ends `task_`, so the parts are gated
-///   apart: a snake-case name runs the prefix search only.
+///   case; a login in a URL (`ANCHOR_API_USER_INFO`), found in full, because
+///   every `https://` link holds the `://`. A prefix such as `sk_` also ends
+///   `task_`, so the parts are gated apart: a snake-case name runs the prefix
+///   search only.
 /// - Email: an `@` directly after a username byte (ASCII alphanumeric or one
 ///   of `._%+-`): the detector skips an `@` with an empty username, so a
 ///   decorator does not wake it.
@@ -1598,6 +1661,9 @@ fn secret_anchors(value: &str) -> u16 {
         };
     }
     for pos in memchr::memchr3_iter(b'@', b':', b'?', bytes) {
+        if bytes[pos] == b':' && url_user_info_at(bytes, pos).is_some() {
+            anchors |= ANCHOR_API_USER_INFO;
+        }
         anchors |= match bytes[pos] {
             b'@' if pos > 0 && is_username_byte(bytes[pos - 1]) => ANCHOR_EMAIL,
             b':' if bytes[pos..].starts_with(b"://")
@@ -1740,14 +1806,14 @@ fn starts_with_ignore_ascii_case(rest: &[u8], pattern: &[u8]) -> bool {
 /// skipped, which cannot change the answer: it would have returned `None`.
 #[must_use]
 pub fn detect_secret_span(value: &str) -> Option<(SecretClass, usize, usize)> {
-    earliest_whole(detector_matches(value))
+    earliest_whole(detector_matches(value).into_iter().flatten())
 }
 
 /// The earliest of `matches`, widened over each one that overlaps it.
 fn earliest_whole(
-    matches: [Option<(SecretClass, usize, usize)>; 8],
+    matches: impl Iterator<Item = (SecretClass, usize, usize)>,
 ) -> Option<(SecretClass, usize, usize)> {
-    let mut found: Vec<_> = matches.into_iter().flatten().collect();
+    let mut found: Vec<_> = matches.collect();
     // The sort is stable, so a tie stays with the higher-priority class listed
     // earlier.
     found.sort_by_key(|(_, start, _)| *start);
@@ -1811,7 +1877,7 @@ fn detector_matches(value: &str) -> [Option<(SecretClass, usize, usize)>; 8] {
 /// reference the gated version is tested against.
 #[cfg(test)]
 fn detect_secret_span_ungated(value: &str) -> Option<(SecretClass, usize, usize)> {
-    earliest_whole(detector_matches_ungated(value))
+    earliest_whole(detector_matches_ungated(value).into_iter().flatten())
 }
 
 /// [`detector_matches`] without the anchor gate.
@@ -2775,10 +2841,11 @@ mod redact_secret_spans_tests {
 #[cfg(test)]
 mod secret_anchor_gate_tests {
     use super::{
-        ANCHOR_API_BEARER, ANCHOR_API_HTTP, ANCHOR_API_PREFIX, ANCHOR_CLOUD, ANCHOR_DATABASE_URL,
-        ANCHOR_EMAIL, ANCHOR_ENV, ANCHOR_SESSION, ANCHOR_SSH, ANCHOR_WEBHOOK,
+        ANCHOR_API_BEARER, ANCHOR_API_HTTP, ANCHOR_API_PREFIX, ANCHOR_API_USER_INFO, ANCHOR_CLOUD,
+        ANCHOR_DATABASE_URL, ANCHOR_EMAIL, ANCHOR_ENV, ANCHOR_SESSION, ANCHOR_SSH, ANCHOR_WEBHOOK,
         CREDENTIAL_QUERY_KEYS, detect_secret, detect_secret_span, detect_secret_span_ungated,
-        detect_secret_ungated, is_username_byte, redact_code_text, secret_anchors,
+        detect_secret_ungated, find_url_user_info_span, is_username_byte, redact_code_text,
+        redact_secret_spans, redact_value, secret_anchors,
     };
 
     /// Fragments that build texts near every detector's edge: each anchor,
@@ -2860,6 +2927,10 @@ mod secret_anchor_gate_tests {
         // database, a decorator, a spaced assignment, a lowercase key, split
         // and mixed-case header names, and a scheme name glued to a word.
         "https://",
+        "https://u:pw@h/",
+        "https:\\/\\/u:pw@h",
+        ":pw",
+        "\\/",
         "MySQL",
         "MongoDB+SRV",
         "redis",
@@ -3015,6 +3086,7 @@ mod secret_anchor_gate_tests {
             "curl 'https://api.example/v1?client_secret=abcdefgh12345678'",
             "mail ops@example.com",
             "API_KEY=supersecretvalue",
+            "clone https://bot:hunter2@git.example.com/app",
         ] {
             assert!(detect_secret_span(text).is_some(), "{text:?}");
             assert_eq!(
@@ -3025,6 +3097,117 @@ mod secret_anchor_gate_tests {
             let (redacted, counts) = redact_code_text(text.to_owned(), "<REDACTED:secret>");
             assert_ne!(redacted, text, "{text:?}");
             assert!(counts.values().sum::<usize>() >= 1, "{text:?}");
+        }
+    }
+
+    /// Names of ordinary code. Each one holds `sk_`, `rk_` or `sk-` at the end
+    /// of a word, and at least 20 token characters after it.
+    #[test]
+    fn a_word_that_ends_like_a_key_prefix_is_not_an_api_token() {
+        for text in [
+            "task_priority_queue_store",
+            "crate::task_render_control_chars::tests",
+            "tests/integration/task_render_control_chars.rs",
+            "network_request_timeout_is_reported",
+            "a_benchmark_reports_utf8_and_sha256_rates",
+            "see docs/risk-based-review-checklist-2026.md",
+            "fork_event.ForkSessionStartEvent.event_id",
+            "test_task_sets_main_name_MP_MAIN_FILE",
+            "disk__usage__of__every__volume",
+        ] {
+            assert_eq!(detect_secret(text), None, "{text:?}");
+            assert_eq!(detect_secret_span(text), None, "{text:?}");
+            assert_eq!(redact_value(text), text);
+            assert_eq!(redact_secret_spans(text), (text.to_owned(), 0));
+        }
+    }
+
+    /// A key stays a secret after a word, after an escape, and behind a name in
+    /// the same run of token characters. The keys are generated in the shapes
+    /// that providers issue.
+    #[test]
+    fn a_key_after_a_word_is_still_an_api_token() {
+        const BASE62: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        const HEX: &[u8] = b"0123456789abcdef";
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        for _ in 0..5_000 {
+            for (prefix, alphabet, len) in [
+                ("sk_live_", BASE62, 24),
+                ("rk_test_", BASE62, 24),
+                ("sk-proj-", BASE62, 48),
+                ("sk-", BASE62, 48),
+                ("sk_", HEX, 32),
+            ] {
+                let mut key = prefix.to_owned();
+                for _ in 0..len {
+                    let pick = usize::try_from(next(&mut state) >> 8).unwrap_or(0) % alphabet.len();
+                    key.push(char::from(alphabet[pick]));
+                }
+                for before in ["", "key: ", "my", "\\n", "task_", "task_priority_queue_"] {
+                    let text = format!("{before}{key} rest");
+                    assert!(detect_secret(&text).is_some(), "{text:?}");
+                    let (masked, _) = redact_secret_spans(&text);
+                    assert!(!masked.contains(&key[prefix.len()..]), "{text:?}");
+                }
+            }
+        }
+        // An escape is not a word, so a key of plain words after it is masked.
+        let plain = r#"{"text":"a\nsk-correct-horse-battery-staple"}"#;
+        assert!(detect_secret(plain).is_some(), "{plain:?}");
+    }
+
+    /// A login in a URL is masked whole for each password a URL can hold, and
+    /// the scheme and the host stay.
+    #[test]
+    fn a_url_login_is_masked_whole_whatever_its_password() {
+        let allowed: Vec<char> = ('!'..='~')
+            .filter(|c| !"\"'`<>{}/?#\\".contains(*c))
+            .chain(['é', '«', '🔑'])
+            .collect();
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        for _ in 0..5_000 {
+            // `~` marks the password, so a tail that stays is seen.
+            let mut password = String::from("~");
+            for _ in 0..next(&mut state) % 12 {
+                let pick = usize::try_from(next(&mut state) >> 8).unwrap_or(0) % allowed.len();
+                password.push(allowed[pick]);
+            }
+            password.push('~');
+            for (scheme, slashes) in [("https", "://"), ("s3+x", "://"), ("http", ":\\/\\/")] {
+                for user in ["", "bot", "ghp_abcdefghijklmnopqrstuvwxyz0123"] {
+                    let text = format!("go {scheme}{slashes}{user}:{password}@db:80/x end");
+                    let (masked, _) = redact_secret_spans(&text);
+                    assert!(detect_secret(&text).is_some(), "{text:?}");
+                    assert!(!masked.contains('~'), "{text:?} -> {masked:?}");
+                    assert!(
+                        masked.starts_with(&format!("go {scheme}{slashes}<REDACTED:")),
+                        "{text:?} -> {masked:?}"
+                    );
+                    assert!(masked.ends_with(">@db:80/x end"), "{text:?} -> {masked:?}");
+                    assert_eq!(detect_secret(&masked), None, "{masked:?}");
+                }
+            }
+        }
+    }
+
+    /// A URL with no login, or with a user name alone, is no secret, and a
+    /// masked login is not masked again.
+    #[test]
+    fn a_url_without_a_password_is_kept() {
+        for text in [
+            "https://host:8443/a@b",
+            "https://host:8443?to=@b",
+            "ssh://git@host/a:b",
+            "git@host:team/app",
+            "http://a:80 @b",
+            "\"http://a:80\", \"@b\"",
+            r"http://a:80\n@b",
+            "https://{user}:{password}@host/",
+            "https://:@host/",
+            "https://<REDACTED:api_token:0123456789ab>@host/",
+            "https://«redacted:secret»@host/",
+        ] {
+            assert_eq!(detect_secret(text), None, "{text:?}");
         }
     }
 
@@ -3094,6 +3277,10 @@ mod secret_anchor_gate_tests {
                 }),
                 ANCHOR_ENV,
             )
+            | bit(
+                find_url_user_info_span(value).is_some(),
+                ANCHOR_API_USER_INFO,
+            )
     }
 
     /// The pivoted anchor pass equals its plain specification on every text
@@ -3107,7 +3294,7 @@ mod secret_anchor_gate_tests {
                 texts.push(format!("{a}{b}"));
             }
         }
-        let mut seen = [0_usize; 10];
+        let mut seen = [0_usize; 11];
         for text in &texts {
             let anchors = secret_anchors(text);
             assert_eq!(anchors, reference_anchors(text), "{text:?}");

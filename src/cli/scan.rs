@@ -14,39 +14,27 @@ pub(crate) fn scan(repo_path: &Path, out: &Path, args: &ResolvedScanArgs) -> Res
     // (PR #186 E/FF1): a pre-existing graph.jsonl or .egregore data-dir from a
     // previous workflow must not stamp `dirty = true` on the new scan output.
     let exclusions = store_exclusions_including_egregore(repo_path, &[Some(out)]);
-    let graph = args
-        .transaction_time
-        .as_deref()
-        .map_or_else(
-            || {
-                scan_repository_with_exclusions(
-                    repo_path,
-                    args.repo_id_override.as_deref(),
-                    &exclusions,
-                )
-            },
-            |pinned| {
-                crate::scan_repository_at_with_exclusions(
-                    repo_path,
-                    pinned,
-                    args.repo_id_override.as_deref(),
-                    &exclusions,
-                )
-            },
-        )
-        .with_context(|| format!("failed to scan repository {}", repo_path.display()))?;
+    let mut scan = crate::scan_repository_to_write(
+        repo_path,
+        args.transaction_time.as_deref(),
+        args.repo_id_override.as_deref(),
+        &exclusions,
+    )
+    .with_context(|| format!("failed to scan repository {}", repo_path.display()))?;
 
     let repo_identity =
         identity::compute_repository_identity(repo_path, args.repo_id_override.as_deref());
     let (repository_id, _) = crate::repository_record_from_identity(&repo_identity);
 
-    let mut records = graph.into_records();
+    // Redaction reads the text of nodes only, so the call edges that are still
+    // to be built need none.
+    let mut records = scan.graph.into_records();
     crate::redaction::redact_code_graph(&mut records, args.raw_literals, &repository_id);
-    let graph = Graph::from_records(records);
+    scan.graph = Graph::from_records(records);
 
-    print_scan_coverage(&graph);
+    print_scan_coverage(&scan.graph);
 
-    let lines = graph
+    let lines = scan
         .into_jsonl_lines()
         .context("failed to serialize graph JSONL")?;
     crate::jsonl_sort::write_lines(out, &lines)
@@ -530,6 +518,10 @@ pub(crate) struct RefreshReport {
     /// What the history catch-up did (auto-refresh): see
     /// `docs/cli/refresh.md#history-catch-up`.
     pub(crate) history: engine_refresh::HistoryCatchUpReport,
+    /// The names that the repository had in the store before its identity
+    /// changed. This refresh moved them to the identity of now.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) moved_from: Vec<String>,
 }
 
 /// A refresh refused before anything was written (exit 2).
@@ -659,6 +651,9 @@ pub(crate) fn print_refresh_report(
                 println!("tombstoned_file: {f}");
             }
             println!("history: {}", refresh_report.history.status);
+            for name in &refresh_report.moved_from {
+                println!("moved_from: {name}");
+            }
         }
     }
 

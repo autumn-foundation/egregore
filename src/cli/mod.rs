@@ -110,6 +110,7 @@ mod log_deltas;
 mod manifest_deps;
 mod memory;
 mod memory_audit;
+mod mutants;
 mod near_clones;
 mod orientation;
 mod origin;
@@ -175,6 +176,7 @@ mod path;
 // Appended (issue #444); kept at the end to minimize cross-lane merge conflicts.
 mod who_imports;
 // Appended (issue #471); kept at the end to minimize cross-lane merge conflicts.
+mod swapped_args;
 mod who_constructs;
 mod who_matches;
 // Appended (issue #248); kept at the end to minimize cross-lane merge conflicts.
@@ -272,6 +274,7 @@ pub(crate) use log_deltas::*;
 pub(crate) use manifest_deps::*;
 pub(crate) use memory::*;
 pub(crate) use memory_audit::*;
+pub(crate) use mutants::*;
 pub(crate) use near_clones::*;
 pub(crate) use orientation::*;
 pub(crate) use origin::*;
@@ -332,6 +335,7 @@ pub(crate) use path::*;
 // Appended (issue #444); kept at the end to minimize cross-lane merge conflicts.
 pub(crate) use who_imports::*;
 // Appended (issue #471); kept at the end to minimize cross-lane merge conflicts.
+pub(crate) use swapped_args::*;
 pub(crate) use who_constructs::*;
 pub(crate) use who_matches::*;
 // Appended (issue #248); kept at the end to minimize cross-lane merge conflicts.
@@ -390,7 +394,7 @@ use crate::{
         SnapshotHead, SourceSpan,
     },
     link_evidence::{self, LinkOptions},
-    local_project, query, scan_repository_with_exclusions,
+    local_project, query,
     schema_version::{RecordVersion, record_version},
     traj::{self, ImportOptions},
 };
@@ -1122,6 +1126,43 @@ pub(crate) enum Commands {
         /// Graph JSONL already scanned from the base commit, to skip that scan.
         #[arg(long)]
         graph: Option<PathBuf>,
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+    },
+    /// List small breaks of a change, and write one patch to try them all.
+    ///
+    /// A test that runs a line does not always check it. To know, break the
+    /// line and see whether a test fails. This command finds the breaks
+    /// (mutants) in the Rust lines that uncommitted work adds, that a branch
+    /// adds (`--range BASE..HEAD`), or that are at a path (`--under PATH`), and
+    /// names the tests that reach each function.
+    ///
+    /// `--patch FILE` writes a change for `git apply` that holds every mutant
+    /// behind its own switch. One build then tries them all: set `EG_MUTANT` to
+    /// a number and run the tests. With the variable unset, the code does what
+    /// it did before.
+    ///
+    /// Nothing is built or run, and nothing but FILE is written. Answers are
+    /// leads, never proof. See `docs/cli/mutants.md`, which has the loop that
+    /// runs the tests.
+    Mutants {
+        /// Repository root (defaults to the current directory).
+        #[arg(default_value = ".")]
+        repo_path: PathBuf,
+        /// Break what HEAD adds since it left BASE, instead of uncommitted work.
+        #[arg(long, value_name = "BASE..HEAD", conflicts_with = "under")]
+        range: Option<String>,
+        /// Break all Rust code at or below this path of the working tree.
+        #[arg(long, value_name = "PATH")]
+        under: Option<String>,
+        /// Write the patch that holds the mutants to this file.
+        #[arg(long, value_name = "FILE")]
+        patch: Option<PathBuf>,
+        /// Leave this mutant out of the patch, for one that does not compile.
+        /// The others keep their numbers. Can be given more than once.
+        #[arg(long, value_name = "NUMBER")]
+        skip: Vec<usize>,
         /// Output format.
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
@@ -6381,6 +6422,25 @@ pub(crate) enum QuerySubcommand {
     /// enum (`no_match`), no stored variants (`no_variants`), `--under` matches
     /// nothing (`scope_not_found`), or no place to list (`no_match_sites`).
     WhoMatches(WhoMatchesArgs),
+    /// List the calls in Rust code that pass two arguments of one type in each
+    /// other's place, such as `copy(dst, src)` for `fn copy(src, dst)`.
+    ///
+    /// Such a call compiles; only the names give it away. A row needs both
+    /// arguments to be named more like the other's parameter than like their
+    /// own. Swaps that the code itself explains are counted, not listed. With
+    /// `--callee <function>`, every call of that one function is listed with a
+    /// verdict: what to check after two of its parameters changed places.
+    ///
+    /// Leads, not proof (`disclaimer`): some calls swap on purpose. Read-only
+    /// and byte-identical across runs. Documented in `docs/cli/swapped-args.md`.
+    ///
+    /// Exit codes: 0 answer; 1 out-of-range bound or a name that several
+    /// functions share (`ambiguous_symbol`); 2 typed absence: no Rust function
+    /// (`no_rust_functions`), `--under` matches none (`scope_not_found`), no
+    /// such function (`no_match`), one whose parameters all differ in type
+    /// (`no_swappable_parameters`) or that nothing calls (`no_calls`), or no
+    /// swapped call (`no_swapped_arguments`).
+    SwappedArgs(SwappedArgsArgs),
     /// Digest the recent agent sessions recorded for one repository (issue #112).
     ///
     /// Answers "what did agents recently do in this repository?" from records
@@ -8071,6 +8131,21 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             graph,
             format,
         } => risk_cmd(&repo_path, range.as_deref(), graph.as_deref(), format),
+        Commands::Mutants {
+            repo_path,
+            range,
+            under,
+            patch,
+            skip,
+            format,
+        } => mutants_cmd(
+            &repo_path,
+            range.as_deref(),
+            under.as_deref(),
+            patch.as_deref(),
+            skip,
+            format,
+        ),
         Commands::Freshness {
             repo_path,
             graph,
@@ -9075,6 +9150,9 @@ pub(crate) struct ContextResponse<'a> {
     /// an empty section that means "domain absent from this store" apart from
     /// one that means "domain present, no records for this entity".
     store_coverage: query::StoreCoverage,
+    /// Claims that cite only code that is not here. Omitted when there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unjoined_claims: Option<query::UnjoinedClaims>,
 }
 
 /// Full task context query response envelope.
@@ -9217,6 +9295,9 @@ pub(crate) struct SubsystemResponse<'a> {
     corpus_mode_source: &'static str,
     /// One-line human description of the corpus that was read.
     corpus_disclaimer: String,
+    /// Claims that cite only code that is not here. Omitted when there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unjoined_claims: Option<query::UnjoinedClaims>,
 }
 
 // ---------------------------------------------------------------------------
@@ -9763,6 +9844,7 @@ fn head_view_eligible(subcommand: &QuerySubcommand) -> bool {
         | Q::AsyncBlocking(_)
         | Q::LockOrder(_)
         | Q::WhoMatches(_)
+        | Q::SwappedArgs(_)
         | Q::DroppedErrors(_)
         | Q::Effects { .. }
         | Q::CallHabits { .. }
@@ -10904,6 +10986,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
         QuerySubcommand::AsyncBlocking(args) => query_async_blocking_cmd(&args),
         QuerySubcommand::LockOrder(args) => query_lock_order_cmd(&args),
         QuerySubcommand::WhoMatches(args) => query_who_matches_cmd(&args),
+        QuerySubcommand::SwappedArgs(args) => query_swapped_args_cmd(&args),
         QuerySubcommand::DroppedErrors(args) => query_dropped_errors_cmd(&args),
         QuerySubcommand::TestHazards {
             graph,
@@ -11289,6 +11372,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                     _ => query::StoreCoverage::from_records(&records),
                 },
             );
+            let all_claims = graph.as_deref().and_then(claims_of_indexed_graph);
             query_context_cmd(
                 &records,
                 &retired,
@@ -11299,6 +11383,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 all_history,
                 max_records,
                 store_coverage,
+                all_claims.as_deref(),
                 candidate.as_deref(),
                 // Issue #131: clap's `conflicts_with_all` rules out two
                 // ceilings at once; fail closed rather than guess if one ever

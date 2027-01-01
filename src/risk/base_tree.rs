@@ -11,12 +11,12 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-use crate::ir::SnapshotHead;
+use crate::ir::{CallResolution, EdgeLabel, GraphRecord, NodeKind, SnapshotHead};
 use crate::scan_scope::ScanScope;
 use crate::{Graph, identity::RepositoryIdentity};
 
 /// A fixed scan time: nothing `eg risk` prints depends on when it ran.
-const SCAN_TIME: &str = "1970-01-01T00:00:00Z";
+pub const SCAN_TIME: &str = "1970-01-01T00:00:00Z";
 
 /// Scans `commit` as `identity`, reading only paths `scope` admits.
 pub fn scan_commit(
@@ -40,7 +40,37 @@ pub fn scan_commit(
         SCAN_TIME,
         None,
         Some(SCAN_TIME),
+        is_read,
     )?)
+}
+
+/// Whether `eg risk` reads `record`.
+///
+/// The rest is never stored. An ambiguous call has an edge to each candidate
+/// of its name, so these edges grow with the square of the repository: they
+/// were most of the memory of a run on a large one. `eg risk` counts a call
+/// only when its target is certain.
+pub const fn is_read(record: &GraphRecord) -> bool {
+    match record {
+        GraphRecord::Node { kind, .. } => matches!(
+            kind,
+            NodeKind::Repository
+                | NodeKind::File
+                | NodeKind::Module
+                | NodeKind::Symbol
+                | NodeKind::Import
+        ),
+        GraphRecord::Edge {
+            label: EdgeLabel::Calls,
+            resolution,
+            ..
+        } => matches!(resolution, None | Some(CallResolution::Resolved)),
+        GraphRecord::Edge { label, .. } => matches!(
+            label,
+            EdgeLabel::Contains | EdgeLabel::Defines | EdgeLabel::Imports
+        ),
+        GraphRecord::Tombstone { .. } => true,
+    }
 }
 
 /// One file to copy: its object ID and where it goes.

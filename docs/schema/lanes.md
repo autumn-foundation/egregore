@@ -19,14 +19,14 @@ IDs**. `src/cli/engine_read.rs` says what each lane needs:
 | The code at two commits, and what differs between them | `deltas`, `public-api-deltas` |
 | Each version of every symbol | `recency`, `hotspots`, `clone-divergence` |
 | All the code | `symbols`, `diagram`, `path`, `who-constructs`, `implementors`, `uses`, `cycles`, `load-bearing`, `stability`, `orient`; and `symbol --package`, `who-imports --repo` |
-| All the code, to list something of it | `public-api`, `undocumented`, `unreferenced`, `dead-code`, `deprecated-symbols`, `complexity`, `diagnostics`, `blind-spots`, `risk-markers`, `suppressions`, `unsafe-sites`, `unsafe-reach`, `panic-reach`, `effects`, `async-blocking`, `dropped-errors`, `lock-order`, `who-matches`, `test-hazards`, `hash-order`, `call-habits`, `unwrap-expect`, `debt-markers`, `manifest-deps`, `advisories`, `advisory-paths`, `clones`, `near-clones`, `rename-slips`, `stale-mentions` |
-| Every report, and the code that reports name | `task-ready`, `task-overlap`, `task-evidence-gate`, `task-list`, `candidates`, `policy`, `audit`, `retirement`, `memory`, `belief-timeline`, `conflicts`, `sessions`, `session`, `track-record`, `cost` |
-| Every report, and all the code | `context`, `subsystem`, `locate`, `resolve`, `evidence-path`, `failures`, `failure-hotspots`, `task`, `verification-coverage`, `verification-freshness`, `trust-audit`, `redaction-audit` |
+| All the code, to list something of it | `public-api`, `undocumented`, `unreferenced`, `dead-code`, `deprecated-symbols`, `complexity`, `diagnostics`, `risk-markers`, `suppressions`, `unsafe-sites`, `unsafe-reach`, `panic-reach`, `effects`, `async-blocking`, `dropped-errors`, `lock-order`, `who-matches`, `swapped-args`, `test-hazards`, `hash-order`, `call-habits`, `unwrap-expect`, `debt-markers`, `manifest-deps`, `advisories`, `advisory-paths`, `clones`, `near-clones`, `rename-slips`, `stale-mentions` |
+| Every report, and the code that reports name | `task-ready`, `task-overlap`, `task-evidence-gate`, `task-list`, `candidates`, `policy`, `audit`, `retirement`, `memory`, `sessions`, `session`, `track-record`, `cost` |
+| Every report, and all the code | `context`, `subsystem`, `locate`, `resolve`, `evidence-path`, `failures`, `failure-hotspots`, `blind-spots`, `belief-timeline`, `conflicts`, `task`, `verification-coverage`, `verification-freshness`, `trust-audit`, `redaction-audit` |
 | Every report, and the commits | `bench` |
 | Every report, all the code, and at each commit what the frames of errors name | `error-context`, `log-deltas` |
 | Every report, all the code, and what the spans of an older build ran | `hot-paths`, `blast-radius`; with `--range` also what differs between the two commits |
 | Every report, all the code, and the commits with their files | `error-owners` |
-| Every report, the commits, and code of the past | `evidence-freshness` (each version), `origin` (one symbol), `changes` (the files of each commit in the range) |
+| Every report, the commits, and code of the past | `evidence-freshness` (each version, and each place of the code that claims cite), `origin` (one symbol), `changes` (the files of each commit in the range) |
 
 A handle that names nothing makes a lane of the first group read all the code,
 because its answer then suggests names.
@@ -58,7 +58,21 @@ repository, and a file that an `eg` from before this wrote, says nothing, and co
 `legacy_pre_v1`.
 
 An edit that nobody has committed belongs to no commit. So `--at HEAD` answers with the
-code of the commit, also after a refresh of a tree with edits.
+code of the commit, also after a refresh of a tree with edits. The code of now says it too:
+
+- `git_commit` is there only when that commit has the file with the same bytes. A file with
+  an edit, or a new one, gives `git_commit` to none of its rows, also not to a symbol that
+  the edit left as it is, because its lines can have moved. `eg scan` gives none either.
+- The other files of the tree keep the commit of `HEAD`. A file whose edit was taken back does
+  too.
+- A dependency is compared on its own, because the store has no hash of a manifest.
+- `eg export` and `ownership` have the files of `HEAD` as the commit has them, and no file that
+  is not in it.
+- A link (`edge_git_commit`) names the commit when the code at both of its ends does.
+- Lanes about the code of now keep a row without a commit: it is what the working tree has.
+- Git can change the ends of lines at a checkout (`core.autocrlf`). Then the bytes of each file
+  differ from the commit, so a tree with an edit names no commit at all. A tree without edits is
+  read from the commit and is not affected.
 
 A scan of the history has each symbol again at each commit. The store has a version
 for each change. So `recency`, `hotspots` and `clone-divergence` read one record
@@ -72,6 +86,10 @@ running `eg serve`, and never writes.
 `--graph` still reads JSONL. The lane is the same function, so both give one
 answer.
 
+A claim that a tool of `eg serve` or `eg mcp` wrote names its target by the key of the node, twice
+(`codegraph:v1:<key><key>`). `src/engine/records/reports.rs` gives it the record ID of the target when it
+reads the claim, so it joins as a claim of `eg ingest` does.
+
 ## Lanes that read a file only
 
 `drift` and `drift-reach` need records that no `eg` command writes. They take `--graph`, and
@@ -83,7 +101,8 @@ The audits, `repos`, `freshness`, `brief`, `bundle export`, `export` and `export
 read the commits, all the code of now, and the reports. `since` reads the same.
 
 - **`export`** writes the code of now and the reports, and not the code of the past. Git
-  has that, and the code feed reads it again. What `forget` and `forget-repo` hid stays out, also
+  has that, and the code feed reads it again. A deleted file that a commit changed is there
+  with the stamp of the last commit that had it ([export.md](../cli/export.md)). What `forget` and `forget-repo` hid stays out, also
   when a later write brought it back. After `forget-repo`, that needs the repository: reports that
   come back without it have no owner, so they are in the export.
 - **`since`** gives reports only. The store does not say when it learned of the code, and
@@ -296,6 +315,10 @@ Of the reports ([reports.md](reports.md#the-records-of-a-report)):
   merged commits and the files that they changed are there too.
 - **A span or an error of a merged commit** resolves as one of an unknown revision,
   because the store has no code for it.
+- **`evidence-freshness`** gives for a file that changed a `content_hash` of its own,
+  because the store has a hash for the text of a file. The verdict is the same.
+  A claim pinned to a merged commit cites the place at the time of the claim, because the
+  store has no code for that commit.
 - **`trust-audit`** skips the code as `legacy_records_skipped`, because it has no
   `producer`. It checks each report.
 - **Problems of an import** (`Diagnostic`) are not there. The feed answers with them.

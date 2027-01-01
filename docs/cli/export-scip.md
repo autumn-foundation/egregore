@@ -64,7 +64,7 @@ format.
 
 | Egregore graph fact | SCIP output |
 |---|---|
-| Each `File` node | one `Document` (`relative_path` = repo-relative path; `language` from the file extension: Rust / Python / TypeScript / Go) |
+| Each `File` node of the code of now (at `HEAD`, when there is a history) | one `Document` (`relative_path` = repo-relative path; `language` from the file extension: Rust / Python / TypeScript / Go) |
 | Each span-bearing `Symbol` node (and span-bearing `Module` node) | one `SymbolInformation` + one `SymbolRole::Definition` `Occurrence` |
 | `visibility` / `signature` / `doc` on a symbol | `documentation[]` (visibility + doc text) and `signature_documentation` (the declaration header) |
 | `Repository` node name | the moniker package name + the `project_root` URI |

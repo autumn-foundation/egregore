@@ -939,6 +939,13 @@ Reuses the store-freshness contract from #186 — no new vocabulary:
 | `current_head` | object | stable | `{"state": "commit"\|"no_git"\|"unborn_head", "sha"?}` — the live working-tree probe (read-only, `GIT_OPTIONAL_LOCKS=0`) |
 | `current_dirty` | boolean | stable | |
 | `message` | string | stable | Human-readable one-line explanation |
+| `repositories` | array | stable | `[{"name", "repository_id", "head", "dirty", "scanned_at"}]` — the last scan of each repository that the answer cites code of, or of every scanned repository when it cites none |
+
+`verdict` compares one working tree. A served store (`eg serve`) has many
+repositories and no working tree of any, so there it is `unknown`. Read
+`repositories` instead: `head.sha` is the commit that the answer is about, and
+`scanned_at` is the last scan that changed something. When your checkout or the
+remote branch is at another commit, the answer is about older or newer code.
 
 ---
 

@@ -7,6 +7,7 @@
 //! The argument lists are built by plain functions in [`plan`] and
 //! [`release`], which carry the unit tests. The functions here only run them.
 
+mod changelog;
 mod merge_trial;
 mod plan;
 mod release;
@@ -104,7 +105,7 @@ enum Task {
     /// Builds the release `eg` (unless `--eg` names one), scans the repository
     /// root into `target/egregore/self.graph.jsonl` (honoring `egregore.toml`),
     /// and prints `eg query orient --depth 2`. Query the graph afterwards with
-    /// `--graph target/egregore/self.graph.jsonl`; see CLAUDE.md.
+    /// `--graph target/egregore/self.graph.jsonl`; see AGENTS.md.
     Orient {
         /// An `eg` binary to use instead of building one (an `edge` release,
         /// say).
@@ -122,6 +123,22 @@ enum Task {
         /// The asset name. Defaults to `eg-<host triple>`.
         #[arg(long)]
         asset: Option<String>,
+    },
+    /// Print the entries in `changelog.d/` as one section of the changelog.
+    ///
+    /// With `--release-on`, move them to `CHANGELOG.md` as the section of the
+    /// version in `Cargo.toml`. See `docs/ci/releasing.md`.
+    Changelog {
+        /// The date of the release, as `YYYY-MM-DD`.
+        #[arg(long, value_name = "DATE")]
+        release_on: Option<String>,
+    },
+    /// Check that a `v*` tag is the version in `Cargo.toml` and has notes in
+    /// `CHANGELOG.md`, and print the notes.
+    ReleaseNotes {
+        /// The tag. Defaults to `$GITHUB_REF_NAME`.
+        #[arg(long)]
+        tag: Option<String>,
     },
     /// Publish `dist/` as a GitHub release with `gh` (needs `GH_TOKEN`).
     Publish {
@@ -187,6 +204,18 @@ fn run(task: Task, root: &Path) -> Result<()> {
         Task::Orient { eg } => orient(root, eg),
         Task::MergeTrial(args) => merge_trial::run(&args),
         Task::Dist { asset } => dist(root, asset),
+        Task::Changelog { release_on: None } => {
+            println!("{}", changelog::unreleased(root)?);
+            Ok(())
+        }
+        Task::Changelog {
+            release_on: Some(date),
+        } => changelog::release(root, &crate_version(root)?, &date),
+        Task::ReleaseNotes { tag } => {
+            let tag = arg_or_env(tag, "GITHUB_REF_NAME")?;
+            println!("{}", release_notes(root, &tag)?);
+            Ok(())
+        }
         Task::Publish { target } => publish(root, target),
     }
 }
@@ -358,7 +387,7 @@ fn orient(root: &Path, eg: Option<PathBuf>) -> Result<()> {
         .run()?;
     println!("\ngraph: {graph}");
     println!(
-        "next: eg query <lane> ... --graph {graph} (lanes: eg query --help; CLAUDE.md lists the common ones)"
+        "next: eg query <lane> ... --graph {graph} (lanes: eg query --help; AGENTS.md lists the common ones)"
     );
     Ok(())
 }
@@ -387,6 +416,19 @@ fn dist(root: &Path, asset: Option<String>) -> Result<()> {
     sh::cmd(&shipped).arg("--version").dir(root).echo().run()
 }
 
+fn crate_version(root: &Path) -> Result<String> {
+    let manifest = fs::read_string(root.join("Cargo.toml"))?;
+    release::crate_version(&manifest)
+        .map(str::to_owned)
+        .context("Cargo.toml has no `[package]` version")
+}
+
+fn release_notes(root: &Path, tag: &str) -> Result<String> {
+    let version = crate_version(root)?;
+    let changelog = fs::read_string(root.join("CHANGELOG.md"))?;
+    release::notes_for_tag(tag, &version, &changelog)
+}
+
 fn publish(root: &Path, target: PublishTarget) -> Result<()> {
     let assets = release::dist_assets(&root.join(release::DIST_DIR))?;
     match target {
@@ -409,8 +451,9 @@ fn publish(root: &Path, target: PublishTarget) -> Result<()> {
         }
         PublishTarget::Version { tag } => {
             let tag = arg_or_env(tag, "GITHUB_REF_NAME")?;
+            let notes = release_notes(root, &tag)?;
             sh::cmd("gh")
-                .args(release::version_create_args(&tag, &assets))
+                .args(release::version_create_args(&tag, &notes, &assets))
                 .dir(root)
                 .echo()
                 .run()

@@ -553,6 +553,38 @@ fn a_supplied_graph_must_be_of_the_base() {
 }
 
 #[test]
+fn the_records_that_the_scan_leaves_out_change_no_answer() {
+    let fixture = Fixture::new(20, "");
+    // Two methods of one name make the calls through an unknown receiver
+    // ambiguous, and the second file is reached by an import and a re-export.
+    fixture.write(
+        "src/shapes.rs",
+        "pub struct A;\npub struct B;\nimpl A { pub fn area(&self) -> u32 { 1 } }\n\
+         impl B { pub fn area(&self) -> u32 { crate::one() } }\n",
+    );
+    fixture.write("src/lib.rs", &format!(
+        "pub mod shapes;\npub use shapes::{{A, B}};\npub fn both(a: &A, x: impl Fn() -> B) -> u32 {{\n    \
+         a.area() + x().area() + missing::call() + Some(1).unwrap()\n}}\n{LIB}"
+    ));
+    fixture.commit("shapes");
+    let graph = fixture.scan("scan");
+    let text = fs::read_to_string(&graph).expect("graph");
+    assert!(
+        text.contains("\"ambiguous\""),
+        "the fixture has an unclear call"
+    );
+    fixture.edit("src/shapes.rs", "crate::one()", "crate::one() + 1");
+    fixture.edit("src/shapes.rs", "pub struct A;", "struct A;");
+    fixture.edit("src/lib.rs", "one() + 1", "1 + one()");
+
+    let own = fixture.assess(&[]);
+    assert_ne!(own["reasons"]["total"], 0, "{own:#}");
+    assert_ne!(own["tests_to_run"]["total"], 0, "{own:#}");
+    let whole = fixture.assess(&["--graph", graph.to_str().expect("utf8 path")]);
+    assert_eq!(own, whole);
+}
+
+#[test]
 fn a_history_graph_does_not_bring_deleted_functions_back() {
     let fixture = Fixture::new(20, "");
     fixture.edit(

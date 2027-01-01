@@ -11,6 +11,10 @@
 //! scope, or one of a scope around it. A module or a type hides nothing,
 //! because its name is not that of a value. When an import leads out of what
 //! the graph shows, it may be either, and the answer is unclear.
+//!
+//! A path to a constant may start at, or lead through, a name that a `use`
+//! gives to a module. Such a name is followed like any other, the nearest
+//! first, before a module of that name further away is taken.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,6 +37,15 @@ struct Module<'a> {
 }
 
 impl Module<'_> {
+    /// The path of `name` in this module.
+    fn path_of(&self, name: &str) -> String {
+        if self.path.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{}::{name}", self.path)
+        }
+    }
+
     /// Whether this may name the module `other`, whose file is known.
     fn is(&self, other: &Module<'_>) -> bool {
         self.path == other.path
@@ -125,10 +138,17 @@ struct Import<'a> {
     bindings: Vec<(String, String)>,
     /// Paths opened with a glob.
     globs: Vec<String>,
+    /// How many of the blocks around a pattern its paths can see.
+    depth: usize,
 }
 
 impl<'a> Import<'a> {
-    fn read(text: &str, module: Module<'a>, reader: &mut ImportBindingReader) -> Self {
+    fn read(
+        text: &str,
+        module: Module<'a>,
+        depth: usize,
+        reader: &mut ImportBindingReader,
+    ) -> Self {
         let bindings = reader.bindings(text);
         let mut globs = Vec::new();
         if text.contains('*') {
@@ -140,6 +160,7 @@ impl<'a> Import<'a> {
             is_public: text.trim_start().starts_with("pub"),
             bindings,
             globs,
+            depth,
         }
     }
 }
@@ -148,11 +169,15 @@ impl<'a> Import<'a> {
 #[derive(Default)]
 struct Files<'a> {
     packages: BTreeMap<&'a str, String>,
+    /// The files that may be the root of a crate.
+    roots: BTreeSet<&'a str>,
     /// Inline modules that hold something, with their qualified names.
     modules: BTreeMap<&'a str, Vec<(SourceSpan, &'a str)>>,
     /// The modules that `mod c;` puts in another file: where that stands, and
     /// the qualified name.
     outlined: BTreeSet<(&'a str, &'a str)>,
+    /// The files that declare each module, of either kind, by qualified name.
+    declaring: BTreeMap<&'a str, BTreeSet<&'a str>>,
     /// Functions, `impl`s, traits and every other symbol.
     symbols: BTreeMap<&'a str, Vec<SourceSpan>>,
 }
@@ -187,9 +212,8 @@ impl<'a> Files<'a> {
     /// The one crate root of `package` that declares the module `below`, or the
     /// library when a path names the package.
     fn root(&self, package: &str, below: Option<&String>) -> Option<&'a str> {
-        let mut roots = self.packages.iter().filter(|(file, owner)| {
-            *owner == package
-                && file_module_path(file).is_empty()
+        let mut roots = self.roots.iter().filter(|file| {
+            self.packages.get(*file).is_some_and(|it| it == package)
                 && below.map_or_else(
                     || file.ends_with("src/lib.rs"),
                     |path| {
@@ -198,19 +222,27 @@ impl<'a> Files<'a> {
                     },
                 )
         });
-        let only = roots.next().map(|(file, _)| *file);
+        let only = roots.next().copied();
         only.filter(|_| roots.next().is_none())
     }
 
-    /// Whether the repository has the module `path` of `package`.
-    fn has_module(&self, package: Option<&String>, path: &str) -> bool {
-        let inline = self
-            .modules
-            .iter()
-            .flat_map(|(file, inside)| inside.iter().map(move |(_, name)| (*file, *name)));
-        inline
-            .chain(self.outlined.iter().copied())
-            .any(|(file, name)| name == path && self.packages.get(file) == package)
+    /// Whether the source of `module` declares the module `name` in it.
+    fn declares(&self, module: &Module<'_>, name: &str) -> bool {
+        self.has_module(module, &module.path_of(name))
+    }
+
+    /// Whether the repository has `module`: it is a crate root, or declared.
+    fn has(&self, module: &Module<'_>) -> bool {
+        module.path.is_empty() || module.file.is_some() || self.has_module(module, &module.path)
+    }
+
+    /// Whether the package of `beside` declares the module `path`, in the file
+    /// of `beside` when that is known.
+    fn has_module(&self, beside: &Module<'_>, path: &str) -> bool {
+        self.declaring.get(path).into_iter().flatten().any(|file| {
+            beside.file.is_none_or(|it| it == *file)
+                && self.packages.get(file) == beside.package.as_ref()
+        })
     }
 
     fn holds(&self, file: &str, module: &str) -> bool {
@@ -229,7 +261,8 @@ pub(super) struct Constants<'a, 'g> {
     /// Items of a module: none of an `impl`, trait or body. Every constant,
     /// and the functions and types whose name matters to one of `names`.
     declared: Vec<Declaration<'a>>,
-    imports: Vec<Import<'a>>,
+    /// By the path of the module around each.
+    imports: BTreeMap<String, Vec<Import<'a>>>,
     files: Files<'a>,
     packages: &'g BTreeSet<String>,
     reader: Option<RefCell<ImportBindingReader>>,
@@ -244,7 +277,7 @@ impl<'a, 'g> Constants<'a, 'g> {
         let mut constants = Self {
             names: BTreeSet::new(),
             declared: Vec::new(),
-            imports: Vec::new(),
+            imports: BTreeMap::new(),
             files: Files::default(),
             packages,
             reader: None,
@@ -298,8 +331,12 @@ impl<'a, 'g> Constants<'a, 'g> {
                 break;
             }
         }
+        // A type that an import renames may hide a module.
+        let given_a_name: BTreeSet<&str> =
+            renames.iter().map(|(_, path)| last_name(path)).collect();
         found.retain(|(name, .., meaning, _)| {
             *meaning == Meaning::Constant
+                || (*meaning == Meaning::Type && given_a_name.contains(name))
                 || constants.names.contains(*name)
                 || originals.contains(name)
         });
@@ -313,9 +350,14 @@ impl<'a, 'g> Constants<'a, 'g> {
             {
                 let packages = &mut constants.files.packages;
                 packages.insert(path, crate_name(package));
+                if file_module_path(path).is_empty() {
+                    constants.files.roots.insert(path);
+                }
             }
         }
         for (file, span, name) in modules {
+            let declaring = &mut constants.files.declaring;
+            declaring.entry(name).or_default().insert(file);
             // `mod c;` only names a module of another file.
             let is_inline = |inner: &SourceSpan| {
                 span.start_byte < inner.start_byte && inner.end_byte < span.end_byte
@@ -343,13 +385,13 @@ impl<'a, 'g> Constants<'a, 'g> {
             })
             .collect();
         // A `use` in a body ends with its block: see `is_in_scope`.
-        constants.imports = imports
-            .into_iter()
-            .filter(|(file, span, _)| !files.is_inside_symbol(file, *span))
-            .map(|(file, span, text)| {
-                Import::read(text, files.module_at(file, span.start_byte), &mut reader)
-            })
-            .collect();
+        for (file, span, text) in imports {
+            if !files.is_inside_symbol(file, span) {
+                let module = files.module_at(file, span.start_byte);
+                let beside = constants.imports.entry(module.path.clone()).or_default();
+                beside.push(Import::read(text, module, 0, &mut reader));
+            }
+        }
         constants.reader = Some(RefCell::new(reader));
         constants
     }
@@ -366,29 +408,43 @@ impl<'a, 'g> Constants<'a, 'g> {
         let span = item.function.span.filter(|_| self.names.contains(name))?;
         let reader = self.reader.as_ref()?;
         let module = self.files.module_at(item.function.path, span.start_byte);
-        let mut seen = Seen::new();
+        let blocks: Vec<Vec<Import<'a>>> = nearby
+            .iter()
+            .enumerate()
+            .map(|(at, block)| {
+                let uses = block.iter().filter_map(|local| match local {
+                    BlockItem::Use(text) => Some(text),
+                    BlockItem::Constant(_) | BlockItem::Function(_) => None,
+                });
+                uses.map(|text| {
+                    Import::read(text, module.clone(), at + 1, &mut reader.borrow_mut())
+                })
+                .collect()
+            })
+            .collect();
+        let mut seen = Seen {
+            blocks: &blocks,
+            values: BTreeMap::new(),
+            modules: BTreeMap::new(),
+            opened: BTreeMap::new(),
+        };
         let mut scopes = Vec::new();
-        for block in nearby.iter().rev() {
-            let mut imports = Vec::new();
-            let mut named = Vec::new();
-            for local in block {
-                match local {
-                    BlockItem::Constant(it) if it == name => named.push(Value::Constant),
-                    BlockItem::Function(it) if it == name => named.push(Value::Shadowed),
-                    BlockItem::Constant(_) | BlockItem::Function(_) => {}
-                    BlockItem::Use(text) => {
-                        let mut reader = reader.borrow_mut();
-                        imports.push(Import::read(text, module.clone(), &mut reader));
-                    }
-                }
-            }
-            for import in &imports {
-                named.extend(self.named(import, name, &mut seen));
+        for (block, imports) in nearby.iter().zip(&blocks).rev() {
+            let mut named = block
+                .iter()
+                .filter_map(|local| match local {
+                    BlockItem::Constant(it) if it == name => Some(Value::Constant),
+                    BlockItem::Function(it) if it == name => Some(Value::Shadowed),
+                    BlockItem::Constant(_) | BlockItem::Function(_) | BlockItem::Use(_) => None,
+                })
+                .max();
+            for import in imports {
+                named = named.max(self.named(import, name, &mut seen));
             }
             let globs = imports.iter();
             let globbed = globs.filter_map(|import| self.globbed(import, name, &mut seen));
             // Names win over globs of the same block.
-            scopes.extend([named.into_iter().max(), globbed.max()]);
+            scopes.extend([named, globbed.max()]);
         }
         scopes.push(self.value(&module, name, &module, &mut seen));
         nearest(scopes)
@@ -400,14 +456,14 @@ impl<'a, 'g> Constants<'a, 'g> {
         module: &Module<'a>,
         name: &str,
         from: &Module<'a>,
-        seen: &mut Seen<'a>,
+        seen: &mut Seen<'_, 'a>,
     ) -> Option<Value> {
         let key = (module.clone(), from.clone(), name.to_owned());
-        if let Some(known) = seen.get(&key) {
+        if let Some(known) = seen.values.get(&key) {
             return *known;
         }
         // Ends a circle of re-exports.
-        seen.insert(key.clone(), None);
+        seen.values.insert(key.clone(), None);
         // What a module names itself, it does not take from a glob. That holds
         // too when `from` may not see it.
         let mut named = Vec::new();
@@ -422,11 +478,7 @@ impl<'a, 'g> Constants<'a, 'g> {
             let is_visible = from.may_name(&item.module, item.is_public);
             named.push((&item.module, value, is_visible));
         }
-        let imports = || {
-            let all = self.imports.iter();
-            all.filter(|import| module.is(&import.module))
-        };
-        for import in imports() {
+        for import in self.imports_of(module) {
             if let Some(value) = self.named(import, name, seen) {
                 let is_visible = from.may_name(&import.module, import.is_public);
                 named.push((&import.module, value, is_visible));
@@ -437,7 +489,10 @@ impl<'a, 'g> Constants<'a, 'g> {
             .filter(|(.., is_visible)| *is_visible)
             .map(|(_, value, _)| *value)
             .max();
-        for import in imports().filter(|it| from.may_name(&it.module, it.is_public)) {
+        for import in self
+            .imports_of(module)
+            .filter(|it| from.may_name(&it.module, it.is_public))
+        {
             let beside = named
                 .iter()
                 .filter(|(holder, ..)| **holder == import.module);
@@ -450,21 +505,33 @@ impl<'a, 'g> Constants<'a, 'g> {
             };
             value = value.max(globbed);
         }
-        seen.insert(key, value);
+        seen.values.insert(key, value);
         value
     }
 
+    /// The imports that stand in `module`.
+    fn imports_of(&self, module: &Module<'a>) -> impl Iterator<Item = &Import<'a>> {
+        let beside = self.imports.get(&module.path).into_iter().flatten();
+        beside.filter(move |import| module.is(&import.module))
+    }
+
     /// The value that `import` binds to `name`.
-    fn named(&self, import: &Import<'a>, name: &str, seen: &mut Seen<'a>) -> Option<Value> {
+    fn named(&self, import: &Import<'a>, name: &str, seen: &mut Seen<'_, 'a>) -> Option<Value> {
         let from = &import.module;
         let paths = import.bindings.iter().filter(|(bound, _)| bound == name);
         paths
             // One segment is a crate or a module.
             .filter_map(|(_, path)| path.rsplit_once("::"))
             .filter_map(|(owner, last)| {
-                let owner = self.opened(owner, from);
-                self.value(&owner, last, from, seen).or_else(|| {
-                    let is_type = self.is_type(&owner, last, &mut BTreeSet::new());
+                let owners = self.opened(owner, import, seen);
+                let values = owners
+                    .iter()
+                    .filter_map(|owner| self.value(owner, last, from, seen));
+                values.max().or_else(|| {
+                    let is_type = owners.iter().any(|owner| {
+                        let found = self.modules(owner, last, from, seen);
+                        found.is_some_and(|found| !found.is_empty())
+                    });
                     (!is_type).then_some(Value::Unfollowed)
                 })
             })
@@ -472,93 +539,241 @@ impl<'a, 'g> Constants<'a, 'g> {
     }
 
     /// The value `name` behind a glob of `import`.
-    fn globbed(&self, import: &Import<'a>, name: &str, seen: &mut Seen<'a>) -> Option<Value> {
-        let from = &import.module;
-        let globs = import.globs.iter();
-        globs
-            .filter_map(|path| self.value(&self.opened(path, from), name, from, seen))
-            .max()
+    fn globbed(&self, import: &Import<'a>, name: &str, seen: &mut Seen<'_, 'a>) -> Option<Value> {
+        let mut found = None;
+        for path in &import.globs {
+            for module in self.opened(path, import, seen) {
+                found = found.max(self.value(&module, name, &import.module, seen));
+            }
+        }
+        found
     }
 
-    /// Whether `module` declares or re-exports a type or a module `name`.
-    /// `seen` ends a circle of re-exports.
-    fn is_type(
+    /// The modules and types that `name` may mean in `module`, as far as the
+    /// module `from` may name them.
+    fn modules(
         &self,
         module: &Module<'a>,
         name: &str,
-        seen: &mut BTreeSet<(Module<'a>, String)>,
-    ) -> bool {
-        if !seen.insert((module.clone(), name.to_owned())) {
-            return false;
+        from: &Module<'a>,
+        seen: &mut Seen<'_, 'a>,
+    ) -> Meant<'a> {
+        let key = (0, module.clone(), from.clone(), name.to_owned());
+        if let Some(known) = seen.modules.get(&key) {
+            return known.clone();
         }
-        let path = if module.path.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{}::{name}", module.path)
-        };
-        let is_declared = self.files.has_module(module.package.as_ref(), &path)
+        // Ends a circle of re-exports.
+        seen.modules.insert(key.clone(), None);
+        let is_declared = self.files.declares(module, name)
             || self.declared.iter().any(|item| {
                 item.meaning == Meaning::Type && item.name == name && module.is(&item.module)
             });
-        is_declared
-            || self
-                .imports
-                .iter()
-                .filter(|import| module.is(&import.module))
-                .any(|import| {
-                    let from = &import.module;
-                    let mut named = import.bindings.iter().filter(|(bound, _)| bound == name);
-                    named.any(|(_, path)| {
-                        // One segment is a crate or a module.
-                        path.rsplit_once("::").is_none_or(|(owner, last)| {
-                            self.is_type(&self.opened(owner, from), last, seen)
-                        })
-                    }) || import
-                        .globs
-                        .iter()
-                        .any(|path| self.is_type(&self.opened(path, from), name, seen))
-                })
-    }
-
-    /// The module that `path` means in a `use` of the module `from`.
-    fn opened(&self, path: &str, from: &Module<'a>) -> Module<'a> {
-        let mut package = from.package.clone();
-        let mut full: Vec<&str> = from.path.split("::").filter(|it| !it.is_empty()).collect();
-        let path = path.trim_start_matches("::");
-        let mut is_same_target = true;
-        for (at, segment) in path.split("::").enumerate() {
-            match segment {
-                "crate" => full.clear(),
-                "self" => {}
-                "super" => {
-                    full.pop();
-                }
-                _ if at == 0 && self.packages.contains(segment) => {
-                    package = Some(segment.to_owned());
-                    full.clear();
-                    is_same_target = false;
-                }
-                _ => full.push(segment),
+        let mut meant = is_declared.then(|| vec![self.child(module, name)]);
+        // As for a value, a name that `from` may not see still hides a glob.
+        let mut is_hidden = false;
+        for import in self.imports_of(module) {
+            let bound = self.bound(import, name, seen);
+            if from.may_name(&import.module, import.is_public) {
+                add(&mut meant, bound);
+            } else {
+                is_hidden |= bound.is_some();
             }
         }
-        let path = full.join("::");
-        let file = from
+        if meant.is_none() && !is_hidden {
+            for import in self.imports_of(module) {
+                if from.may_name(&import.module, import.is_public) {
+                    add(&mut meant, self.modules_behind_globs(import, name, seen));
+                }
+            }
+        }
+        seen.modules.insert(key, meant.clone());
+        meant
+    }
+
+    /// The same for the imports of the block `depth`, counted from 1.
+    fn modules_of_block(
+        &self,
+        depth: usize,
+        name: &str,
+        from: &Module<'a>,
+        seen: &mut Seen<'_, 'a>,
+    ) -> Meant<'a> {
+        let key = (depth, from.clone(), from.clone(), name.to_owned());
+        if let Some(known) = seen.modules.get(&key) {
+            return known.clone();
+        }
+        seen.modules.insert(key.clone(), None);
+        let imports = &seen.blocks[depth - 1];
+        let mut meant = None;
+        for import in imports {
+            add(&mut meant, self.bound(import, name, seen));
+        }
+        if meant.is_none() {
+            for import in imports {
+                add(&mut meant, self.modules_behind_globs(import, name, seen));
+            }
+        }
+        seen.modules.insert(key, meant.clone());
+        meant
+    }
+
+    /// The modules and types that `import` binds to `name`.
+    fn bound(&self, import: &Import<'a>, name: &str, seen: &mut Seen<'_, 'a>) -> Meant<'a> {
+        let mut meant = None;
+        for (_, path) in import.bindings.iter().filter(|(bound, _)| bound == name) {
+            let split = path
+                .rsplit_once("::")
+                .filter(|(_, last)| !matches!(*last, "self" | "super"));
+            let Some((owner, last)) = split else {
+                // A crate or a module, never a value.
+                add(&mut meant, Some(self.opened(path, import, seen)));
+                continue;
+            };
+            let owners = self.opened(owner, import, seen);
+            if owners.is_empty() {
+                add(&mut meant, Some(Vec::new()));
+            }
+            for owner in owners {
+                let found = self.modules(&owner, last, &import.module, seen);
+                // What a module of the repository does not show is a value.
+                let is_outside = found.is_none() && !self.files.has(&owner);
+                add(&mut meant, found.or_else(|| is_outside.then(Vec::new)));
+            }
+        }
+        meant
+    }
+
+    /// The modules and types `name` behind the globs of `import`.
+    fn modules_behind_globs(
+        &self,
+        import: &Import<'a>,
+        name: &str,
+        seen: &mut Seen<'_, 'a>,
+    ) -> Meant<'a> {
+        let mut meant = None;
+        for path in &import.globs {
+            for module in self.opened(path, import, seen) {
+                add(
+                    &mut meant,
+                    self.modules(&module, name, &import.module, seen),
+                );
+            }
+        }
+        meant
+    }
+
+    /// The modules that `path` may mean in `import`. None, when it leads out
+    /// of what the graph shows. A name that nothing declares or imports is
+    /// taken for a module below: a macro may declare it.
+    fn opened(&self, path: &str, import: &Import<'a>, seen: &mut Seen<'_, 'a>) -> Vec<Module<'a>> {
+        let from = &import.module;
+        let key = (import.depth, from.clone(), path.to_owned());
+        if let Some(known) = seen.opened.get(&key) {
+            return known.clone();
+        }
+        let mut here = vec![from.clone()];
+        let inner = path.trim_start_matches("::");
+        let is_of_a_crate = inner.len() < path.len();
+        for (at, segment) in inner.split("::").map(str::trim).enumerate() {
+            here = match segment {
+                "self" => here,
+                "crate" => here.iter().map(|it| self.at(it, String::new())).collect(),
+                "super" => here
+                    .iter()
+                    .map(|it| {
+                        let above = it.path.rsplit_once("::").map_or("", |(above, _)| above);
+                        self.at(it, above.to_owned())
+                    })
+                    .collect(),
+                _ if at == 0 => {
+                    let meant = if is_of_a_crate {
+                        None
+                    } else {
+                        (1..=import.depth)
+                            .rev()
+                            .find_map(|depth| self.modules_of_block(depth, segment, from, seen))
+                            .or_else(|| self.modules(from, segment, from, seen))
+                    };
+                    meant.unwrap_or_else(|| {
+                        vec![if self.packages.contains(segment) {
+                            Module {
+                                package: Some(segment.to_owned()),
+                                path: String::new(),
+                                file: self.files.root(segment, None),
+                            }
+                        } else {
+                            self.child(from, segment)
+                        }]
+                    })
+                }
+                _ => {
+                    let mut next = Some(Vec::new());
+                    for module in &here {
+                        let meant = self.modules(module, segment, from, seen);
+                        add(
+                            &mut next,
+                            meant.or_else(|| Some(vec![self.child(module, segment)])),
+                        );
+                    }
+                    next.unwrap_or_default()
+                }
+            };
+        }
+        seen.opened.insert(key, here.clone());
+        here
+    }
+
+    /// The module `name` in `module`.
+    fn child(&self, module: &Module<'a>, name: &str) -> Module<'a> {
+        self.at(module, module.path_of(name))
+    }
+
+    /// The module `path` of the target that holds `beside`.
+    fn at(&self, beside: &Module<'a>, path: String) -> Module<'a> {
+        let file = beside
             .file
-            .filter(|file| is_same_target && self.files.holds(file, &path))
+            .filter(|file| self.files.holds(file, &path))
             .or_else(|| {
-                let root = path.is_empty().then_some(package.as_deref())??;
-                self.files.root(root, is_same_target.then_some(&from.path))
+                let root = path.is_empty().then_some(beside.package.as_deref())??;
+                self.files.root(root, Some(&beside.path))
             });
         Module {
-            package,
+            package: beside.package.clone(),
             path,
             file,
         }
     }
 }
 
-/// The names already looked up: in which module, for which one, and the answer.
-type Seen<'a> = BTreeMap<(Module<'a>, Module<'a>, String), Option<Value>>;
+/// The modules and types that a name may mean: several under different `cfg`s.
+/// `None` when nothing has that name, and an empty list when an import gives it
+/// to something that the graph does not show.
+type Meant<'a> = Option<Vec<Module<'a>>>;
+
+/// Adds what `more` has to `meant`.
+fn add<'a>(meant: &mut Meant<'a>, more: Meant<'a>) {
+    let Some(more) = more else {
+        return;
+    };
+    let known = meant.get_or_insert_default();
+    for module in more {
+        if !known.contains(&module) {
+            known.push(module);
+        }
+    }
+}
+
+/// What one look for a name has found so far.
+struct Seen<'s, 'a> {
+    /// The imports of each block around the pattern, the nearest last.
+    blocks: &'s [Vec<Import<'a>>],
+    /// In which module, for which one, the name, and the answer.
+    values: BTreeMap<(Module<'a>, Module<'a>, String), Option<Value>>,
+    /// The same for modules, by block too: 0 is the module itself.
+    modules: BTreeMap<(usize, Module<'a>, Module<'a>, String), Meant<'a>>,
+    /// What the paths of imports open, by block, module and text.
+    opened: BTreeMap<(usize, Module<'a>, String), Vec<Module<'a>>>,
+}
 
 /// The value that counts among those of `scopes`, the nearest first.
 fn nearest(scopes: Vec<Option<Value>>) -> Option<Value> {

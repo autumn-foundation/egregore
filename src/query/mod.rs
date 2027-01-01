@@ -122,6 +122,7 @@ mod who_imports;
 mod lint_suppressions;
 // Appended (issue #214); kept at the end to minimize cross-lane merge conflicts.
 mod brief;
+mod swapped_args;
 mod who_constructs;
 mod who_matches;
 // Appended (issue #112); kept at the end to minimize cross-lane merge conflicts.
@@ -130,6 +131,7 @@ mod sessions;
 mod trust;
 // Appended (issue #236); kept at the end to minimize cross-lane merge conflicts.
 mod trust_audit;
+mod unjoined;
 // Appended (issue #228); kept at the end to minimize cross-lane merge conflicts.
 mod neighborhood;
 // Appended (issue #265); kept at the end to minimize cross-lane merge conflicts.
@@ -227,6 +229,7 @@ pub use path::*;
 // Appended (issue #444); kept at the end to minimize cross-lane merge conflicts.
 pub use who_imports::*;
 // Appended (issue #471); kept at the end to minimize cross-lane merge conflicts.
+pub use swapped_args::*;
 pub use who_constructs::*;
 pub use who_matches::*;
 // Appended (issue #112); kept at the end to minimize cross-lane merge conflicts.
@@ -244,6 +247,7 @@ pub use policy_context::*;
 pub use session_retrospective::*;
 // Appended (issue #214); kept at the end to minimize cross-lane merge conflicts.
 pub use brief::*;
+pub use unjoined::*;
 // The verification-outcome rule is shared with `crate::criteria_coverage` and
 // the write path, but it is not public API: re-exported crate-internally
 // so the shared rule cannot fork, without widening `egregore::query`.

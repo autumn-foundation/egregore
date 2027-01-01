@@ -214,18 +214,23 @@ pub(crate) fn query_file(
     // A plain current-tree scan has only one corpus (head == union), so its
     // rows stay unstamped and byte-identical to before; only a store carrying
     // commit history discloses which corpus answered.
-    let has_history = records.iter().any(|r| {
-        matches!(
-            r,
-            GraphRecord::Node {
-                temporal: Some(_),
-                ..
-            } | GraphRecord::Edge {
-                temporal: Some(_),
-                ..
-            }
-        )
-    });
+    #[cfg(feature = "embedded-aletheiadb")]
+    let store_has_commit = engine_read::has_commit();
+    #[cfg(not(feature = "embedded-aletheiadb"))]
+    let store_has_commit = false;
+    let has_history = store_has_commit
+        || records.iter().any(|r| {
+            matches!(
+                r,
+                GraphRecord::Node {
+                    temporal: Some(_),
+                    ..
+                } | GraphRecord::Edge {
+                    temporal: Some(_),
+                    ..
+                }
+            )
+        });
     if has_history {
         stamp_symbol_corpus(&mut results, corpus_mode, corpus_mode_source);
     }

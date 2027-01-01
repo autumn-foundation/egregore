@@ -5555,3 +5555,71 @@ fn finding559_triple_only_citation_to_prior_scan_span_is_unresolved() {
          must be unresolved, not treated as frontier"
     );
 }
+
+/// Code that moves without a change keeps its content, so only the cited span says
+/// where it was. `scan-history` writes versions in no order of time, and several
+/// commits can have the same second.
+#[test]
+fn cited_span_is_that_of_the_version_the_note_saw_in_any_record_order() {
+    const SYMBOL: &str = "codegraph:v1:moved";
+    let version = |line: usize, commit: &str, parent: Option<&str>, at: &str| {
+        let mut temporal = temporal(commit, at);
+        temporal.git_parent_commits = parent.map(str::to_owned).into_iter().collect();
+        let place = span(line, line);
+        symbol_version(SYMBOL, "src/a.rs", "moved", place, "same", commit, at)
+            .with_temporal(temporal)
+    };
+    let first = "2026-01-01T00:00:00Z";
+    let second = "2026-01-02T00:00:00Z";
+    let versions = [
+        // The SHAs sort against the order of the commits.
+        version(40, "d_root", None, first),
+        version(30, "c_same_second", Some("d_root"), first),
+        version(20, "b_later", Some("c_same_second"), second),
+        version(10, "a_same_second", Some("b_later"), second),
+    ];
+    let note = |id: &str, commit: Option<&str>, at: &str| {
+        let (path, place) = (None, None);
+        let target = Some(SYMBOL);
+        observation(
+            id,
+            "x",
+            "0.9",
+            target,
+            path,
+            place,
+            "OBSERVES",
+            commit,
+            Some(at),
+        )
+    };
+    let notes = [
+        note("agent_memory:v1:1_before", None, "2025-12-01T00:00:00Z"),
+        note("agent_memory:v1:2_first", None, "2026-01-01T12:00:00Z"),
+        note("agent_memory:v1:3_second", None, "2026-02-01T00:00:00Z"),
+        note(
+            "agent_memory:v1:4_pinned",
+            Some("b_later"),
+            "2026-02-01T00:00:00Z",
+        ),
+    ];
+    for turn in 0..versions.len() {
+        let mut records = versions.to_vec();
+        records.rotate_left(turn);
+        for reversed in [false, true] {
+            if reversed {
+                records.reverse();
+            }
+            let all: Vec<GraphRecord> = records.iter().chain(&notes).cloned().collect();
+            let found = freshness::evidence_link_freshness(&all);
+            let lines: Vec<_> = found
+                .iter()
+                .map(|entry| {
+                    assert_eq!(entry.verdict, FreshnessVerdict::Current);
+                    entry.cited_handle.span.unwrap().start_line
+                })
+                .collect();
+            assert_eq!(lines, [40, 30, 10, 20], "turn {turn}, reversed {reversed}");
+        }
+    }
+}

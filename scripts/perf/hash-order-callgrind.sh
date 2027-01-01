@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Deterministic-counter harness for `eg query hash-order --graph` (Bolt).
 #
-# "Can hash-map order leak into an output?" (CLAUDE.md's dogfooding table).
+# "Can hash-map order leak into an output?" (AGENTS.md's dogfooding table).
 # Unlike the lanes the other scripts profile, this one reads code: it parses
 # every stored Rust body with Tree-sitter and walks the tree, so most of its
 # cost sits in the lane and not in reading the graph.

@@ -9,13 +9,14 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 
 use super::{QuerySubcommand, RetiredCode, head_view_eligible, symbol_handle_selector};
 use crate::adapters::read_copy::{ReadCopyDir, copy_store_tree};
 use crate::current_view::SpanPins;
-use crate::engine::records::{self, Past, Trees, Window};
+use crate::engine::records::{self, Cited, Past, Trees, Window};
 use crate::engine::store::{Store, ValidTime};
 use crate::graph_index::Selector;
 use crate::ir::{EdgeLabel, GraphRecord, NodeKind};
@@ -64,6 +65,8 @@ pub(super) enum Beside {
     Whole,
     /// The commits, and code of the past.
     Past(Past),
+    /// As [`Self::Past`], with each place of the code that claims cite.
+    Cited,
     /// All of the code at a commit, and at each commit what the frames of
     /// errors name.
     Frames(Trees),
@@ -78,6 +81,15 @@ pub(super) enum Beside {
 static SELECTED: Mutex<Option<EngineRead>> = Mutex::new(None);
 /// For which commits the records of this command stand, set by the load.
 static HELD: Mutex<Option<Held>> = Mutex::new(None);
+
+/// Whether the store of this command has the commit of its code, set by the load.
+static HAS_COMMIT: AtomicBool = AtomicBool::new(false);
+
+/// Whether this command reads a store that has the commit of its code. The
+/// records do not say it when they all come from files with edits.
+pub(super) fn has_commit() -> bool {
+    HAS_COMMIT.load(Ordering::Relaxed)
+}
 
 /// For which commits the snapshots of this command stand. A scan has one for
 /// each commit.
@@ -263,7 +275,6 @@ fn plan_now(subcommand: &QuerySubcommand) -> Option<EngineRead> {
         | Q::DeprecatedSymbols { .. }
         | Q::Complexity { .. }
         | Q::Diagnostics { .. }
-        | Q::BlindSpots { .. }
         | Q::RiskMarkers { .. }
         | Q::Suppressions { .. }
         | Q::UnsafeSites { .. }
@@ -274,6 +285,7 @@ fn plan_now(subcommand: &QuerySubcommand) -> Option<EngineRead> {
         | Q::DroppedErrors(_)
         | Q::LockOrder(_)
         | Q::WhoMatches(_)
+        | Q::SwappedArgs(_)
         | Q::TestHazards { .. }
         | Q::HashOrder { .. }
         | Q::CallHabits { .. }
@@ -305,8 +317,6 @@ fn plan_reports(subcommand: &QuerySubcommand) -> Option<Beside> {
         | Q::Audit { .. }
         | Q::Retirement { .. }
         | Q::Memory { .. }
-        | Q::BeliefTimeline { .. }
-        | Q::Conflicts { .. }
         | Q::Sessions { .. }
         | Q::Session { .. }
         | Q::TrackRecord { .. }
@@ -318,6 +328,10 @@ fn plan_reports(subcommand: &QuerySubcommand) -> Option<Beside> {
             all_history: false, ..
         }
         | Q::FailureHotspots { .. }
+        | Q::BlindSpots { .. }
+        // The code that they ask about can be code that no report names.
+        | Q::BeliefTimeline { .. }
+        | Q::Conflicts { .. }
         | Q::Subsystem {
             all_history: false, ..
         }
@@ -372,7 +386,7 @@ fn plan_reports(subcommand: &QuerySubcommand) -> Option<Beside> {
         | Q::Subsystem { .. }
         | Q::EvidencePath { .. }
         | Q::BlastRadius { .. } => Some(Beside::Each(Box::new(EngineRead::Whole))),
-        Q::EvidenceFreshness { .. } => Some(Beside::Past(Past::Versions)),
+        Q::EvidenceFreshness { .. } => Some(Beside::Cited),
         Q::Origin { symbol, .. } => Some(Beside::Past(Past::Symbol(symbol.clone()))),
         Q::Changes { base, head, .. } => Some(Beside::Past(Past::Steps {
             base: base.clone(),
@@ -472,6 +486,7 @@ impl EngineRead {
         want_retired: bool,
     ) -> Result<(Vec<GraphRecord>, RetiredCode)> {
         let store = open_to_read(data_dir)?;
+        HAS_COMMIT.store(records::has_commit(&store)?, Ordering::Relaxed);
         let mut records = self.read(&store)?;
         if !want_retired {
             return Ok((records, RetiredCode::default()));
@@ -618,16 +633,18 @@ pub(super) fn reports(
             code.extend(records::read(store, &[Selector::Whole])?);
             code
         }
-        Beside::Past(past) => {
-            let (code, held) = records::past(store, past, window)?;
-            keep_held(held);
-            // Both have the commits, and only this one has those of a merge.
-            let mut all = records::changes(store, &Trees::Head, window)?;
-            let files: HashSet<_> = code.iter().filter(|r| is_file(r)).map(version).collect();
-            all.retain(|record| !is_file(record) || !files.contains(&version(record)));
-            let known: HashSet<(String, Option<String>)> = all.iter().map(version).collect();
-            all.extend(code.into_iter().filter(|r| !known.contains(&version(r))));
-            all
+        Beside::Past(past) => past_and_changes(store, past, window)?,
+        Beside::Cited => {
+            let past = Past::Cited(cited_code(&records));
+            let mut code = past_and_changes(store, &past, window)?;
+            // The file of now says less than that of a commit, so a claim would
+            // see a change between the two.
+            let files = code.iter().filter(|record| is_file(record)).map(version);
+            let dated: HashSet<String> = files
+                .filter_map(|(id, commit)| commit.map(|_| id))
+                .collect();
+            code.retain(|r| !is_file(r) || version(r).1.is_some() || !dated.contains(r.id()));
+            code
         }
         Beside::Frames(trees) => frames(store, &records, trees, window)?,
         Beside::Builds => {
@@ -648,6 +665,19 @@ pub(super) fn reports(
     records.retain(|record| !known.contains(record.id()));
     records.extend(code);
     Ok(records)
+}
+
+/// Code of the past, and every commit with the files that it changed.
+fn past_and_changes(store: &Store, past: &Past, window: Window<'_>) -> Result<Vec<GraphRecord>> {
+    let (code, held) = records::past(store, past, window)?;
+    keep_held(held);
+    // Both have the commits, and only this one has those of a merge.
+    let mut all = records::changes(store, &Trees::Head, window)?;
+    let files: HashSet<_> = code.iter().filter(|r| is_file(r)).map(version).collect();
+    all.retain(|record| !is_file(record) || !files.contains(&version(record)));
+    let known: HashSet<(String, Option<String>)> = all.iter().map(version).collect();
+    all.extend(code.into_iter().filter(|r| !known.contains(&version(r))));
+    Ok(all)
 }
 
 /// Says for each link of the code what read the file that it comes from. The
@@ -817,6 +847,46 @@ fn builds(
         }
     }
     Ok((older, code))
+}
+
+/// The code that claims cite, and the commits at which they saw it.
+fn cited_code(reports: &[GraphRecord]) -> Cited {
+    let mut cited = Cited::default();
+    for record in reports {
+        match record {
+            GraphRecord::Node {
+                kind: NodeKind::Observation | NodeKind::Decision,
+                evidence_links: Some(links),
+                ..
+            } => {
+                for link in links
+                    .iter()
+                    .filter(|link| link.target_domain == "codegraph")
+                {
+                    let id = link.target_record_id.as_ref().filter(|id| !id.is_empty());
+                    match (id, &link.target_repo_relative_path) {
+                        (Some(id), _) => drop(cited.ids.insert(id.clone())),
+                        (None, Some(path)) => drop(cited.paths.insert(path.clone())),
+                        (None, None) => {}
+                    }
+                    let commits = [&link.as_of_commit, &link.target_git_commit];
+                    cited.commits.extend(commits.into_iter().flatten().cloned());
+                }
+            }
+            GraphRecord::Edge {
+                label,
+                target,
+                temporal,
+                ..
+            } if label.is_evidence_link_label() && target.starts_with("codegraph:") => {
+                cited.ids.insert(target.clone());
+                let commit = temporal.as_ref().map(|at| at.git_commit.clone());
+                cited.commits.extend(commit);
+            }
+            _ => {}
+        }
+    }
+    cited
 }
 
 /// The record IDs of the code that reports name.

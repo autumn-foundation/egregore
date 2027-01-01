@@ -2,7 +2,7 @@
 # Deterministic-counter harness for `eg query transitive-callers --graph`
 # (Ledger).
 #
-# "Who calls X?" is the caller question CLAUDE.md's dogfooding table answers
+# "Who calls X?" is the caller question AGENTS.md's dogfooding table answers
 # with `query transitive-callers <name> --max-depth 1 --graph G`. A plain
 # `eg scan` graph carries a `<graph>.idx` sidecar index (issue #447) that
 # `deps`, `context`, `who-imports`, `file`, `at` and `symbol` already use to

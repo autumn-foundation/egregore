@@ -12,12 +12,23 @@ use crate::engine::store::pack::{Span, find_line};
 use crate::engine::store::read::{Arrow, Entry, EntryId, Parameters, Way};
 use crate::engine::store::{EdgeLabel, NodeLabel, Store, ValidTime, Value};
 
+use crate::engine::tools::at;
 use crate::engine::tools::error::ToolError;
 use crate::engine::tools::gone::Lines;
 use crate::engine::tools::questions;
 
 /// The links of a node at a time, each with its label.
 type Links = Rc<[(EdgeLabel, Arrow)]>;
+
+/// What a file or a dependency says that an edit changes. A hash covers all of
+/// a source file.
+const CONTENT: [&str; 5] = [
+    "content_hash",
+    "declared_as",
+    "requirement",
+    "resolved",
+    "resolution",
+];
 
 /// The store as one answer sees it.
 pub struct View<'s> {
@@ -29,9 +40,16 @@ pub struct View<'s> {
     links: RefCell<HashMap<(EntryId, Way), Links>>,
     /// The live repositories, by name.
     repos: Vec<Entry>,
+    /// The repositories that somebody removed, or that have another identity
+    /// now. Their deleted code can have the name of a live one.
+    removed: Vec<Entry>,
     entries: RefCell<HashMap<EntryId, Rc<Entry>>>,
     files: RefCell<HashMap<String, Rc<[Entry]>>>,
     commits: RefCell<HashMap<(ValidTime, String), Option<String>>>,
+    /// When `HEAD` of a repository was committed, by the key of the repository.
+    heads: RefCell<HashMap<String, Option<ValidTime>>>,
+    /// Whether nobody has committed a file or a dependency as it is now.
+    edited: RefCell<HashMap<EntryId, bool>>,
     pub(super) lines: RefCell<Lines>,
 }
 
@@ -54,17 +72,20 @@ pub fn repo_name(repo: &Entry) -> &str {
 
 impl<'s> View<'s> {
     pub fn new(store: &'s Store) -> Result<Self, ToolError> {
-        let mut repos = questions::REPOS.ask(store, &[])?;
-        repos.retain(|repo| repo.live);
+        let repos = questions::REPOS.ask(store, &[])?;
+        let (mut repos, removed): (Vec<_>, Vec<_>) = repos.into_iter().partition(|repo| repo.live);
         repos.sort_by(|a, b| (repo_name(a), a.key()).cmp(&(repo_name(b), b.key())));
         Ok(Self {
             store,
             at: None,
             links: RefCell::default(),
             repos,
+            removed,
             entries: RefCell::default(),
             files: RefCell::default(),
             commits: RefCell::default(),
+            heads: RefCell::default(),
+            edited: RefCell::default(),
             lines: RefCell::default(),
         })
     }
@@ -192,7 +213,10 @@ impl<'s> View<'s> {
             .iter()
             .filter(|repo| inside(repo, path).is_some());
         match (named.next(), named.next()) {
-            (first, None) => Ok(first),
+            (None, _) => Ok(None),
+            (first, None) if !self.removed.iter().any(|repo| inside(repo, path).is_some()) => {
+                Ok(first)
+            }
             _ => self.container(entry.id(), at),
         }
     }
@@ -288,6 +312,25 @@ impl<'s> View<'s> {
         self.commit_at(repo, entry.since)
     }
 
+    /// The commit that an answer about the code of now names for it. `None` for
+    /// code from a file with edits.
+    pub fn commit_now(&self, entry: &Entry) -> Result<Option<String>, ToolError> {
+        if self.is_edited(entry)? {
+            return Ok(None);
+        }
+        if let Some(commit) = self.commit(entry)? {
+            return Ok(Some(commit));
+        }
+        // An edit that somebody took back while others stayed made a version
+        // that no commit wrote, and `HEAD` has its content.
+        let Some(repo) = self.owner(entry)?.filter(|_| entry.live) else {
+            return Ok(None);
+        };
+        let head = repo.stored.text("head").map(str::to_owned);
+        let is_known = self.head_time(repo)?.is_some();
+        Ok(head.filter(|_| is_known))
+    }
+
     /// The commit whose code the store has from this time on.
     pub fn commit_at(&self, repo: &Entry, time: ValidTime) -> Result<Option<String>, ToolError> {
         let at = (time, repo.key().to_owned());
@@ -299,10 +342,93 @@ impl<'s> View<'s> {
         };
         let commit = match text(self.committed(repo, time)?, "sha") {
             Some(sha) => Some(sha),
-            None => text(self.written(repo, time)?, "commit"),
+            None if self.was_clean(repo, time)? => text(self.written(repo, time)?, "commit"),
+            // The write took edits of the working tree, which no commit has.
+            None => None,
         };
         self.commits.borrow_mut().insert(at, commit.clone());
         Ok(commit)
+    }
+
+    fn was_clean(&self, repo: &Entry, time: ValidTime) -> Result<bool, ToolError> {
+        let then = self.store.entry_at(&repo.node(), time, None)?;
+        Ok(then.as_ref().is_some_and(is_clean))
+    }
+
+    /// Whether live code comes from a file with edits that nobody has
+    /// committed. Every line of such a file can have another number in `HEAD`.
+    /// `false` when the store does not have the commit to compare with.
+    pub fn is_edited(&self, entry: &Entry) -> Result<bool, ToolError> {
+        if !entry.live || entry.label == NodeLabel::Repo {
+            return Ok(false);
+        }
+        let Some(repo) = self.owner(entry)?.filter(|repo| !is_clean(repo)) else {
+            return Ok(false);
+        };
+        let Some(committed) = self.head_time(repo)? else {
+            return Ok(false);
+        };
+        // The manifest of a dependency keeps no hash, so the dependency speaks
+        // for itself.
+        if matches!(entry.label, NodeLabel::File | NodeLabel::Dependency) {
+            return self.differs(entry, committed);
+        }
+        let path = entry.stored.text("path").unwrap_or_default();
+        for file in self.files(path)?.iter().filter(|file| file.live) {
+            if self.owner(file)?.map(Entry::id) == Some(repo.id()) {
+                return self.differs(file, committed);
+            }
+        }
+        Ok(false)
+    }
+
+    /// A file or a dependency as the commit of `HEAD` has it. `None` when it is
+    /// not there, or the store does not have the commit.
+    pub fn in_head(&self, entry: &Entry) -> Result<Option<Entry>, ToolError> {
+        let Some(repo) = self.owner(entry)? else {
+            return Ok(None);
+        };
+        let Some(committed) = self.head_time(repo)? else {
+            return Ok(None);
+        };
+        let then = self.store.entry_at(&entry.node(), committed, None)?;
+        Ok(then.filter(|then| then.live))
+    }
+
+    /// Whether a file or a dependency says something else than at a commit.
+    fn differs(&self, entry: &Entry, committed: ValidTime) -> Result<bool, ToolError> {
+        if entry.since <= committed {
+            return Ok(false);
+        }
+        if let Some(known) = self.edited.borrow().get(&entry.id()) {
+            return Ok(*known);
+        }
+        // An edit that somebody took back is a later version too.
+        let then = self.store.entry_at(&entry.node(), committed, None)?;
+        let same = then.filter(|then| then.live).is_some_and(|then| {
+            CONTENT
+                .iter()
+                .all(|name| then.stored.text(name) == entry.stored.text(name))
+        });
+        self.edited.borrow_mut().insert(entry.id(), !same);
+        Ok(!same)
+    }
+
+    /// The time from which the store has the code of `HEAD`.
+    fn head_time(&self, repo: &Entry) -> Result<Option<ValidTime>, ToolError> {
+        if let Some(time) = self.heads.borrow().get(repo.key()) {
+            return Ok(*time);
+        }
+        let head = repo.stored.text("head").unwrap_or_default();
+        let found = at::commits(self.store, head)?;
+        let own = |commit: &&Entry| commit.live && commit.stored.text("repo") == Some(repo.key());
+        let time = found
+            .iter()
+            .find(own)
+            .and_then(|c| c.stored.integer("time"));
+        let time = time.map(ValidTime::from_micros);
+        self.heads.borrow_mut().insert(repo.key().to_owned(), time);
+        Ok(time)
     }
 
     /// The commit of a repository at this time.

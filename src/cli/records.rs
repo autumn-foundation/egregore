@@ -1099,6 +1099,38 @@ pub(crate) fn load_records_with_retired_selected(
     }
 }
 
+/// Every claim of a graph file with an index beside it, and the code that
+/// they cite, each in its last version. A lane loads only a part of such a
+/// graph. `None` when it loaded all of it.
+pub(crate) fn claims_of_indexed_graph(graph: &Path) -> Option<Vec<GraphRecord>> {
+    use crate::graph_index::{LazyGraphIndex, Selector};
+    let index = LazyGraphIndex::open(graph).ok()?;
+    if index.has_temporal_history() {
+        return None;
+    }
+    // An old version can cite code that the claim no longer cites.
+    let latest = |selectors: &[Selector]| -> Option<Vec<GraphRecord>> {
+        let every = index.hydrate_many(selectors).ok()??;
+        let kept = query::without_superseded_versions(&every)
+            .map(|kept| kept.into_iter().cloned().collect());
+        Some(kept.unwrap_or(every))
+    };
+    let kinds = index.kind_keys().ok()?;
+    let claims = query::CLAIM_KINDS.iter().map(|kind| kind.as_str());
+    let claims = claims.filter(|kind| kinds.iter().any(|known| known == kind));
+    let mut selectors: Vec<Selector> = claims
+        .map(|kind| Selector::ByKind(kind.to_owned()))
+        .collect();
+    let found = latest(&selectors)?;
+    let cited = query::cited_code(&found).into_iter();
+    selectors.extend(cited.map(|id| Selector::Lineage(id.to_owned())));
+    let found = latest(&selectors)?;
+    // An edge of `eg link-evidence` can still join one of these to its code.
+    let lost = query::unjoined_ids(&found).into_iter();
+    selectors.extend(lost.map(|id| Selector::Anchored(id.to_owned())));
+    latest(&selectors)
+}
+
 /// `--data-dir` half of [`load_records_with_retired_selected`].
 fn load_records_with_retired_from_db(
     data_dir: &Path,

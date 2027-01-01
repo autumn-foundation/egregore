@@ -310,12 +310,7 @@ pub fn scan_log_records(
         _ => parse_plain(text, transaction_time, &tx_bucket, repo_root),
     };
 
-    let source_id = log_stable_id(&[
-        "log_source",
-        repository_id,
-        &source_relative_path,
-        &source_artifact_hash,
-    ]);
+    let source_id = log_source_id(repository_id, &source_relative_path, &source_artifact_hash);
     let mut records = Vec::new();
     let mut diagnostics = Vec::new();
 
@@ -352,13 +347,8 @@ pub fn scan_log_records(
     }
 
     for ((severity, template), occs) in &signatures {
-        let signature_id = log_stable_id(&[
-            "error_signature",
-            repository_id,
-            FINGERPRINT_ALGORITHM,
-            template,
-            severity,
-        ]);
+        let signature_id =
+            error_signature_id(repository_id, FINGERPRINT_ALGORITHM, template, severity);
         let occurrence_count = occs.len() as u64;
         let redacted = occs.iter().any(|o| o.redacted);
         let excerpt = truncate_excerpt(template);
@@ -458,13 +448,12 @@ pub fn scan_log_records(
         for ((event_valid_time, content_hash), occ) in
             ordered.into_iter().take(DEFAULT_EXEMPLAR_CAP)
         {
-            let event_id = log_stable_id(&[
-                "log_event",
+            let event_id = log_event_id(
                 repository_id,
                 &signature_id,
                 &event_valid_time,
                 &content_hash,
-            ]);
+            );
             let mut event_node = GraphRecord::node(
                 event_id.clone(),
                 NodeKind::LogEvent,
@@ -533,14 +522,13 @@ pub fn scan_log_records(
             // sources observing the same signature/hour mint DISTINCT bucket IDs
             // (summed downstream) while a genuine rescan of identical bytes mints
             // the SAME bucket ID (collapsed as a duplicate).
-            let bucket_id = log_stable_id(&[
-                "log_occurrence_bucket",
+            let bucket_id = log_bucket_id(
                 repository_id,
                 &signature_id,
                 &bucket_start,
                 BUCKET_WIDTH,
                 &source_id,
-            ]);
+            );
             let source = if from_ts {
                 VALID_TIME_SOURCE_EVENT
             } else {
@@ -669,6 +657,62 @@ pub fn redacted_source_bytes(text: &str) -> Vec<u8> {
 #[must_use]
 pub fn source_relative_path(repo_root: &Path, log_path: &Path) -> String {
     repo_relative_path(repo_root, log_path)
+}
+
+/// The ID of a `LogSource`.
+pub(crate) fn log_source_id(repository_id: &str, path: &str, artifact_hash: &str) -> String {
+    log_stable_id(&["log_source", repository_id, path, artifact_hash])
+}
+
+/// The ID of an `ErrorSignature`. `template` is the whole one, and not the
+/// excerpt that the record shows.
+pub(crate) fn error_signature_id(
+    repository_id: &str,
+    algorithm: &str,
+    template: &str,
+    severity: &str,
+) -> String {
+    log_stable_id(&[
+        "error_signature",
+        repository_id,
+        algorithm,
+        template,
+        severity,
+    ])
+}
+
+/// The ID of a `LogEvent`.
+pub(crate) fn log_event_id(
+    repository_id: &str,
+    signature_id: &str,
+    valid_time: &str,
+    content_hash: &str,
+) -> String {
+    log_stable_id(&[
+        "log_event",
+        repository_id,
+        signature_id,
+        valid_time,
+        content_hash,
+    ])
+}
+
+/// The ID of a `LogOccurrenceBucket`.
+pub(crate) fn log_bucket_id(
+    repository_id: &str,
+    signature_id: &str,
+    start: &str,
+    width: &str,
+    source_id: &str,
+) -> String {
+    log_stable_id(&[
+        "log_occurrence_bucket",
+        repository_id,
+        signature_id,
+        start,
+        width,
+        source_id,
+    ])
 }
 
 /// Builds a log-domain edge record (`log:v1:` ID, schema version 1).

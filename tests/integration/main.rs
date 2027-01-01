@@ -147,10 +147,12 @@ mod memory_health;
 mod memory_recall;
 mod memory_recall_corpus;
 mod mentions_contract;
+mod mutants;
 mod near_clones;
 mod not_a_store;
 mod onramp_bounded_history;
 mod onramp_mcp_registration;
+mod onramp_readme_journey;
 mod onramp_skill_recipes;
 mod open_receiver_calls;
 mod panic_reach;
@@ -213,6 +215,7 @@ mod scan_scope;
 mod stability;
 mod stale_mentions;
 mod unsafe_reach;
+mod url_user_info_redaction;
 // Appended (issue #227); kept at the end to minimize cross-lane merge conflicts.
 mod query_suppressions;
 // Appended (issue #265); kept at the end to minimize cross-lane merge conflicts.
@@ -320,5 +323,6 @@ mod long_name_scan;
 // Warden: eg scan holds the graph it writes once, not several times over.
 mod scan_memory_peak;
 // Issue #777: a file with a syntax error never answers `complete`.
+mod swapped_args;
 mod syntax_errors;
 mod who_matches;

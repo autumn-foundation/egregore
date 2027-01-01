@@ -94,6 +94,8 @@ eg query lock-order       --graph <PATH>    [--repo <SELECTOR>] [--under <PREFIX
 eg query lock-order       --data-dir <DIR>  [--repo <SELECTOR>] [--under <PREFIX>] [--lock <NAME|RECORD_ID>] [--verdict cycle,relock,same_declaration,consistent] [--max-depth N] [--include-ambiguous] [--include-tests] [--edition 2021|2024] [--limit N] [--format json|text]
 eg query who-matches <ENUM> --graph <PATH>    [--repo <SELECTOR>] [--under <PREFIX>] [--outcome absorbed,unclear,returns_error,panics,unmatched,stops_compiling] [--names <VARIANT>] [--include-tests] [--limit N] [--format json|text]
 eg query who-matches <ENUM> --data-dir <DIR>  [--repo <SELECTOR>] [--under <PREFIX>] [--outcome absorbed,unclear,returns_error,panics,unmatched,stops_compiling] [--names <VARIANT>] [--include-tests] [--limit N] [--format json|text]
+eg query swapped-args     --graph <PATH>    [--repo <SELECTOR>] [--callee <FUNCTION>] [--under <PREFIX>] [--include-explained] [--include-ambiguous] [--include-tests] [--limit N] [--format json|text]
+eg query swapped-args     --data-dir <DIR>  [--repo <SELECTOR>] [--callee <FUNCTION>] [--under <PREFIX>] [--include-explained] [--include-ambiguous] [--include-tests] [--limit N] [--format json|text]
 eg query dropped-errors   --graph <PATH>    [--repo <SELECTOR>] [--under <PREFIX>] [--effect fs_write,process,network,fs_read,fs_remove] [--loss silent|replaced] [--from <SYMBOL>] [--max-depth N] [--include-ambiguous] [--include-tests] [--limit N] [--format json|text]
 eg query dropped-errors   --data-dir <DIR>  [--repo <SELECTOR>] [--under <PREFIX>] [--effect fs_write,process,network,fs_read,fs_remove] [--loss silent|replaced] [--from <SYMBOL>] [--max-depth N] [--include-ambiguous] [--include-tests] [--limit N] [--format json|text]
 eg query test-hazards     --graph <PATH>    [--repo <SELECTOR>] [--hazard env_write,network,sleep,random,clock,env_read,process] [--also HAZARD=PATH]... [--under <PREFIX>] [--test <NAME>] [--max-depth N] [--include-ambiguous] [--limit N] [--format json|text]
@@ -348,6 +350,11 @@ Evidence-backed audit subcommands have their own pages:
   compiling, and those that say nothing, because a catch-all arm takes the new
   variant or `matches!`, `if let` and `==` say no
   ([who-matches.md](who-matches.md)).
+- `eg query swapped-args` — **does a call pass two arguments in each other's
+  place?** `copy(dst, src)` for `fn copy(src, dst)` compiles when both have one
+  type, and only the names give it away. `--callee` lists every call of one
+  function with a verdict, for use after its parameters changed places
+  ([swapped-args.md](swapped-args.md)).
 - `eg query dropped-errors` — **which code throws an error away, and what was
   the failed call doing?** `let _ = save(..)`, `.ok()`, `unwrap_or_default()`,
   `Err(_) => {}` and the like, kept when the call writes or reads files, starts
@@ -1081,6 +1088,24 @@ entries carry no `trust` — labelling an absence would be fabrication. The
 `excluded` diagnostics section does carry `trust`, since those entries name real
 records the answer chose to withhold.
 
+### Claims about code that is not here
+
+`eg query context` and `eg query subsystem` add `unjoined_claims` when the store has claims
+(`Observation`, `Decision`, `Failure`) that cite code by record ID, and none of that code is
+here. A symbol that was renamed, moved or deleted leaves such claims behind. They are in no
+section of any symbol, so an empty section does not mean that nobody wrote about the code.
+
+```json
+"unjoined_claims": { "count": 2, "record_ids": ["agent_memory:v1:…"], "note": "…" }
+```
+
+- It is about the whole store, not about the symbol: nothing says which code the claim would
+  be about now. `eg audit evidence-links` lists what each claim cites.
+- `count` has all of them, and `record_ids` the first 5 by ID. The field is not there when there is none.
+- `eg query context --all-history` never has the field, because it reads only the code of its symbol.
+- A claim that has at least one live target is not counted. Its other targets are in
+  `unresolved` where the claim is shown.
+
 ---
 
 ## Store freshness (`--repo-path`, issue #82)
@@ -1415,7 +1440,8 @@ The JSON envelope carries `ok`, `prefix`, and the trust-separated sections
 `source_facts`, `topology_edges`, `observations`, `project_state`, `artifacts`,
 `verification_evidence`, `semantic_drift`, `log_signatures`, `unresolved`, and
 `excluded`. `log_signatures` and `unresolved` are **always present** (`[]` when
-empty); `topology_edges` and `excluded` are omitted when empty.
+empty); `topology_edges` and `excluded` are omitted when empty. So is
+[`unjoined_claims`](#claims-about-code-that-is-not-here).
 
 ### Policy (issue #169)
 
@@ -1711,7 +1737,7 @@ eg query symbol <NAME> --graph <PATH> [--at <COMMIT>] [--format json|text]
 | `signature` | string | Rust declaration-surface symbols | Normalized declaration header: item keyword through the end of the parameter list / return type / where-clause for callables (or the item header for type-defining items), body excluded, interior whitespace collapsed deterministically. Same presence rules as `visibility`. |
 | `doc` | string | when the item has a doc comment | Doc-comment text (`///` or `/** */`) after redaction policy v1 (see [`docs/schema/redaction.md`](../schema/redaction.md)); a secret-shaped value is replaced by a `<REDACTED:class:hash>` marker. Omitted entirely when the item has no doc comment — never an empty string. |
 | `role` | string | records extracted at issue #238 or later | Test-vs-production role: `"test"` or `"production"` (see [Test-vs-production role](#test-vs-production-role---role-issue-238)). Omitted on records from older graphs — unknown, never fabricated. |
-| `git_commit` | string | only in history graphs | Full commit SHA for history-backed records. |
+| `git_commit` | string | only in history graphs | Full commit SHA for history-backed records. Absent for code in a file with an edit that nobody has committed. |
 | `repository_id` | string | when attributable | Stable `Repository` record ID owning the row. Absent only for legacy graphs without repository topology. |
 | `repository` | string | when attributable | Human-usable repository identity handle, e.g. `acme/widget`. |
 | `result_complete` | boolean | yes | Completeness signal (issue #121): `true` for the full name lookup; `false` when `--at` / `--as-of` picked one version of the answered symbol from several. Distinct same-named symbols are never narrowed this way — they are `ambiguous_symbol`. |

@@ -4,7 +4,7 @@
 //! The code and the logs go from the store itself, and not by a tombstone for
 //! each record.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -85,66 +85,9 @@ fn show_owners(records: &mut Vec<GraphRecord>) {
             *temporal = None;
         }
     }
-    name_code_in_full(records);
     // The store keeps these links as fields of the report.
     let links = missing_inline_evidence_edges(records, &|_| false);
     records.extend(links);
-}
-
-/// Gives the links of a claim that a tool wrote the record IDs of this store.
-///
-/// A tool names a node by its key, and the claim keeps the ID that the tool
-/// makes from it (`engine::tools::records::record_id`): the domain, `v1` and
-/// the key twice. No record has that ID, so a plan would not find what the
-/// claim is about.
-fn name_code_in_full(records: &mut [GraphRecord]) {
-    let whole: HashMap<String, String> = records
-        .iter()
-        .filter(|record| matches!(record, GraphRecord::Node { .. }))
-        .filter_map(|record| {
-            let (domain, key) = domain_and_hash(record.id())?;
-            Some((
-                format!("{domain}:{}", key.get(..32)?),
-                record.id().to_owned(),
-            ))
-        })
-        .collect();
-    let in_full = |id: &str| {
-        let (domain, key) = domain_and_hash(id)?;
-        let (start, again) = key.split_at_checked(32)?;
-        (start == again)
-            .then(|| whole.get(&format!("{domain}:{start}")).cloned())
-            .flatten()
-    };
-    for record in records {
-        match record {
-            GraphRecord::Node {
-                evidence_links: Some(links),
-                ..
-            } => {
-                for link in links {
-                    let full = link.target_record_id.as_deref().and_then(in_full);
-                    if full.is_some() {
-                        link.target_record_id = full;
-                    }
-                }
-            }
-            GraphRecord::Edge { source, target, .. } => {
-                for end in [source, target] {
-                    if let Some(full) = in_full(end) {
-                        *end = full;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-/// The two ends of a record ID, `<domain>:v<n>:<hash>`.
-fn domain_and_hash(id: &str) -> Option<(&str, &str)> {
-    let (domain, rest) = id.split_once(':')?;
-    Some((domain, rest.split_once(':')?.1))
 }
 
 /// The IDs that `eg forget` and `eg forget-repo` hid, also those that a later

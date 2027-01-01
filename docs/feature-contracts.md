@@ -367,11 +367,11 @@ so `diff.external` and `diff.<driver>.textconv` programs never run and `eg
 brief` hunk ranges count the file's real lines. A unit test in
 `src/git_command.rs` fails if production code spawns `Command::new("git")`
 directly; `tests/integration/git_config_command_exec.rs` drives `eg scan`,
-`scan-history`, `doctor`, `brief` and `risk` over hostile fixtures.
+`scan-history`, `doctor`, `brief`, `risk` and `mutants` over hostile fixtures.
 
 Honest limit: a `filter.<driver>.clean` program that a tracked
 `.gitattributes` assigns and `.git/config` defines can still run when `eg brief`,
-`eg risk` without `--range`, or `eg freshness` makes Git hash a modified working-tree file, because Git
+`eg risk` or `eg mutants` without `--range`, or `eg freshness` makes Git hash a modified working-tree file, because Git
 offers no switch that disables clean filters by key. Do not run those
 commands on a working tree whose `.git/config` you have not read.
 
@@ -666,9 +666,9 @@ Measured with `eg scan` before and after (2026-12-30), `CALLS` edges:
 | hyper 1.13.1 | 4,651 | 6 | 11 | 3 |
 
 aho-corasick, bstr, jsonschema, rayon-core, serde_json, syn and url did not change. In
-tokio, one test lost its seven candidates and has no `CALLS` edge now: it calls
-`channel::<i32>(16)`, and the text pass reads a call with type arguments as a
-`REFERENCES` edge, as it does for a function of the caller's own module.
+tokio, one test lost its seven candidates and had no `CALLS` edge: it calls
+`channel::<i32>(16)`, and the text pass read a call with type arguments as a
+`REFERENCES` edge until #871 below.
 
 Honest limits: `use super::*` in an out-of-line `tests.rs` opens another file, so its
 calls stay `ambiguous`. A function that a macro generates is not in the graph. A
@@ -708,11 +708,66 @@ with `eg scan` before and after (2026-12-30), release build:
 
 syn is the shape that grows: generated files with hundreds of `impl`s of one method.
 
-Honest limits: a receiver whose type is a type alias (`input: ParseStream` in syn) is
-narrowed to the alias, which has no methods, so it has no edge. No record shape
+A receiver whose type is a type alias follows the rules of #885 below. No record shape
 changed, so `SCHEMA_VERSION` is unchanged; `CACHE_SCHEMA_VERSION` went 53 → 54.
 Tests: `tests/integration/call_callee_identity.rs`,
 `tests/integration/scan_memory_peak.rs`.
+
+### Renamed imports, type arguments and type aliases lead to the callee (#873, #871, #885)
+
+Three ways to write a call gave a wrong edge or none:
+
+- **A renamed import** (#873). `use crate::tests::loom_oneshot as oneshot;
+  oneshot::channel()` means the function at the path that the import names. The edge
+  went, as `resolved`, to a module that is really called `oneshot`. A re-export that
+  renames a module (`pub use crate::loom::mocked as oneshot;`) is followed too, and
+  `use a::Widget as W;` gives `W::new()` and `w.go()` with `w: &W` the methods of
+  `Widget`. Without a function or type at that path the call is `unresolved`. A bare
+  call of a renamed function of the caller's own file (`use crate::load as top;
+  top()`) had no edge and has a `resolved` one.
+- **Type arguments** (#871). `load::<u8>()` to a function of the same file is a
+  `CALLS` edge with the label that `load()` has, in a macro's arguments too. It was a
+  `REFERENCES` edge, so `eg query tests` missed the caller. The same holds for
+  `load<number>()` in TypeScript.
+- **A type alias** (#885). With `type Stream<'a> = &'a Buffer;`, `x.go()` on
+  `x: Stream` means `Buffer::go`, through aliases of aliases too. It had no edge. The
+  aliased type is on the `ImplTargetFact` (`alias_of`). An alias of a type from
+  outside, of a primitive type or of its own parameter, and an alias with a different
+  type under each `cfg`, leave every method of the name a candidate, `ambiguous`. So does a
+  raw pointer, with or without an alias: a method call never dereferences it, so
+  `x.is_null()` on `x: *const Buffer` is not `Buffer::is_null`.
+
+A path call now takes the function at the path that its imports give before it matches
+the written path by its end. So `use my_crate::sync::oneshot; oneshot::channel()` in
+`tests/` reaches the library, where it was `unresolved`. And a receiver of a known type
+has no edge to the only method of the name in the caller's file when that is another
+type's.
+
+Measured with `eg scan` before and after (2027-01-01), `CALLS` edges:
+
+| Repository | records before | after | newly `resolved` | new `ambiguous` | wrong `resolved` gone | other candidates gone | `unresolved` gone |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| tokio 1.53.4 | 145,293 | 145,200 | 201 | 11 | 2 | 62 | 176 |
+| syn 3.0.10 | 157,899 | 157,086 | 557 | 0 | 0 | 1,265 | 0 |
+| clap_builder 4.6.0 | 15,017 | 15,000 | 32 | 7 | 0 | 1 | 19 |
+| regex-automata 0.4.19 | 42,640 | 42,602 | 34 | 0 | 0 | 31 | 8 |
+| hyper 1.13.1 | 12,403 | 12,388 | 10 | 14 | 0 | 0 | 0 |
+| serde_json 1.0.157 | 12,068 | 12,068 | 25 | 0 | 0 | 0 | 0 |
+| rustls 0.23.46 | 42,461 | 42,574 | 30 | 100 | 0 | 4 | 1 |
+| h2 0.4.21 | 11,986 | 11,978 | 4 | 6 | 0 | 10 | 4 |
+| rayon-core 1.13.0 | 4,392 | 4,392 | 1 | 0 | 0 | 0 | 0 |
+| this repository | 579,013 | 579,087 | 219 | 199 | 0 | 40 | 212 |
+
+Honest limits: the facts do not hold the package's name. So in `tests/`, `benches/`,
+`examples/` and `src/bin/`, an unknown crate is read as the package's own library only
+when a module and the function both match (`my_crate::sync::open`); `dep::load()` for
+`use third_party as dep;` has no edge to the library's `load`, and neither has
+`my_crate::load()` through a renamed crate. A path call through a type alias (`Plain::new()`) is `unresolved`. An
+alias in a function body, or an associated type, leaves the receiver's type unknown.
+`load[int]()` in Go stays a `REFERENCES` edge: `handlers[i]()` has the same syntax.
+`#[derive]` and macros can declare methods that the graph does not have. No record
+shape changed, so `SCHEMA_VERSION` is unchanged; `CACHE_SCHEMA_VERSION` went 56 → 57.
+Tests: `tests/integration/call_callee_identity.rs`.
 
 ### Attribute-macro route registration (#445)
 
@@ -2337,6 +2392,25 @@ HEAD-anchored over history (head-view eligible, ADR 0015). Exit 0 answer; 1 `inv
 `scope_not_found` / `no_match_sites`. Leads, never proof (`disclaimer`): most catch-all arms are
 meant, and only rustc proves that a `match` stops compiling. See `docs/cli/who-matches.md`.
 
+### `eg query swapped-args`
+
+`eg query swapped-args` lists the calls in Rust code that pass two arguments of one type in each
+other's place. Names decide: an argument goes by its identifier, field or getter, a name is a set of
+`snake_case` words, and a pair is `swapped` only when each argument shares a larger part of its words
+with the other's parameter than with its own. `strength` is `exact`, `partial` or `letters` (only
+single letters match). Types are compared as written, without lifetimes. A call is bound to a function
+by its `resolved` `CALLS` edge: when `call_site_spans` has as many places for a name as the body has
+calls, they pair up in source order and the row has a `call_span`; otherwise the written path must
+name the function, or the call is counted in `unproven_call_count`. Swaps that the code explains
+(`both_orders`, `reversing_closure`, `named_reversal`) are counted in `explained_swap_count` unless
+`--include-explained`. `--callee <FUNCTION>` lists every bound call of one function as `swapped`,
+`unclear` or `in_order`. `--include-ambiguous` reads calls whose candidates all take the same
+parameters. HEAD-anchored over history (head-view eligible, ADR 0015). Exit 0 answer; 1
+`invalid_limit` / `ambiguous_symbol` / bad `--repo`; 2 `no_swapped_arguments` / `no_calls` /
+`no_swappable_parameters` / `no_match` / `scope_not_found` / `no_rust_functions`. Leads, never proof
+(`disclaimer`): some calls swap on purpose, and a call without telling names is only counted. See
+`docs/cli/swapped-args.md`.
+
 ### `eg query dropped-errors`
 
 `eg query dropped-errors` lists the places where a Rust function throws away the error of a file,
@@ -2965,8 +3039,8 @@ import keeps the old verification-domain record until that session is forgotten
 
 `eg import github <owner>/<repo>` preserves review-state HISTORY so a dismissal
 never erases an approval (issue #336). For each PR whose `/pulls` list entry
-changed — the SAME `pulls_changed` trigger that drives the per-PR review
-summaries — the importer also fetches `GET /repos/{o}/{r}/issues/{n}/timeline`,
+changed since the last run — the same PRs whose review summaries it
+fetches, never every PR of the list — the importer also fetches `GET /repos/{o}/{r}/issues/{n}/timeline`,
 filtered to the closed transition kinds `{review_dismissed, review_requested,
 review_request_removed}` (every other timeline kind skipped), and mints one
 append-only `ReviewStateTransition` node per event. A `review_dismissed` event
@@ -3003,6 +3077,8 @@ pull-only, per-named-repo — no polling, no webhooks. See
 `eg refresh` writes the commits that the store does not have, and then what the working tree
 has besides them (`docs/cli/refresh.md`). Without a change it writes nothing.
 `history.status` is a stable code that the page lists. `--no-history` reads the tree only.
+A row from a file that differs from `HEAD` has no `git_commit`, and the other rows keep it (#892;
+[lanes.md](schema/lanes.md)).
 
 `eg refresh --watch` polls `HEAD` plus the changed tracked files' status, size
 and mtime (read-only `git status`, untracked/ignored/store paths excluded) and
@@ -3064,6 +3140,22 @@ are `malformed_range` (1) and `not_a_git_repo`, `unborn_head`, `missing_commit`,
 `no_merge_base` (2). The base is scanned from Git objects in a private directory;
 nothing in the repository is written. Rule matches cite places, never line text.
 See `docs/cli/risk.md`.
+
+## Mutants of a change (ADR one-build-for-every-mutant)
+
+`eg mutants [repo] [--range BASE..HEAD | --under PATH] [--patch FILE] [--skip N]`
+lists small breaks of the Rust lines that a change adds, by function, with the
+tests within three resolved calls. The kinds are closed: `boundary`,
+`equality_flipped`, `always_true`, `always_false`, `condition_ignored`,
+`call_removed`, `offset_dropped`. Each type-checks by its form, because `--patch`
+writes all of them into one change that is built once; `EG_MUTANT=<id>` switches
+one on, and `EG_MUTANT_REACHED=<file>` records that it ran. The patch adds no line
+break, and with no switch on the code is unchanged. Rows cite places, never source
+text; only the patch holds code. Test code, constants, macro arguments and calls
+that may not return are never broken. IDs are 1, 2, … by place, and `--skip` does
+not renumber. Exit 0 also for no mutant; refusals are `malformed_range`,
+`unknown_mutant` (1) and `not_a_git_repo`, `unborn_head`, `missing_commit`,
+`no_merge_base`, `no_rust_files` (2). See `docs/cli/mutants.md`.
 
 ## Served index and its lanes (ADR 0008)
 

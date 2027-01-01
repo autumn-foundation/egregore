@@ -41,7 +41,10 @@
 //! strongest status.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::collections::{
+    BTreeMap, BTreeSet,
+    btree_map::{self, Entry},
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -60,6 +63,7 @@ mod same_file;
 pub use same_file::SameFileCallResolutions;
 use same_file::SameFileRecorder;
 
+use callee_owner::AliasedReceiver;
 pub use callee_owner::{ModuleImportFact, PathBinding, SelfForm, Visibility};
 
 /// A callable definition exported by a per-file extractor for repo-wide
@@ -307,12 +311,51 @@ impl CallSiteFact {
                 && self.callee_path == Some(PathBinding::External))
     }
 
+    /// The real path of the type or module before the callee's name, when an
+    /// import binds it under another one (`use crate::a::b as c; c::f()`) or
+    /// renames the receiver's type (issue #873). `None` for a call that writes
+    /// the real name.
+    fn renamed_owner(&self) -> Option<&str> {
+        let bound = match self.callee_path.as_ref()? {
+            PathBinding::InCrate(path) | PathBinding::Named(path) => path.as_str(),
+            PathBinding::External => return None,
+        };
+        let keeps_its_name = match self.call_kind {
+            CallKind::Direct | CallKind::SelfMethod => true,
+            // The `impl` block uses the written name for its methods too.
+            CallKind::Path if self.callee_display.starts_with("Self::") => true,
+            CallKind::Method => self
+                .receiver_type
+                .as_deref()
+                .is_none_or(|written| qualified_leaf(written).trim() == qualified_leaf(bound)),
+            // The shorter of the two paths is the end of the longer one.
+            CallKind::Path => {
+                let (_, written) = self.callee_segments.split_last()?;
+                written
+                    .iter()
+                    .rev()
+                    .zip(bound.rsplit("::"))
+                    .all(|(written, bound)| written == bound.trim())
+            }
+        };
+        (!keeps_its_name && !bound.is_empty()).then_some(bound)
+    }
+
+    /// The type of the receiver by its real name ([`Self::renamed_owner`]).
+    fn receiver_type_name(&self) -> Option<&str> {
+        let written = self.receiver_type.as_deref()?;
+        Some(self.renamed_owner().unwrap_or(written))
+    }
+
     /// The last segments that the callee's definition must have, or `None` when
     /// the call names no owner: `[Widget, render]` for `ui::Widget::render()`,
     /// for `self.render()` inside `impl Widget`, and for `w.render()` with
     /// `w: &Widget`.
     fn named_suffix(&self) -> Option<Vec<&str>> {
         let name = self.callee_segments.last()?;
+        if let Some(owner) = self.renamed_owner() {
+            return Some(vec![qualified_leaf(owner), name]);
+        }
         let owner = match self.call_kind {
             CallKind::Direct => return None,
             CallKind::Path => {
@@ -342,10 +385,8 @@ impl CallSiteFact {
             CallKind::SelfMethod => true,
             // The first segment of `a::f()` can be a crate.
             CallKind::Path => self
-                .callee_segments
-                .iter()
-                .rev()
-                .nth(1)
+                .named_suffix()
+                .and_then(|suffix| suffix.iter().rev().nth(1).copied())
                 .is_some_and(|owner| owner.starts_with(char::is_uppercase)),
         };
         !names_its_type
@@ -488,6 +529,22 @@ pub struct ImplTargetFact {
     /// Symbol kind, restricted to the `IMPLEMENTS`-target set
     /// (`trait`/`struct`/`enum`/`type_alias`).
     pub symbol_kind: String,
+    /// What a `type_alias` of a module stands for (issue #885). `None` for
+    /// another kind, and when the aliased type is no plain nominal type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias_of: Option<AliasedTypeFact>,
+}
+
+/// The type that a type alias stands for, as its declaration names it.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AliasedTypeFact {
+    /// The type path as written, references and generic arguments dropped.
+    pub path: String,
+    /// What `path` refers to; `None` when the file does not decide it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<PathBinding>,
+    /// Whether the alias is the type itself or a reference to it.
+    pub form: SelfForm,
 }
 
 /// A trait impl that failed to resolve its trait LOCALLY, deferred to the
@@ -673,7 +730,8 @@ impl FileFacts {
     /// bare name means, each function of that name is a candidate and a method
     /// is none (issue #847). When it does not decide the type of a receiver,
     /// each method of that name is a candidate and a function is none
-    /// (issue #853).
+    /// (issue #853). An import can give the callee, its module or its type
+    /// another name than the definition has (issue #873).
     pub(crate) fn textually_unmatchable_calls(&self) -> impl Iterator<Item = &CallSiteFact> {
         let last_by_name = self.last_definitions();
         // Definitions by owner and name, so that a call reads only those of the
@@ -687,7 +745,7 @@ impl FileFacts {
         let shared_functions = self.shared_names(is_free_function);
         let shared_methods = self.shared_names(is_method);
         self.call_sites.iter().filter(move |call| {
-            if call.defies_name_match() {
+            if call.defies_name_match() || call.renamed_owner().is_some() {
                 return true;
             }
             let target = call
@@ -695,7 +753,12 @@ impl FileFacts {
                 .last()
                 .and_then(|name| last_by_name.get(name.as_str()));
             let Some(target) = target else {
-                return false;
+                // The import can lead to a function of this file that has
+                // another name.
+                // another name. A constructor (`Widget(..)`) is no function.
+                return call.call_kind == CallKind::Direct
+                    && call.callee_path.is_some()
+                    && !call.callee_display.starts_with(char::is_uppercase);
             };
             if !call.own_functions.is_empty() {
                 return call.own_functions != [target.id.as_str()];
@@ -714,10 +777,14 @@ impl FileFacts {
             if on_receiver && !is_method(target) {
                 return true;
             }
-            // A type that the call names can still be one that this file does
-            // not decide: a trait, or a type of another file.
+            // The type of the receiver has several methods to choose from, or it
+            // is not the type of this file that has the method: a trait, a type
+            // alias (issue #885) or a type of another file.
             if call.call_kind == CallKind::Method
-                && shared_methods.contains(target.simple_name.as_str())
+                && (shared_methods.contains(target.simple_name.as_str())
+                    || call
+                        .named_suffix()
+                        .is_some_and(|suffix| !segments_end_with(&target.match_segments, &suffix)))
             {
                 return true;
             }
@@ -2412,29 +2479,69 @@ fn dispatch_suppressed_names(facts: &FileFacts) -> BTreeMap<&str, BTreeSet<&str>
 /// Emits the deduplicated cross-file `CALLS` edge records, attaching
 /// resolved call-site spans only to provably single-target pairs
 /// (issue #462; the #233 fabrication-guard discipline).
-fn call_edge_records(
-    edges: BTreeMap<(String, String), EdgeEntry>,
-) -> impl Iterator<Item = GraphRecord> {
-    edges
-        .into_iter()
-        .map(|((source, target), (resolution, summary, spans))| {
-            let confidence = match resolution {
-                CallResolution::Resolved => Some("1.0".to_owned()),
-                CallResolution::Ambiguous
-                | CallResolution::Unresolved
-                | CallResolution::UnresolvedDispatch => None,
-            };
-            let record = GraphRecord::edge(EdgeLabel::Calls, source, target, confidence, summary)
-                .with_resolution(resolution);
-            // Only a provably single-target pair keeps its call-site spans; an
-            // ambiguous pair drops them even when a resolved site contributed
-            // (issue #462, the #233 fabrication-guard discipline).
+fn call_edge_records(edges: BTreeMap<(String, String), EdgeEntry>) -> CallEdges {
+    CallEdges {
+        pairs: edges.into_iter(),
+    }
+}
+
+/// The `CALLS` edges between the files of a tree, in `(caller, callee)` order.
+///
+/// Each record is built when it is taken. In a tree where many types have
+/// methods of the same names nearly every record is one of these edges, and a
+/// record is several times as large as the pair it is built from.
+#[derive(Debug, Default)]
+pub(crate) struct CallEdges {
+    pairs: btree_map::IntoIter<(String, String), EdgeEntry>,
+}
+
+impl Iterator for CallEdges {
+    type Item = GraphRecord;
+
+    fn next(&mut self) -> Option<GraphRecord> {
+        let ((source, target), (resolution, summary, spans)) = self.pairs.next()?;
+        let confidence = match resolution {
+            CallResolution::Resolved => Some("1.0".to_owned()),
+            CallResolution::Ambiguous
+            | CallResolution::Unresolved
+            | CallResolution::UnresolvedDispatch => None,
+        };
+        let record = GraphRecord::edge(EdgeLabel::Calls, source, target, confidence, summary)
+            .with_resolution(resolution);
+        // Only a provably single-target pair keeps its call-site spans; an
+        // ambiguous pair drops them even when a resolved site contributed
+        // (issue #462, the #233 fabrication-guard discipline).
+        Some(
             if resolution == CallResolution::Resolved && !spans.is_empty() {
                 record.with_call_site_spans(spans)
             } else {
                 record
-            }
-        })
+            },
+        )
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.pairs.size_hint()
+    }
+}
+
+impl ExactSizeIterator for CallEdges {}
+
+/// The cross-file call records of a tree.
+#[derive(Debug)]
+pub(crate) struct TreeCallRecords {
+    /// The edges to functions of the tree.
+    pub(crate) edges: CallEdges,
+    /// The markers of unresolved calls with their edges, then the `CONSTRUCTS`
+    /// and route records.
+    pub(crate) others: Vec<GraphRecord>,
+}
+
+impl TreeCallRecords {
+    /// Every record: the edges, then the others.
+    fn into_records(self) -> Vec<GraphRecord> {
+        self.edges.chain(self.others).collect()
+    }
 }
 
 /// Emits the unresolved-call and unresolved-dispatch `Diagnostic` marker nodes
@@ -2757,19 +2864,17 @@ pub fn cross_file_call_records_with_same_file(
     facts_by_file: &BTreeMap<String, FileFacts>,
 ) -> (Vec<GraphRecord>, SameFileCallResolutions) {
     let (records, same_file) = lazy_call_records_with_same_file(repository_id, facts_by_file);
-    (records.collect(), same_file)
+    (records.into_records(), same_file)
 }
 
 /// [`cross_file_call_records_with_same_file`] with each edge record built as
 /// the caller takes it. A tree has far more call edges than other records, so
-/// a caller that moves them into a graph never holds them twice.
+/// a caller that moves them into a graph never holds them twice, and one that
+/// writes them never holds them at all.
 pub(crate) fn lazy_call_records_with_same_file(
     repository_id: &str,
     facts_by_file: &BTreeMap<String, FileFacts>,
-) -> (
-    impl Iterator<Item = GraphRecord> + use<>,
-    SameFileCallResolutions,
-) {
+) -> (TreeCallRecords, SameFileCallResolutions) {
     // Reassign auxiliary-target helper modules (`tests/common/mod.rs`) to the
     // entry crate that `mod`-includes them, exactly as
     // [`cross_file_construct_records`] does (issue #475): a `crate::…` call in
@@ -2816,7 +2921,7 @@ fn call_records_from_maps(
     repository_id: &str,
     merged: FileCallMaps,
     facts_by_file: &BTreeMap<String, FileFacts>,
-) -> impl Iterator<Item = GraphRecord> + use<> {
+) -> TreeCallRecords {
     let FileCallMaps {
         edges,
         diagnostics,
@@ -2837,7 +2942,10 @@ fn call_records_from_maps(
     );
     records.extend(cross_file_construct_records(repository_id, facts_by_file));
     records.extend(cross_file_route_records(repository_id, facts_by_file));
-    call_edge_records(edges).chain(records)
+    TreeCallRecords {
+        edges: call_edge_records(edges),
+        others: records,
+    }
 }
 
 /// Repo-wide macro-invocation resolution (issue #148).
@@ -3193,6 +3301,20 @@ fn construct_links(
         }
     }
     files
+}
+
+/// The [`crate_root_id`] of every file that holds a definition.
+fn crate_roots_by_path(facts_by_file: &BTreeMap<String, FileFacts>) -> BTreeMap<&str, String> {
+    let mut path_crate_roots: BTreeMap<&str, String> = BTreeMap::new();
+    for facts in facts_by_file.values() {
+        for definition in &facts.definitions {
+            let path = definition.repo_relative_path.as_str();
+            if !path_crate_roots.contains_key(path) {
+                path_crate_roots.insert(path, crate_root_id(path));
+            }
+        }
+    }
+    path_crate_roots
 }
 
 /// Builds the workspace crate-name → library-crate-root registry (issue #440)
@@ -4343,6 +4465,7 @@ impl<'facts> DefinitionIndex<'facts> {
         // (a MISS, never a WRONG edge).
         let impl_index = ImplTargetIndex::build(facts_by_file);
         let mut implemented: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+        let mut implemented_for_aliases: Vec<(&ImplTargetFact, String)> = Vec::new();
         for facts in facts_by_file.values() {
             for relation in &facts.impl_trait_relations {
                 // Same-simple-name-type guard (issue #414): `impl_type` is a BARE
@@ -4400,21 +4523,14 @@ impl<'facts> DefinitionIndex<'facts> {
                         .entry((relation.crate_root.clone(), relation.impl_type.clone()))
                         .or_default()
                         .insert(target.qualified_name.clone());
+                    if type_def.alias_of.is_some() {
+                        implemented_for_aliases.push((type_def, target.qualified_name.clone()));
+                    }
                 }
             }
         }
 
-        let mut path_crate_roots: BTreeMap<&str, String> = BTreeMap::new();
-        for facts in facts_by_file.values() {
-            for definition in &facts.definitions {
-                let path = definition.repo_relative_path.as_str();
-                if !path_crate_roots.contains_key(path) {
-                    path_crate_roots.insert(path, crate_root_id(path));
-                }
-            }
-        }
-
-        Self {
+        let mut index = Self {
             imports_by_name: callee_owner::imports_by_name(facts_by_file, &aux_helper_roots),
             by_simple_name,
             block_locals_by_name,
@@ -4422,8 +4538,25 @@ impl<'facts> DefinitionIndex<'facts> {
             crate_name_roots,
             impl_index,
             aux_helper_roots,
-            path_crate_roots,
+            path_crate_roots: crate_roots_by_path(facts_by_file),
             track_reads: false,
+        };
+        index.implement_behind_aliases(implemented_for_aliases);
+        index
+    }
+
+    /// Notes each trait implemented for a type alias that holds no reference on
+    /// the type behind it too:
+    /// `impl Show for Plain {}` with `type Plain = Buffer;` is an impl for
+    /// `Buffer`, and a receiver behind an alias is looked up as `Buffer`.
+    fn implement_behind_aliases(&mut self, implemented: Vec<(&ImplTargetFact, String)>) {
+        for (alias, trait_name) in implemented {
+            if let Some(real) = self.type_behind_alias(alias) {
+                self.implemented
+                    .entry((alias.crate_root.clone(), real))
+                    .or_default()
+                    .insert(trait_name);
+            }
         }
     }
 
@@ -4752,9 +4885,12 @@ impl<'facts> DefinitionIndex<'facts> {
                 if call.dispatch_trait.is_some() {
                     return true;
                 }
-                let Some(receiver_type) = call.receiver_type.as_deref() else {
+                let Some(receiver_type) = call.receiver_type_name() else {
                     return false;
                 };
+                if let Some(aliased) = self.aliased_receiver(call, caller_crate_root) {
+                    return self.alias_pins_callee(&aliased, candidate);
+                }
                 if self
                     .resolve_receiver_type_owner(caller_crate_root, receiver_type)
                     .is_some()
@@ -4842,7 +4978,29 @@ impl<'facts> DefinitionIndex<'facts> {
                 // external / trait-typed / ambiguous receiver leaves the pool
                 // untouched: today's ambiguous fan-out to every same-named method
                 // (the pre-#441 behavior stays byte-identical).
-                if let Some(receiver_type) = &call.receiver_type
+                // A type alias has no methods: they are those of the aliased
+                // type, or of any type when that is not in the graph (#885).
+                match self.aliased_receiver(call, caller_crate_root) {
+                    Some(AliasedReceiver::Type { owner, .. }) => {
+                        let found = self.methods_of_type(&owner, methods.clone(), simple_name);
+                        let Some(alias) = call.receiver_type_name().filter(|_| found.is_empty())
+                        else {
+                            return found;
+                        };
+                        // `impl Show for Held {}` with `type Held<'a> = &'a Buffer;`
+                        // is no impl for `Buffer`, and is noted under `Held`.
+                        let defaults = methods.into_iter().filter(|it| it.is_trait_method);
+                        return self.narrow_methods_to_owner(
+                            qualified_leaf(alias),
+                            defaults.collect(),
+                            simple_name,
+                            caller_crate_root,
+                        );
+                    }
+                    Some(AliasedReceiver::Undecided) => return methods,
+                    None => {}
+                }
+                if let Some(receiver_type) = call.receiver_type_name()
                     && let Some(owner) =
                         self.resolve_receiver_type_owner(caller_crate_root, receiver_type)
                 {
@@ -4892,59 +5050,76 @@ impl<'facts> DefinitionIndex<'facts> {
                     None => methods,
                 }
             }
-            CallKind::Path => {
-                if call.callee_segments.len() <= 1 {
-                    return pool
-                        .iter()
-                        .copied()
-                        .filter(|definition| is_free_function(definition))
-                        .collect();
-                }
-                if Self::names_external_module(call) {
-                    return Vec::new();
-                }
-                // Determine WHICH crate's definitions this qualified path may
-                // bind, and the crate-relative segments to suffix-match, from
-                // the call's preserved leading scope (issue #440):
-                //
-                // - `crate`/`self`/`super` head -> the caller's own crate root.
-                // - a bare head naming a WORKSPACE crate -> that crate's library
-                //   root, with the crate name segment dropped (`dep::mod::fn`
-                //   suffix-matches the dep's `mod::fn`).
-                // - any other bare head (an in-crate relative path, or an
-                //   external crate) -> the caller's own crate root, full
-                //   segments; an external crate then has no local module to
-                //   match and stays honestly unresolved (no wrong edge).
-                // - a legacy `Unqualified` Path fact -> repo-wide match
-                //   (unchanged pre-#440 behavior).
-                let (target_root, segments): (Option<&str>, &[String]) = match &call.path_root {
-                    CallPathRoot::CurrentCrate => {
-                        (Some(caller_crate_root), call.callee_segments.as_slice())
-                    }
-                    CallPathRoot::Leading(name) => {
-                        let normalized = name.replace('-', "_");
-                        self.note_read(|| incremental::ReadKey::CrateName(normalized.clone()));
-                        match self.crate_name_roots.get(&normalized) {
-                            Some(Some(root)) => (Some(root.as_str()), &call.callee_segments[1..]),
-                            _ => (Some(caller_crate_root), call.callee_segments.as_slice()),
-                        }
-                    }
-                    CallPathRoot::Unqualified => (None, call.callee_segments.as_slice()),
-                };
-                // `target_root == None` is the legacy repo-wide match (no crate
-                // confinement); `Some(root)` confines to that crate root.
-                let named = pool
-                    .iter()
-                    .copied()
-                    .filter(|definition| {
-                        target_root
-                            .is_none_or(|root| self.definition_crate_root(definition) == *root)
-                            && segments_end_with(&definition.match_segments, segments)
-                    })
-                    .collect();
-                self.retain_callee_owner(call, caller_crate_root, named)
-            }
+            CallKind::Path => self.path_candidates(call, pool, caller_crate_root),
         }
+    }
+
+    /// The part of [`Self::candidates`] for a path call; `pool` holds every
+    /// definition of its name.
+    fn path_candidates(
+        &self,
+        call: &CallSiteFact,
+        pool: &[&'facts DefinitionFact],
+        caller_crate_root: &str,
+    ) -> Vec<&'facts DefinitionFact> {
+        if call.callee_segments.len() <= 1 {
+            return pool
+                .iter()
+                .copied()
+                .filter(|definition| is_free_function(definition))
+                .collect();
+        }
+        if Self::names_external_module(call) {
+            return Vec::new();
+        }
+        // What the imports say is the callee's path comes before a
+        // match by the written one (issue #873).
+        let functions = self.functions_on_path(call, caller_crate_root);
+        if !functions.is_empty() {
+            return functions;
+        }
+        if call.renamed_owner().is_some() {
+            return self.methods_of_renamed_type(call, caller_crate_root, pool);
+        }
+        // Determine WHICH crate's definitions this qualified path may
+        // bind, and the crate-relative segments to suffix-match, from
+        // the call's preserved leading scope (issue #440):
+        //
+        // - `crate`/`self`/`super` head -> the caller's own crate root.
+        // - a bare head naming a WORKSPACE crate -> that crate's library
+        //   root, with the crate name segment dropped (`dep::mod::fn`
+        //   suffix-matches the dep's `mod::fn`).
+        // - any other bare head (an in-crate relative path, or an
+        //   external crate) -> the caller's own crate root, full
+        //   segments; an external crate then has no local module to
+        //   match and stays honestly unresolved (no wrong edge).
+        // - a legacy `Unqualified` Path fact -> repo-wide match
+        //   (unchanged pre-#440 behavior).
+        let (target_root, segments): (Option<&str>, &[String]) = match &call.path_root {
+            CallPathRoot::CurrentCrate => {
+                (Some(caller_crate_root), call.callee_segments.as_slice())
+            }
+            CallPathRoot::Leading(name) => {
+                let normalized = name.replace('-', "_");
+                self.note_read(|| incremental::ReadKey::CrateName(normalized.clone()));
+                match self.crate_name_roots.get(&normalized) {
+                    Some(Some(root)) => (Some(root.as_str()), &call.callee_segments[1..]),
+                    _ => (Some(caller_crate_root), call.callee_segments.as_slice()),
+                }
+            }
+            CallPathRoot::Unqualified => (None, call.callee_segments.as_slice()),
+        };
+        // `target_root == None` is the legacy repo-wide match (no crate
+        // confinement); `Some(root)` confines to that crate root.
+        let named = pool
+            .iter()
+            .copied()
+            .filter(|definition| {
+                target_root.is_none_or(|root| self.definition_crate_root(definition) == *root)
+                    && segments_end_with(&definition.match_segments, segments)
+            })
+            .collect();
+        self.retain_callee_owner(call, caller_crate_root, named)
     }
 }
 
@@ -6226,6 +6401,7 @@ mod tests {
             crate_root: crate_root.to_owned(),
             module_path: module.iter().map(|s| (*s).to_owned()).collect(),
             symbol_kind: kind.to_owned(),
+            alias_of: None,
         }
     }
 

@@ -21,7 +21,7 @@
 
 use super::{
     AsyncBlockingArgs, DroppedErrorsArgs, HistoryRead, LockOrderArgs, QuerySubcommand,
-    WhoMatchesArgs, WindowCheck, head_view_eligible,
+    SwappedArgsArgs, WhoMatchesArgs, WindowCheck, head_view_eligible,
 };
 use crate::history_delta::{
     CommitFilter, CommitSelector, HistoryView, HistoryWindow, RecordClasses, RepositoryCoverage,
@@ -615,6 +615,7 @@ const fn repo_selector(subcommand: &QuerySubcommand) -> Option<&String> {
         | Q::AsyncBlocking(AsyncBlockingArgs { repo, .. })
         | Q::LockOrder(LockOrderArgs { repo, .. })
         | Q::WhoMatches(WhoMatchesArgs { repo, .. })
+        | Q::SwappedArgs(SwappedArgsArgs { repo, .. })
         | Q::DroppedErrors(DroppedErrorsArgs { repo, .. })
         | Q::Effects { repo, .. }
         | Q::CallHabits { repo, .. }

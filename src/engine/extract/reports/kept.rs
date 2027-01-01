@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::engine::store::pack::{PackError, pack_records, unpack_records};
-use crate::ir::{EdgeLabel, GraphRecord, LogPayload, NodeKind};
+use crate::ir::{EdgeLabel, GraphRecord, LogPayload, NodeKind, Producer};
 
 use super::{Place, place_of};
 
@@ -264,11 +264,20 @@ impl<'r> Kept<'r> {
     }
 }
 
-/// Whether two packs differ only in when an importer ran.
+/// Whether two packs differ only in when an importer or a writer ran.
 pub(super) fn say_same(one: &[u8], other: &[u8]) -> bool {
     let said = |packed: &[u8]| {
         let mut records = unpack_records(packed).ok()?;
         for record in &mut records {
+            // The time of a log file is when it came.
+            if let GraphRecord::Node {
+                kind: NodeKind::LogSource,
+                valid_time,
+                ..
+            } = record
+            {
+                *valid_time = None;
+            }
             if let GraphRecord::Node {
                 transaction_time,
                 discovered_at,
@@ -277,6 +286,14 @@ pub(super) fn say_same(one: &[u8], other: &[u8]) -> bool {
             {
                 *transaction_time = None;
                 *discovered_at = None;
+            }
+            let (GraphRecord::Node { producer, .. }
+            | GraphRecord::Edge { producer, .. }
+            | GraphRecord::Tombstone { producer, .. }) = record;
+            if let Some(producer) = producer {
+                let mut timeless = Producer::clone(producer);
+                timeless.producer_started_at.clear();
+                *producer = timeless.into();
             }
         }
         Some(records)
@@ -308,5 +325,47 @@ pub(super) const fn kind_of(record: &GraphRecord) -> &'static str {
         GraphRecord::Node { kind, .. } => kind.as_str(),
         GraphRecord::Edge { .. } => "Link",
         GraphRecord::Tombstone { .. } => "Tombstone",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::ProducerKind;
+
+    /// The same claim a second later is no new version of it.
+    #[test]
+    fn when_a_writer_ran_is_no_change() {
+        let pack = |started: &str, version: &str, text: &str| {
+            let record = GraphRecord::node(
+                "agent_memory:v1:a".to_owned(),
+                NodeKind::Observation,
+                None,
+                None,
+                None,
+                text.to_owned(),
+            );
+            let record = record.with_producer(Producer {
+                egregore_version: version.to_owned(),
+                egregore_git: None,
+                producer_kind: ProducerKind::ObservationWriter,
+                producer_components: BTreeMap::new(),
+                producer_started_at: started.to_owned(),
+            });
+            pack_records(std::iter::once(&record)).unwrap()
+        };
+        let first = pack("2026-01-01T00:00:00Z", "1.0.0", "it works");
+        assert!(say_same(
+            &first,
+            &pack("2026-01-01T00:00:01Z", "1.0.0", "it works")
+        ));
+        assert!(!say_same(
+            &first,
+            &pack("2026-01-01T00:00:00Z", "1.0.0", "it fails")
+        ));
+        assert!(!say_same(
+            &first,
+            &pack("2026-01-01T00:00:00Z", "1.0.1", "it works")
+        ));
     }
 }

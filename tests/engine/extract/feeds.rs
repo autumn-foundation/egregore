@@ -285,13 +285,14 @@ fn an_error_without_a_time_came_when_its_log_came() {
 }
 
 #[test]
-fn a_log_without_times_counts_once() {
+fn a_log_counts_once() {
     let (_dir, store) = open();
     // The last error is the first one again, with a time.
     let mixed = format!("{PANIC}2026-12-07T09:30:00Z ERROR late\n{PANIC}ERROR late\n");
     let first = time("2026-12-07T10:59:59Z");
     let later = time("2026-12-07T11:00:01Z");
-    for text in [PANIC, &mixed] {
+    let timed = "2026-12-07T09:30:00Z ERROR on time\n";
+    for text in [timed, PANIC, &mixed] {
         feeds::logs_at(&store, "vesper", text, first).unwrap();
         let hours = error_hours(&store);
         let again = feeds::logs_at(&store, "vesper", text, later).unwrap();

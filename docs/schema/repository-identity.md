@@ -112,6 +112,24 @@ Every `Repository` node carries a `repository_identity` object:
 - Commit: `stable_id(["node", "commit", <repository_id>, <commit_sha>])`
 - Change: `stable_id(["node", "change", <repository_id>, <commit_sha>, <status>, <path>])`
 
+## When the identity changes
+
+A repository that gets its first commit or its first remote gets another ID, and so does each
+record of it. [`eg refresh`](../cli/refresh.md#a-repository-with-a-new-identity) and `eg init` see
+that a store has it under the earlier identity, and move it: the store then has one repository,
+with the ID that `eg scan` gives now.
+
+| Before | Now | `eg refresh` |
+|---|---|---|
+| `local_path` | `local_root_commit` or `remote` | Moves it |
+| `local_root_commit` | `remote` | Moves it |
+| `local_root_commit` | `local_path`, because each remote is a local path | Keeps both and says so: a local clone has the first commit of the repository that it came from |
+| `remote` | Another remote, or none | Keeps both. A fork has the commits of the other repository too, so the store cannot know which one this is |
+| Any | `operator_override` | Keeps both. Somebody chose the name |
+
+Where it keeps both, `eg forget-repo` removes the old one. The code is that of
+`src/engine/moved.rs`.
+
 ## Shared-Store Considerations
 
 The `inspect` CLI command prints the identity source alongside each repository ID:

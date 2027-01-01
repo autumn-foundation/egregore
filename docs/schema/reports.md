@@ -86,7 +86,7 @@ packed: its own record first, then its links and the parts that belong to it
 - A part or a link that belongs to no report of its batch is a `Note`.
 - What a log says about a kind of error goes with the hour of that log. The next log does
   not push it out.
-- A feed that sends a report again, with no change but the time of the import, writes
+- A feed that sends a report again, with no change but the time of the import or of the writer, writes
   nothing. A signature keeps its first record, because its hours say the rest.
 - `engine::records::reports` reads them all. When several reports have a part, the latest
   one counts. A row of a `SpanHour` becomes a `SpanBucket` again.

@@ -60,6 +60,15 @@ The default policy must redact at least these named classes before persistence:
 | `env_secret` | `.env`-style `KEY=VALUE` assignments whose key matches the documented secret-name allowlist. |
 | `email` | Email addresses (PII), including the Git author email on exported `Commit` records. |
 
+An API key is found by its prefix (`sk-`, `sk_`, `rk_`, `ghp_`, `ghs_`,
+`github_pat_`, `glpat-`, `xoxb-`, `xoxp-`) and at least 20 letters, digits, `-`,
+`_` or `.` after it. A prefix that is only the end of a word in a name is not a
+key, so `task_priority_queue_store`, `network_request_timeout_is_reported` and
+`risk-based-review-checklist` stay as they are. That holds only when the name
+goes on in words (`queue`, `utf8`, `MAIN`, `EventId`, `2026`), each shorter than
+20 characters. A name with any other part, such as `task_3f9ac01b77de4c5d8a21`,
+is masked, because a key can stand directly after a word.
+
 The `api_token` class also covers credentials carried in HTTP form, matched
 case-insensitively wherever they appear in a redacted field (a log line, a
 `curl -H` argument, a header map, a string literal). Only the credential value
@@ -77,6 +86,14 @@ whole. The 8-byte floor applies to the whole value.
 | `<header>: <value>` (also `"<header>": "<value>"`) | `x-api-key`, `api-key`, `x-auth-token`, `x-access-token`, `private-token`, `x-goog-api-key` |
 | `<header>: <scheme> <value>` | `authorization`, `proxy-authorization`, with scheme `basic`, `bearer` or `token` |
 | `?<key>=<value>` or `&<key>=<value>` | `api_key`, `apikey`, `api-key`, `access_token`, `refresh_token`, `id_token`, `client_secret`, `password`, `token` |
+| `<scheme>://<user>:<password>@<host>` | any scheme, such as `https`, `amqps` or `postgresql+psycopg2` |
+
+A login in a URL is masked with its user name, because some hosts take the token
+as the user (`https://<token>:x-oauth-basic@host`). It has no 8-byte floor, and
+it ends at the last `@` before the host ends. The scheme and the host stay. A
+user name alone (`ssh://git@host`) is no secret, so a token that stands there
+without a `:` is found only by its prefix. A raw `/`, `?`, `#`, `\`, quote or
+brace is not legal in a login, and one that holds it is not found.
 
 Lower-case `key=value` pairs outside a URL query (`password=…` in a logfmt
 line) are not matched: the same shape is an ordinary keyword argument in

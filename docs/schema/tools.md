@@ -68,6 +68,11 @@ not read the index that it names.
 - `edge_record_id` of an error is its link to the place in the backtrace.
 - `drift_history` and `policy` are empty. `eg query context` gives the policy of a symbol.
 
+**Code that nobody has committed** (`symbol_context`, and the code of other answers)
+
+- `git_commit` is `null` for code in a file that differs from `HEAD`, as in
+  [the lanes](lanes.md). `eg serve` has no such code, because it reads commits only.
+
 **Deleted code** (`error.deleted` of `symbol_context` and `failure_history`, and
 `source_facts` of `task_evidence`)
 
@@ -101,13 +106,18 @@ not read the index that it names.
 **`record_observation`, `record_decision`, `record_failure`**: the rules and the
 redaction are those of [write-decision](../cli/write-decision.md) and `eg write`.
 A claim names nodes that the store has. When one is not there, nothing is
-written.
+written. A `Check` can be a command in the transcript of an agent, or a
+`CommandEvidence`, whose exit code the agent gave. Its record ID starts with
+`agent_memory:`, so it is no `verification` for a claim: the answer is
+`invalid_field`. `browse_nodes` and `inspect_store` count by label, so they list
+it with the other checks.
 
 **`inspect_store`**: the counts are by the labels of the store. A deleted
 node counts as a tombstone.
 
 **`store_freshness`**: a repository with no commit reads as
-`no_git`, and the verdict is still unknown.
+`no_git`, and the verdict is still unknown. `freshness.repositories` finds the
+repositories of an answer from the record IDs in it, 50 at most.
 
 **`symbol_at`**: a `commit` is one of the default branch.
 

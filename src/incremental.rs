@@ -207,4 +207,13 @@
 /// the edge to the last one only. The same version covers a bare call behind a
 /// glob import: a function under a `cfg` leaves other candidates, and a struct,
 /// `const` or `static` is the callee itself (issue #867). Caches must rebuild.
-pub(crate) const CACHE_SCHEMA_VERSION: u32 = 54;
+/// 54 -> 55: redaction masks the login in `https://user:password@host`. A cache
+/// written before would replay the password; caches must rebuild.
+/// 55 -> 56: redaction leaves a name such as `task_priority_queue_store` alone.
+/// A cache written before would replay the `<REDACTED:api_token:...>` that hides
+/// a doc comment with such a name; caches must rebuild.
+/// 56 -> 57: a call with type arguments is a `CALLS` edge within its file
+/// (issue #871), a renamed import leads to what it names (issue #873), and a
+/// type alias carries the type that it stands for (issue #885). A cache written
+/// before would keep the missing and wrong edges; caches must rebuild.
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 57;

@@ -14,11 +14,12 @@ mod past;
 mod reports;
 
 pub use history::Trees;
-pub use past::Past;
+pub use past::{Cited, Past};
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use crate::engine::store::{Store, ValidTime};
+use crate::engine::store::read::Entry;
+use crate::engine::store::{NodeLabel, Store, ValidTime};
 use crate::engine::tools::view::record_key;
 use crate::engine::tools::{ToolError, questions, time};
 use crate::graph_index::{IndexView, Selector, Table, closure_offsets_in};
@@ -36,6 +37,15 @@ use code::Code;
 /// keep what a record ID needs.
 pub fn read(store: &Store, selectors: &[Selector]) -> Result<Vec<GraphRecord>, ToolError> {
     named(Code::of_head(store)?, selectors)
+}
+
+/// Whether the store has the commit of the code of some repository.
+///
+/// # Errors
+///
+/// When the store cannot be read.
+pub fn has_commit(store: &Store) -> Result<bool, ToolError> {
+    Ok(Code::of_head(store)?.has_stamps())
 }
 
 /// The records of `code` that `selectors` name, and its repositories.
@@ -64,7 +74,9 @@ pub fn changes(
     trees: &Trees,
     window: Window<'_>,
 ) -> Result<Vec<GraphRecord>, ToolError> {
-    history::changes(&Code::new(store)?, trees, window)
+    let code = Code::new(store)?;
+    let records = history::changes(&code, trees, window)?;
+    code.without_edits(records)
 }
 
 /// The commits that an answer is about, each with the record ID of its
@@ -137,6 +149,16 @@ pub fn at_each(
     past::at_each(&Code::new(store)?, store, selectors, budget, window)
 }
 
+/// The record ID that the file, symbol or dependency of `entry` has at `path` in
+/// the repository with the ID `repository`.
+pub(in crate::engine) fn id_in(repository: &str, path: &str, entry: &Entry) -> String {
+    match entry.label {
+        NodeLabel::File => stable_id(&["node", "file", repository, path]),
+        NodeLabel::Dependency => make::dependency_id(repository, path, entry),
+        _ => make::symbol_id(repository, path, entry),
+    }
+}
+
 /// The records of the reports.
 #[derive(Debug, Default)]
 pub struct Reports {
@@ -189,6 +211,18 @@ pub fn repository(store: &Store, id: &str) -> Result<Option<GraphRecord>, ToolEr
     Ok(Some(make::repository(&repo, id)))
 }
 
+/// Says that the record with this ID is gone since a time.
+fn tombstone(id: &str, since: ValidTime) -> GraphRecord {
+    let at = time(since).unwrap_or_default();
+    GraphRecord::Tombstone {
+        id: stable_id(&["tombstone", id, &at]),
+        schema_version: SCHEMA_VERSION,
+        summary: format!("{id} was deleted at {at}"),
+        deleted_id: id.to_owned(),
+        producer: None,
+    }
+}
+
 /// The deleted code that `selectors` name by ID, name or path, or all of it.
 /// Another selector names none.
 ///
@@ -213,17 +247,10 @@ pub fn deleted(store: &Store, selectors: &[Selector]) -> Result<Deleted, ToolErr
             if seen.insert(entry.id()) {
                 let node = code.last_record(entry)?;
                 let id = node.id().to_owned();
-                let at = time(entry.since).unwrap_or_default();
                 if let Some(gone) = code.gone(entry)? {
                     found.deletions.insert(id.clone(), gone.deletion);
                 }
-                found.tombstones.push(GraphRecord::Tombstone {
-                    id: stable_id(&["tombstone", &id, &at]),
-                    schema_version: SCHEMA_VERSION,
-                    summary: format!("{id} was deleted at {at}"),
-                    deleted_id: id,
-                    producer: None,
-                });
+                found.tombstones.push(tombstone(&id, entry.since));
                 found.nodes.push(node);
                 code.holders(entry, &mut found.parents)?;
             }
