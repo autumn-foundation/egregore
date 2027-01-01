@@ -77,23 +77,16 @@ struct Formers(Vec<(Repository, Former)>);
 impl Formers {
     fn find(store: &Store, root: &Path, now: &RepositoryIdentity) -> Result<Self> {
         let mut found = Vec::new();
-        let look = |repository: &Repository| {
-            former(store, repository, root)
-                .context("failed to look for an earlier identity of the repository")
-        };
-        // Nothing adds older commits to a history that is there. A first write
-        // that stopped half way begins again.
         let own = Repository::from(now.clone());
-        let now_has = look(&own)?
-            .filter(|own| own.commits.is_some() || own.is_whole)
-            .map(|own| own.commits.unwrap_or_default());
         for identity in former_identities(root, now) {
             // A clone whose remotes are all local paths has the first commit of
             // the repository that it came from, and that one can still be in use.
             let is_shared = now.payload.identity_source == IdentitySource::LocalPath
                 && identity.payload.identity_source == IdentitySource::LocalRootCommit;
             let repository = Repository::from(identity);
-            let Some(former) = look(&repository)? else {
+            let Some(former) = former(store, &repository, &own, root)
+                .context("failed to look for an earlier identity of the repository")?
+            else {
                 continue;
             };
             if is_shared || !former.is_here {
@@ -105,28 +98,14 @@ impl Formers {
                 );
                 continue;
             }
-            let has = former.commits.unwrap_or_default();
-            if let Some(now_has) = now_has.filter(|now_has| *now_has < has) {
-                let name = repository.name();
+            if former.lost > 0 {
+                let (name, lost) = (repository.name(), former.lost);
                 eprintln!(
                     "note: the store also has {name}, this repository from before its identity \
-                     changed, with {has} commits of its history. The identity of now has \
-                     {now_has}, so {name} stays. To drop the older history, remove it with \
+                     changed. The identity of now cannot get {lost} of its commits: they are \
+                     older than its history, or HEAD does not come from them, as after an amend \
+                     or on another branch. So {name} stays. To drop them, remove it with \
                      `eg forget-repo {name}`"
-                );
-                continue;
-            }
-            let mut lost = 0_usize;
-            for sha in &former.elsewhere {
-                lost += usize::from(store.get(&own.commit(sha))?.is_none());
-            }
-            if lost > 0 {
-                let name = repository.name();
-                eprintln!(
-                    "note: the store also has {name}, this repository from before its identity \
-                     changed. {lost} of its commits are not in the history of HEAD, as after an \
-                     amend or on another branch, and only {name} has them, so it stays. To drop \
-                     them, remove it with `eg forget-repo {name}`"
                 );
                 continue;
             }
@@ -135,17 +114,16 @@ impl Formers {
         Ok(Self(found))
     }
 
-    /// The new identity gets as much of the history as the old one has. The old
-    /// one goes, so its commits must be in the new one also with `--no-history`.
+    /// The new identity gets as much of the history as the old one has read. The
+    /// old one goes, so that must be in the new one also with `--no-history`,
+    /// and also the commits that the old one read without their history: a later
+    /// one can have deleted code.
     fn adapt(&self, options: &RefreshOptions) -> RefreshOptions {
         let mut options = options.clone();
-        let commits = self.0.iter().filter_map(|(_, former)| former.commits).max();
-        if let Some(commits) = commits {
-            options.history = true;
-            options.newest = Some(options.newest.map_or(commits, |own| own.max(commits)));
-        } else if options.newest.is_none() && self.0.iter().any(|(_, former)| former.has_head) {
-            // It was read without its history, and goes on from here.
-            options.newest = Some(1);
+        let window = self.0.iter().map(|(_, former)| former.window).max();
+        if let Some(window) = window.filter(|window| *window > 0) {
+            options.history |= window > 1 || self.0.iter().any(|(_, former)| former.has_commits);
+            options.newest = Some(options.newest.map_or(window, |own| own.max(window)));
         }
         options
     }
