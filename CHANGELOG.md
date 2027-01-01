@@ -9,8 +9,16 @@ The section of a version is also the text of its GitHub release.
 
 ## [Unreleased]
 
+### Fixed
+
+- `eg query context`, `subsystem`, `failures` and the other lanes show the claims that agents
+  record over MCP or `eg serve`. Until now they were left out without a word. This includes the
+  claims that a store has already.
+
 ### Added
 
+- `eg query context` and `eg query subsystem` say in `unjoined_claims` how many claims cite only code that
+  is not there, such as a symbol that was renamed.
 - The `freshness` of each MCP answer has `repositories`: the commit of each repository that the
   answer is about, and the time of its last scan. A served index has no working tree to compare
   with, so its verdict is always `unknown`.

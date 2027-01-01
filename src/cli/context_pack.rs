@@ -25,7 +25,7 @@
 use anyhow::Result;
 use serde::Serialize;
 
-use crate::query::{StoreCoverage, TrustClass};
+use crate::query::{StoreCoverage, TrustClass, UnjoinedClaims};
 use crate::token_cost::{TOKEN_COUNT_METHOD, count_tokens};
 
 use super::{ContextDrift, ContextSections, ExcludedDiagnostic};
@@ -86,6 +86,8 @@ pub(crate) struct PackFixed<'a> {
     pub corpus_disclaimer: String,
     /// Store-level trust-domain presence (issue #196).
     pub store_coverage: StoreCoverage,
+    /// Claims that cite only code that is not here.
+    pub unjoined_claims: Option<UnjoinedClaims>,
 }
 
 /// Stable machine-readable diagnostic for a budget that cannot hold even one
@@ -323,6 +325,8 @@ struct PackResponse<'x> {
     corpus_mode_source: &'static str,
     corpus_disclaimer: &'x str,
     store_coverage: StoreCoverage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unjoined_claims: Option<&'x UnjoinedClaims>,
     budget: PackBudgetReport<'x>,
 }
 
@@ -426,6 +430,7 @@ fn render_pack_once(
         corpus_mode_source: fixed.corpus_mode_source,
         corpus_disclaimer: fixed.corpus_disclaimer.as_str(),
         store_coverage: fixed.store_coverage,
+        unjoined_claims: fixed.unjoined_claims.as_ref(),
         budget: PackBudgetReport {
             mode: budget.mode_str(),
             budget: budget.limit(),
@@ -670,6 +675,7 @@ pub(crate) fn emit_context_pack(
     corpus_mode_source: crate::query::CorpusModeSource,
     corpus_disclaimer: String,
     store_coverage: StoreCoverage,
+    unjoined_claims: Option<UnjoinedClaims>,
     budget: PackBudget,
 ) -> Result<()> {
     let fixed = PackFixed {
@@ -680,6 +686,7 @@ pub(crate) fn emit_context_pack(
         corpus_mode_source: corpus_mode_source.as_str(),
         corpus_disclaimer,
         store_coverage,
+        unjoined_claims,
     };
     match assemble_context_pack(sections, drift_history, &fixed, budget) {
         Ok(pack) => {
@@ -860,6 +867,7 @@ mod tests {
             corpus_mode_source: "default",
             corpus_disclaimer: String::new(),
             store_coverage: query::StoreCoverage::default(),
+            unjoined_claims: None,
         }
     }
 

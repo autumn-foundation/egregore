@@ -131,6 +131,7 @@ mod sessions;
 mod trust;
 // Appended (issue #236); kept at the end to minimize cross-lane merge conflicts.
 mod trust_audit;
+mod unjoined;
 // Appended (issue #228); kept at the end to minimize cross-lane merge conflicts.
 mod neighborhood;
 // Appended (issue #265); kept at the end to minimize cross-lane merge conflicts.
@@ -246,6 +247,7 @@ pub use policy_context::*;
 pub use session_retrospective::*;
 // Appended (issue #214); kept at the end to minimize cross-lane merge conflicts.
 pub use brief::*;
+pub use unjoined::*;
 // The verification-outcome rule is shared with `crate::criteria_coverage` and
 // the write path, but it is not public API: re-exported crate-internally
 // so the shared rule cannot fork, without widening `egregore::query`.
