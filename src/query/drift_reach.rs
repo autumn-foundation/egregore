@@ -51,7 +51,8 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 use super::liveness::Liveness;
-use super::{RepositoryIndex, TransitiveCallerRow, semantic_drift, transitive_callers};
+use super::transitive_callers::InboundCalls;
+use super::{RepositoryIndex, TransitiveCallerRow, semantic_drift};
 use crate::ir::{CallResolution, EdgeLabel, GraphRecord, SourceSpan};
 
 /// Always-present advisory carried on every `drift-reach` answer.
@@ -95,6 +96,11 @@ pub enum DriftReachError {
         /// Human-readable cause ([`super::NO_DRIFT_RECORDS_MESSAGE`]).
         message: String,
     },
+    /// The store has no vectors, so it cannot know of a drift.
+    NoVectors {
+        /// Human-readable cause ([`super::NO_VECTORS_MESSAGE`]).
+        message: String,
+    },
     /// `--max-depth` was zero.
     InvalidMaxDepth {
         /// The rejected value.
@@ -121,7 +127,7 @@ impl DriftReachError {
     #[must_use]
     pub const fn exit_code(&self) -> i32 {
         match self {
-            Self::NoDrift { .. } => 2,
+            Self::NoDrift { .. } | Self::NoVectors { .. } => 2,
             Self::InvalidMaxDepth { .. }
             | Self::InvalidLimit { .. }
             | Self::InvalidCallersPerRow { .. } => 1,
@@ -325,9 +331,10 @@ pub fn drift_reach(
     // ── walk callers once per distinct target ────────────────────────────────
     let mut rows: Vec<DriftReachRow> = Vec::new();
     let mut absent_targets: Vec<AbsentDriftTarget> = Vec::new();
+    let callers = InboundCalls::new(walk_records);
     for (target, mut members) in by_target {
         members.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-        let Some(walk) = transitive_callers(walk_records, target, options.max_depth) else {
+        let Some(walk) = callers.walk(target, options.max_depth) else {
             let mut ids: Vec<String> = members.iter().map(|(id, _)| (*id).to_owned()).collect();
             ids.sort();
             absent_targets.push(AbsentDriftTarget {

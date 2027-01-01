@@ -1,28 +1,30 @@
 //! Search by meaning (ADR `the-database-is-the-engine`, step 6).
 //!
-//! The store has no vectors (ADR `vectors-beside-the-store`): the model of the code
-//! vectors is a table of token vectors, so this command makes the vectors that
-//! it needs itself. It takes well under a millisecond for each symbol.
+//! A store can have its vectors already (ADR `vectors-in-the-store`), and then
+//! the model of those embeds the question. A store without any gets them here,
+//! for this one answer: the default model is a table of token vectors, and
+//! takes well under a millisecond for each symbol.
 
 #![cfg(feature = "embeddings")]
 
 use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Utc};
 
-use super::engine_read::{Beside, EngineRead, open_to_read};
+use super::engine_read::{Beside, EngineRead, ReadStore, open_to_read};
 use super::validate_existing_embedded_store;
-use crate::code_search::{
-    CONFIDENT_THRESHOLD, CodeModel, Embed as _, VectorIndex, WEAK_THRESHOLD, embeddable_text,
-};
+use crate::code_search::choice::{Choice, load_for, url_from_environment};
+use crate::code_search::{Embed, Floors, MODEL_NAME, VectorIndex, embeddable_text};
 use crate::embeddings::embedding_candidates;
 use crate::engine::records;
 use crate::engine::store::ValidTime;
+use crate::engine::store::read::Entry;
+use crate::engine::tools::{Generation, generation};
 use crate::ir::{EmbeddingModel, GraphRecord, NodeKind, SourceSpan, SymbolRole};
 
 /// What a question is about. The store gives only that.
@@ -36,13 +38,6 @@ pub(crate) enum Topic {
     CodeAndReports,
     /// What agents wrote.
     Memory,
-}
-
-/// The scores from which a match is confident, or weak.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct Floors {
-    pub(super) confident: f32,
-    pub(super) weak: f32,
 }
 
 /// One hit of a search by meaning.
@@ -70,20 +65,32 @@ pub(crate) fn compare_semantic_matches(a: &SemanticMatch, b: &SemanticMatch) -> 
         .then_with(|| a.record_id.cmp(&b.record_id))
 }
 
-/// The vectors of a store, which this command makes.
+/// The vectors of a store, or those that this command makes for it.
 pub(crate) struct Vectors {
-    data_dir: PathBuf,
+    store: ReadStore,
     topic: Topic,
-    model: OnceCell<CodeModel>,
+    /// What the store has.
+    made: Option<Generation>,
+    model: OnceCell<Arc<dyn Embed>>,
     index: OnceCell<VectorIndex>,
 }
 
 impl Vectors {
     pub(super) fn open(data_dir: &Path, topic: Topic) -> Result<Self> {
         validate_existing_embedded_store(data_dir)?;
+        let store = open_to_read(data_dir)?;
+        let made = generation(&store)?;
+        if let Some(made) = made.as_ref().filter(|made| !made.complete) {
+            eprintln!(
+                "the vectors of {} in this store are not complete, so this answer does without \
+                 them: run `eg embed`",
+                made.model.name
+            );
+        }
         Ok(Self {
-            data_dir: data_dir.to_owned(),
+            store,
             topic,
+            made: made.filter(|made| made.complete),
             model: OnceCell::new(),
             index: OnceCell::new(),
         })
@@ -91,31 +98,63 @@ impl Vectors {
 
     /// The live records of the topic.
     pub(super) fn records(&self) -> Result<Vec<GraphRecord>> {
-        let store = open_to_read(&self.data_dir)?;
+        let store = &*self.store;
         let read = match self.topic {
             Topic::CodeKnownAt(at) => {
                 let at = ValidTime::from_micros(at.timestamp_micros());
-                return Ok(records::known(&store, at)?);
+                return Ok(records::known(store, at)?);
             }
             Topic::Code => EngineRead::Whole,
             Topic::CodeAndReports => EngineRead::Reports(Beside::Code),
             Topic::Memory => EngineRead::Reports(Beside::Named),
         };
-        read.records(&store)
+        read.records(store)
     }
 
     /// The model that makes the vectors, also that of a question.
     pub(super) fn identity(&self) -> Result<EmbeddingModel> {
-        Ok(self.model()?.identity())
+        match &self.made {
+            Some(made) => Ok(made.model.clone()),
+            None => Ok(self.model()?.identity()),
+        }
     }
 
-    fn model(&self) -> Result<&CodeModel> {
+    /// The scores that are good for the model, when somebody measured them.
+    pub(super) fn floors(&self) -> Result<Option<Floors>> {
+        Ok(Floors::of(&self.identity()?))
+    }
+
+    /// Why `asked` is not the model of the vectors, when it is another one. Two
+    /// models do not share a space, so no ranking compares them.
+    pub(super) fn refuses(&self, asked: &str) -> Option<String> {
+        let Some(made) = &self.made else {
+            return (asked != MODEL_NAME).then(|| {
+                format!(
+                    "this store has no vectors of its own, and a search makes them only with \
+                     {MODEL_NAME}: run `eg embed --embed-model <model>` first"
+                )
+            });
+        };
+        let url = url_from_environment();
+        let is_it =
+            Choice::read(asked, url.as_deref(), None).is_ok_and(|choice| choice.names(&made.model));
+        (!is_it).then(|| {
+            format!(
+                "{} ({}) made the vectors of this store: `eg embed --embed-model <model>` makes \
+                 others",
+                made.model.name, made.model.provider
+            )
+        })
+    }
+
+    fn model(&self) -> Result<&dyn Embed> {
         if self.model.get().is_none() {
-            let loaded = CodeModel::load()
+            let loaded = load_for(self.made.as_ref().map(|made| &made.model))
                 .map_err(|problem| anyhow!("failed to load embedding model: {problem}"))?;
             self.model.set(loaded).ok();
         }
-        self.model.get().context("failed to load embedding model")
+        let model = self.model.get();
+        Ok(model.context("failed to load embedding model")?.as_ref())
     }
 
     /// The vector of a question.
@@ -135,7 +174,7 @@ impl Vectors {
         count: usize,
     ) -> Result<Vec<SemanticMatch>> {
         if self.index.get().is_none() {
-            let index = indexed(self.model()?, records, self.topic)?;
+            let index = self.indexed(records)?;
             self.index.set(index).ok();
         }
         let hits = self.index.get().map(|index| index.rank(question, count));
@@ -157,15 +196,83 @@ impl Vectors {
             let mut own = embedding_candidates(std::slice::from_ref(record));
             own.pop().map(|own| own.text)
         });
-        text.map(|text| self.embed(&text)).transpose()
+        let Some(text) = text else {
+            return Ok(None);
+        };
+        if let Some(stored) = self.stored(record.id(), &text)? {
+            return Ok(Some(stored));
+        }
+        self.embed(&text).map(Some)
+    }
+
+    /// The vector that the store has for a text that the code of this record
+    /// had at some time.
+    fn stored(&self, id: &str, text: &str) -> Result<Option<Vec<f32>>> {
+        match &self.made {
+            Some(made) => Ok(made.ever(&self.store, id, text)?),
+            None => Ok(None),
+        }
+    }
+
+    /// The texts that a search ranks, each with the ID of its record.
+    fn texts(&self, records: &[GraphRecord]) -> Vec<(String, String)> {
+        if self.topic == Topic::Memory {
+            let is_memory = |record: &&GraphRecord| record.id().starts_with("agent_memory:");
+            let own: Vec<GraphRecord> = records.iter().filter(is_memory).cloned().collect();
+            let own = embedding_candidates(&own).into_iter();
+            return own.map(|own| (own.record_id, own.text)).collect();
+        }
+        let text = |record: &GraphRecord| Some((record.id().to_owned(), code_text(record, true)?));
+        records.iter().filter_map(text).collect()
+    }
+
+    /// The vectors of `records`: those of the store, and for a text that has none
+    /// there, one of the model.
+    fn indexed(&self, records: &[GraphRecord]) -> Result<VectorIndex> {
+        let texts = self.texts(records);
+        let Some(made) = &self.made else {
+            let mut index = VectorIndex::default();
+            if !texts.is_empty() {
+                put_made(self.model()?, &texts, &mut index)?;
+            }
+            return Ok(index);
+        };
+        let mut by_text: HashMap<String, Entry> = HashMap::new();
+        made.visit(&self.store, |_, vector| {
+            if let Some(hash) = vector.stored.text("text_hash") {
+                by_text.insert(hash.to_owned(), vector.clone());
+            }
+        })?;
+        let mut index = VectorIndex::default();
+        let mut missing = Vec::new();
+        for (id, text) in texts {
+            let hash = blake3::hash(text.as_bytes()).to_hex();
+            if let Some(vector) = by_text.get(hash.as_str()) {
+                if let Some(numbers) = made.numbers(vector) {
+                    index.put(&Arc::from(id.as_str()), numbers);
+                }
+            } else if let Some(numbers) = self.stored(&id, &text)? {
+                index.put(&Arc::from(id.as_str()), &numbers);
+            } else {
+                missing.push((id, text));
+            }
+        }
+        if missing.is_empty() {
+            return Ok(index);
+        }
+        let model = self.model()?;
+        if model.is_remote() {
+            eprintln!(
+                "{} texts have no vector in the store yet, and this answer leaves them out: run \
+                 `eg embed`",
+                missing.len()
+            );
+        } else {
+            put_made(model, &missing, &mut index)?;
+        }
+        Ok(index)
     }
 }
-
-/// The scores from which a match is confident, or weak.
-pub(super) const FLOORS: Floors = Floors {
-    confident: CONFIDENT_THRESHOLD,
-    weak: WEAK_THRESHOLD,
-};
 
 /// The text that stands for a symbol. With `searched`, `None` for one that
 /// the search leaves out, such as a test.
@@ -188,6 +295,12 @@ fn code_text(record: &GraphRecord, searched: bool) -> Option<String> {
         return None;
     }
     let is_test = *role == Some(SymbolRole::Test);
+    // Without the source, the store has no body either.
+    let summary = if summary.contains("Source:\n") {
+        summary.as_str()
+    } else {
+        "Source:\n"
+    };
     embeddable_text(
         kind.filter(|_| searched),
         is_test && searched,
@@ -197,20 +310,8 @@ fn code_text(record: &GraphRecord, searched: bool) -> Option<String> {
     )
 }
 
-fn indexed(model: &CodeModel, records: &[GraphRecord], topic: Topic) -> Result<VectorIndex> {
-    let texts: Vec<(String, String)> = if topic == Topic::Memory {
-        let is_memory = |record: &&GraphRecord| record.id().starts_with("agent_memory:");
-        let own: Vec<GraphRecord> = records.iter().filter(is_memory).cloned().collect();
-        let own = embedding_candidates(&own).into_iter();
-        own.map(|own| (own.record_id, own.text)).collect()
-    } else {
-        let text = |record: &GraphRecord| Some((record.id().to_owned(), code_text(record, true)?));
-        records.iter().filter_map(text).collect()
-    };
-    let mut index = VectorIndex::default();
-    if texts.is_empty() {
-        return Ok(index);
-    }
+/// Puts the vector of each text into `index`.
+fn put_made(model: &dyn Embed, texts: &[(String, String)], index: &mut VectorIndex) -> Result<()> {
     let workers = std::thread::available_parallelism().map_or(1, usize::from);
     let made: Vec<Result<Vec<Vec<f32>>, String>> = std::thread::scope(|scope| {
         let parts = texts.chunks(texts.len().div_ceil(workers));
@@ -235,7 +336,7 @@ fn indexed(model: &CodeModel, records: &[GraphRecord], topic: Topic) -> Result<V
             index.put(&Arc::from(id.as_str()), vector);
         }
     }
-    Ok(index)
+    Ok(())
 }
 
 fn matched(record: &GraphRecord, score: f32) -> Option<SemanticMatch> {

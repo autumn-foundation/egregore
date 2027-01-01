@@ -377,7 +377,7 @@ model of `eg query semantic`, and gives the same per-match fields and order.
 | `embedding_provenance` | object \| null | stable | The issue #243 envelope forwarded verbatim: query/index model identity, metric, index fingerprint, model-match verdict |
 | `confidence` | object \| null | stable | The issue #221 verdict forwarded verbatim (verdict, best score, thresholds, selection basis) |
 | `compatibility_note` | string | provisional | Says that the vectors and the question come from one model |
-| `coverage` | object | provisional | `{state, symbols, waiting, ranked}`. `state` is `building`, `ready` or `unavailable`; an answer while `building` can miss code |
+| `coverage` | object | provisional | `{state, symbols, ranked}`. `state` is `building`, `ready` or `unavailable`; an answer while `building` can miss code |
 | `message` | string | stable | Present only on the explicit empty answer; names the stable `no_semantic_matches` marker |
 | `freshness` | object | stable | §6 |
 

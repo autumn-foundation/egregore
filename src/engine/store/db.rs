@@ -4,6 +4,7 @@ mod columns;
 mod plan;
 pub mod question;
 pub mod read;
+mod vectors;
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -207,6 +208,7 @@ impl Store {
         config.persistence.incremental_saves = true;
         // Old versions are on disk, and the current ones in memory.
         config.historical.enable_cold_storage_in(dir);
+        config.vector.temporal_tiers = vectors::tiers();
         config.historical.auto_flush = save_on_close;
         config.historical.flush_interval = FLUSH_EVERY;
         config.historical.max_hot_history_bytes = Some(MOST_HISTORY_MEMORY);

@@ -11,8 +11,9 @@ use aletheia_egregore::engine::store::{
 };
 use aletheia_egregore::engine::tools::questions::{self, Reads, Sample};
 use aletheia_egregore::engine::tools::{
-    Asked, AtQuestion, BrowseQuery, CodeVectors, Cursors, RadiusQuestion, RangeQuestion,
-    blast_radius, browse_nodes, node_neighbors, range_radius, symbol_at, symbol_context,
+    Asked, AtQuestion, BrowseQuery, CodeVectors, Cursors, Followed, RadiusQuestion, RangeQuestion,
+    VectorError, blast_radius, browse_nodes, generation, node_neighbors, range_radius, symbol_at,
+    symbol_context,
 };
 use aletheia_egregore::ir::EmbeddingModel;
 use aletheia_egregore::redaction::redact_code_graph_nodes;
@@ -1431,8 +1432,10 @@ mod by_meaning {
                 .unwrap()
         };
         assert_eq!(code(&ask("dear")), "semantic_index_building");
-        assert!(vectors.follow(&demo.store, &model, || true).unwrap() > 0);
-        assert_eq!(vectors.follow(&demo.store, &model, || true).unwrap(), 0);
+        let first = vectors.follow(&demo.store, &model, |_| true).unwrap();
+        assert!(first.complete && first.changed > 0, "{first:?}");
+        let again = vectors.follow(&demo.store, &model, |_| true).unwrap();
+        assert_eq!((again.changed, again.embedded), (0, 0));
         let answer = ask("src helper rs helper polite pub fn str String format dear");
         assert_eq!(answer["matches"][0]["name"], "helper::polite", "{answer}");
         assert_eq!(answer["coverage"]["state"], "ready");
@@ -1444,7 +1447,7 @@ mod by_meaning {
         );
         demo.scan("demo", 20);
         model.texts.lock().unwrap().clear();
-        vectors.follow(&demo.store, &model, || true).unwrap();
+        vectors.follow(&demo.store, &model, |_| true).unwrap();
         // Only what changed got a new vector.
         let texts = model.texts.lock().unwrap().clone();
         assert!(
@@ -1469,21 +1472,125 @@ mod by_meaning {
         demo.put("src/helper.rs", &format!("{HELPER}{many}"));
         demo.scan("demo", 20);
         let model = Words::default();
-        let whole = CodeVectors::default();
-        let all = whole.follow(&demo.store, &model, || true).unwrap();
-        let parts = CodeVectors::default();
-        let mut sum = 0;
-        for _ in 0..4 {
-            sum += parts.follow(&demo.store, &model, || false).unwrap();
-        }
-        assert_eq!(sum, all);
         let ask = |vectors: &CodeVectors| {
             let found = vectors.search(&demo.store, &model, "many_449", None, None);
             found.unwrap()
         };
-        assert_eq!(ask(&parts), ask(&whole));
-        assert_eq!(ask(&parts)["coverage"]["state"], "ready");
-        assert_eq!(parts.follow(&demo.store, &model, || true).unwrap(), 0);
+        // Each pass stops after its first page. The store keeps what it did, so
+        // also the next process goes on there.
+        let first = CodeVectors::default();
+        let part = first.follow(&demo.store, &model, |_| false).unwrap();
+        assert!(!part.complete && part.changed > 0, "{part:?}");
+        assert_eq!(ask(&first)["coverage"]["state"], "building");
+        let mut changed = part.changed;
+        let next = CodeVectors::default();
+        loop {
+            // Each pass goes past what is done, and stops after it did more.
+            let more = |done: &Followed| done.changed == 0;
+            let part = next.follow(&demo.store, &model, more).unwrap();
+            changed += part.changed;
+            if part.complete {
+                break;
+            }
+        }
+        assert!(changed >= 450, "{changed}");
+        // The model got no text twice.
+        let mut texts = model.texts.lock().unwrap().clone();
+        let all = texts.len();
+        texts.sort();
+        texts.dedup();
+        assert_eq!(texts.len(), all);
+        assert_eq!(ask(&next)["coverage"]["state"], "ready");
+        // To this model, two names with the same sum of digits are one.
+        let best = ask(&next)["matches"][0]["name"].clone();
+        assert!(
+            best.as_str().unwrap().starts_with("helper::many_"),
+            "{best}"
+        );
+    }
+
+    /// A model with a name and a width, in which each word has a place.
+    struct Other(&'static str, u32);
+
+    impl Embed for Other {
+        fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, String> {
+            let words = Words::default().embed(texts)?;
+            let short = |vector: Vec<f32>| vector[..self.1 as usize].to_vec();
+            Ok(words.into_iter().map(short).collect())
+        }
+
+        fn identity(&self) -> EmbeddingModel {
+            EmbeddingModel {
+                name: self.0.to_owned(),
+                dim: self.1,
+                ..Words::default().identity()
+            }
+        }
+    }
+
+    #[test]
+    fn a_store_takes_many_models_and_eight_widths() {
+        let demo = Demo::new();
+        let follow = |model: &dyn Embed| {
+            let vectors = CodeVectors::default();
+            vectors.follow(&demo.store, model, |_| true)
+        };
+        let count = |name| {
+            let answer = CodeVectors::default();
+            let model = Other(name, 128);
+            let found = answer.search(&demo.store, &model, "polite", None, None);
+            found.unwrap()
+        };
+        for name in ["a", "b", "c", "a"] {
+            assert!(follow(&Other(name, 128)).unwrap().complete);
+            let now = generation(&demo.store).unwrap().unwrap();
+            assert_eq!((now.model.name.as_str(), now.complete), (name, true));
+            let found = count(name);
+            assert_eq!(found["ok"], true, "{name}: {found}");
+            let rows = found["matches"].as_array().unwrap();
+            let once: BTreeSet<&str> = rows
+                .iter()
+                .map(|row| row["record_id"].as_str().unwrap())
+                .collect();
+            assert!(!rows.is_empty(), "{found}");
+            assert_eq!(rows.len(), once.len(), "no row of an older model: {found}");
+        }
+        for width in 120..127 {
+            assert!(follow(&Other("a", width)).unwrap().complete);
+        }
+        // The ninth width has no place, and the vectors stay as they are.
+        let full = follow(&Other("a", 127)).unwrap_err();
+        assert!(matches!(
+            full,
+            VectorError::Widths {
+                asked: 127,
+                most: 8
+            }
+        ));
+        let now = generation(&demo.store).unwrap().unwrap();
+        assert_eq!((now.model.dim, now.complete), (126, true));
+        // One that had a place has it still.
+        assert!(follow(&Other("b", 128)).unwrap().complete);
+    }
+
+    #[test]
+    fn a_model_that_does_not_work_does_not_take_the_place_of_one_that_does() {
+        let demo = Demo::new();
+        let good = Words::default();
+        let vectors = CodeVectors::default();
+        vectors.follow(&demo.store, &good, |_| true).unwrap();
+        let before = generation(&demo.store).unwrap();
+        struct Broken;
+        impl Embed for Broken {
+            fn embed(&self, _: &[&str]) -> Result<Vec<Vec<f32>>, String> {
+                Err("no such key".to_owned())
+            }
+            fn identity(&self) -> EmbeddingModel {
+                Other("broken", 64).identity()
+            }
+        }
+        assert!(vectors.follow(&demo.store, &Broken, |_| true).is_err());
+        assert_eq!(generation(&demo.store).unwrap(), before);
     }
 
     #[test]
@@ -1494,7 +1601,7 @@ mod by_meaning {
             ..Words::default()
         };
         let vectors = CodeVectors::default();
-        assert!(vectors.follow(&demo.store, &model, || true).is_err());
+        assert!(vectors.follow(&demo.store, &model, |_| true).is_err());
         let answer = vectors
             .search(&demo.store, &model, "x", None, None)
             .unwrap();

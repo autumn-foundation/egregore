@@ -19,9 +19,11 @@ use crate::engine::tools::questions;
 use crate::engine::tools::row::{self, clean, cut};
 use crate::engine::tools::view::{View, by_id, id_of, inside, repo_name};
 
-/// Labels as their IDs sort.
+/// Labels as their IDs sort. Vectors are not for a reader, and there is one for
+/// each symbol.
 fn labels() -> Vec<NodeLabel> {
     let mut labels = NodeLabel::ALL.to_vec();
+    labels.retain(|label| domain(*label) != "semantic");
     labels.sort_by_key(|label| label.name());
     labels
 }
@@ -51,6 +53,7 @@ pub const fn domain(label: NodeLabel) -> &'static str {
         | NodeLabel::ErrorHour
         | NodeLabel::SpanSignature
         | NodeLabel::SpanHour => "log",
+        NodeLabel::EmbeddingModel | NodeLabel::Vector => "semantic",
     }
 }
 

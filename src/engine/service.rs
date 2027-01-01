@@ -17,10 +17,13 @@ use crate::code_search::Embed;
 use crate::engine::extract::feeds::{self, FeedError};
 use crate::engine::extract::{ExtractError, Extractor, Replayed, Reported, Repository};
 use crate::engine::store::{Receipt, Store, StoreError};
-use crate::engine::tools::{Asked, CodeVectors, Cursors, ToolError, VectorError, stamp_freshness};
+use crate::engine::tools::{
+    Asked, CodeVectors, Cursors, Reach, ToolError, VectorError, generation, stamp_freshness,
+};
 use crate::github::import::ImportOptions;
 use crate::github::state::State;
 use crate::idle_release::{KEEP_IDLE, ReleaseIdle, release_when_idle};
+use crate::ir::EmbeddingModel;
 
 /// After this many new versions the indexes are saved. An open reads the log
 /// after the last save again, so this limits how long an open takes after a
@@ -32,8 +35,10 @@ const SAVE_AFTER: usize = 2_000;
 const FIRST_RETRY: Duration = Duration::from_secs(15);
 const LAST_RETRY: Duration = Duration::from_mins(15);
 
-/// Loads the model that turns code into vectors.
-pub type Loader = Box<dyn Fn() -> Result<Arc<dyn Embed>, String> + Send + Sync>;
+/// Loads the model that turns code into vectors. It gets the model of the
+/// vectors that the store has.
+pub type Loader =
+    Box<dyn Fn(Option<&EmbeddingModel>) -> Result<Arc<dyn Embed>, String> + Send + Sync>;
 
 /// Why the store of a server does not open.
 #[derive(Debug, Error)]
@@ -75,8 +80,8 @@ impl fmt::Debug for Engine {
 struct Search {
     vectors: CodeVectors,
     loader: Loader,
-    /// The model with its last use. Loaded, it takes about 80 MB, so it goes
-    /// once nothing has used it for a while.
+    /// The model with its last use. Loaded, the default takes about 80 MB, so it
+    /// goes once nothing has used it for a while.
     model: Mutex<Option<(Arc<dyn Embed>, Instant)>>,
     work: Mutex<Work>,
     wake: Condvar,
@@ -89,7 +94,9 @@ struct Search {
 enum Work {
     /// Nothing until the code changes.
     None,
-    /// The code changed.
+    /// The claims changed.
+    Claims,
+    /// The code changed, and claims perhaps too.
     Follow,
     /// The server stops.
     Stop,
@@ -102,7 +109,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Search {
     fn new(loader: Loader, on_demand: Option<Mutex<()>>) -> Self {
         Self {
-            vectors: CodeVectors::default(),
+            // A copy goes after a few answers, so its history stays as it is.
+            vectors: CodeVectors::reaching(if on_demand.is_some() {
+                Reach::Now
+            } else {
+                Reach::Ever
+            }),
             loader,
             model: Mutex::new(None),
             work: Mutex::new(Work::Follow),
@@ -111,11 +123,14 @@ impl Search {
         }
     }
 
-    fn model(&self) -> Result<Arc<dyn Embed>, String> {
+    fn model(&self, store: &Store) -> Result<Arc<dyn Embed>, String> {
         let mut kept = lock(&self.model);
         let model = match kept.take() {
             Some((model, _)) => model,
-            None => (self.loader)()?,
+            None => {
+                let made = generation(store).map_err(|error| error.to_string())?;
+                (self.loader)(made.as_ref().map(|made| &made.model))?
+            }
         };
         *kept = Some((Arc::clone(&model), Instant::now()));
         drop(kept);
@@ -124,7 +139,8 @@ impl Search {
 
     fn set(&self, work: Work) {
         let mut now = lock(&self.work);
-        if *now != Work::Stop {
+        let goes_on = *now == Work::Stop || (*now == Work::Follow && work == Work::Claims);
+        if !goes_on {
             *now = work;
         }
         drop(now);
@@ -136,14 +152,13 @@ impl Search {
     }
 
     /// Waits for work, and takes it. No answer is a stop.
-    fn next(&self) -> Option<()> {
+    fn next(&self) -> Option<Work> {
         let mut work = lock(&self.work);
         loop {
             match *work {
                 Work::Stop => return None,
-                Work::Follow => {
-                    *work = Work::None;
-                    return Some(());
+                Work::Claims | Work::Follow => {
+                    return Some(std::mem::replace(&mut *work, Work::None));
                 }
                 Work::None => {
                     work = self.wake.wait(work).unwrap_or_else(PoisonError::into_inner);
@@ -159,11 +174,26 @@ impl Search {
         drop(self.wake.wait_timeout_while(work, wait, going_on));
     }
 
-    fn follow(&self, store: &Store) -> Result<(), VectorError> {
-        let model = self.model().map_err(VectorError::Model)?;
-        self.vectors
-            .follow(store, model.as_ref(), || !self.stopped())
-            .map(drop)
+    /// Does the work, and answers how many versions of vectors are new.
+    fn follow(&self, store: &Store, work: Work) -> Result<usize, VectorError> {
+        let model = self.model(store).map_err(VectorError::Model)?;
+        let done = if work == Work::Claims {
+            self.vectors.follow_claims(store, model.as_ref())
+        } else {
+            self.vectors
+                .follow(store, model.as_ref(), |_| !self.stopped())
+        };
+        done.map(|done| done.changed)
+    }
+
+    /// Brings the vectors of a copy up to date. What a server would make is paid
+    /// for and then thrown away, so there the vectors stay as they are.
+    fn catch_up(&self, store: &Store) -> Result<(), VectorError> {
+        let model = self.model(store).map_err(VectorError::Model)?;
+        if model.is_remote() {
+            return Ok(self.vectors.accept(store)?);
+        }
+        self.follow(store, Work::Follow).map(drop)
     }
 }
 
@@ -217,19 +247,22 @@ impl Engine {
             return;
         };
         let mut retry = FIRST_RETRY;
-        while search.next().is_some() {
+        while let Some(work) = search.next() {
             // Work that no request waits for holds the Sprite, or the Sprite
             // would pause in the middle.
             let busy = crate::sprite_task::busy();
-            let done = search.follow(&self.store);
+            let done = search.follow(&self.store, work);
             drop(busy);
             match done {
-                Ok(()) => retry = FIRST_RETRY,
+                Ok(new) => {
+                    retry = FIRST_RETRY;
+                    self.wrote(new);
+                }
                 Err(problem) => {
                     eprintln!("eg serve: search by meaning waits: {problem}");
                     search.pause(retry);
                     retry = (retry * 2).min(LAST_RETRY);
-                    search.set(Work::Follow);
+                    search.set(work);
                 }
             }
         }
@@ -254,6 +287,9 @@ impl Engine {
         let answer = write(&self.store);
         if answer.as_ref().is_ok_and(|answer| answer["ok"] == true) {
             self.wrote(1);
+            if let Some(search) = &self.search {
+                search.set(Work::Claims);
+            }
         }
         said(answer)
     }
@@ -280,13 +316,13 @@ impl Engine {
         };
         if let Some(one_at_a_time) = &search.on_demand {
             let made = lock(one_at_a_time);
-            let done = search.follow(&self.store);
+            let done = search.catch_up(&self.store);
             drop(made);
             if let Err(problem) = done {
                 return off(&format!("the vectors of the code: {problem}"));
             }
         }
-        match search.model() {
+        match search.model(&self.store) {
             Ok(model) => self.answer(repo_path, |store| {
                 let vectors = &search.vectors;
                 vectors.search(store, model.as_ref(), query, limit, repo)

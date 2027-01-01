@@ -506,7 +506,17 @@ fn drift_row_schema() -> Value {
             "after_commit": { "type": "string" },
             "before_valid_time": { "type": "string" },
             "after_valid_time": { "type": "string" },
-            "embedding_model": { "type": "string" },
+            "embedding_model": {
+                "type": "object",
+                "description": "The model that made the two vectors. Scores of different models do not compare.",
+                "properties": {
+                    "provider": { "type": "string" },
+                    "name": { "type": "string" },
+                    "version": { "type": "string" },
+                    "dim": { "type": "integer" },
+                    "content_hash": { "type": "string" }
+                }
+            },
             "repo_relative_path": { "type": "string" },
             "span": span_schema()
         }
@@ -1384,12 +1394,12 @@ fn search_code_match_schema() -> Value {
             },
             "confidence_band": {
                 "type": "string",
-                "enum": ["strong", "weak"],
-                "description": "Relevance band from the calibrated confidence floor (`strong` clears it, `weak` does not)."
+                "enum": ["strong", "weak", "uncalibrated"],
+                "description": "Relevance band from the calibrated confidence floor (`strong` clears it, `weak` does not; `uncalibrated` when nobody has measured a floor for the model)."
             },
             "selection_threshold": {
-                "type": "number",
-                "description": "The calibrated confident threshold the band was classified against."
+                "type": ["number", "null"],
+                "description": "The calibrated confident threshold the band was classified against. Null for a model without one."
             },
             "selection_basis": {
                 "type": "string",
@@ -1442,11 +1452,10 @@ fn search_code_schema() -> Value {
                 "type": "object",
                 "additionalProperties": true,
                 "description": "Present when the server keeps the vectors (`eg serve --embed`): how much of the store the answer covers. `building` means that some code may be missing.",
-                "required": ["state", "symbols", "waiting", "ranked"],
+                "required": ["state", "symbols", "ranked"],
                 "properties": {
                     "state": { "enum": ["building", "ready", "unavailable"] },
                     "symbols": { "type": "integer", "description": "The symbols that have a vector." },
-                    "waiting": { "type": "integer", "description": "The written symbols that still wait for a new vector." },
                     "ranked": { "type": "integer", "description": "The best matches that were checked against the store for this answer." },
                     "problem": { "type": "string", "description": "Why the model does not work." }
                 }

@@ -69,6 +69,10 @@ pub struct ServeConfig {
     /// Make vectors of the code for `search_code` (`--embed`).
     #[cfg(feature = "embeddings")]
     pub embed: bool,
+    /// The model of the vectors (`--embed-model`). `None` for the one that made
+    /// those of the store, or the default.
+    #[cfg(feature = "embeddings")]
+    pub embed_model: Option<crate::code_search::choice::Choice>,
     /// The store every call reads and writes.
     pub data_dir: PathBuf,
     /// The working tree freshness verdicts read.
@@ -431,9 +435,12 @@ pub fn run_serve(config: &ServeConfig) -> anyhow::Result<()> {
 /// Opens the store.
 fn open_engine(config: &ServeConfig) -> anyhow::Result<Arc<Engine>> {
     #[cfg(feature = "embeddings")]
-    let loader = config
-        .embed
-        .then(|| -> Loader { Box::new(|| Ok(Arc::new(crate::code_search::CodeModel::load()?))) });
+    let loader = config.embed.then(|| -> Loader {
+        match config.embed_model.clone() {
+            Some(choice) => Box::new(move |_| choice.load()),
+            None => Box::new(crate::code_search::choice::load_for),
+        }
+    });
     #[cfg(not(feature = "embeddings"))]
     let loader = None;
     crate::cli::check_new_or_empty(&config.data_dir)?;

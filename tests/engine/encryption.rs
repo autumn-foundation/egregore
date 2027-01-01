@@ -5,7 +5,7 @@ use std::process::{Command, Output};
 
 use aletheia_egregore::encrypted_store::EncryptedStoreError;
 use aletheia_egregore::engine::store::{
-    Batch, NodeLabel, NodeRef, Properties, Store, StoreError, ValidTime, Value as Stored,
+    Batch, NodeLabel, NodeRef, Properties, Store, StoreError, ValidTime, Value as Stored, Vector,
 };
 use serde_json::Value;
 
@@ -68,13 +68,17 @@ impl Fixture {
 }
 
 fn holds(dir: &Path, words: &str) -> bool {
+    shows(dir, words.as_bytes())
+}
+
+fn shows(dir: &Path, words: &[u8]) -> bool {
     std::fs::read_dir(dir).unwrap().any(|entry| {
         let path = entry.unwrap().path();
         if path.is_dir() {
-            return holds(&path, words);
+            return shows(&path, words);
         }
         let bytes = std::fs::read(&path).unwrap();
-        bytes.windows(words.len()).any(|at| at == words.as_bytes())
+        bytes.windows(words.len()).any(|at| at == words)
     })
 }
 
@@ -202,4 +206,50 @@ fn a_wrong_start_is_refused_before_anything_is_written() {
     assert_eq!(refused.status.code(), Some(2));
     assert_eq!(code(&refused), "storage_mode_mismatch");
     assert!(fixture.finds("plain").status.success());
+}
+
+/// A vector says what a text is about, so no file shows one.
+#[test]
+fn an_encrypted_store_shows_no_vector() {
+    let numbers: Vec<f32> = (0..16_i16).map(|n| 0.125 + f32::from(n) / 7.0).collect();
+    let words: Vec<u8> = numbers.iter().flat_map(|n| n.to_le_bytes()).collect();
+    // The index keeps the vector with a length of one.
+    let length = numbers.iter().map(|n| n * n).sum::<f32>().sqrt();
+    let short: Vec<u8> = numbers
+        .iter()
+        .flat_map(|n| (n / length).to_le_bytes())
+        .collect();
+    let has = |dir: &Path| shows(dir, &words) || shows(dir, &short[..12]);
+
+    let fixture = Fixture::new();
+    assert!(fixture.encrypted("store").status.success());
+    assert!(fixture.init("plain", &[]).status.success());
+    for name in ["store", "plain"] {
+        let node = NodeRef::new(NodeLabel::Vector, "1 Symbol:a");
+        {
+            let store = Store::open(&fixture.at(name)).unwrap();
+            store.index_vectors("vector_0", numbers.len()).unwrap();
+            for (time, hash) in [(1_700_000_000, "one"), (1_700_000_100, "two")] {
+                let mut batch = Batch::new(ValidTime::from_seconds(time));
+                let vector = Vector::new(&numbers).unwrap();
+                let properties = Properties::from([
+                    ("model", Stored::from("1")),
+                    ("of", Stored::from("Symbol:a")),
+                    ("text_hash", Stored::from(hash)),
+                    ("vector_0", Stored::Vector(vector)),
+                ]);
+                batch.put(node.clone(), properties).unwrap();
+                store.apply(&batch).unwrap();
+            }
+            store.save().unwrap();
+        }
+        // The next process finds it through the index.
+        let store = Store::open(&fixture.at(name)).unwrap();
+        let near = store
+            .near("vector_0", &Vector::new(&numbers).unwrap(), 1)
+            .unwrap();
+        assert_eq!(store.read_entry(near[0]).unwrap().node(), node, "{name}");
+    }
+    assert!(!has(&fixture.at("store")));
+    assert!(has(&fixture.at("plain")));
 }

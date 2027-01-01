@@ -36,16 +36,11 @@
         "symbols": {
           "description": "The symbols that have a vector.",
           "type": "integer"
-        },
-        "waiting": {
-          "description": "The written symbols that still wait for a new vector.",
-          "type": "integer"
         }
       },
       "required": [
         "state",
         "symbols",
-        "waiting",
         "ranked"
       ],
       "type": "object"
@@ -233,10 +228,11 @@
         "additionalProperties": true,
         "properties": {
           "confidence_band": {
-            "description": "Relevance band from the calibrated confidence floor (`strong` clears it, `weak` does not).",
+            "description": "Relevance band from the calibrated confidence floor (`strong` clears it, `weak` does not; `uncalibrated` when nobody has measured a floor for the model).",
             "enum": [
               "strong",
-              "weak"
+              "weak",
+              "uncalibrated"
             ],
             "type": "string"
           },
@@ -269,8 +265,11 @@
             "type": "string"
           },
           "selection_threshold": {
-            "description": "The calibrated confident threshold the band was classified against.",
-            "type": "number"
+            "description": "The calibrated confident threshold the band was classified against. Null for a model without one.",
+            "type": [
+              "number",
+              "null"
+            ]
           },
           "span": {
             "description": "Source span handle (start/end byte, line, column; absent when the row omits it).",

@@ -11,7 +11,7 @@ use super::{Receipt, Store, Tally, all_known, state};
 use crate::engine::store::batch::{Batch, EdgeRef, NodeRef};
 use crate::engine::store::error::StoreError;
 use crate::engine::store::rule::{Action, Stored, Wanted, choose, next_time, version_time};
-use crate::engine::store::schema::{EdgeLabel, KEY, LIVE, SINCE};
+use crate::engine::store::schema::{EdgeLabel, KEY, LIVE, NodeLabel, SINCE, VECTORS};
 use crate::engine::store::time::ValidTime;
 use crate::engine::store::value::Properties;
 
@@ -175,7 +175,15 @@ impl Plan {
             }
             (Action::Delete, Some(id), _) => {
                 if let Some(before) = before {
-                    let properties = PropertyMapBuilder::from_map(before.properties)
+                    let mut properties = PropertyMapBuilder::from_map(before.properties);
+                    // The vector index has each node with a vector, and a
+                    // search must not find what is gone.
+                    if node.label == NodeLabel::Vector {
+                        properties = VECTORS
+                            .into_iter()
+                            .fold(properties, |map, name| map.remove(name));
+                    }
+                    let properties = properties
                         .insert(LIVE, false)
                         .insert(SINCE, at.micros())
                         .build();

@@ -74,10 +74,9 @@ impl From<&PropertyValue> for Cell {
             PropertyValue::String(text) => Self::Text(text.to_string()),
             PropertyValue::Bytes(bytes) => Self::Packed(bytes.len()),
             PropertyValue::Array(values) => Self::List(values.iter().map(Self::from).collect()),
-            // The store has no vectors.
-            PropertyValue::Null | PropertyValue::Vector(_) | PropertyValue::SparseVector(_) => {
-                Self::Nothing
-            }
+            // Hundreds of numbers tell a reader nothing.
+            PropertyValue::Vector(vector) => Self::Packed(size_of_val(&**vector)),
+            PropertyValue::Null | PropertyValue::SparseVector(_) => Self::Nothing,
         }
     }
 }

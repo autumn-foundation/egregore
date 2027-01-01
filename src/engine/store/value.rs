@@ -1,11 +1,56 @@
 //! Property values.
 
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use aletheiadb::PropertyValue;
 
 /// The properties of one node or edge, by name.
 pub type Properties = BTreeMap<&'static str, Value>;
+
+/// The direction of a text in the space of a model. Each number is finite, and
+/// two vectors are equal when all their bits are.
+#[derive(Debug, Clone)]
+pub struct Vector(Arc<[f32]>);
+
+impl Vector {
+    /// `None` for one that points nowhere: it is empty, has only zeros, or has
+    /// a number that is not finite.
+    #[must_use]
+    pub fn new(numbers: &[f32]) -> Option<Self> {
+        let points = numbers.iter().any(|number| *number != 0.0);
+        let finite = numbers.iter().all(|number| number.is_finite());
+        (points && finite).then(|| Self(numbers.into()))
+    }
+
+    /// Its numbers.
+    #[must_use]
+    pub fn numbers(&self) -> &[f32] {
+        &self.0
+    }
+
+    fn has_bits_of(&self, other: &[f32]) -> bool {
+        let bits = |number: &f32| number.to_bits();
+        self.0.iter().map(bits).eq(other.iter().map(bits))
+    }
+}
+
+impl PartialEq for Vector {
+    fn eq(&self, other: &Self) -> bool {
+        self.has_bits_of(&other.0)
+    }
+}
+
+impl Eq for Vector {}
+
+impl Hash for Vector {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        for number in &*self.0 {
+            number.to_bits().hash(state);
+        }
+    }
+}
 
 /// The value of one property.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -18,6 +63,8 @@ pub enum Value {
     Flag(bool),
     /// Packed data that no query filters on.
     Bytes(Vec<u8>),
+    /// A vector, for the vector index of its property.
+    Vector(Vector),
 }
 
 impl Value {
@@ -27,6 +74,7 @@ impl Value {
             Self::Integer(number) => PropertyValue::from(*number),
             Self::Flag(flag) => PropertyValue::from(*flag),
             Self::Bytes(bytes) => PropertyValue::from(bytes.as_slice()),
+            Self::Vector(vector) => PropertyValue::Vector(Arc::clone(&vector.0)),
         }
     }
 
@@ -37,6 +85,7 @@ impl Value {
             PropertyValue::Int(number) => Some(Self::Integer(*number)),
             PropertyValue::Bool(flag) => Some(Self::Flag(*flag)),
             PropertyValue::Bytes(bytes) => Some(Self::Bytes(bytes.to_vec())),
+            PropertyValue::Vector(vector) => Some(Self::Vector(Vector(Arc::clone(vector)))),
             _ => None,
         }
     }
@@ -48,6 +97,7 @@ impl Value {
             (Self::Integer(new), PropertyValue::Int(old)) => new == old,
             (Self::Flag(new), PropertyValue::Bool(old)) => new == old,
             (Self::Bytes(new), PropertyValue::Bytes(old)) => **new == **old,
+            (Self::Vector(new), PropertyValue::Vector(old)) => new.has_bits_of(old),
             _ => false,
         }
     }

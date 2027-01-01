@@ -234,9 +234,10 @@ pub(crate) fn query_similar_cmd(
     let index = query::RepositoryIndex::build(&records);
     // Issue #121: the top-`limit` cut narrows the scored pool — stamp every row.
     let completeness = RowCompleteness::capped(total_matches, limit);
+    let floors = vectors.floors()?;
     for m in &matches {
         let row = SemanticResult::from_match(m, &index, completeness);
-        print_result(&row.judged(meaning::FLOORS), format)?;
+        print_result(&row.judged(floors), format)?;
     }
     Ok(())
 }

@@ -31,4 +31,4 @@ pub use db::{question, read};
 pub use error::StoreError;
 pub use schema::{EdgeLabel, NodeLabel};
 pub use time::ValidTime;
-pub use value::{Properties, Value};
+pub use value::{Properties, Value, Vector};

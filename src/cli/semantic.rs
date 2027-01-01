@@ -1,15 +1,13 @@
 #[cfg_attr(not(feature = "embeddings"), allow(unused_imports))]
 use super::*;
 
-/// Refuses `--embed-model` with another model than the one that makes the
-/// vectors: two models do not share a space, so no ranking compares them.
+/// Refuses `--embed-model` with another model than that of the vectors.
 #[cfg(feature = "embeddings")]
-fn check_embed_model(asked: Option<&str>) -> Result<()> {
-    let own = crate::code_search::MODEL_NAME;
-    let Some(asked) = asked.filter(|asked| *asked != own) else {
+fn check_embed_model(vectors: &meaning::Vectors, asked: Option<&str>) -> Result<()> {
+    let Some((asked, message)) = asked.and_then(|asked| Some((asked, vectors.refuses(asked)?)))
+    else {
         return Ok(());
     };
-    let message = format!("the search by meaning has one model, {own}");
     let envelope = serde_json::json!({
         "ok": false,
         "error": {
@@ -238,10 +236,10 @@ pub(crate) fn query_semantic(
     // trailing slash itself; the empty check is all that remains here.
     let under_prefix = under.map(under_prefix_or_exit).transpose()?;
 
-    check_embed_model(embed_model)?;
     let known = tx_as_of.map(parse_tx_as_of).transpose()?;
     let topic = known.map_or(meaning::Topic::Code, meaning::Topic::CodeKnownAt);
     let vectors = meaning::Vectors::open(data_dir, topic)?;
+    check_embed_model(&vectors, embed_model)?;
 
     // Repository attribution requires the store topology, not just the vector
     // index: build the index from the full record set so each retrieval lead
@@ -320,12 +318,11 @@ pub(crate) fn query_semantic(
     // canonically ordered, so the first row holds the highest score of the
     // full scoped pool (truncation keeps the top).
     let best_score = matches[0].score;
-    let floors = meaning::FLOORS;
-    let verdict = crate::semantic_confidence::SemanticConfidenceVerdict::judged(
+    let floors = vectors.floors()?;
+    let verdict = crate::semantic_confidence::SemanticConfidenceVerdict::of_floors(
         best_score,
         total_candidates,
-        floors.confident,
-        floors.weak,
+        floors,
     );
     print_semantic_confidence_verdict(format, &verdict)?;
     // Issue #121: the top-`limit` cut narrows the scoped candidate pool —
@@ -1925,7 +1922,7 @@ mod semantic_contract {
             repository_id: Some("codegraph:v1:repo"),
             repository: Some("acme/widget"),
             confidence_band: "strong",
-            selection_threshold: crate::semantic_confidence::SEMANTIC_CONFIDENT_THRESHOLD,
+            selection_threshold: Some(crate::semantic_confidence::SEMANTIC_CONFIDENT_THRESHOLD),
             selection_basis: "corpus_calibrated_confidence_floor",
             completeness: RowCompleteness::exhaustive(),
         };
@@ -1978,7 +1975,7 @@ mod semantic_contract {
             repository_id: None,
             repository: None,
             confidence_band: "weak",
-            selection_threshold: crate::semantic_confidence::SEMANTIC_CONFIDENT_THRESHOLD,
+            selection_threshold: Some(crate::semantic_confidence::SEMANTIC_CONFIDENT_THRESHOLD),
             selection_basis: "corpus_calibrated_confidence_floor",
             completeness: RowCompleteness::exhaustive(),
         };

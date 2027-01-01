@@ -185,7 +185,10 @@ pub(super) fn refresh(options: &RefreshOptions) -> Result<RefreshReport> {
     );
     #[cfg(feature = "embeddings")]
     if options.embed {
-        eprintln!("--embed has no effect here: a search by meaning makes its own vectors");
+        eprintln!(
+            "--embed has no effect here: `eg embed` gives a store vectors, and a refresh then \
+             keeps them up to date"
+        );
     }
     let name = config.and_then(|config| config.repo_id_override.as_deref());
     let name = options.repo_id_override.as_deref().or(name);
@@ -219,6 +222,10 @@ pub(super) fn refresh(options: &RefreshOptions) -> Result<RefreshReport> {
     }
     // The store has all of the code under the new identity now.
     let moved_from = former.follow(&store, &repository, &mut receipt)?;
+    #[cfg(feature = "embeddings")]
+    let embed_status = super::embed::keep_up(&store)?;
+    #[cfg(not(feature = "embeddings"))]
+    let embed_status = "not_requested";
     store.save().context("failed to save the indexes")?;
 
     let after = extractor.files()?;
@@ -249,7 +256,7 @@ pub(super) fn refresh(options: &RefreshOptions) -> Result<RefreshReport> {
         ingest_attempted: written,
         ingest_succeeded: written,
         ingest_failed: 0,
-        embed_status: "not_requested".to_owned(),
+        embed_status: embed_status.to_owned(),
         freshness_after_refresh: freshness::classify(Some(&snapshot), &head, dirty)
             .code()
             .to_owned(),
