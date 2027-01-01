@@ -4,9 +4,12 @@ Each push to trunk replaces the `edge` prerelease. A version is a tag that never
 fleet or a CI job can pin it.
 
 1. In a PR, set `version` in `Cargo.toml` and run `cargo check`, so that `Cargo.lock` follows.
-2. In `CHANGELOG.md`, move the entries of `Unreleased` to a section `## [<version>] - <date>`.
-   Look at the PRs since the last tag: `git log --merges --oneline v0.1.0..HEAD`.
-3. Merge the PR when CI is green.
+2. Run `cargo xtask changelog --release-on <YYYY-MM-DD>`. It moves the entries in
+   [changelog.d](../../changelog.d/README.md) to a section for that version in `CHANGELOG.md`, and
+   deletes their files. Edit the section as you like, and compare it with the PRs since the last
+   tag: `git log --merges --oneline v0.1.0..HEAD`.
+3. Merge the PR when CI is green. If trunk got more entries in the meantime, move them to the
+   section by hand first.
 4. Tag the merge commit and push the tag:
 
    ```sh

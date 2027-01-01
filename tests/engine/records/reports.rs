@@ -71,7 +71,7 @@ impl Made {
     }
 
     /// A command that says who writes, and when.
-    fn write(&mut self, what: &str, at: &str, args: &str) -> Vec<GraphRecord> {
+    pub fn write(&mut self, what: &str, at: &str, args: &str) -> Vec<GraphRecord> {
         let args: Vec<&str> = args.split('|').collect();
         let who = [
             "write",

@@ -6,7 +6,7 @@ deterministic instruction and call counts; wall-clock is not a counter here).
 ## Workload
 
 `eg query tests <handle> --graph G`, the "which tests cover X?" question
-CLAUDE.md's dogfooding table answers, over four multi-repository scan graphs,
+AGENTS.md's dogfooding table answers, over four multi-repository scan graphs,
 each with the `<graph>.idx` sidecar `eg scan` writes by default (the same
 graphs as `transitive-callers-baselines.md`):
 

@@ -6,7 +6,7 @@ deterministic instruction and call counts; wall-clock is not a counter here).
 ## Workload
 
 `eg query transitive-callers <handle> --graph G`, the "who calls X?" question
-CLAUDE.md's dogfooding table answers, over four multi-repository scan graphs,
+AGENTS.md's dogfooding table answers, over four multi-repository scan graphs,
 each with the `<graph>.idx` sidecar `eg scan` writes by default:
 
 | graph | records | tombstones | contents |

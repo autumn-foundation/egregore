@@ -1,7 +1,7 @@
-//! Docs index check: the surface map in `CLAUDE.md` must lead a reader from
+//! Docs index check: the surface map in `AGENTS.md` must lead a reader from
 //! every command to its page, and from there to every page of `docs/cli/`.
 //!
-//! The usual reader is a coding agent with `CLAUDE.md` in its context. If a
+//! The usual reader is a coding agent with `AGENTS.md` in its context. If a
 //! command is not in the map, that reader does not learn that it exists, and
 //! greps or rebuilds the answer by hand. The page is correct, and nobody lands
 //! on it.
@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 use super::doc_command_drift::with_built_cli;
 
-/// Heading of the section of `CLAUDE.md` that holds the map.
+/// Heading of the section of `AGENTS.md` that holds the map.
 const MAP_HEADING: &str = "## Surface map";
 
 /// Written in place of a page for a command that only its `--help` describes.
@@ -33,10 +33,10 @@ fn crate_root() -> &'static Path {
 
 /// The table rows of the surface map.
 fn map_rows() -> String {
-    let guide = std::fs::read_to_string(crate_root().join("CLAUDE.md")).expect("read CLAUDE.md");
+    let guide = std::fs::read_to_string(crate_root().join("AGENTS.md")).expect("read AGENTS.md");
     let section = guide
         .split_once(MAP_HEADING)
-        .expect("CLAUDE.md has a surface map")
+        .expect("AGENTS.md has a surface map")
         .1;
     section
         .split("\n## ")
@@ -191,7 +191,7 @@ fn surface_map_leads_every_command_to_a_page() {
     });
     assert!(
         missing.is_empty(),
-        "{} command(s) that the surface map in CLAUDE.md gets wrong:\n{}",
+        "{} command(s) that the surface map in AGENTS.md gets wrong:\n{}",
         missing.len(),
         missing.join("\n")
     );
@@ -209,7 +209,7 @@ fn surface_map_reaches_every_cli_page() {
     orphans.sort();
     assert!(
         orphans.is_empty(),
-        "{} page(s) of docs/cli that the surface map in CLAUDE.md does not reach:\n{}",
+        "{} page(s) of docs/cli that the surface map in AGENTS.md does not reach:\n{}",
         orphans.len(),
         orphans.join("\n")
     );
@@ -270,6 +270,29 @@ fn rust_comments_name_only_real_doc_pages() {
         "{} comment(s) (and the --help made from them) name a page that does not exist:\n{}",
         dead.len(),
         dead.join("\n")
+    );
+}
+
+/// Codex and littleguy read only `AGENTS.md`, so a rule that lands in
+/// `CLAUDE.md` alone is lost to them.
+#[test]
+fn claude_md_only_imports_agents_md() {
+    let text = std::fs::read_to_string(crate_root().join("CLAUDE.md")).expect("read CLAUDE.md");
+    assert!(
+        text.lines().any(|line| line.trim_end() == "@AGENTS.md"),
+        "CLAUDE.md lost its `@AGENTS.md` import"
+    );
+    let rules: Vec<&str> = text
+        .lines()
+        .filter(|line| {
+            ["##", "- ", "* ", "|", "```"]
+                .iter()
+                .any(|start| line.trim_start().starts_with(start))
+        })
+        .collect();
+    assert!(
+        rules.is_empty(),
+        "CLAUDE.md holds rules; move them to AGENTS.md: {rules:?}"
     );
 }
 

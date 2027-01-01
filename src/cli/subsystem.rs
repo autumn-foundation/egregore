@@ -239,6 +239,7 @@ pub(crate) fn query_subsystem_cmd(
         corpus_mode: corpus_mode.as_str(),
         corpus_mode_source: corpus_mode_source.as_str(),
         corpus_disclaimer,
+        unjoined_claims: query::unjoined_claims(records),
     };
 
     let output = history_window::to_json_pretty(&response)

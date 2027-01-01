@@ -372,7 +372,7 @@ Query output is newline-delimited JSON by default (`--format json`). Pass `--for
 
 ## Primary Documents
 
-- Releases: [CHANGELOG.md](CHANGELOG.md), and [docs/ci/releasing.md](docs/ci/releasing.md) for how to make one
+- Releases: [CHANGELOG.md](CHANGELOG.md), [changelog.d](changelog.d/README.md) for the changes since the last one, and [docs/ci/releasing.md](docs/ci/releasing.md) for how to make one
 - Product vision: [docs/prd/0000-egregore-vision.md](docs/prd/0000-egregore-vision.md)
 - Code graph requirements: [docs/prd/0001-codebase-knowledge-graph.md](docs/prd/0001-codebase-knowledge-graph.md)
 - **Agent-memory domain schema (v1):** [docs/schema/agent-memory.md](docs/schema/agent-memory.md)
