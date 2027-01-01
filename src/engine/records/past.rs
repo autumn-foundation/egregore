@@ -30,6 +30,8 @@ use super::history::{self, Trees};
 pub enum Past {
     /// Each version of every symbol.
     Versions,
+    /// As [`Self::Versions`], and the code that claims cite, wherever it moved.
+    Cited(Cited),
     /// The symbols with this ID or name, at each commit.
     Symbol(String),
     /// Each version of the symbols and files from one commit to another. The
@@ -58,6 +60,17 @@ pub enum Past {
     /// leads to these, also those that a merge brought in, with the files that
     /// it changed.
     Who(String, Trees),
+}
+
+/// The code that claims cite.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Cited {
+    /// The record IDs of symbols and files.
+    pub ids: BTreeSet<String>,
+    /// The paths of files, for a claim that names a place and no ID.
+    pub paths: BTreeSet<String>,
+    /// The SHAs of the commits at which claims saw the code.
+    pub commits: BTreeSet<String>,
 }
 
 /// One commit of a line.
@@ -364,7 +377,7 @@ pub fn past(code: &Code<'_>, past: &Past, window: Window<'_>) -> Outcome<(Vec<Gr
         writer.commits();
     }
     match past {
-        Past::Versions => {
+        Past::Versions | Past::Cited(_) => {
             let whole = |line: &Line| {
                 let last = line.steps.len().saturating_sub(1);
                 (line.repository.clone(), (0, last))
@@ -372,6 +385,9 @@ pub fn past(code: &Code<'_>, past: &Past, window: Window<'_>) -> Outcome<(Vec<Gr
             let within = writer.lines.iter().map(whole).collect();
             let symbols = code.every(NodeLabel::Symbol)?;
             writer.versions(symbols, &within, &mut held)?;
+            if let Past::Cited(cited) = past {
+                writer.cited(cited)?;
+            }
         }
         Past::Symbol(handle) | Past::Learned(handle) => {
             writer.write(symbols(code, handle)?, |_, runs, _| at_each_commit(runs))?;
@@ -835,6 +851,62 @@ impl<'c, 's> Writer<'c, 's> {
                 held.hold(self.code.id(&node)?.to_string(), at, runs);
                 self.records.extend(found);
                 self.hold(&repository, &node)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the code that claims cite at each commit where it changed or moved,
+    /// at the commits of the claims and at the last one. [`Self::versions`] has one
+    /// place for each version, and a version can move without a change.
+    fn cited(&mut self, cited: &Cited) -> Outcome<()> {
+        let mut nodes = Vec::new();
+        for id in &cited.ids {
+            nodes.extend(self.code.with_id(id)?);
+        }
+        for path in &cited.paths {
+            nodes.extend(self.code.at_path(path)?);
+        }
+        nodes.retain(|node| matches!(node.label, NodeLabel::Symbol | NodeLabel::File));
+        let of_commit = |record: &GraphRecord| match record {
+            GraphRecord::Node {
+                id,
+                temporal: Some(at),
+                ..
+            } => Some((id.clone(), at.git_commit.clone())),
+            _ => None,
+        };
+        let mut known: HashSet<_> = self.records.iter().filter_map(of_commit).collect();
+        for (at, group) in self.by_file(nodes)? {
+            let mut file = self.file_line(&group[0])?;
+            for node in group {
+                let id = self.code.id(&node)?;
+                let versions = self.code.versions(node.id())?;
+                let line = &self.lines[at];
+                let mut places = at_each_commit(&line.runs(&versions));
+                let last = places.last().map(|place| place.at);
+                // A claim finds its version by time, and the time of a commit can
+                // be before that of its parent.
+                places.sort_by_key(|place| (line.steps[place.at].commit.committed, place.at));
+                let mut before = None;
+                let mut found = Vec::new();
+                for place in places {
+                    let step = &line.steps[place.at];
+                    let sha = &step.commit.sha;
+                    let span = match node.label {
+                        NodeLabel::File => None,
+                        _ => file.span(node.key(), step.until)?,
+                    };
+                    let now = Some((place.version, span));
+                    let is_new = before != now;
+                    before = now;
+                    if (is_new || Some(place.at) == last || cited.commits.contains(sha))
+                        && known.insert((id.to_string(), sha.clone()))
+                    {
+                        found.push(self.record(&versions[place.version], step, None, &mut file)?);
+                    }
+                }
+                self.records.extend(found);
             }
         }
         Ok(())

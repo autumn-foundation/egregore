@@ -14,7 +14,7 @@ mod past;
 mod reports;
 
 pub use history::Trees;
-pub use past::Past;
+pub use past::{Cited, Past};
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
