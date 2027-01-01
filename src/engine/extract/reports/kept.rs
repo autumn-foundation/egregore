@@ -269,6 +269,15 @@ pub(super) fn say_same(one: &[u8], other: &[u8]) -> bool {
     let said = |packed: &[u8]| {
         let mut records = unpack_records(packed).ok()?;
         for record in &mut records {
+            // The time of a log file is when it came.
+            if let GraphRecord::Node {
+                kind: NodeKind::LogSource,
+                valid_time,
+                ..
+            } = record
+            {
+                *valid_time = None;
+            }
             if let GraphRecord::Node {
                 transaction_time,
                 discovered_at,

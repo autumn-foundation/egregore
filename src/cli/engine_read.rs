@@ -9,6 +9,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 
@@ -80,6 +81,15 @@ pub(super) enum Beside {
 static SELECTED: Mutex<Option<EngineRead>> = Mutex::new(None);
 /// For which commits the records of this command stand, set by the load.
 static HELD: Mutex<Option<Held>> = Mutex::new(None);
+
+/// Whether the store of this command has the commit of its code, set by the load.
+static HAS_COMMIT: AtomicBool = AtomicBool::new(false);
+
+/// Whether this command reads a store that has the commit of its code. The
+/// records do not say it when they all come from files with edits.
+pub(super) fn has_commit() -> bool {
+    HAS_COMMIT.load(Ordering::Relaxed)
+}
 
 /// For which commits the snapshots of this command stand. A scan has one for
 /// each commit.
@@ -476,6 +486,7 @@ impl EngineRead {
         want_retired: bool,
     ) -> Result<(Vec<GraphRecord>, RetiredCode)> {
         let store = open_to_read(data_dir)?;
+        HAS_COMMIT.store(records::has_commit(&store)?, Ordering::Relaxed);
         let mut records = self.read(&store)?;
         if !want_retired {
             return Ok((records, RetiredCode::default()));

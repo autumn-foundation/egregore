@@ -38,6 +38,15 @@ pub fn read(store: &Store, selectors: &[Selector]) -> Result<Vec<GraphRecord>, T
     named(Code::of_head(store)?, selectors)
 }
 
+/// Whether the store has the commit of the code of some repository.
+///
+/// # Errors
+///
+/// When the store cannot be read.
+pub fn has_commit(store: &Store) -> Result<bool, ToolError> {
+    Ok(Code::of_head(store)?.has_stamps())
+}
+
 /// The records of `code` that `selectors` name, and its repositories.
 fn named(code: Code<'_>, selectors: &[Selector]) -> Result<Vec<GraphRecord>, ToolError> {
     let mut offsets: BTreeSet<u64> = code
@@ -64,7 +73,9 @@ pub fn changes(
     trees: &Trees,
     window: Window<'_>,
 ) -> Result<Vec<GraphRecord>, ToolError> {
-    history::changes(&Code::new(store)?, trees, window)
+    let code = Code::new(store)?;
+    let records = history::changes(&code, trees, window)?;
+    code.without_edits(records)
 }
 
 /// The commits that an answer is about, each with the record ID of its

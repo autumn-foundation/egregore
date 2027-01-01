@@ -68,6 +68,11 @@ not read the index that it names.
 - `edge_record_id` of an error is its link to the place in the backtrace.
 - `drift_history` and `policy` are empty. `eg query context` gives the policy of a symbol.
 
+**Code that nobody has committed** (`symbol_context`, and the code of other answers)
+
+- `git_commit` is `null` for code in a file that differs from `HEAD`, as in
+  [the lanes](lanes.md). `eg serve` has no such code, because it reads commits only.
+
 **Deleted code** (`error.deleted` of `symbol_context` and `failure_history`, and
 `source_facts` of `task_evidence`)
 
