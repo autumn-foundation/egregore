@@ -12,3 +12,6 @@
 - A path call in `tests/`, `benches/` or `examples/` through an imported module
   of the library (`use my_crate::sync; sync::f()`) reaches the library's
   function. It was `unresolved`.
+- `x.is_null()` on a raw pointer (`x: *const Buffer`) is no longer a `resolved`
+  edge to a method `is_null` of `Buffer`: a method call does not dereference a
+  raw pointer.

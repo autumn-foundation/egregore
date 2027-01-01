@@ -733,7 +733,9 @@ Three ways to write a call gave a wrong edge or none:
   `x: Stream` means `Buffer::go`, through aliases of aliases too. It had no edge. The
   aliased type is on the `ImplTargetFact` (`alias_of`). An alias of a type from
   outside, of a primitive type or of its own parameter, and an alias with a different
-  type under each `cfg`, leave every method of the name a candidate, `ambiguous`.
+  type under each `cfg`, leave every method of the name a candidate, `ambiguous`. So does a
+  raw pointer, with or without an alias: a method call never dereferences it, so
+  `x.is_null()` on `x: *const Buffer` is not `Buffer::is_null`.
 
 A path call now takes the function at the path that its imports give before it matches
 the written path by its end. So `use my_crate::sync::oneshot; oneshot::channel()` in

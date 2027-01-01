@@ -5259,20 +5259,21 @@ fn normalize_impl_owner_path(owner: &str) -> Option<String> {
 
 /// Reduces a type AST node to a matchable nominal type path for the #441
 /// receiver-type environment, or `None` when it does not name a plain nominal
-/// type. Reference/pointer wrappers (`&T`, `&mut T`, `&'a T`, `*const T`) are
-/// peeled, and a single-level generic (`Wrapper<T>`) reduces to its base type;
-/// a `type_identifier` yields its text and a `scoped_type_identifier` its full
-/// path text. A trait object (`dyn Device`), `impl Trait`, slice, array, tuple,
+/// type. Reference wrappers (`&T`, `&mut T`, `&'a T`) are peeled, a raw pointer
+/// is not (a method call never dereferences it: `x.is_null()` on a
+/// `*const Buffer` is not `Buffer::is_null`), and a single-level generic
+/// (`Wrapper<T>`) reduces to its base type; a `type_identifier` yields its text
+/// and a `scoped_type_identifier` its full path text. A trait object (`dyn Device`), `impl Trait`, slice, array, tuple,
 /// unit, or any other non-nominal form yields `None`, so trait-typed and
 /// non-nominal receivers never enter the environment.
 fn reduce_receiver_type(type_node: Node<'_>, source: &str) -> Option<String> {
     let mut core = type_node;
     loop {
         match core.kind() {
-            // Peel reference/pointer wrappers and reduce a single-level generic
-            // to its base `type` child (all three expose the core via the same
-            // `type` field).
-            "reference_type" | "pointer_type" | "generic_type" => {
+            // Peel reference wrappers and reduce a single-level generic to its
+            // base `type` child (both expose the core via the same `type`
+            // field).
+            "reference_type" | "generic_type" => {
                 core = core.child_by_field_name("type")?;
             }
             "type_identifier" | "scoped_type_identifier" => {
@@ -5287,8 +5288,8 @@ fn reduce_receiver_type(type_node: Node<'_>, source: &str) -> Option<String> {
 /// Reduces a type ascription to its dispatch-trait path (issue #267): returns
 /// `Some` when the ascribed type is provably a trait object or a single-bound
 /// generic wrapper around one — the trait path as written in source. Peels
-/// reference/pointer wrappers (`&dyn Trait`, `&mut dyn Trait`, `*const dyn
-/// Trait`) and recurses into the type arguments of the std Deref smart
+/// reference wrappers (`&dyn Trait`, `&mut dyn Trait`; not raw pointers, which a
+/// method call never dereferences) and recurses into the type arguments of the std Deref smart
 /// pointers `Box`/`Rc`/`Arc` (`Box<dyn Trait>`), because method calls on those
 /// always deref to the trait object (inherent methods on these foreign types
 /// are impossible, so no static method set can be shadowed). Any other shape
@@ -5298,7 +5299,7 @@ fn reduce_dispatch_trait(type_node: Node<'_>, source: &str) -> Option<String> {
     let mut core = type_node;
     loop {
         match core.kind() {
-            "reference_type" | "pointer_type" => {
+            "reference_type" => {
                 core = core.child_by_field_name("type")?;
             }
             "generic_type" => {

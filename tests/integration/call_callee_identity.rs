@@ -2362,6 +2362,39 @@ fn receiver_typed_by_an_alias_within_one_file() {
     assert_eq!(scan.call("missing", "B::only"), None);
 }
 
+/// A method call never dereferences a raw pointer: `x.is_null()` is the
+/// pointer's own method, also behind a type alias.
+#[test]
+fn receiver_held_by_a_raw_pointer_is_not_the_pointee() {
+    let scan = scan(&[
+        ("src/lib.rs", "pub mod buffer;\npub mod user;\n"),
+        (
+            "src/buffer.rs",
+            "pub struct Buffer;\nimpl Buffer {\n    pub fn is_null(&self) {}\n}\npub trait Show {\n    fn is_aligned(&self) {}\n}\npub type Ptr = *const Buffer;\npub type Chain = Ptr;\npub type Held<'a> = &'a *mut Buffer;\n",
+        ),
+        (
+            "src/user.rs",
+            "use crate::buffer::{Buffer, Chain, Held, Ptr, Show};\n\npub fn alias(x: Ptr) {\n    x.is_null();\n}\npub fn chain(x: Chain) {\n    x.is_null();\n}\npub fn held(x: Held) {\n    x.is_null();\n}\npub fn plain(x: *const Buffer) {\n    x.is_null();\n}\npub fn local(y: usize) {\n    let x: *mut Buffer = y as *mut Buffer;\n    x.is_null();\n}\npub fn object(x: *const dyn Show) {\n    x.is_aligned();\n}\npub fn value(x: &Buffer) {\n    x.is_null();\n}\n",
+        ),
+    ]);
+    for caller in ["alias", "chain", "held", "plain", "local"] {
+        let caller = format!("user::{caller}");
+        assert_ne!(
+            scan.call(&caller, "buffer::Buffer::is_null"),
+            Some("resolved"),
+            "{caller}"
+        );
+    }
+    assert_ne!(
+        scan.call("user::object", "buffer::is_aligned"),
+        Some("resolved")
+    );
+    assert_eq!(
+        scan.call("user::value", "buffer::Buffer::is_null"),
+        Some("resolved")
+    );
+}
+
 /// The same holds for the type arguments of TypeScript.
 #[test]
 fn call_with_type_arguments_is_a_call_in_typescript() {
