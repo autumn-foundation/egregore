@@ -26,16 +26,17 @@ use crate::{
     },
     languages::{
         common::{
-            Declarations, InheritedGate, SymbolBody, add_graph_edge, collapse_whitespace,
-            emit_reference_edges, next_symbol_ordinal, node_name, path_segments,
-            reference_text_by_trigger, repeatable_node_id, span,
+            Declarations, InheritedGate, SymbolBody, add_graph_edge, call_with_type_arguments,
+            collapse_whitespace, emit_reference_edges, next_symbol_ordinal, node_name,
+            path_segments, reference_text_by_trigger, repeatable_node_id, span,
         },
         cross_file::{
-            BlockLocalDefinitionFact, CallKind, CallPathRoot, CallSiteFact, ConstructSiteFact,
-            DefinitionFact, FileFacts, ImplTargetFact, ImplTraitRelationFact, MacroDefinitionFact,
-            MacroInvocationFact, ModuleImportFact, OutOfLineModFact, PathBinding, PendingImplFact,
-            RouteRegistrationFact, SelfForm, UseImportFact, Visibility, bind_glob_path,
-            bind_import_path, crate_root_id, is_crate_entry_file, is_free_function,
+            AliasedTypeFact, BlockLocalDefinitionFact, CallKind, CallPathRoot, CallSiteFact,
+            ConstructSiteFact, DefinitionFact, FileFacts, ImplTargetFact, ImplTraitRelationFact,
+            MacroDefinitionFact, MacroInvocationFact, ModuleImportFact, OutOfLineModFact,
+            PathBinding, PendingImplFact, RouteRegistrationFact, SelfForm, UseImportFact,
+            Visibility, bind_glob_path, bind_import_path, crate_root_id, is_crate_entry_file,
+            is_free_function,
         },
         rust_parse::{RustSyntax, parse_rust, with_attribute_node},
     },
@@ -411,6 +412,9 @@ struct RustExtractor<'graph, 'source> {
     /// `(caller ID, callee name)` of each path call that has no call-site fact:
     /// `<B as T>::f()`, `Set::<u8>::new()`. Only the textual pass sees these.
     factless_calls: BTreeSet<(String, String)>,
+    /// `(caller ID, callee name)` of each call that is written with type
+    /// arguments (`load::<u8>()`), which its text does not show to be a call.
+    typed_calls: BTreeSet<(String, String)>,
 }
 
 /// The `cfg` predicates that an item is under.
@@ -482,6 +486,8 @@ struct FreeFunctions {
 /// The fact a bound path is stored on, by index.
 enum PathUser {
     Definition(usize),
+    /// A type alias among the `impl_targets`.
+    Alias(usize),
     CallSite(usize),
 }
 
@@ -607,6 +613,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             inherent_impl_types: BTreeSet::new(),
             unbound_paths: Vec::new(),
             factless_calls: BTreeSet::new(),
+            typed_calls: BTreeSet::new(),
         }
     }
 
@@ -999,12 +1006,23 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             // Export this trait/type for the repo-wide cross-file IMPLEMENTS
             // pass (issue #344), keyed on the crate-root-relative qualified
             // name so an out-of-line impl in another file can resolve to it.
+            let alias_of = self.aliased_type(node);
+            if let Some(aliased) = &alias_of {
+                self.unbound_paths.push(UnboundPath {
+                    user: PathUser::Alias(self.facts.impl_targets.len()),
+                    module_names: self.module_names.clone(),
+                    path: aliased.path.clone(),
+                    local: None,
+                    in_glob_block: false,
+                });
+            }
             self.facts.impl_targets.push(ImplTargetFact {
                 id: id.clone(),
                 qualified_name: qualified_name.clone(),
                 crate_root: self.crate_root.clone(),
                 module_path: self.module_names.clone(),
                 symbol_kind: symbol_kind.to_owned(),
+                alias_of,
             });
             self.qualified_definitions
                 .insert(qualified_name, id.clone());
@@ -1019,6 +1037,28 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
         } else {
             self.walk_children(node);
         }
+    }
+
+    /// What the `type_item` `node` stands for (issue #885), or `None` when it is
+    /// an associated type, is in a function body, or names no nominal type of
+    /// its own (`type Same<T> = T;`).
+    fn aliased_type(&self, node: Node<'_>) -> Option<AliasedTypeFact> {
+        if node.kind() != "type_item" {
+            return None;
+        }
+        let parent = node.parent()?;
+        let is_module_item = parent.kind() == "source_file"
+            || parent.parent().is_some_and(|it| it.kind() == "mod_item");
+        let aliased = node.child_by_field_name("type")?;
+        let path = reduce_receiver_type(aliased, self.source)?;
+        let is_parameter = node
+            .child_by_field_name("type_parameters")
+            .is_some_and(|it| binder_type_params(it, self.source).contains(&path));
+        (is_module_item && !is_parameter).then(|| AliasedTypeFact {
+            path,
+            binding: None,
+            form: held_form(aliased),
+        })
     }
 
     /// True when `node` (a `function_item` or `function_signature_item`) is a
@@ -1321,6 +1361,9 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
                 self.collect_macro_call_sites(child, caller_id, caller_name);
             }
             "call_expression" => {
+                if let Some(name) = call_with_type_arguments(child, self.source) {
+                    self.typed_calls.insert((caller_id.to_owned(), name));
+                }
                 if let Some(fact) = self.call_site_fact(child, caller_id, caller_name) {
                     let receiver_scope = self.call_receiver_scope(child);
                     self.record_call_site(fact, receiver_scope);
@@ -1516,6 +1559,11 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             match unbound.user {
                 PathUser::Definition(index) => {
                     self.facts.definitions[index].owner_path = binding;
+                }
+                PathUser::Alias(index) => {
+                    if let Some(aliased) = &mut self.facts.impl_targets[index].alias_of {
+                        aliased.binding = binding;
+                    }
                 }
                 PathUser::CallSite(index) => {
                     let call = &self.facts.call_sites[index];
@@ -3644,6 +3692,7 @@ impl<'graph, 'source> RustExtractor<'graph, 'source> {
             self.graph,
             &self.definitions,
             &self.symbol_bodies,
+            &self.typed_calls,
             &suppressed,
             &shadowed_names,
         );
@@ -5210,20 +5259,21 @@ fn normalize_impl_owner_path(owner: &str) -> Option<String> {
 
 /// Reduces a type AST node to a matchable nominal type path for the #441
 /// receiver-type environment, or `None` when it does not name a plain nominal
-/// type. Reference/pointer wrappers (`&T`, `&mut T`, `&'a T`, `*const T`) are
-/// peeled, and a single-level generic (`Wrapper<T>`) reduces to its base type;
-/// a `type_identifier` yields its text and a `scoped_type_identifier` its full
-/// path text. A trait object (`dyn Device`), `impl Trait`, slice, array, tuple,
+/// type. Reference wrappers (`&T`, `&mut T`, `&'a T`) are peeled, a raw pointer
+/// is not (a method call never dereferences it: `x.is_null()` on a
+/// `*const Buffer` is not `Buffer::is_null`), and a single-level generic
+/// (`Wrapper<T>`) reduces to its base type; a `type_identifier` yields its text
+/// and a `scoped_type_identifier` its full path text. A trait object (`dyn Device`), `impl Trait`, slice, array, tuple,
 /// unit, or any other non-nominal form yields `None`, so trait-typed and
 /// non-nominal receivers never enter the environment.
 fn reduce_receiver_type(type_node: Node<'_>, source: &str) -> Option<String> {
     let mut core = type_node;
     loop {
         match core.kind() {
-            // Peel reference/pointer wrappers and reduce a single-level generic
-            // to its base `type` child (all three expose the core via the same
-            // `type` field).
-            "reference_type" | "pointer_type" | "generic_type" => {
+            // Peel reference wrappers and reduce a single-level generic to its
+            // base `type` child (both expose the core via the same `type`
+            // field).
+            "reference_type" | "generic_type" => {
                 core = core.child_by_field_name("type")?;
             }
             "type_identifier" | "scoped_type_identifier" => {
@@ -5238,8 +5288,8 @@ fn reduce_receiver_type(type_node: Node<'_>, source: &str) -> Option<String> {
 /// Reduces a type ascription to its dispatch-trait path (issue #267): returns
 /// `Some` when the ascribed type is provably a trait object or a single-bound
 /// generic wrapper around one — the trait path as written in source. Peels
-/// reference/pointer wrappers (`&dyn Trait`, `&mut dyn Trait`, `*const dyn
-/// Trait`) and recurses into the type arguments of the std Deref smart
+/// reference wrappers (`&dyn Trait`, `&mut dyn Trait`; not raw pointers, which a
+/// method call never dereferences) and recurses into the type arguments of the std Deref smart
 /// pointers `Box`/`Rc`/`Arc` (`Box<dyn Trait>`), because method calls on those
 /// always deref to the trait object (inherent methods on these foreign types
 /// are impossible, so no static method set can be shadowed). Any other shape
@@ -5249,7 +5299,7 @@ fn reduce_dispatch_trait(type_node: Node<'_>, source: &str) -> Option<String> {
     let mut core = type_node;
     loop {
         match core.kind() {
-            "reference_type" | "pointer_type" => {
+            "reference_type" => {
                 core = core.child_by_field_name("type")?;
             }
             "generic_type" => {

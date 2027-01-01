@@ -1138,7 +1138,8 @@ fn an_import_that_is_not_followed_leaves_a_lowercase_constant_unclear() {
     for source in [
         format!("use c::*; use std::mem::swap as fallback; {G}"),
         format!("use c::*; use std::mem as m; use m::swap as fallback; {G}"),
-        format!("use c::*; use t as alias; use alias::Thing as fallback; {G}"),
+        format!("use c::*; use std as alias; use alias::mem::swap as fallback; {G}"),
+        format!("use c::*; use std::mem as alias; use alias::swap as fallback; {G}"),
         in_the_body("use std::fmt as fallback; use crate::c::*;"),
         format!(
             "{FALLBACK} {}",
@@ -1151,6 +1152,159 @@ fn an_import_that_is_not_followed_leaves_a_lowercase_constant_unclear() {
     // Without a constant behind it, the name is a binding either way.
     let source = format!("use std::mem::swap as fallback; {G}");
     assert_eq!(beside_a_glob(&source), ["absorbed"]);
+}
+
+/// The files around `source`: `actual` has the constant, `plain` a function of
+/// that name, `alias` is a module that other names may hide, and `hub` gives
+/// modules on.
+fn through_an_alias(source: &str) -> Vec<String> {
+    let constants = format!("use crate::k::K; {FALLBACK} pub const OTHER: K = K::B;");
+    let root = format!(
+        "pub mod k; pub mod actual; pub mod plain; pub mod alias; pub mod hub; pub mod t; \
+         pub mod ring; use k::K; {source}"
+    );
+    lowercase_arm(&[
+        ("src/lib.rs", &root),
+        ("src/actual.rs", &constants),
+        ("src/plain.rs", "pub fn fallback() {} pub fn alias() {}"),
+        ("src/alias.rs", "pub fn fallback() {} pub struct Thing;"),
+        (
+            "src/hub.rs",
+            "pub use crate::actual as far; pub use crate::plain as near;
+             pub mod again { pub use super::far as further; }
+             pub mod below { pub use super::super::actual as up; pub use super::super as root; }
+             pub mod same { pub use crate::actual as alias; }",
+        ),
+        (
+            "src/t.rs",
+            "pub struct Thing { pub x: u8 } pub enum alias {}",
+        ),
+        (
+            "src/ring.rs",
+            "pub mod a { pub use super::b::*; pub use crate::actual as far; }
+             pub mod b { pub use super::a::*; }",
+        ),
+    ])
+}
+
+#[test]
+fn a_constant_behind_a_module_alias_is_no_catch_all() {
+    for source in [
+        // The block's alias hides the module of that name (#881).
+        in_the_body("use crate::actual as alias; use alias::*;"),
+        in_the_body("use crate::actual as alias; use alias::fallback;"),
+        in_the_body("use alias::*; use crate::actual as alias;"),
+        in_the_body("use crate::hub::same::alias; use alias::*;"),
+        in_the_body("use crate::hub::*; use far::*;"),
+        "pub fn g(k: K) { use crate::actual as alias; \
+         { use alias::*; match k { K::A => {}, fallback => {} } } }"
+            .to_owned(),
+        in_the_body("use crate::actual as other; use other::OTHER as fallback;"),
+        // A function and a path from the root are no module of that name.
+        in_the_body("use crate::plain::alias; use crate::actual::*; use alias::Thing;"),
+        format!("use actual as other; use other::fallback; {G}"),
+        format!("use actual as other; use other::*; {G}"),
+        format!("use actual as other; use self::other::fallback; {G}"),
+        format!("use actual as other; use crate::other::{{fallback}}; {G}"),
+        format!("use actual::{{self as other}}; use other::fallback; {G}"),
+        format!("use actual as one; use one as two; use two::fallback; {G}"),
+        format!("use crate as top; use top::actual::fallback; {G}"),
+        format!("use hub::far::fallback; {G}"),
+        format!("use hub::again::further::*; {G}"),
+        format!("use hub::below::up::fallback; {G}"),
+        format!("use hub::below::root::actual::fallback; {G}"),
+        format!("use ring::b::far::fallback; {G}"),
+        format!(
+            "use actual as other; {}",
+            in_the_body("use other::fallback;")
+        ),
+        format!(
+            "use actual as other; mod m {{ use super::*; use other::fallback; use crate::k::K; {G} }}"
+        ),
+        // What the alias gives is a type, so the constant behind it counts.
+        format!("use actual::*; use t as other; use other::Thing as fallback; {G}"),
+        format!("use actual::*; use hub::near as fallback; {G}"),
+        format!("use actual::*; use hub::again::further as fallback; {G}"),
+    ] {
+        assert_eq!(through_an_alias(&source), ["stops_compiling"], "{source}");
+    }
+}
+
+#[test]
+fn a_module_alias_that_leads_to_no_constant_leaves_a_catch_all() {
+    for source in [
+        in_the_body("use crate::plain as actual; use actual::*;"),
+        in_the_body("use crate::plain as actual; use actual::fallback;"),
+        // An alias of another block.
+        in_the_body("{ use crate::actual as alias; } use alias::*;"),
+        // `self` and `crate` start at a module, not in the block.
+        in_the_body("use crate::actual as alias; use self::alias::*;"),
+        in_the_body("use crate::actual as alias; use crate::alias::*;"),
+        // A function is no module, so the module of that name is meant.
+        in_the_body("use crate::plain::alias; use alias::*;"),
+        // A type is one, and it has no such constant.
+        format!(
+            "mod m {{ pub mod other {{ {} }} }} {}",
+            "pub const fallback: crate::k::K = crate::k::K::B;",
+            in_the_body("use crate::t::alias as other; use other::*;")
+        ),
+        format!("use actual::*; use hub::near::fallback; {G}"),
+        format!("use actual::*; use plain as other; use other::fallback; {G}"),
+        format!("use ring::a::*; {G}"),
+    ] {
+        assert_eq!(through_an_alias(&source), ["absorbed"], "{source}");
+    }
+    // Another crate under the name of a module here.
+    for import in [
+        "use std::mem as actual;",
+        "use std::mem; use mem as actual;",
+    ] {
+        let source = in_the_body(&format!("{import} use actual::*;"));
+        assert_eq!(through_an_alias(&source), ["absorbed"], "{source}");
+    }
+}
+
+#[test]
+fn an_import_of_a_function_of_the_same_file_is_no_module() {
+    let module = format!(
+        "use crate::k::K; pub fn helper() {{}} pub mod other {{ use crate::k::K; {FALLBACK} }} {}",
+        in_the_body("use self::helper as other; use other::*;")
+    );
+    let files = [
+        ("src/lib.rs", "pub mod k; pub mod m;"),
+        ("src/m.rs", &module),
+    ];
+    assert_eq!(lowercase_arm(&files), ["stops_compiling"]);
+}
+
+#[test]
+fn an_alias_of_another_target_is_followed_there() {
+    let library = format!("pub mod k; pub mod c; pub use c as d; use k::K; {FALLBACK}");
+    let constants = format!("use crate::k::K; {FALLBACK}");
+    for (import, expected) in [
+        (
+            "use match_fix as lib; use lib::d::fallback;",
+            "stops_compiling",
+        ),
+        ("use match_fix as lib; use lib::d::*;", "stops_compiling"),
+        (
+            "mod plain { pub fn fallback() {} } use plain as d; use d::*;",
+            "absorbed",
+        ),
+        // A name of this crate comes before the package of that name.
+        (
+            "mod plain { pub fn fallback() {} } use plain as match_fix; use match_fix::*;",
+            "absorbed",
+        ),
+    ] {
+        let binary = format!("{import} use ::match_fix::k::K; fn main() {{}} {G}");
+        let files = [
+            ("src/lib.rs", library.as_str()),
+            ("src/c.rs", &constants),
+            ("src/main.rs", &binary),
+        ];
+        assert_eq!(lowercase_arm(&files), [expected], "{import}");
+    }
 }
 
 /// `g` with `items` at the top of its body.

@@ -1,11 +1,15 @@
 //! `eg refresh` makes a new store say what the repository says.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::{Command, Output};
 
 use aletheia_egregore::engine::extract::{Extractor, Repository};
+use aletheia_egregore::engine::records::read;
 use aletheia_egregore::engine::store::{Batch, Store, ValidTime};
-use aletheia_egregore::engine::tools::Sightings;
+use aletheia_egregore::engine::tools::{Sightings, symbol_context};
+use aletheia_egregore::graph_index::Selector;
+use aletheia_egregore::ir::GraphRecord;
 use serde_json::{Value, json};
 
 use super::lanes::commit_as;
@@ -37,6 +41,13 @@ impl Work {
 
     fn put(&self, name: &str, text: &str) {
         std::fs::write(self.root.path().join(name), text).unwrap();
+    }
+
+    fn head(&self) -> String {
+        let mut command = Command::new("git");
+        command.current_dir(self.root.path());
+        let output = command.args(["rev-parse", "HEAD"]).output().unwrap();
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
     }
 
     fn run(&self, words: &[&str]) -> Output {
@@ -396,6 +407,166 @@ fn a_question_about_a_commit_does_not_see_the_edits_after_it() {
     work.refresh(&["--no-history"]);
     let output = work.run(&["query", "symbol", "five", "--at", &third]);
     assert!(output.status.success(), "{output:?}");
+}
+
+/// A row names a commit only when that commit has the lines of the row.
+#[test]
+fn code_that_nobody_committed_names_no_commit() {
+    let work = Work::new();
+    let manifest = "[package]\nname = \"d\"\nversion = \"0.1.0\"\n[dependencies]\nserde = \"1\"\n";
+    work.put("Cargo.toml", manifest);
+    std::fs::create_dir(work.root.path().join("src")).unwrap();
+    work.put("src/lib.rs", "pub mod far;\npub mod new;\n");
+    work.put("src/far.rs", "pub fn far() {}\n");
+    save(work.root.path(), 200);
+    work.refresh(&[]);
+    let head = work.head();
+    let ask = |words: &[&str]| -> Value {
+        let output = work.run(&[&["query"], words].concat());
+        assert!(output.status.success(), "{words:?}: {output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let commit = |name: &str| ask(&["symbol", name])["git_commit"].clone();
+    assert_eq!(commit("one"), json!(head));
+
+    // `one` is the same as in the commit, and its line is not.
+    let first = "pub fn one() -> u8 { 1 }\n";
+    work.put("one.rs", &format!("pub fn draft() {{}}\n{first}"));
+    work.put("src/new.rs", "pub fn fresh() { crate::far::far(); }\n");
+    work.put("Cargo.toml", &format!("{manifest}rand = \"0.8\"\n"));
+    // A scan reads the files that Git knows.
+    commit_as(work.root.path(), "ann", 200, &["add", "src/new.rs"]);
+    work.refresh(&[]);
+    for name in ["draft", "one", "new::fresh"] {
+        assert_eq!(commit(name), Value::Null, "{name}");
+    }
+    assert_eq!(commit("far::far"), json!(head));
+    // The lane says which code answered, also for a file that is all new.
+    let rows = work.run(&["query", "file", "src/new.rs"]);
+    let row: Value = serde_json::from_slice(&rows.stdout).unwrap();
+    assert_eq!(row["corpus_mode"], "head_anchored", "{row}");
+    assert_eq!(row["git_commit"], Value::Null);
+
+    // A link belongs to the commit when both of its ends do.
+    let near = ask(&["blast-radius", "far::far"]);
+    let code = &near["code"];
+    let caller = &code["direct_callers"][0];
+    assert_eq!(caller["name"], "new::fresh", "{near}");
+    assert_eq!(caller["edge_git_commit"], Value::Null, "{near}");
+    let file = &code["containing_context"][0];
+    assert_eq!(file["edge_git_commit"], json!(head), "{near}");
+
+    // The files of the commit are as the commit has them.
+    let export = tempfile::tempdir().unwrap();
+    let file = export.path().join("all.jsonl");
+    let done = work.run(&["export", "--out", file.to_str().unwrap()]);
+    assert!(done.status.success(), "{done:?}");
+    let lines = |path: &str| -> Vec<Value> {
+        let said = std::fs::read_to_string(&file).unwrap();
+        let records = said
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap());
+        let own = records.filter(|r| r["kind"] == "File" && r["repo_relative_path"] == path);
+        let committed = own.filter(|r| r["temporal"]["git_commit"] == head.as_str());
+        committed.map(|r| r["span"]["end_line"].clone()).collect()
+    };
+    assert_eq!(lines("one.rs"), [json!(1)]);
+    assert_eq!(lines("src/far.rs"), [json!(1)]);
+    assert!(lines("src/new.rs").is_empty());
+
+    // The records of each kind agree, and the tools say the same.
+    let store = Store::open(work.store.path()).unwrap();
+    let records = read(&store, &[Selector::Whole]).unwrap();
+    let mut ids = BTreeMap::new();
+    for record in &records {
+        let GraphRecord::Node {
+            kind,
+            name,
+            repo_relative_path: Some(path),
+            temporal,
+            ..
+        } = record
+        else {
+            continue;
+        };
+        let name = name.clone().unwrap_or_default();
+        // The manifest has no text in the store, so its own record says nothing
+        // that the commit does not.
+        let edited = ["one.rs", "src/new.rs"].contains(&path.as_str()) || name == "rand";
+        let named = temporal.as_ref().map(|at| at.git_commit.as_str());
+        let expected = (!edited).then_some(head.as_str());
+        assert_eq!(named, expected, "{kind:?} {name} in {path}");
+        ids.insert(name, record.id().to_owned());
+    }
+    assert!(ids.contains_key("rand") && ids.contains_key("serde"));
+    let seen = Sightings::new(&store).unwrap();
+    assert_eq!(seen.now(&ids["draft"]).unwrap(), None);
+    assert_eq!(seen.now(&ids["far::far"]).unwrap(), Some(head.clone()));
+    for name in ["draft", "one", "far::far"] {
+        let said = symbol_context(&store, name, None).unwrap();
+        let fact = &said["source_facts"][0];
+        assert_eq!(fact["name"], name, "{said}");
+        assert!(fact["valid_time"].is_string(), "{said}");
+        let edited = name != "far::far";
+        assert_eq!(fact["git_commit"].is_null(), edited, "{said}");
+    }
+    drop(seen);
+    drop(store);
+}
+
+/// A file whose edit is gone is that of the commit, while another has edits.
+#[test]
+fn code_whose_edit_was_taken_back_names_the_commit() {
+    let work = Work::new();
+    work.refresh(&[]);
+    let head = work.head();
+    let commits = |name: &str| {
+        let row = work.run(&["query", "symbol", name]);
+        let row: Value = serde_json::from_slice(&row.stdout).unwrap();
+        let store = Store::open(work.store.path()).unwrap();
+        let said = symbol_context(&store, name, None).unwrap();
+        let fact = &said["source_facts"][0];
+        assert_eq!(fact["name"], name, "{said}");
+        [row["git_commit"].clone(), fact["git_commit"].clone()]
+    };
+    work.put("one.rs", "pub fn one() -> u16 { 1 }\n");
+    work.put("two.rs", "pub fn two() -> u16 { 2 }\n");
+    work.refresh(&[]);
+    assert_eq!(commits("one"), [Value::Null, Value::Null]);
+    work.put("one.rs", "pub fn one() -> u8 { 1 }\n");
+    work.refresh(&[]);
+    assert_eq!(commits("one"), [json!(head), json!(head)]);
+    assert_eq!(commits("two"), [Value::Null, Value::Null]);
+    // The next commit has the other edit.
+    save(work.root.path(), 300);
+    work.refresh(&[]);
+    assert_eq!(commits("two"), [json!(work.head()), json!(work.head())]);
+}
+
+/// A range names what its commits changed, and no edit that came later.
+#[test]
+fn a_range_does_not_start_from_code_that_nobody_committed() {
+    let work = Work::new();
+    work.put("one.rs", "pub fn one() -> u8 { 2 }\n");
+    save(work.root.path(), 200);
+    work.refresh(&[]);
+    let mut log = Command::new("git");
+    log.current_dir(work.root.path());
+    let log = log.args(["log", "--format=%H"]).output().unwrap();
+    let log = String::from_utf8(log.stdout).unwrap();
+    let (head, base) = log.trim().split_once('\n').unwrap();
+    let range = format!("{base}..{head}");
+    let anchors = || {
+        let output = work.run(&["query", "blast-radius", "--range", &range]);
+        let said: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let anchors = said["anchors"].as_array().unwrap().iter();
+        anchors.map(|a| a["name"].clone()).collect::<Vec<_>>()
+    };
+    let committed = anchors();
+    assert!(committed.contains(&json!("one")), "{committed:?}");
+    work.put("two.rs", "pub fn two() -> u8 { 3 }\npub fn draft() {}\n");
+    work.refresh(&[]);
+    assert_eq!(anchors(), committed);
 }
 
 #[test]

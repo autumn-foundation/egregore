@@ -13,7 +13,7 @@ use aletheia_egregore::feed_formats::{
     import_board_posts, import_littleguy_runs, import_span_rollups,
 };
 use aletheia_egregore::ir::{
-    EvidenceLink, GraphRecord, NodeKind, USER_CONTEXT_SCHEMA_VERSION, UserContextScope,
+    EvidenceLink, GraphRecord, NodeKind, SourceSpan, USER_CONTEXT_SCHEMA_VERSION, UserContextScope,
 };
 use aletheia_egregore::local_project::{self, import_local_tasks};
 use aletheia_egregore::log_graph::scan_log_records;
@@ -677,4 +677,135 @@ fn a_lane_about_reports_and_old_code_answers_from_the_store_as_from_a_file() {
     fresh(&both, root.path());
     code_of_named_commits(&both, &error, base, &range);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The store keeps one version of code that only moved. A claim cites the lines
+/// where the code was when the claim saw it, and not where that version began.
+#[test]
+fn a_claim_cites_the_place_that_it_saw() {
+    let root = tempfile::tempdir().unwrap();
+    without_merges(root.path());
+    let mut pair = history(root.path());
+    let line = main_line(root.path());
+    let mut made = Made {
+        dir: tempfile::tempdir().unwrap(),
+        batches: Vec::new(),
+    };
+    let node = |wanted: NodeKind, is_it: fn(&str) -> bool| {
+        let found = pair.scan.iter().find(|record| {
+            matches!(record, GraphRecord::Node { kind, name: Some(name), .. } if *kind == wanted && is_it(name))
+        });
+        found.unwrap().id().to_owned()
+    };
+    let file = node(NodeKind::File, |name| name == "lib.rs");
+    let cited = [
+        node(NodeKind::Symbol, |name| name == "helper"),
+        node(NodeKind::Symbol, |name| name.ends_with("Kept::go")),
+        node(NodeKind::Module, |name| name.ends_with("inner")),
+        // It stays where it is, and its file changes.
+        node(NodeKind::Symbol, |name| name.ends_with("right")),
+        file.clone(),
+    ];
+    // Before the first commit, and after each of the first ones.
+    for day in 1..5 {
+        for id in &cited {
+            let args = format!(
+                "--text|seen {day}|--confidence|0.9|--evidence-target|{id}|--evidence-domain|codegraph"
+            );
+            let at = format!("1970-01-0{day}T12:00:00Z");
+            made.write("observation", &at, &args);
+            // The same, and the claim names the commit.
+            let mut pinned = made.write("observation", "1970-02-01T00:00:00Z", &args);
+            made.batches.pop();
+            pin(&mut pinned, &line[day - 1], None);
+            made.batches.push(pinned);
+        }
+    }
+    // A claim can name the place at a commit and no ID.
+    let helper = &cited[0];
+    let moved = pair.scan.iter().find_map(|record| match record {
+        GraphRecord::Node {
+            id,
+            span,
+            temporal: Some(at),
+            ..
+        } if id == helper && at.git_commit == line[1] => *span,
+        _ => None,
+    });
+    let args = format!(
+        "--text|there|--confidence|0.9|--evidence-target|{helper}|--evidence-domain|codegraph"
+    );
+    let mut placed = made.write("observation", "1970-02-02T00:00:00Z", &args);
+    made.batches.pop();
+    pin(&mut placed, &line[1], moved);
+    made.batches.push(placed);
+    for batch in &made.batches {
+        write_reports(&pair.store, batch, None, Dangling::LeaveOut).unwrap();
+        pair.scan.extend_from_slice(batch);
+    }
+    let both = Both::of(pair);
+    let ask = |from, path| -> Vec<serde_json::Value> {
+        let (status, said) = Both::ask(from, path, &["evidence-freshness"]);
+        assert_eq!(status, Some(0), "{said:?}");
+        let mut said: serde_json::Value = serde_json::from_str(&said.join("\n")).unwrap();
+        let rows = said["verdicts"].as_array_mut().unwrap();
+        for row in &mut *rows {
+            // The store has a hash for the text of a file.
+            if row["cited_handle"]["target_record_id"] == file.as_str() {
+                row["triggering_handle"]["content_hash"].take();
+            }
+        }
+        std::mem::take(rows)
+    };
+    let scan = ask("--graph", &both.graph);
+    let store = ask("--data-dir", &both.store);
+    assert_eq!(scan.len(), 41);
+    for (scan, store) in scan.iter().zip(&store) {
+        assert_eq!(scan, store);
+    }
+    assert_eq!(scan.len(), store.len());
+    // `helper` was on line 1, then on line 3, then on line 1 again.
+    let lines = |pinned: bool| -> BTreeMap<String, u64> {
+        let own = store.iter().filter(|row| {
+            let handle = &row["cited_handle"];
+            handle["target_record_id"] == helper.as_str()
+                && handle["anchor_commit"].is_string() == pinned
+        });
+        own.map(|row| {
+            let handle = &row["cited_handle"];
+            let at = handle["anchor_valid_time"].as_str().unwrap();
+            (
+                at[..10].to_owned(),
+                handle["span"]["start_line"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+    };
+    let expected: BTreeMap<String, u64> = [(1, 1), (2, 1), (3, 3), (4, 1)]
+        .map(|(day, line)| (format!("1970-01-0{day}"), line))
+        .into();
+    assert_eq!(lines(false), expected);
+    assert_eq!(lines(true).into_values().collect::<Vec<_>>(), [1, 3, 1, 1]);
+}
+
+/// Says at which commit a claim saw its target. With a place, the claim names the
+/// place in `lib.rs` and no ID.
+fn pin(claim: &mut [GraphRecord], commit: &str, place: Option<SourceSpan>) {
+    for record in claim {
+        if let GraphRecord::Node {
+            evidence_links: Some(links),
+            ..
+        } = record
+        {
+            for link in links {
+                link.as_of_commit = Some(commit.to_owned());
+                if place.is_some() {
+                    link.target_record_id = None;
+                    link.target_repo_relative_path = Some("lib.rs".to_owned());
+                    link.target_span = place;
+                    link.target_git_commit = Some(commit.to_owned());
+                }
+            }
+        }
+    }
 }

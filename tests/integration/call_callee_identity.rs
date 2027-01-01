@@ -65,6 +65,16 @@ impl Scan {
             .map(|edge| edge["resolution"].as_str().unwrap_or("unlabeled"))
     }
 
+    /// Whether `from` has a REFERENCES edge to `to`.
+    fn references(&self, from: &str, to: &str) -> bool {
+        let (source, target) = (self.id(from), self.id(to));
+        self.0.iter().any(|record| {
+            record["label"] == "REFERENCES"
+                && record["source"] == source
+                && record["target"] == target
+        })
+    }
+
     /// Whether `from` has an `unresolved` CALLS edge.
     fn has_unresolved_call(&self, from: &str) -> bool {
         let source = self.id(from);
@@ -2137,4 +2147,318 @@ fn resolved_macro_call_cites_the_call_not_the_macro() {
     let byte = |key: &str| usize::try_from(spans[0][key].as_u64().expect(key)).expect("usize");
     assert_eq!(&source[byte("start_byte")..byte("end_byte")], "self.walk()");
     assert_eq!(spans[0]["start_line"], 10);
+}
+
+/// A call through a renamed module means the function of the module that the
+/// import names, not one in a module that is really called so (issue #873).
+#[test]
+fn path_call_through_a_renamed_module_means_the_module_it_names() {
+    let scan = scan(&[
+        ("src/lib.rs", "pub mod sync;\npub mod tests;\n"),
+        ("src/sync/mod.rs", "pub mod oneshot;\n"),
+        ("src/sync/oneshot.rs", "pub fn channel() {}\n"),
+        (
+            "src/tests/mod.rs",
+            "pub mod loom_oneshot;\npub mod user;\npub mod own;\npub mod parent;\npub mod gone;\n",
+        ),
+        ("src/tests/loom_oneshot.rs", "pub fn channel() {}\n"),
+        (
+            "src/tests/user.rs",
+            "use crate::tests::loom_oneshot as oneshot;\n\npub fn f() {\n    oneshot::channel();\n}\n\npub fn in_macro() {\n    assert_eq!(oneshot::channel(), ());\n}\n\npub fn in_block() {\n    use crate::sync::oneshot as chosen;\n    chosen::channel();\n}\n",
+        ),
+        // The caller's file has a function of the name too.
+        (
+            "src/tests/own.rs",
+            "use crate::tests::loom_oneshot as oneshot;\n\nfn channel() {}\n\npub fn g() {\n    oneshot::channel();\n}\n\npub fn h() {\n    channel();\n}\n",
+        ),
+        (
+            "src/tests/parent.rs",
+            "use crate::tests as all;\n\npub fn nested() {\n    all::loom_oneshot::channel();\n}\n",
+        ),
+        // Nothing in the repository is the callee.
+        (
+            "src/tests/gone.rs",
+            "use tokio::sync::watch as oneshot;\n\npub fn outside() {\n    oneshot::channel();\n}\n",
+        ),
+    ]);
+    let (real, loom) = ("sync::oneshot::channel", "tests::loom_oneshot::channel");
+    for caller in ["user::f", "user::in_macro", "own::g", "parent::nested"] {
+        let caller = format!("tests::{caller}");
+        assert_eq!(scan.call(&caller, loom), Some("resolved"), "{caller}");
+        assert_eq!(scan.call(&caller, real), None, "{caller}");
+        assert_eq!(scan.call(&caller, "tests::own::channel"), None, "{caller}");
+    }
+    assert_eq!(scan.call("tests::user::in_block", real), Some("resolved"));
+    assert_eq!(scan.call("tests::user::in_block", loom), None);
+    assert_eq!(
+        scan.call("tests::own::h", "tests::own::channel"),
+        Some("resolved")
+    );
+    assert_eq!(scan.call("tests::gone::outside", real), None);
+    assert_eq!(scan.call("tests::gone::outside", loom), None);
+    assert!(scan.has_unresolved_call("tests::gone::outside"));
+}
+
+/// The rename can stand in another module, which re-exports the module.
+#[test]
+fn path_call_through_a_renamed_reexport_of_a_module_follows_it() {
+    let scan = scan(&[
+        (
+            "src/lib.rs",
+            "pub mod sync;\npub mod loom;\npub mod other;\npub mod user;\n",
+        ),
+        ("src/sync.rs", "pub use crate::loom::mocked as oneshot;\n"),
+        ("src/loom.rs", "pub mod mocked;\n"),
+        ("src/loom/mocked.rs", "pub fn channel() {}\n"),
+        (
+            "src/other.rs",
+            "pub mod oneshot {\n    pub fn channel() {}\n}\n",
+        ),
+        (
+            "src/user.rs",
+            "use crate::sync::oneshot;\n\npub fn f() {\n    oneshot::channel();\n}\n\npub fn full() {\n    crate::sync::oneshot::channel();\n}\n",
+        ),
+    ]);
+    for caller in ["user::f", "user::full"] {
+        assert_eq!(
+            scan.call(caller, "loom::mocked::channel"),
+            Some("resolved"),
+            "{caller}"
+        );
+        assert_eq!(
+            scan.call(caller, "other::oneshot::channel"),
+            None,
+            "{caller}"
+        );
+    }
+}
+
+/// A renamed type is the type that the import names, not one that is really
+/// called so.
+#[test]
+fn call_through_a_renamed_type_means_the_type_it_names() {
+    let scan = scan(&[
+        (
+            "src/lib.rs",
+            "pub mod a;\npub mod b;\npub mod user;\npub mod one;\n",
+        ),
+        (
+            "src/a.rs",
+            "pub struct Widget;\nimpl Widget {\n    pub fn new() -> Widget {\n        Widget\n    }\n    pub fn go(&self) {}\n}\n",
+        ),
+        (
+            "src/b.rs",
+            "pub struct Other;\nimpl Other {\n    pub fn new() -> Other {\n        Other\n    }\n    pub fn go(&self) {}\n}\n",
+        ),
+        (
+            "src/user.rs",
+            "use crate::a::Widget as Other;\n\npub fn make() {\n    Other::new();\n}\n\npub fn run(w: &Other) {\n    w.go();\n}\n",
+        ),
+        (
+            "src/one.rs",
+            "use self::inner::Thing as Renamed;\nmod inner {\n    pub struct Thing;\n    impl Thing {\n        pub fn build() {}\n    }\n}\npub fn same_file() {\n    Renamed::build();\n}\n",
+        ),
+    ]);
+    assert_eq!(scan.call("user::make", "a::Widget::new"), Some("resolved"));
+    assert_eq!(scan.call("user::make", "b::Other::new"), None);
+    assert_eq!(scan.call("user::run", "a::Widget::go"), Some("resolved"));
+    assert_eq!(scan.call("user::run", "b::Other::go"), None);
+    assert_eq!(
+        scan.call("one::same_file", "one::inner::Thing::build"),
+        Some("resolved")
+    );
+}
+
+/// A renamed function of the caller's own file is its callee (issue #873).
+#[test]
+fn bare_call_of_a_renamed_function_of_the_same_file_reaches_it() {
+    let scan = scan(&[(
+        "src/lib.rs",
+        "use crate::b::save as keep;\nuse crate::load as top;\n\npub fn load() {}\npub mod b {\n    pub fn save() {}\n}\npub mod inner {\n    pub fn load() {}\n}\npub fn f() {\n    top();\n}\npub fn g() {\n    keep();\n}\npub fn in_macro() {\n    assert_eq!(top(), ());\n}\n",
+    )]);
+    assert_eq!(scan.call("f", "load"), Some("resolved"));
+    assert_eq!(scan.call("f", "inner::load"), None);
+    assert_eq!(scan.call("g", "b::save"), Some("resolved"));
+    assert_eq!(scan.call("in_macro", "load"), Some("resolved"));
+}
+
+/// Type arguments do not change what a call is (issue #871).
+#[test]
+fn same_file_call_with_type_arguments_is_a_call() {
+    let scan = scan(&[(
+        "src/lib.rs",
+        "pub fn load<T>() {}\npub struct S;\nimpl S {\n    pub fn make<T>() {}\n    pub fn run<T>(&self) {}\n}\npub fn turbofish() {\n    load::<u8>();\n}\npub fn path() {\n    crate::load::<Vec<Vec<u8>>>();\n}\npub fn assoc() {\n    S::make::<u8>();\n}\npub fn method(s: &S) {\n    s.run::<u8>();\n}\npub fn untyped() {\n    make().run::<u8>();\n}\npub fn in_macro() {\n    assert_eq!(load::<u8>(), ());\n}\npub fn value() {\n    let _: fn() = load::<u8>;\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn t() {\n        load::<u8>();\n    }\n}\n",
+    )]);
+    for (caller, callee) in [
+        ("turbofish", "load"),
+        ("path", "load"),
+        ("in_macro", "load"),
+        ("tests::t", "load"),
+        ("assoc", "S::make"),
+        ("method", "S::run"),
+    ] {
+        assert_eq!(scan.call(caller, callee), Some("resolved"), "{caller}");
+        assert!(!scan.references(caller, callee), "{caller}");
+    }
+    assert_eq!(scan.call("untyped", "S::run"), Some("ambiguous"));
+    assert_eq!(scan.call("value", "load"), None);
+    assert!(scan.references("value", "load"));
+}
+
+const BUFFER: &str = "pub struct Buffer;\nimpl Buffer {\n    pub fn go(&self) {}\n}\npub trait Show {\n    fn show(&self);\n}\nimpl Show for Buffer {\n    fn show(&self) {}\n}\npub type Stream<'a> = &'a Buffer;\npub type Plain = Buffer;\npub type Chain = Plain;\npub type Foreign = std::collections::BTreeSet<u8>;\npub type Number = u64;\npub type Same<T> = T;\npub struct Decoy;\nimpl Decoy {\n    pub fn go(&self) {}\n}\n";
+
+/// A receiver typed by a type alias has the methods of the aliased type
+/// (issue #885).
+#[test]
+fn receiver_typed_by_an_alias_means_the_aliased_types_method() {
+    let user = "use crate::buffer::{Chain, Foreign, Number, Plain, Same, Show, Stream};\n\npub fn by_ref(x: Stream) {\n    x.go();\n}\npub fn by_plain(x: &Plain) {\n    x.go();\n}\npub fn by_chain(x: Chain) {\n    x.go();\n}\npub fn in_macro(x: Stream) {\n    assert_eq!(x.go(), ());\n}\npub fn trait_method(x: Stream) {\n    x.show();\n}\npub fn twice(x: &Stream) {\n    x.show();\n}\npub fn by_foreign(x: Foreign) {\n    x.go();\n}\npub fn by_number(x: Number) {\n    x.go();\n}\npub fn by_parameter(x: Same<u8>) {\n    x.go();\n}\n";
+    // The only method `go` of the caller's file is another type's.
+    let own = "use crate::buffer::{Buffer, Stream};\n\npub struct Own;\nimpl Own {\n    pub fn go(&self) {}\n}\npub fn alias(x: Stream) {\n    x.go();\n}\npub fn plain(x: &Buffer) {\n    x.go();\n}\n";
+    let scan = scan(&[
+        (
+            "src/lib.rs",
+            "pub mod buffer;\npub mod own;\npub mod user;\n",
+        ),
+        ("src/own.rs", own),
+        ("src/buffer.rs", BUFFER),
+        ("src/user.rs", user),
+    ]);
+    for caller in ["by_ref", "by_plain", "by_chain", "in_macro"] {
+        let caller = format!("user::{caller}");
+        assert_eq!(
+            scan.call(&caller, "buffer::Buffer::go"),
+            Some("resolved"),
+            "{caller}"
+        );
+        assert_eq!(scan.call(&caller, "buffer::Decoy::go"), None, "{caller}");
+    }
+    for caller in ["own::alias", "own::plain"] {
+        assert_eq!(scan.call(caller, "buffer::Buffer::go"), Some("resolved"));
+        assert_eq!(scan.call(caller, "own::Own::go"), None, "{caller}");
+    }
+    let show = "buffer::Show for Buffer::show";
+    assert_eq!(scan.call("user::trait_method", show), Some("resolved"));
+    // `impl Show for &Buffer` would win, and the graph cannot rule it out.
+    assert_eq!(scan.call("user::twice", show), Some("ambiguous"));
+    for caller in ["by_foreign", "by_number", "by_parameter"] {
+        let caller = format!("user::{caller}");
+        for callee in ["buffer::Buffer::go", "buffer::Decoy::go"] {
+            assert_eq!(scan.call(&caller, callee), Some("ambiguous"), "{caller}");
+        }
+    }
+}
+
+/// The same rule holds in one file, and for an alias that depends on a `cfg`.
+#[test]
+fn receiver_typed_by_an_alias_within_one_file() {
+    let scan = scan(&[(
+        "src/lib.rs",
+        "pub struct A;\nimpl A {\n    pub fn go(&self) {}\n}\npub struct B;\nimpl B {\n    pub fn go(&self) {}\n    pub fn only(&self) {}\n}\ntype First<'a> = &'a A;\n#[cfg(unix)]\ntype Os = A;\n#[cfg(not(unix))]\ntype Os = B;\npub fn first(x: First) {\n    x.go();\n}\npub fn os(x: &Os) {\n    x.go();\n}\npub fn missing(x: First) {\n    x.only();\n}\n",
+    )]);
+    assert_eq!(scan.call("first", "A::go"), Some("resolved"));
+    assert_eq!(scan.call("first", "B::go"), None);
+    assert_eq!(scan.call("os", "A::go"), Some("ambiguous"));
+    assert_eq!(scan.call("os", "B::go"), Some("ambiguous"));
+    assert_eq!(scan.call("missing", "B::only"), None);
+}
+
+/// `impl Show for Plain {}` is an impl for the type behind the alias, so its
+/// trait default is in reach under each name of the type.
+#[test]
+fn trait_default_implemented_for_an_alias_is_found() {
+    let scan = scan(&[
+        ("src/lib.rs", "pub mod buffer;\npub mod user;\n"),
+        (
+            "src/buffer.rs",
+            "pub trait Show {\n    fn show(&self) {}\n}\npub trait Hide {\n    fn hide(&self) {}\n}\npub struct Buffer;\npub type Plain = Buffer;\npub type Chain = Plain;\nimpl Show for Plain {}\nimpl Hide for Buffer {}\n",
+        ),
+        (
+            "src/user.rs",
+            "use crate::buffer::{Buffer, Chain, Hide, Plain, Show};\n\npub fn alias(x: Plain) {\n    x.show();\n    x.hide();\n}\npub fn chain(x: &Chain) {\n    x.show();\n    x.hide();\n}\npub fn real(x: &Buffer) {\n    x.show();\n    x.hide();\n}\n",
+        ),
+    ]);
+    for caller in ["alias", "chain", "real"] {
+        let caller = format!("user::{caller}");
+        for callee in ["buffer::show", "buffer::hide"] {
+            assert_eq!(
+                scan.call(&caller, callee),
+                Some("resolved"),
+                "{caller} {callee}"
+            );
+        }
+    }
+}
+
+/// `impl B for Held` with `type Held<'a> = &'a Buffer;` is an impl for the
+/// reference, so it is no second candidate on a `Buffer`.
+#[test]
+fn trait_implemented_for_a_reference_alias_is_not_the_pointees() {
+    let scan = scan(&[(
+        "src/lib.rs",
+        "pub trait A {\n    fn go(&self) {}\n}\npub mod b {\n    pub trait B {\n        fn go(&self) {}\n        fn only(&self) {}\n    }\n}\npub struct Buffer;\npub type Held<'a> = &'a Buffer;\nimpl A for Buffer {}\nimpl b::B for Held<'_> {}\npub fn value(x: Buffer) {\n    x.go();\n}\npub fn held(x: Held) {\n    use b::B;\n    x.only();\n}\n",
+    )]);
+    assert_eq!(scan.call("value", "go"), Some("resolved"));
+    assert_eq!(scan.call("value", "b::go"), None);
+    assert_eq!(scan.call("held", "b::only"), Some("resolved"));
+}
+
+/// A method call never dereferences a raw pointer: `x.is_null()` is the
+/// pointer's own method, also behind a type alias.
+#[test]
+fn receiver_held_by_a_raw_pointer_is_not_the_pointee() {
+    let scan = scan(&[
+        ("src/lib.rs", "pub mod buffer;\npub mod user;\n"),
+        (
+            "src/buffer.rs",
+            "pub struct Buffer;\nimpl Buffer {\n    pub fn is_null(&self) {}\n}\npub trait Show {\n    fn is_aligned(&self) {}\n}\npub type Ptr = *const Buffer;\npub type Chain = Ptr;\npub type Held<'a> = &'a *mut Buffer;\n",
+        ),
+        (
+            "src/user.rs",
+            "use crate::buffer::{Buffer, Chain, Held, Ptr, Show};\n\npub fn alias(x: Ptr) {\n    x.is_null();\n}\npub fn chain(x: Chain) {\n    x.is_null();\n}\npub fn held(x: Held) {\n    x.is_null();\n}\npub fn plain(x: *const Buffer) {\n    x.is_null();\n}\npub fn local(y: usize) {\n    let x: *mut Buffer = y as *mut Buffer;\n    x.is_null();\n}\npub fn object(x: *const dyn Show) {\n    x.is_aligned();\n}\npub fn value(x: &Buffer) {\n    x.is_null();\n}\n",
+        ),
+    ]);
+    for caller in ["alias", "chain", "held", "plain", "local"] {
+        let caller = format!("user::{caller}");
+        assert_ne!(
+            scan.call(&caller, "buffer::Buffer::is_null"),
+            Some("resolved"),
+            "{caller}"
+        );
+    }
+    assert_ne!(
+        scan.call("user::object", "buffer::is_aligned"),
+        Some("resolved")
+    );
+    assert_eq!(
+        scan.call("user::value", "buffer::Buffer::is_null"),
+        Some("resolved")
+    );
+}
+
+/// A crate that the graph does not name is not read as the package's own
+/// library when only the function's name is the same.
+#[test]
+fn renamed_foreign_crate_in_a_test_is_not_the_own_library() {
+    let scan = scan(&[
+        ("src/lib.rs", "pub mod sync;\npub fn load() {}\n"),
+        ("src/sync.rs", "pub fn open() {}\n"),
+        (
+            "tests/it.rs",
+            "use my_crate::sync;\nuse third_party as dep;\n\nmod near {\n    pub fn load() {}\n}\nuse near as close;\n\nfn foreign() {\n    dep::load();\n}\nfn own() {\n    sync::open();\n}\nfn child() {\n    close::load();\n}\n",
+        ),
+    ]);
+    assert_eq!(scan.call("foreign", "load"), None);
+    assert_eq!(scan.call("own", "sync::open"), Some("resolved"));
+    assert_eq!(scan.call("child", "near::load"), Some("resolved"));
+}
+
+/// The same holds for the type arguments of TypeScript.
+#[test]
+fn call_with_type_arguments_is_a_call_in_typescript() {
+    let scan = scan(&[(
+        "a.ts",
+        "export function load<T>() {}\nclass Box {\n  run<T>() {}\n}\nexport function go() {\n  load<number>();\n}\nexport function method(b: Box) {\n  b.run<number>();\n}\n",
+    )]);
+    assert_eq!(scan.call("a.go", "a.load"), Some("unlabeled"));
+    assert_eq!(scan.call("a.method", "a.Box.run"), Some("unlabeled"));
 }

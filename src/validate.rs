@@ -560,6 +560,8 @@ struct GraphIndex<'a> {
     node_last_kind: BTreeMap<&'a str, Option<NodeKind>>,
     /// First node record per ID, for path/span citations.
     node_first: BTreeMap<&'a str, &'a GraphRecord>,
+    /// IDs of the nodes that have a version stamped with a commit.
+    nodes_of_history: BTreeSet<&'a str>,
     /// Tombstone record IDs per deleted ID.
     tombstones_by_deleted: BTreeMap<&'a str, BTreeSet<&'a str>>,
     /// Node record count.
@@ -591,8 +593,13 @@ impl<'a> GraphIndex<'a> {
                 .node_last_kind
                 .insert(record.id(), record.node_kind_ref());
             match record {
-                GraphRecord::Node { id, kind, .. } => {
+                GraphRecord::Node {
+                    id, kind, temporal, ..
+                } => {
                     index.nodes += 1;
+                    if temporal.is_some() {
+                        index.nodes_of_history.insert(id);
+                    }
                     index.node_kinds.entry(id).or_default().insert(*kind);
                     index.node_first.entry(id).or_insert(record);
                 }
@@ -690,6 +697,7 @@ fn check_edges<'a>(
             label,
             source,
             target,
+            temporal,
             ..
         } = record
         else {
@@ -700,10 +708,16 @@ fn check_edges<'a>(
 
         for (endpoint, endpoint_id) in [("source", source), ("target", target)] {
             if let Some(tombstone_ids) = index.tombstones_by_deleted.get(endpoint_id.as_str()) {
-                stranded_by_deleted
-                    .entry(endpoint_id)
-                    .or_default()
-                    .insert(edge_id);
+                // A tombstone ends the current state only. A link of a commit
+                // still has the version of the node from the history.
+                let is_history =
+                    temporal.is_some() && index.nodes_of_history.contains(endpoint_id.as_str());
+                if !is_history {
+                    stranded_by_deleted
+                        .entry(endpoint_id)
+                        .or_default()
+                        .insert(edge_id);
+                }
                 // A surviving node record with the same ID supersedes the
                 // tombstone for the edge-side check: the reference still
                 // resolves, and the conflict is reported on the tombstone.
@@ -1741,6 +1755,35 @@ mod tests {
         ];
         let report = validate_records(&records);
         assert!(report.is_clean(), "got {:?}", report.diagnostics);
+    }
+
+    #[test]
+    fn a_tombstone_does_not_strand_the_links_of_a_commit() {
+        let at = crate::ir::TemporalMetadata {
+            git_commit: "a".repeat(40),
+            git_parent_commits: Vec::new(),
+            valid_time: "2026-01-01T00:00:00Z".to_owned(),
+            author_time: None,
+            observed_at: "2026-01-01T00:00:00Z".to_owned(),
+            valid_time_source: None,
+        };
+        let link = edge("e:def", EdgeLabel::Defines, "n:file", "n:sym");
+        let codes = |link: GraphRecord, sym: GraphRecord| {
+            let file = node("n:file", NodeKind::File).with_temporal(at.clone());
+            let report = validate_records(&[file, sym, link, tombstone("t:1", "n:sym")]);
+            report
+                .diagnostics
+                .iter()
+                .map(|d| d.code)
+                .collect::<Vec<_>>()
+        };
+        let sym = node("n:sym", NodeKind::Symbol);
+        let old_sym = sym.clone().with_temporal(at.clone());
+        let old_link = link.clone().with_temporal(at.clone());
+        assert!(codes(old_link.clone(), old_sym.clone()).is_empty());
+        // A link of now to deleted code is stranded, whatever the node has.
+        assert_eq!(codes(link, old_sym), vec![TOMBSTONE_STRANDS_LIVE_EDGE]);
+        assert_eq!(codes(old_link, sym), vec![TOMBSTONE_STRANDS_LIVE_EDGE]);
     }
 
     #[test]

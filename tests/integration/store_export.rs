@@ -614,7 +614,7 @@ fn export_keeps_restored_code_live() {
 #[cfg(feature = "embedded-aletheiadb")]
 fn git_commit_all(repo: &Path, message: &str) {
     for args in [&["add", "-A"][..], &["commit", "-q", "-m", message]] {
-        let status = std::process::Command::new("git")
+        let status = aletheia_egregore::git_command::git()
             .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
             .args(["-c", "commit.gpgsign=false", "-C", text(repo)])
             .args(args)
@@ -639,7 +639,7 @@ fn assert_edit_exports_the_current_version(before: &str, after: &str, git: bool)
         fs::write(repo.join(format!("{name}.rs")), body).expect("caller");
     }
     if git {
-        let status = std::process::Command::new("git")
+        let status = aletheia_egregore::git_command::git()
             .args(["init", "-q", "-b", "main", text(&repo)])
             .status()
             .expect("git should run");
@@ -689,4 +689,111 @@ fn export_of_a_store_with_history_keeps_the_newest_version_current() {
     let (low, high) = ("//\n//\npub fn f() {}\n", "pub fn f() {}\n");
     assert_edit_exports_the_current_version(low, high, true);
     assert_edit_exports_the_current_version(high, low, true);
+}
+
+/// The documents of a SCIP index of a store or a file.
+#[cfg(feature = "embedded-aletheiadb")]
+fn scip_documents(source: &[&str], out: &Path) -> Vec<String> {
+    eg_ok(&[&["export", "scip", "--out", text(out)], source].concat());
+    let index = aletheia_egregore::scip::decode_index(&fs::read(out).expect("index"));
+    let documents = index.expect("index should parse").documents;
+    documents.into_iter().map(|d| d.relative_path).collect()
+}
+
+/// A file that the code no longer has is not current in an export, whoever
+/// deleted it: a commit, an edit, or a push that replaced its commit (#894).
+#[cfg(feature = "embedded-aletheiadb")]
+#[test]
+fn export_has_no_deleted_file_as_current() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (repo, store) = (temp.path().join("r"), temp.path().join("store"));
+    let git = |args: &[&str]| {
+        let output = aletheia_egregore::git_command::git()
+            .args(["-C", text(&repo)])
+            .args(args)
+            .output()
+            .expect("git should run");
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8(output.stdout)
+            .expect("UTF-8")
+            .trim()
+            .to_owned()
+    };
+    let put = |name: &str, body: &str| fs::write(repo.join(name), body).expect("source file");
+    fs::create_dir(&repo).expect("repo dir");
+    git(&["init", "-q", "-b", "main"]);
+    put("a.rs", "pub fn a() { b(); }\npub fn b() {}\n");
+    put("committed.rs", "pub fn committed() {}\n");
+    put("edited.rs", "pub fn edited() {}\n");
+    git_commit_all(&repo, "one");
+    let first = git(&["rev-parse", "HEAD"]);
+    fs::remove_file(repo.join("committed.rs")).expect("remove");
+    git_commit_all(&repo, "two");
+    put("replaced.rs", "pub fn replaced() {}\n");
+    git_commit_all(&repo, "three");
+    let replaced = git(&["rev-parse", "HEAD"]);
+    crate::stored::init(&repo, &store, &[]);
+    git(&["reset", "-q", "--hard", "HEAD~1"]);
+    put(
+        "a.rs",
+        "pub fn a() { b(); }\npub fn b() {}\npub fn c() {}\n",
+    );
+    git_commit_all(&repo, "other three");
+    let head = git(&["rev-parse", "HEAD"]);
+    fs::remove_file(repo.join("edited.rs")).expect("remove");
+    eg_ok(&["refresh", text(&repo), "--data-dir", text(&store)]);
+
+    let queries: &[&[&str]] = &[
+        &["load-bearing"],
+        &["stability"],
+        &["orient"],
+        &["cycles"],
+        &["hidden-coupling", "a.rs"],
+        &["coupling", "a.rs"],
+        &["churn"],
+        &["ownership", "a.rs"],
+        &["ownership", "committed.rs"],
+        &["blast-radius", "committed.rs"],
+        &["blast-radius", "edited.rs"],
+        &["blast-radius", "replaced.rs"],
+    ];
+    let export = assert_export_answers_like_the_store(temp.path(), &store, queries);
+    let mut files = Vec::new();
+    for line in export.lines() {
+        let record: serde_json::Value = serde_json::from_str(line).expect("record");
+        if record["kind"] == "File" {
+            let said = |value: &serde_json::Value| value.as_str().map(str::to_owned);
+            let path = said(&record["repo_relative_path"]).expect("path");
+            files.push((path, said(&record["temporal"]["git_commit"])));
+        }
+    }
+    files.sort();
+    let expected = [
+        ("a.rs", None),
+        ("a.rs", Some(&head)),
+        ("committed.rs", Some(&first)),
+        ("edited.rs", Some(&head)),
+        ("replaced.rs", Some(&replaced)),
+    ];
+    let expected = expected.map(|(path, sha)| (path.to_owned(), sha.cloned()));
+    assert_eq!(files, expected);
+
+    let file = temp.path().join("export.jsonl");
+    fs::write(&file, &export).expect("export file");
+    eg_ok(&["validate", text(&file)]);
+    let (_, spots) = answer(&["blind-spots"], &["--graph", text(&file)]);
+    for gone in ["committed.rs", "edited.rs", "replaced.rs"] {
+        assert!(!spots.contains(gone), "{gone} in {spots}");
+    }
+    let history = temp.path().join("history.jsonl");
+    eg_ok(&["scan-history", text(&repo), "--out", text(&history)]);
+    for (source, expected) in [
+        (["--data-dir", text(&store)], &["a.rs"][..]),
+        (["--graph", text(&file)], &["a.rs"]),
+        // It has the code of the commit.
+        (["--graph", text(&history)], &["a.rs", "edited.rs"]),
+    ] {
+        let found = scip_documents(&source, &temp.path().join("i.scip"));
+        assert_eq!(found, expected, "{source:?}");
+    }
 }

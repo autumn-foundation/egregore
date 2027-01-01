@@ -72,6 +72,8 @@ pub(crate) fn export_scip(graph: Option<&Path>, data_dir: Option<&Path>, out: &P
         (None, None) => anyhow::bail!("provide --graph <path> or --data-dir <path>"),
     };
 
+    // The commits come with the files that they deleted.
+    let records = head_anchor_snapshot_store(records);
     let project_root = crate::scip::package_name(&records);
     let export = crate::scip::build_index(&records, &project_root, env!("CARGO_PKG_VERSION"));
     let bytes = crate::scip::encode_index(&export.index)?;

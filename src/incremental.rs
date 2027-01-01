@@ -212,7 +212,11 @@
 /// 55 -> 56: redaction leaves a name such as `task_priority_queue_store` alone.
 /// A cache written before would replay the `<REDACTED:api_token:...>` that hides
 /// a doc comment with such a name; caches must rebuild.
-/// 56 -> 57: crate attribution has the path of a file in the crates of renamed
+/// 56 -> 57: a call with type arguments is a `CALLS` edge within its file
+/// (issue #871), a renamed import leads to what it names (issue #873), and a
+/// type alias carries the type that it stands for (issue #885). A cache written
+/// before would keep the missing and wrong edges; caches must rebuild.
+/// 57 -> 58: crate attribution has the path of a file in the crates of renamed
 /// targets (issue #872). It is not cached, but a store must know the files that
 /// an older `eg` read without it.
-pub(crate) const CACHE_SCHEMA_VERSION: u32 = 57;
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 58;

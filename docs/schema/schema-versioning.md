@@ -184,7 +184,7 @@ Issue #872 added the optional `crate_paths` list on `crate_attribution` WITHOUT
 a version bump: it is `additive`
 (`#[serde(default, skip_serializing_if = "Vec::is_empty")]`), it is there only
 for a package that renames or moves a target, and it is never an identity
-input. `CACHE_SCHEMA_VERSION` bumped 56 → 57, so that `eg query producer-drift`
+input. `CACHE_SCHEMA_VERSION` bumped 57 → 58, so that `eg query producer-drift`
 names the files of a store that an older `eg` read without it. The next
 `eg refresh` that writes adds it.
 
