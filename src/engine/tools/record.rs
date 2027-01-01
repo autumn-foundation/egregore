@@ -10,9 +10,10 @@ use crate::engine::store::{NodeLabel, Store, Tally};
 use crate::evidence::{
     DecisionRequest, EVIDENCE_DOMAINS, EvidenceProvenance, EvidenceWriteOutcome, FailureRequest,
     ObservationRequest, ProvenanceError, build_decision_records, build_failure_records,
-    build_observation_records, one_of,
+    build_observation_records, mcp_producer, one_of,
 };
 use crate::ir::{EdgeLabel as Relation, EvidenceLink};
+use crate::shared_value::Shared;
 use chrono::{SecondsFormat, Utc};
 use serde_json::{Value, json};
 
@@ -366,7 +367,13 @@ impl<'s> Targets<'s> {
             Err(refused) => return Ok(refused.answer()),
         };
         let store = self.view.store;
-        let done = write_reports(store, &built.records, None, Dangling::Refuse)?;
+        // The builders stamp the producer of `eg write`.
+        let producer = Shared::from(mcp_producer());
+        let records = built.records.into_iter();
+        let records: Vec<_> = records
+            .map(|record| record.with_producer(producer.clone()))
+            .collect();
+        let done = write_reports(store, &records, None, Dangling::Refuse)?;
         let id = find(store, &built.record_id)?;
         // The same claim again is the same node, and gets the same answer.
         let said = |tally: Tally| tally.versions() + tally.unchanged;
