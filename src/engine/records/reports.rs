@@ -14,6 +14,7 @@ use crate::ir::{EdgeLabel, GraphRecord, LogPayload, NodeKind, SpanBucketPayload}
 use crate::repo_evict::eviction_event_id;
 
 use super::Reports;
+use super::code::Code;
 
 /// The labels whose nodes keep their records. The signatures of spans come
 /// before the hours, which need them.
@@ -110,12 +111,84 @@ pub fn reports(store: &Store) -> Result<Reports, ToolError> {
         .collect();
     records.extend(hours);
     seen(&mut records);
+    name_targets(store, &mut records)?;
     let gone = forgotten(&records);
     records.extend(gone);
     Ok(Reports {
         records,
         unkept: found.unkept,
     })
+}
+
+/// Gives each link of a claim the record ID of its target.
+///
+/// A claim that a tool wrote names its target by the key of the node, twice
+/// (`engine::tools::records::record_id`). No record has that ID, and the lanes
+/// compare whole IDs. A target that the store does not have keeps its name, so
+/// an audit still finds it.
+fn name_targets(store: &Store, records: &mut [GraphRecord]) -> Result<(), ToolError> {
+    let targets = |record: &GraphRecord| match record {
+        GraphRecord::Node { evidence_links, .. } => {
+            let links = evidence_links.iter().flatten();
+            let ids = links.filter_map(|link| link.target_record_id.clone());
+            ids.filter(|id| tool_key(id).is_some()).collect()
+        }
+        _ => Vec::new(),
+    };
+    let wanted: BTreeSet<String> = records.iter().flat_map(targets).collect();
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let code = Code::new(store)?;
+    let mut names: HashMap<String, String> = HashMap::new();
+    let mut reports: HashSet<(&str, &str)> = HashSet::new();
+    for id in &wanted {
+        match tool_key(id) {
+            Some(("codegraph", key)) => {
+                if let Some(name) = code.id_of_key(key)? {
+                    names.insert(id.clone(), name.to_string());
+                }
+            }
+            Some(report) => {
+                reports.insert(report);
+            }
+            None => {}
+        }
+    }
+    for record in &*records {
+        if let GraphRecord::Node { id, .. } = record
+            && let Some((domain, _)) = id.split_once(':')
+        {
+            let key = crate::engine::extract::key::of_record(id);
+            if reports.contains(&(domain, &*key)) {
+                names.insert(format!("{domain}:v1:{key}{key}"), id.clone());
+            }
+        }
+    }
+    for record in records {
+        if let GraphRecord::Node {
+            evidence_links: Some(links),
+            ..
+        } = record
+        {
+            for target in links.iter_mut().filter_map(|l| l.target_record_id.as_mut()) {
+                if let Some(name) = names.get(target.as_str()) {
+                    target.clone_from(name);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The domain and the key in an ID that a tool made from a key: the 32 digits
+/// of the key, twice. `None` for the ID of a record.
+fn tool_key(id: &str) -> Option<(&str, &str)> {
+    let (domain, rest) = id.split_once(':')?;
+    let hash = rest.strip_prefix("v1:")?;
+    let (key, again) = hash.split_at_checked(32)?;
+    let is_hex = key.bytes().all(|byte| byte.is_ascii_hexdigit());
+    (is_hex && key == again).then_some((domain, key))
 }
 
 /// The tombstone of each report that somebody forgot. The store keeps the event
