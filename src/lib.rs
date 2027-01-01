@@ -188,6 +188,8 @@ pub mod serve;
 #[cfg(feature = "embedded-aletheiadb")]
 pub mod serve_data;
 #[cfg(feature = "embedded-aletheiadb")]
+mod serve_door;
+#[cfg(feature = "embedded-aletheiadb")]
 pub mod serve_feed;
 /// A value that many records in a row carry unchanged.
 pub mod shared_value;

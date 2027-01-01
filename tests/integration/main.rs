@@ -258,6 +258,7 @@ mod semantic_relevance_gate;
 mod serve;
 mod serve_engine;
 mod serve_feed;
+mod serve_silent_callers;
 mod session_retrospective;
 mod similar_symbols;
 mod store_export;
