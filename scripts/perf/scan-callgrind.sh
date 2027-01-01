@@ -11,7 +11,7 @@
 #
 # Usage:
 #   scripts/perf/scan-callgrind.sh <repo-dir> [--history <N>] [--dhat] [--strace]
-#                                  [--focus <function>]
+#                                  [--peak] [--focus <function>]
 #                                  [--eg <path-to-eg>] [--out-dir <dir>]
 #
 # --focus <function> also prints the inclusive Ir of the function whose name
@@ -25,6 +25,11 @@
 # processes spawned (`execve` calls minus the eg exec itself; every one is a
 # read-only `git` plumbing command during a history replay).
 #
+# --peak adds one run outside valgrind and prints the peak resident memory of
+# the process (`VmHWM`, as `wait4` reports it). The Rust heap is jemalloc's
+# (ADR 0022), which valgrind's DHAT does not see, so this is the number for a
+# claim about memory. It repeats within about 1%.
+#
 # Reference workloads (clone once, check out the pinned commit):
 #   ripgrep     https://github.com/BurntSushi/ripgrep  3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f
 #   serde_json  https://github.com/serde-rs/json       fb0e0849a5f39efdf2847519d762fd130ec9f290
@@ -35,6 +40,12 @@
 #   bevy        https://github.com/bevyengine/bevy     bdeecf1d4d5277f2993d9da10d6ecd8f2ae4cacf
 #               (Rust with many types and trait impls: scan crates/bevy_ecs,
 #               crates/bevy_render and crates/bevy_ui for a series of sizes)
+#   tokio       https://github.com/tokio-rs/tokio      96a844a2
+#   glam        https://github.com/bitshifter/glam-rs  e8ed32dcd0232b8078b2be91d6fd8f3b99c28842  (0.32.1)
+#               (Rust where many types have the same method names, so nearly
+#               every record is an ambiguous call edge. For a series of sizes
+#               scan a Git repository of Cargo.toml, src/*.rs and some of
+#               src/f32, src/f64, src/i32, src/u32)
 #
 # Build the binary with line tables so callgrind_annotate can attribute cost:
 #   CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --release --bin eg
@@ -45,6 +56,7 @@ set -euo pipefail
 repo=""
 dhat=0
 strace_run=0
+peak=0
 history=""
 focus=""
 eg_bin="target/release/eg"
@@ -53,6 +65,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --dhat) dhat=1; shift ;;
     --strace) strace_run=1; shift ;;
+    --peak) peak=1; shift ;;
     --history) history="$2"; shift 2 ;;
     --focus) focus="$2"; shift 2 ;;
     --eg) eg_bin="$2"; shift 2 ;;
@@ -62,7 +75,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 if [[ -z "$repo" ]]; then
-  echo "usage: $0 <repo-dir> [--history <N>] [--dhat] [--strace] [--focus <function>] [--eg <path>] [--out-dir <dir>]" >&2
+  echo "usage: $0 <repo-dir> [--history <N>] [--dhat] [--strace] [--peak] [--focus <function>] [--eg <path>] [--out-dir <dir>]" >&2
   exit 2
 fi
 command -v valgrind >/dev/null || { echo "valgrind is required" >&2; exit 2; }
@@ -110,6 +123,15 @@ if [[ -n "$focus" ]]; then
         /^$/ { pending = 0 }
         END { printf "focus fn=%s Ir=%.0f share=%.2f%% calls=%d\n", target, sum, 100 * sum / total, calls }
       '
+fi
+
+if [[ "$peak" -eq 1 ]]; then
+  python3 -I -c '
+import resource, subprocess, sys
+subprocess.run(sys.argv[2:], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+print(f"peak repo={sys.argv[1]} rss_kib={resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss}")
+' "$name" "$eg_bin" "${eg_cmd[@]}" --out "$out_dir/$name.peak.jsonl" --no-index
+  rm -f "$out_dir/$name.peak.jsonl"
 fi
 
 if [[ "$dhat" -eq 1 ]]; then

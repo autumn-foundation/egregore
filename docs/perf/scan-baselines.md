@@ -823,3 +823,40 @@ A native `eg scan` of this repository (640,554 records) and
 `eg scan-history --max-commits 10` of serde_json give the same masked digest
 before and after. Test:
 `the_same_named_type_check_matches_a_count_over_the_whole_index`.
+
+## `eg scan`: where many types share method names, baseline (2027-01-01, trunk `f88bf85`)
+
+A call on a receiver of unknown type has an edge to every method of its name.
+In a crate such as glam, where some hundred types all have `dot`, `new` and
+`mul`, over 90% of the records are these edges. Each was a `GraphRecord` in one
+list, and a record is 1,480 bytes wide, mostly for fields that only nodes have.
+`eg scan` of glam 0.32.1 (246,000 lines of Rust) is killed on a machine with
+15 GB. `glam_a`, `glam_b` and `glam_c` are parts of it:
+
+```bash
+git clone --branch 0.32.1 https://github.com/bitshifter/glam-rs glam
+part() { # <name> <directories of src>
+  mkdir -p "$1/src"; cp glam/Cargo.toml "$1"; cp glam/src/*.rs "$1/src"
+  for dir in "${@:2}"; do cp -r "glam/src/$dir" "$1/src"; done
+  git -C "$1" init -q; git -C "$1" add -A; git -C "$1" commit -qm part
+}
+part glam_a f32; part glam_b f32 f64; part glam_c f32 f64 i32 u32
+CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --release --bin eg
+scripts/perf/scan-callgrind.sh glam_a --peak
+```
+
+| Workload | Records | Ambiguous edges | Ir | Peak memory |
+|---|---:|---:|---:|---:|
+| serde_json | 12,091 | 2,321 | 2,509,564,380 | 76 MB |
+| ripgrep | 51,590 | 28,191 | 6,815,407,943 | 180 MB |
+| bevy_ecs | 189,287 | 133,547 | 18,222,628,148 | 550 MB |
+| tokio | 281,764 | 203,305 | 25,126,495,943 | 991 MB |
+| glam_a | 418,615 | 388,907 | 18,571,990,930 | 1,089 MB |
+| glam_b | 613,954 | 577,732 | 25,832,027,013 | 1,857 MB |
+| glam_c | 925,995 | 878,562 | 36,664,648,109 | 2,346 MB |
+| glam | | | | killed at 15 GB |
+
+On `glam_a`, `Graph::into_jsonl_lines` is 29.2% of the instructions. Each line
+grows by doubling while it is written (`__rust_realloc`: 9.9% of the scan), and
+each writes the same producer again (8.5%). Moving the edges into the graph is
+another 12.7%.
