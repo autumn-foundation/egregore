@@ -9,6 +9,7 @@ The section of a version is also the text of its GitHub release.
 
 ## [Unreleased]
 
+Each change since the last release is a file in [changelog.d](changelog.d/README.md).
 ### Fixed
 
 - `eg query context`, `subsystem`, `failures` and the other lanes show the claims that agents

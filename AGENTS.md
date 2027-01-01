@@ -135,6 +135,7 @@ Limits: prefer this tree graph. A `scan-history` graph works for the lanes above
 
 - Use SPEC-PROOF-RED-GREEN-REFACTOR for implementation work.
 - No behavior ships without a test.
+- A change that a user can see adds a file in `changelog.d/` (its `README.md` has the format). Do not edit `CHANGELOG.md`: only a release does.
 - Keep core graph extraction deterministic and filesystem-local.
 - Keep deterministic code facts separate from agent-authored observations through typed nodes, provenance, and evidence links.
 - History replay must read Git objects without mutating the user's active checkout.
