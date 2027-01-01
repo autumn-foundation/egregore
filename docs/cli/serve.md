@@ -33,7 +33,7 @@ On start it prints one line, `{"listening":"127.0.0.1:8080"}`. With
 | `/mcp` | required | MCP over streamable HTTP. Stateless, JSON responses, no session |
 | `/feed/code`, `/feed/github`, `/feed/status` | required | [The code feed](#the-code-feed-feedcode-and-feedstatus) and [the GitHub feed](#the-github-feed-feedgithub) |
 | `/feed/runs`, `/feed/board`, `/feed/project`, `/feed/logs`, `/feed/spans` | required | [The data feeds](#the-data-feeds-runs-board-posts-projects-logs-and-spans) |
-| `/health` | none | `{"ok":true}`. Reads nothing from the store |
+| `/health` | none | `{"ok":true}`. Reads nothing from the store. [The connection closes after it](#connections-without-the-token) |
 | anything else | n/a | 404 `not_found` |
 
 The tools answer as [tools.md](../schema/tools.md) says.
@@ -63,6 +63,22 @@ for a slot. A call whose caller goes away holds its slot until the tool ends.
   characters.
 - The comparison hashes both sides with BLAKE3 and compares the digests in
   constant time.
+
+## Connections without the token
+
+Anybody who reaches the port can open a connection, and each one takes an open file of the
+process. So a connection that has brought no token is short (`src/serve_door.rs`):
+
+- It ends 10 seconds after it came.
+- At most 128 of them are open at once. One more ends the oldest, so a caller with the token
+  still gets in.
+- After `/health` the server closes it, and the next probe takes a new one.
+
+The first request with the right token admits its connection. From then on none of this holds
+for it, and it stays open until the caller closes it.
+
+When the process has no open files left, `eg serve` writes one `accept failed` line to the log
+and tries again every 100 ms. Each open connection of a caller with the token takes a file too.
 
 ## What a caller cannot choose
 

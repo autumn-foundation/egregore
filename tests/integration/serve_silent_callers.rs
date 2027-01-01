@@ -133,10 +133,10 @@ fn callers_without_the_token_never_shut_the_others_out() {
     let held: Vec<TcpStream> = (0..220).map(|_| served.say(HALF_A_HEAD)).collect();
     assert!(
         served.is_healthy(Duration::from_secs(5)),
-        "{} connections that say nothing stop the server",
-        held.len()
+        "connections that say nothing stop the server"
     );
     served.admitted();
+    drop(held);
 }
 
 #[test]

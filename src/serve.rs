@@ -44,6 +44,7 @@ use crate::engine::service::Loader;
 use crate::mcp::{EgregoreMcpServer, ServedPins};
 use crate::run_log::{RunRecord, SERVE_RUN_FILE, StopReason, StopSignals, exit_now};
 use crate::serve_data::{DataError, DataFeed, DataFeeds};
+use crate::serve_door::{Door, Newcomer};
 use crate::serve_feed::{
     CodeFeedRequest, FeedConfig, FeedLimits, Feeds, GithubFeedRequest, Started,
 };
@@ -366,17 +367,28 @@ async fn route(
     mcp: StreamableHttpService<EgregoreMcpServer, NeverSessionManager>,
     feeds: Arc<Feeds>,
     data: Arc<DataFeeds>,
+    newcomer: Arc<Newcomer>,
 ) -> Result<Response<ServeBody>, Infallible> {
     let presented = presented_token(request.headers());
     let gate = gate(request.uri().path(), presented, &token);
     // A served call that runs past a second holds the Sprite until it
     // answers. The token check comes first, so a probe holds nothing.
-    let _busy = matches!(gate, Gate::Mcp | Gate::Feed | Gate::Data(_)).then(sprite_task::soon);
+    let has_token = matches!(gate, Gate::Mcp | Gate::Feed | Gate::Data(_));
+    let _busy = has_token.then(sprite_task::soon);
+    if has_token {
+        newcomer.admit();
+    }
     match gate {
-        Gate::Health => Ok(json_response(
-            StatusCode::OK,
-            &serde_json::json!({ "ok": true }),
-        )),
+        Gate::Health => {
+            let mut answer = json_response(StatusCode::OK, &serde_json::json!({ "ok": true }));
+            if newcomer.is_waiting() {
+                // The connection ends soon, perhaps just when the next probe
+                // comes in on it. So a probe takes a new one each time.
+                let close = header::HeaderValue::from_static("close");
+                answer.headers_mut().insert(header::CONNECTION, close);
+            }
+            Ok(answer)
+        }
         Gate::NotFound => Ok(error_response(StatusCode::NOT_FOUND, "not_found")),
         Gate::Unauthorized => Ok(error_response(StatusCode::UNAUTHORIZED, "unauthorized")),
         Gate::Mcp => Ok(mcp.handle(request).await),
@@ -392,6 +404,20 @@ const DRAIN: Duration = Duration::from_secs(5);
 /// How long the threads of a tool or feed call may hold up the exit after
 /// the drain.
 const EXIT_GRACE: Duration = Duration::from_secs(1);
+
+/// How long `eg serve` waits after it could not take a connection, such as
+/// when the process has no open files left.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
+
+/// Whether `error` is about one caller that went away, and not about this
+/// process.
+fn is_lost_caller(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{ConnectionAborted, ConnectionRefused, ConnectionReset};
+    matches!(
+        error.kind(),
+        ConnectionAborted | ConnectionRefused | ConnectionReset
+    )
+}
 
 /// Runs `eg serve` until the process is stopped.
 ///
@@ -471,6 +497,8 @@ async fn serve(
     // `closed` ends when the last one drops. `stop` tells each to finish.
     let (open, mut closed) = tokio::sync::mpsc::channel::<()>(1);
     let (stop, stopped) = tokio::sync::watch::channel(false);
+    let door = Arc::new(Door::default());
+    let mut refusing = false;
     let reason = loop {
         let accepted = tokio::select! {
             reason = signals.next() => break reason,
@@ -478,11 +506,23 @@ async fn serve(
         };
         let (stream, _peer) = match accepted {
             Ok(pair) => pair,
+            Err(error) if is_lost_caller(&error) => continue,
             Err(error) => {
-                eprintln!("eg serve: accept failed: {error}");
-                continue;
+                // The next try fails the same way until something ends, so it
+                // waits, and says so once.
+                if !refusing {
+                    eprintln!("eg serve: accept failed: {error}");
+                }
+                refusing = true;
+                tokio::select! {
+                    reason = signals.next() => break reason,
+                    () = tokio::time::sleep(ACCEPT_PAUSE) => continue,
+                }
             }
         };
+        refusing = false;
+        let (newcomer, stay) = door.arrive();
+        let newcomer = Arc::new(newcomer);
         let token = Arc::clone(&token);
         let mcp = mcp.clone();
         let feeds = Arc::clone(&feeds);
@@ -498,6 +538,7 @@ async fn serve(
                     mcp.clone(),
                     Arc::clone(&feeds),
                     Arc::clone(&data),
+                    Arc::clone(&newcomer),
                 )
             });
             let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
@@ -505,6 +546,7 @@ async fn serve(
             tokio::pin!(connection);
             let served = tokio::select! {
                 served = connection.as_mut() => served,
+                () = stay.over() => return,
                 // The one change is the stop. A dropped sender is one too.
                 _ = stopped.changed() => {
                     connection.as_mut().graceful_shutdown();
