@@ -80,6 +80,13 @@ const GIT_RETRY_PAUSE: Duration = Duration::from_secs(2);
 /// a feed share one Sprite. Past its memory the whole container dies, so a feed must fail first.
 const HOST_MEMORY_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
 
+/// How often a run that is over its limit looks again.
+const RELEASE_POLL: Duration = Duration::from_millis(250);
+/// The allocator gives freed memory back over about 10 s (ADR 0022). A run
+/// waits this long for it, and less when nothing comes back.
+const RELEASE_MOST: Duration = Duration::from_secs(15);
+const RELEASE_QUIET: Duration = Duration::from_secs(3);
+
 /// What one feed run may spend (issue #533).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FeedLimits {
@@ -898,7 +905,7 @@ fn feed_engine(
         .engine
         .code(clone, &request.repo, newest, |_| {
             written += 1;
-            starved = engine_memory(limits);
+            starved = too_much_memory(limits);
             starved.is_none()
                 && history.started.elapsed() < limits.timeout
                 && most_commits.is_none_or(|most| written < most)
@@ -908,7 +915,7 @@ fn feed_engine(
     // The replay asks before each further commit, so not after the last one. A
     // run that wrote nothing has no commit to blame, and does not fail.
     if starved.is_none() && new > 0 {
-        starved = engine_memory(limits);
+        starved = too_much_memory(limits);
     }
     if let Some(failure) = starved {
         return Err(failure);
@@ -940,8 +947,48 @@ fn feed_engine(
     })
 }
 
-/// The failure of a run that has too little memory to go on.
-fn engine_memory(limits: &FeedLimits) -> Option<FeedFailure> {
+/// The failure of a run that has too little memory to go on. Freed memory that
+/// the allocator still has is no reason to stop, so this waits for it to go.
+fn too_much_memory(limits: &FeedLimits) -> Option<FeedFailure> {
+    let polls = |time: Duration| time.as_millis() / RELEASE_POLL.as_millis();
+    after_release(
+        || engine_memory(limits),
+        || std::thread::sleep(RELEASE_POLL),
+        polls(RELEASE_QUIET),
+        polls(RELEASE_MOST),
+    )
+}
+
+/// Asks `look` again while the memory in use falls. `look` answers the bytes
+/// in use and the failure, or `None` when there is enough memory. Gives up
+/// after `quiet` looks that find no less memory in use, or after `most` looks.
+fn after_release<F>(
+    mut look: impl FnMut() -> Option<(u64, F)>,
+    mut pause: impl FnMut(),
+    quiet: u128,
+    most: u128,
+) -> Option<F> {
+    let (mut least, mut failure) = look()?;
+    let mut same = 0;
+    for _ in 0..most {
+        if same >= quiet {
+            break;
+        }
+        pause();
+        let used;
+        (used, failure) = look()?;
+        if used < least {
+            least = used;
+            same = 0;
+        } else {
+            same += 1;
+        }
+    }
+    Some(failure)
+}
+
+/// The bytes that this process holds, and the failure, when that is too much.
+fn engine_memory(limits: &FeedLimits) -> Option<(u64, FeedFailure)> {
     const MIB: u64 = 1024 * 1024;
     let used = resident_bytes(std::process::id())?;
     let message = if used > limits.max_rss_bytes {
@@ -954,10 +1001,11 @@ fn engine_memory(limits: &FeedLimits) -> Option<FeedFailure> {
         let left = starved_host(used, available_bytes())?;
         format!("the host has {} MiB of memory left", left / MIB)
     };
-    Some(FeedFailure {
+    let failure = FeedFailure {
         code: FEED_MEMORY_EXCEEDED,
         message: format!("{message}; the next run goes on after the last commit"),
-    })
+    };
+    Some((used, failure))
 }
 
 /// One GitHub feed run. Answers an empty head and the records sent.
@@ -1184,6 +1232,31 @@ mod tests {
         assert_eq!(starved_host(200 * MIB, Some(300 * MIB)), None);
         assert_eq!(starved_host(3000 * MIB, Some(600 * MIB)), None);
         assert_eq!(starved_host(3000 * MIB, None), None);
+    }
+
+    /// What a run sees when it looks at the memory again and again, with a
+    /// limit of 100. The answer is the last look, and how many there were.
+    fn looks(used: &[u64]) -> (Option<u64>, usize) {
+        let mut seen = 0;
+        let look = || {
+            let used = used[seen.min(used.len() - 1)];
+            seen += 1;
+            (used > 100).then_some((used, used))
+        };
+        let failure = after_release(look, || {}, 3, 10);
+        (failure, seen)
+    }
+
+    /// A run that ended has dropped the code that it read. The allocator still
+    /// has that memory for some seconds, and the run must not fail for it.
+    #[test]
+    fn freed_memory_is_no_reason_to_fail() {
+        assert_eq!(looks(&[90]), (None, 1), "no wait below the limit");
+        assert_eq!(looks(&[150, 150, 140, 120, 99]), (None, 5));
+        assert_eq!(looks(&[150]), (Some(150), 4), "nothing comes back");
+        assert_eq!(looks(&[150, 140, 145]), (Some(145), 5));
+        let slow: Vec<u64> = (0..50).map(|n| 1_000 - n).collect();
+        assert_eq!(looks(&slow), (Some(990), 11), "it waits only so long");
     }
 
     #[test]

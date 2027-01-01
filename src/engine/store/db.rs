@@ -5,6 +5,7 @@ mod plan;
 pub mod question;
 pub mod read;
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
@@ -408,6 +409,37 @@ impl Store {
             .transpose()
     }
 
+    /// Whether each of these edges is there now, with exactly these properties.
+    /// It is fast when the edges of one source come together.
+    ///
+    /// # Errors
+    ///
+    /// When the store is damaged.
+    pub fn has_links<'a>(
+        &self,
+        links: impl IntoIterator<Item = (&'a EdgeRef, &'a Properties)>,
+    ) -> Result<bool, StoreError> {
+        let mut of: Option<(&NodeRef, EdgeLabel)> = None;
+        let mut out = HashMap::new();
+        for (edge, wanted) in links {
+            if of != Some((&edge.source, edge.label)) {
+                of = Some((&edge.source, edge.label));
+                out = match self.id(&edge.source)? {
+                    Some(source) => self.edges_out(source, edge.label)?,
+                    None => return Ok(false),
+                };
+            }
+            let id = self.id(&edge.target)?.and_then(|target| out.get(&target));
+            let Some(id) = id else {
+                return Ok(false);
+            };
+            if !plan::equal(wanted, &self.db.get_edge(*id)?.properties, 0) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// The properties of an edge as it was at a moment, by what the store
     /// knows now.
     ///
@@ -588,8 +620,8 @@ impl Store {
         &self,
         source: NodeId,
         label: EdgeLabel,
-    ) -> Result<std::collections::HashMap<NodeId, EdgeId>, StoreError> {
-        let mut edges = std::collections::HashMap::new();
+    ) -> Result<HashMap<NodeId, EdgeId>, StoreError> {
+        let mut edges = HashMap::new();
         for id in self.db.get_outgoing_edges_with_label(source, label.name()) {
             if edges.insert(self.db.get_edge_target(id)?, id).is_some() {
                 return Err(StoreError::Damaged {

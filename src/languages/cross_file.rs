@@ -58,6 +58,7 @@ use crate::languages::rust::{ImportBindingReader, is_impl_target_kind};
 mod callee_owner;
 pub mod incremental;
 pub mod meanings;
+mod packed_calls;
 mod same_file;
 
 pub use same_file::SameFileCallResolutions;
@@ -717,6 +718,10 @@ pub struct FileFacts {
     /// file can carry gates without exporting resolution facts).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_cfg_gates: Vec<String>,
+    /// The calls after [`FileFacts::pack`], which takes them out of
+    /// [`FileFacts::call_sites`].
+    #[serde(skip)]
+    packed_calls: packed_calls::PackedCalls,
 }
 
 impl FileFacts {
@@ -862,6 +867,7 @@ impl FileFacts {
         self.definitions.is_empty()
             && self.block_local_definitions.is_empty()
             && self.call_sites.is_empty()
+            && self.packed_calls.is_empty()
             && self.construct_sites.is_empty()
             && self.route_registration_sites.is_empty()
             && self.out_of_line_mods.is_empty()
@@ -872,6 +878,67 @@ impl FileFacts {
             && self.impl_trait_relations.is_empty()
             && self.macro_definitions.is_empty()
             && self.macro_invocations.is_empty()
+    }
+
+    /// A copy with only the facts that [`cross_file_implements_records`] reads.
+    fn for_implements(&self) -> Self {
+        Self {
+            impl_targets: self.impl_targets.clone(),
+            pending_impls: self.pending_impls.clone(),
+            use_trait_imports: self.use_trait_imports.clone(),
+            ..Self::default()
+        }
+    }
+
+    /// Makes the facts small, for a caller that keeps those of a whole tree.
+    ///
+    /// The calls go to a packed form, and [`Self::calls`] gives them back. So
+    /// this is for facts that only the passes over a tree still read: the
+    /// passes over one file, such as [`Self::never_linked`], come before it. A
+    /// list that grew by doubling can hold twice what it needs, so the other
+    /// lists give that room back.
+    pub fn pack(&mut self) {
+        if let Ok(packed) = packed_calls::PackedCalls::new(&self.call_sites)
+            && self.packed_calls.is_empty()
+        {
+            self.packed_calls = packed;
+            self.call_sites = Vec::new();
+        }
+        self.definitions.shrink_to_fit();
+        self.block_local_definitions.shrink_to_fit();
+        self.construct_sites.shrink_to_fit();
+        self.route_registration_sites.shrink_to_fit();
+        self.out_of_line_mods.shrink_to_fit();
+        self.impl_targets.shrink_to_fit();
+        self.pending_impls.shrink_to_fit();
+        self.use_trait_imports.shrink_to_fit();
+        self.module_imports.shrink_to_fit();
+        self.impl_trait_relations.shrink_to_fit();
+        self.macro_definitions.shrink_to_fit();
+        self.macro_invocations.shrink_to_fit();
+        self.file_cfg_gates.shrink_to_fit();
+    }
+
+    /// The calls in the file, packed or not.
+    fn calls(&self) -> impl Iterator<Item = Cow<'_, CallSiteFact>> {
+        let plain = self.call_sites.iter().map(Cow::Borrowed);
+        plain.chain(self.packed_calls.iter().map(Cow::Owned))
+    }
+
+    fn set_crate_root(&mut self, root: &str) {
+        for target in &mut self.impl_targets {
+            root.clone_into(&mut target.crate_root);
+        }
+        for pending in &mut self.pending_impls {
+            root.clone_into(&mut pending.crate_root);
+        }
+        // The IMPLEMENTS-gated self-dispatch join (issue #414) keys
+        // `impl_trait_relations` by `crate_root`, so a helper's relations
+        // move with the rest of its facts: otherwise the CALLS pass would
+        // look them up under the entry root and miss (issue #475).
+        for relation in &mut self.impl_trait_relations {
+            root.clone_into(&mut relation.crate_root);
+        }
     }
 
     /// Whether every fact that carries a `crate_root` partition key already
@@ -1114,6 +1181,50 @@ impl GroupEntry {
     }
 }
 
+/// What the import pass reads of a file, module or import. A caller that
+/// keeps no records of a tree can give this without making them.
+#[derive(Debug, Clone, Copy)]
+pub struct ImportNode<'a> {
+    /// The record ID.
+    pub id: &'a str,
+    /// What it is. The pass reads files, modules and imports.
+    pub kind: NodeKind,
+    /// The repo-relative path of the file that has it.
+    pub path: &'a str,
+    /// The name of a module, or the text of an import.
+    pub name: Option<&'a str>,
+    /// The language tag of the file.
+    pub language: Option<&'a str>,
+    /// Whether it is test code.
+    pub role: Option<SymbolRole>,
+}
+
+impl<'a> ImportNode<'a> {
+    /// `None` for a record that is no node or has no path.
+    fn of(record: &'a GraphRecord) -> Option<Self> {
+        let GraphRecord::Node {
+            id,
+            kind,
+            repo_relative_path: Some(path),
+            name,
+            language,
+            role,
+            ..
+        } = record
+        else {
+            return None;
+        };
+        Some(Self {
+            id,
+            kind: *kind,
+            path,
+            name: name.as_deref(),
+            language: language.as_deref(),
+            role: *role,
+        })
+    }
+}
+
 impl ImportTargetIndex {
     /// Claims `name` for `group`, dropping it as ambiguous when another group
     /// already claimed it.
@@ -1140,7 +1251,7 @@ impl ImportTargetIndex {
 
     fn build(
         repository_id: &str,
-        records: &[GraphRecord],
+        nodes: &[ImportNode<'_>],
         facts_by_file: &BTreeMap<String, FileFacts>,
         attribution: &CrateAttributionIndex,
     ) -> Self {
@@ -1149,25 +1260,20 @@ impl ImportTargetIndex {
         let mut inline_modules: BTreeMap<(String, String), String> = BTreeMap::new();
         let mut ambiguous_modules: std::collections::BTreeSet<(String, String)> =
             std::collections::BTreeSet::new();
-        for record in records {
-            if let GraphRecord::Node {
-                id,
-                kind,
-                repo_relative_path: Some(path),
-                name,
-                language,
-                ..
-            } = record
+        for node in nodes {
+            if !known_paths.contains(node.path) {
+                known_paths.insert(node.path.to_owned());
+            }
+            if node.kind == NodeKind::Module
+                && node.language == Some("rust")
+                && let Some(module_name) = node.name
             {
-                known_paths.insert(path.clone());
-                if *kind == NodeKind::Module
-                    && language.as_deref() == Some("rust")
-                    && let Some(module_name) = name
+                let key = (node.path.to_owned(), module_name.to_owned());
+                if inline_modules
+                    .insert(key.clone(), node.id.to_owned())
+                    .is_some()
                 {
-                    let key = (path.clone(), module_name.clone());
-                    if inline_modules.insert(key.clone(), id.clone()).is_some() {
-                        ambiguous_modules.insert(key);
-                    }
+                    ambiguous_modules.insert(key);
                 }
             }
         }
@@ -1496,7 +1602,26 @@ pub fn cross_file_import_target_edges_for(
     attribution: &CrateAttributionIndex,
     test_files: &BTreeSet<String>,
 ) -> Vec<GraphRecord> {
-    let index = ImportTargetIndex::build(repository_id, records, facts_by_file, attribution);
+    let nodes: Vec<ImportNode<'_>> = records.iter().filter_map(ImportNode::of).collect();
+    import_target_edges_of(
+        repository_id,
+        &nodes,
+        facts_by_file,
+        attribution,
+        test_files,
+    )
+}
+
+/// [`cross_file_import_target_edges_for`] without the records.
+#[must_use]
+pub fn import_target_edges_of(
+    repository_id: &str,
+    nodes: &[ImportNode<'_>],
+    facts_by_file: &BTreeMap<String, FileFacts>,
+    attribution: &CrateAttributionIndex,
+    test_files: &BTreeSet<String>,
+) -> Vec<GraphRecord> {
+    let index = ImportTargetIndex::build(repository_id, nodes, facts_by_file, attribution);
     // Edge id → (importer, target id, record), deduplicating the repeat-import
     // case (`use crate::a::X; use crate::a::Y;` in one file mints one edge).
     let mut edges: BTreeMap<String, (&str, String, GraphRecord)> = BTreeMap::new();
@@ -1506,22 +1631,14 @@ pub fn cross_file_import_target_edges_for(
     // path, or a declaration it cannot read.
     let mut undecided_production: BTreeSet<&str> = BTreeSet::new();
     let mut reader = ImportBindingReader::new();
-    for record in records {
-        let GraphRecord::Node {
-            kind: NodeKind::Import,
-            name: Some(raw_name),
-            repo_relative_path: Some(importer_path),
-            language,
-            role,
-            ..
-        } = record
+    for node in nodes {
+        let importer_path = node.path;
+        let (NodeKind::Import, Some("rust"), Some(raw_name)) =
+            (node.kind, node.language, node.name)
         else {
             continue;
         };
-        if language.as_deref() != Some("rust") {
-            continue;
-        }
-        let scope = if *role == Some(SymbolRole::Test) || test_files.contains(importer_path) {
+        let scope = if node.role == Some(SymbolRole::Test) || test_files.contains(importer_path) {
             ImportScope::Test
         } else {
             ImportScope::Production
@@ -1539,7 +1656,7 @@ pub fn cross_file_import_target_edges_for(
                 .as_mut()
                 .and_then(|reader| reader.leaf_paths(raw_name))
         } else {
-            Some(vec![raw_name.clone()])
+            Some(vec![raw_name.to_owned()])
         };
         if paths.is_none() && scope == ImportScope::Production {
             undecided_production.insert(importer_path);
@@ -2329,13 +2446,17 @@ fn multi_includer_aux_helper_roots(
 /// kept, so the phantom partition resolves exactly as before (status quo, never
 /// worse). Only the `crate_root` partition key changes; qualified names, module
 /// paths, and imports are untouched — a pure re-partition, deterministic and
-/// byte-identical across runs.
+/// byte-identical across runs. The copy has only the facts that the
+/// `IMPLEMENTS` pass reads: the calls are most of the memory.
 #[must_use]
 fn duplicate_multi_includer_helpers(
     facts_by_file: &BTreeMap<String, FileFacts>,
     multi: &BTreeMap<String, Vec<String>>,
 ) -> BTreeMap<String, FileFacts> {
-    let mut out = facts_by_file.clone();
+    let mut out: BTreeMap<String, FileFacts> = facts_by_file
+        .iter()
+        .map(|(path, facts)| (path.clone(), facts.for_implements()))
+        .collect();
     for (path, roots) in multi {
         let Some(facts) = out.get_mut(path) else {
             continue;
@@ -2388,22 +2509,30 @@ fn apply_crate_root_remap<'facts>(
     let mut out = facts_by_file.clone();
     for (path, new_root) in remap {
         if let Some(facts) = out.get_mut(path) {
-            for target in &mut facts.impl_targets {
-                target.crate_root.clone_from(new_root);
-            }
-            for pending in &mut facts.pending_impls {
-                pending.crate_root.clone_from(new_root);
-            }
-            // The IMPLEMENTS-gated self-dispatch join (issue #414) keys
-            // `impl_trait_relations` by `crate_root`, so a helper's relations
-            // move with the rest of its facts: otherwise the CALLS pass would
-            // look them up under the entry root and miss (issue #475).
-            for relation in &mut facts.impl_trait_relations {
-                relation.crate_root.clone_from(new_root);
-            }
+            facts.set_crate_root(new_root);
         }
     }
     Cow::Owned(out)
+}
+
+/// Gives each file the crate root that its facts have in this tree, in place.
+///
+/// The passes over a tree do the same on a copy of all its facts
+/// ([`apply_crate_root_remap`]), unless the facts have those roots already. A
+/// caller that keeps the facts of a tree calls this first and saves the copy.
+/// The next tree can need other roots, so call it again for each one.
+pub fn settle_crate_roots(facts_by_file: &mut BTreeMap<String, FileFacts>) {
+    // It reads the module declarations only, and no crate root.
+    let remap = reassign_aux_helper_crate_roots(facts_by_file);
+    for (path, facts) in facts_by_file {
+        let root = remap.get(path).map_or_else(
+            || Cow::Owned(crate_root_id(path)),
+            |root| Cow::Borrowed(root.as_str()),
+        );
+        if !facts.crate_roots_are(&root) {
+            facts.set_crate_root(&root);
+        }
+    }
 }
 
 /// The directory whose files are the declaring file's child modules:
@@ -2715,7 +2844,8 @@ fn walk_file_calls(
         .iter()
         .map(|definition| (definition.id.as_str(), definition))
         .collect();
-    for call in &facts.call_sites {
+    for call in facts.calls() {
+        let call = &*call;
         let Some(simple_name) = call.callee_segments.last() else {
             continue;
         };
