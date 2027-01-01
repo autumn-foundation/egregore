@@ -25,6 +25,16 @@ impl NodeRef {
             key: key.into(),
         }
     }
+
+    /// The node that a tool names `<Label>:<key>`. `None` for another text,
+    /// such as the path `Symbol::new`.
+    #[must_use]
+    pub fn from_tool(id: &str) -> Option<Self> {
+        let (label, key) = id.split_once(':')?;
+        let is_key = !key.is_empty() && !key.starts_with(':');
+        let label = NodeLabel::from_name(label).filter(|_| is_key)?;
+        Some(Self::new(label, key))
+    }
 }
 
 impl fmt::Display for NodeRef {

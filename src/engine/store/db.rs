@@ -33,6 +33,14 @@ const LAYOUT_FILE: &str = "egregore-store";
 const LAYOUT_DRAFT: &str = "egregore-store.new";
 const LAYOUT: &str = "layout 1";
 
+/// A store with this file has a small log. A store from before it keeps the log that it has.
+const SMALL_LOG_FILE: &str = "egregore-small-log";
+/// The size of one file of a small log. The database deletes whole files only, and each query
+/// copies and reads the log. Its default is 64 MB.
+const LOG_FILE_BYTES: usize = 4 * 1024 * 1024;
+/// The full files of a small log that stay though a save has all of them. The default is 2.
+const LOG_FILES_KEPT: usize = 1;
+
 /// The most writes that `AletheiaDB` takes in one transaction. It has no
 /// setting for it.
 const MOST_WRITES: usize = 50_000;
@@ -191,6 +199,10 @@ impl Store {
         claim(dir)?;
         let mut config = durable_config_for_data_dir(dir);
         config.persistence.persist_on_shutdown = save_on_close;
+        if dir.join(SMALL_LOG_FILE).is_file() {
+            config.wal.segment_size = LOG_FILE_BYTES;
+            config.wal.segments_to_retain = LOG_FILES_KEPT;
+        }
         // A save writes what changed and not the whole store.
         config.persistence.incremental_saves = true;
         // Old versions are on disk, and the current ones in memory.
@@ -621,6 +633,9 @@ fn claim(dir: &Path) -> Result<(), StoreError> {
             return Err(StoreError::NotAStore(dir.to_path_buf()));
         }
     }
+    // Before the layout: a start that stops between the two goes on as a new store.
+    let small = dir.join(SMALL_LOG_FILE);
+    fs::write(&small, "").map_err(io(&small))?;
     let draft = dir.join(LAYOUT_DRAFT);
     fs::write(&draft, format!("{LAYOUT}\n")).map_err(io(&draft))?;
     fs::rename(&draft, &file).map_err(io(&file))
@@ -629,9 +644,14 @@ fn claim(dir: &Path) -> Result<(), StoreError> {
 /// Whether a store that nobody wrote to yet can have this file: the draft of a
 /// start that stopped half way, or what says that the store is encrypted.
 fn is_of_a_start(name: &OsStr) -> bool {
-    [LAYOUT_DRAFT, AUTHORITY_FILE, STORE_MARKER_FILE]
-        .iter()
-        .any(|file| name == *file)
+    [
+        LAYOUT_DRAFT,
+        SMALL_LOG_FILE,
+        AUTHORITY_FILE,
+        STORE_MARKER_FILE,
+    ]
+    .iter()
+    .any(|file| name == *file)
 }
 
 fn damaged(node: &NodeRef, reason: &'static str) -> StoreError {

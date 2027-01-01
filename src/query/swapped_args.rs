@@ -211,7 +211,8 @@ pub struct SwappedArgsCoverage {
     pub explained_swap_count: usize,
     /// Rows left out because the call is in test code.
     pub test_row_count: usize,
-    /// Calls by a name the graph resolved, though not for this very call.
+    /// Calls by a name the graph resolved, though not for this very call, and
+    /// calls of a function whose stored signature is missing or does not parse.
     pub unproven_call_count: usize,
     /// Calls that the graph links to several candidates and that were not read.
     pub ambiguous_call_count: usize,
@@ -423,6 +424,7 @@ impl<'a> Binding<'a> {
 /// What the lane reads.
 struct Lane<'a> {
     functions: Functions<'a>,
+    /// Only the signatures that could be read: a function may have none here.
     signatures: BTreeMap<&'a str, Signature>,
     include_ambiguous: bool,
     /// The one function whose calls are asked for.
@@ -514,6 +516,13 @@ impl<'a> Lane<'a> {
     fn guess(&self, call: &WrittenCall, candidates: &[CallEdge<'a>]) -> Binding<'a> {
         if !self.include_ambiguous {
             return Binding::Ambiguous;
+        }
+        // A candidate that cannot be read may take the call in another order.
+        if candidates
+            .iter()
+            .any(|edge| !self.signatures.contains_key(edge.target))
+        {
+            return Binding::Unproven;
         }
         let mut fitting = candidates.iter().filter_map(|edge| {
             let signature = self.signatures.get(edge.target)?;
@@ -749,7 +758,10 @@ impl<'a> Reader<'_, 'a> {
         if self.lane.callee.is_some_and(|it| it != target) {
             return;
         }
-        let signature = &self.lane.signatures[target];
+        let Some(signature) = self.lane.signatures.get(target) else {
+            self.coverage.unproven_call_count += 1;
+            return;
+        };
         let Some(mut judged) = judge(body, at, siblings, signature) else {
             return;
         };

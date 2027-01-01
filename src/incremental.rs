@@ -216,6 +216,9 @@
 /// (issue #871), a renamed import leads to what it names (issue #873), and a
 /// type alias carries the type that it stands for (issue #885). A cache written
 /// before would keep the missing and wrong edges; caches must rebuild.
+/// 57 -> 58: crate attribution has the path of a file in the crates of renamed
+/// targets (issue #872). It is not cached, but a store must know the files that
+/// an older `eg` read without it.
 /// 58 -> 59: a method in an `impl` for an alias of a reference is not a method of
 /// the type behind it (issue #918). A cache written before would keep the wrong
 /// edges; caches must rebuild.

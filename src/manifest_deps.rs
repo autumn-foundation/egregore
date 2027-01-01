@@ -25,6 +25,7 @@ use std::{
 };
 
 use crate::{
+    cargo_targets::{CargoTarget, declared_targets},
     crate_attribution::{ManifestPackageFact, ManifestParseOutcome},
     error::Result,
     fs::discover_cargo_manifests,
@@ -598,6 +599,8 @@ pub struct ManifestDependencies {
     /// the declared name is empty/whitespace-only (Cargo-invalid, PR #314
     /// review) — such names never attribute declarations.
     pub package_name: Option<String>,
+    /// The targets that a named package has and Cargo does not find by itself.
+    pub targets: Vec<CargoTarget>,
     /// Which of the three loadable/unloadable forms this manifest takes.
     ///
     /// Crate attribution (issue #117) needs more than `package_name`: that field
@@ -758,6 +761,10 @@ pub fn parse_manifest_dependencies(
         .filter(|name| package_name_is_valid(name))
         .map(str::to_owned);
 
+    let targets = package_name
+        .as_deref()
+        .map_or_else(Vec::new, |package| declared_targets(&doc, package));
+
     let mut declarations = Vec::new();
     let mut uninterpretable = validation_only_dependency_tables_are_uninterpretable(&doc);
     for kind in DEPENDENCY_KINDS {
@@ -827,6 +834,7 @@ pub fn parse_manifest_dependencies(
     };
     Ok(ManifestDependencies {
         package_name,
+        targets,
         shape,
         declarations,
         uninterpretable,
@@ -1534,7 +1542,10 @@ pub fn scan_manifest_package_facts(repo_root: &Path) -> Result<Vec<ManifestPacka
 pub fn manifest_package_outcome(manifest_text: &str) -> ManifestParseOutcome {
     match parse_manifest_dependencies(manifest_text) {
         Ok(parsed) => match (parsed.shape, parsed.package_name) {
-            (ManifestShape::Package, Some(name)) => ManifestParseOutcome::Package { name },
+            (ManifestShape::Package, Some(name)) => ManifestParseOutcome::Package {
+                name,
+                targets: parsed.targets,
+            },
             (ManifestShape::Package, None) => ManifestParseOutcome::UnnamedPackage,
             (ManifestShape::VirtualRoot, _) => ManifestParseOutcome::Virtual,
             (ManifestShape::Unusable, _) => ManifestParseOutcome::UnusableManifest,

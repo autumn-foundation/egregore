@@ -127,7 +127,8 @@ frame text, never an invented symbol; `path_only` targets the `File` node.
 Frames into stdlib/deps are classified `external` in a per-signature tally and
 mint no edge. A frame without `file:line` (a release build, #839) binds only to
 the symbol with its whole path in the crate it names, so `app::store::load` never
-binds to another `load`; a crate that no package here has is `unresolved`. `eg serve
+binds to another `load`; a crate that no package here has is `unresolved`. The
+crate has the name that `[lib]`, `[[bin]]` or another target gives it (#872). `eg serve
 --engine` uses the same rules. Accepts `--data-dir` and `--at`/`--as-of` (mutually exclusive).
 The output ingests into the `scan-history` store it was resolved in (#766): the
 edge has no commit, and the store links it to the newest version of the target.
@@ -812,7 +813,8 @@ path-bearing code-graph node (`File`, `Module`, `Symbol`, `Import`, `Diagnostic`
 `PanicRiskSite`, `DebtMarker`, `UnsafeSite`, `DependencyDeclaration`, `LintSuppression`, `Change`) carries an
 additive optional `crate_attribution`: the owning package NAME plus the
 repo-relative path of the owning `Cargo.toml`, or a closed-set reason no package
-owns it. Before this the graph was a flat pool of files — every fact had a
+owns it. `crate_paths` adds the path of the file in each crate when a target is
+renamed or moved (#872). Before this the graph was a flat pool of files — every fact had a
 `repo_relative_path` but nothing named the package — so an agent in a workspace
 monorepo fell back to path-prefix guessing (#83), which conflates a directory
 with a package and cannot name it. The rule is NEAREST ENCLOSING MANIFEST: the
@@ -1795,11 +1797,11 @@ source/transcript/command/patch text), deterministic and byte-identical across r
 path proves a live evidence-edge chain connects two records; it is NOT proof the cited code
 still matches current source. See `docs/cli/evidence-path.md`.
 
-Transport parity (#550): the walk reads edges, so every write stores each inline evidence
-link's `OBSERVES`/`VALIDATED_BY`/… edge. An observation written with
+Transport parity (#550, #907): the walk reads edges, so every read of a store gives each
+inline evidence link's `OBSERVES`/`VALIDATED_BY`/… edge. An observation written with
 `eg write observation --out` and `eg ingest` stores the same
 graph as the same observation recorded through MCP `record_observation`, and
-`evidence-path` answers `ok` on both. See "Inline evidence links become traversal edges" in
+`evidence-path` answers `ok` on both. See "Evidence links become edges" in
 `docs/cli/ingest.md`.
 
 ### `eg query file` (#158)
@@ -2407,7 +2409,8 @@ with the other's parameter than with its own. `strength` is `exact`, `partial` o
 single letters match). Types are compared as written, without lifetimes. A call is bound to a function
 by its `resolved` `CALLS` edge: when `call_site_spans` has as many places for a name as the body has
 calls, they pair up in source order and the row has a `call_span`; otherwise the written path must
-name the function, or the call is counted in `unproven_call_count`. Swaps that the code explains
+name the function, or the call is counted in `unproven_call_count`. A call whose callee, or one of its
+candidates, has no readable stored signature is never judged (#897). Swaps that the code explains
 (`both_orders`, `reversing_closure`, `named_reversal`) are counted in `explained_swap_count` unless
 `--include-explained`. `--callee <FUNCTION>` lists every bound call of one function as `swapped`,
 `unclear` or `in_order`. `--include-ambiguous` reads calls whose candidates all take the same

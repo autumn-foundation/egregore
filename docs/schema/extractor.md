@@ -14,7 +14,7 @@ only what the resolver needs. So no graph of the repository is ever in memory.
 | `Module` | `Symbol` with `kind: "module"` |
 | The span of a symbol | `File.lines`, packed |
 | `PanicRiskSite`, `UnsafeSite`, `LintSuppression`, `DebtMarker`, and the `Diagnostic` of a syntax error | `File.marks`, packed |
-| Crate attribution | `File.package` and `manifest`, or `no_package` with the reason |
+| Crate attribution | `File.package` and `manifest`, or `no_package` with the reason. `File.crate_paths`, one in each line, when a target is renamed |
 | `CALLS`, resolved | `CALLS` with `sites` |
 | `CALLS`, matched by text only | `CALLS` with no `sites`. Python, TypeScript and Go have only these |
 | `CALLS`, ambiguous | `MAY_CALL` to a `Candidates` node |

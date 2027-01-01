@@ -90,6 +90,25 @@ A claim that a tool of `eg serve` or `eg mcp` wrote names its target by the key 
 (`codegraph:v1:<key><key>`). `src/engine/records/reports.rs` gives it the record ID of the target when it
 reads the claim, so it joins as a claim of `eg ingest` does.
 
+## The IDs of the tools
+
+The MCP tools name a record `<Label>:<key>`, such as `Observation:971a9620...`. Every command
+with a `--data-dir` takes this form wherever it takes a record ID, so an ID from an agent works
+in `eg forget`, `eg retire` or `eg query memory` as it is. A lane that gets its store from
+`data_dir` of `egregore.toml` takes it too. `src/cli/tool_ids.rs` asks the store
+for the record ID before the command runs, and the answer shows the record ID.
+
+- An ID that the store does not have stays as it is, and the command says that nothing matches.
+- A forgotten report and deleted code still have their ID.
+- The words of a person (`--reason`, `--text`, `--rationale`, `--decision` and
+  `--edited-rule-text`) stay as they are.
+- A file of `--graph` has no keys of nodes, so there only the record ID works.
+- `eg write` without `--data-dir` keeps the form that it got in `evidence_links`. The lanes give
+  it the record ID when they read the claim from the store, also for claims from before this rule.
+  A claim about a commit keeps `Commit:<key>`, because only that form makes a link to the commit
+  when an export comes back.
+- A name of a store node that stands for no record, such as `Frame:<key>`, names nothing here.
+
 ## Lanes that read a file only
 
 `drift` and `drift-reach` need records that no `eg` command writes. They take `--graph`, and
@@ -296,6 +315,8 @@ row has no `git_commit`: its version is the one before `deleted_in_commit`.
 
 Of the reports ([reports.md](reports.md#the-records-of-a-report)):
 
+- **An evidence link** comes with its edge. A file of `eg write` has only the link in the
+  claim, so `evidence-path` and `blind-spots` do not see it there.
 - **A kind of error** counts over the hours of all of its logs. In a file, its record has
   the numbers of one log.
 - **An agent or a session** that several reports have is that of the latest report. In a

@@ -1294,7 +1294,10 @@ pub fn evidence_link_freshness(records: &[GraphRecord]) -> Vec<FreshnessVerdictE
             // Mark this citation covered by its *resolved* record ID — resolving a
             // triple-only link too, so a materialized record-ID edge for the
             // same citation is recognized as a duplicate and not double-counted.
+            // The ID of an edge has no commit, so an edge without one is the edge
+            // of this link too, when the link names a commit.
             if let Some(key) = index.covered_key(link) {
+                edge_covered.insert((key.0.clone(), key.1.clone(), String::new()));
                 edge_covered.insert(key);
             }
             entries.push(classify_link(

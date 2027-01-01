@@ -9,7 +9,7 @@ use std::rc::Rc;
 use crate::engine::store::pack::Span;
 use crate::engine::store::read::{Entry, EntryId};
 use crate::engine::store::{ValidTime, Value as Stored};
-use crate::log_resolve::definition::{self, Definition, Named, Place, Type};
+use crate::log_resolve::definition::{self, Home, Named};
 use crate::log_resolve::frame_name::FrameName;
 use crate::log_resolve::{SpanOutcome, SpanTarget};
 
@@ -33,8 +33,8 @@ type Moment = (EntryId, String, Option<ValidTime>);
 struct Code {
     /// `None` when it was not there.
     file: Option<String>,
-    /// The crate that it is compiled into, when a manifest says it.
-    krate: Option<String>,
+    /// The crates that it is compiled into, as far as a manifest says it.
+    home: Home,
     symbols: Vec<(Span, String)>,
     /// The content of the same symbols.
     held: Vec<Entry>,
@@ -147,17 +147,14 @@ impl<'v, 's> Places<'v, 's> {
     ) -> Result<Vec<SpanTarget>, ToolError> {
         let mut ids = Vec::new();
         let mut definitions = Vec::new();
-        for (symbol, code, place) in self.last_named(repo, name.function(), moment)? {
-            let other = place
-                .krate
-                .as_deref()
-                .is_some_and(|krate| !name.is_in_crate(krate));
-            if other || !definition::is_code(symbol.stored.text("kind")) {
+        for (symbol, code, owner) in self.last_named(repo, name.function(), moment)? {
+            if !code.home.may_have(name) || !definition::is_code(symbol.stored.text("kind")) {
                 continue;
             }
             let id = id_of(&symbol);
             let around = code.around(&id);
-            if let Some(found) = Definition::of(named(&symbol), &around, place) {
+            let found = code.home.definitions(named(&symbol), &around, &owner);
+            if !found.is_empty() {
                 ids.push(target(&id));
                 definitions.push(found);
             }
@@ -167,10 +164,9 @@ impl<'v, 's> Places<'v, 's> {
         }
         let mut types = Vec::new();
         for last in definition::type_names(name) {
-            for (symbol, _, place) in self.last_named(repo, &last, moment)? {
+            for (symbol, code, owner) in self.last_named(repo, &last, moment)? {
                 if definition::is_type(symbol.stored.text("kind")) {
-                    let path = definition::path_of(named(&symbol).name);
-                    types.push(Type { place, path });
+                    types.extend(code.home.types(named(&symbol).name, &owner));
                 }
             }
         }
@@ -178,13 +174,14 @@ impl<'v, 's> Places<'v, 's> {
         Ok(chosen.into_iter().map(|index| ids[index].clone()).collect())
     }
 
-    /// The Rust symbols whose names end with `last`, with their files.
+    /// The Rust symbols whose names end with `last`, with their files and the
+    /// keys of their repositories.
     fn last_named(
         &self,
         repo: Option<&Entry>,
         last: &str,
         moment: Option<ValidTime>,
-    ) -> Result<Vec<(Entry, Rc<Code>, Place)>, ToolError> {
+    ) -> Result<Vec<(Entry, Rc<Code>, String)>, ToolError> {
         // The store keeps the mark of a raw identifier.
         let mut symbols = Vec::new();
         for name in [last.to_owned(), format!("r#{last}")] {
@@ -205,11 +202,7 @@ impl<'v, 's> Places<'v, 's> {
                 continue;
             };
             let code = self.code(owner, path, moment)?;
-            let place = Place {
-                repo: owner.key().to_owned(),
-                krate: code.krate.clone(),
-            };
-            found.push((symbol, code, place));
+            found.push((symbol, code, owner.key().to_owned()));
         }
         Ok(found)
     }
@@ -229,13 +222,13 @@ impl<'v, 's> Places<'v, 's> {
             let file = self.then(Some(repo), known, moment)?;
             if let Some(file) = file.filter(|_| code.file.is_none()) {
                 code.file = Some(id_of(&file));
-                let package = file
-                    .stored
-                    .text("package")
-                    .zip(file.stored.text("manifest"));
-                code.krate = package.map(|(package, manifest)| {
-                    definition::crate_of(inside(repo, path).unwrap_or(path), package, manifest)
-                });
+                let package = file.stored.text("package");
+                if let Some((package, manifest)) = package.zip(file.stored.text("manifest")) {
+                    let path = inside(repo, path).unwrap_or(path);
+                    let paths = file.stored.text("crate_paths").unwrap_or_default();
+                    let paths: Vec<String> = paths.lines().map(str::to_owned).collect();
+                    code.home = Home::new(path, package, manifest, &paths);
+                }
             }
         }
         if code.file.is_some() {

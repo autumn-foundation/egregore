@@ -6265,7 +6265,7 @@ fn binary_module_path(parts: &[&str]) -> Vec<String> {
     module_path_from_file_parts(parts_after_target)
 }
 
-fn module_path_from_file_parts(parts: &[&str]) -> Vec<String> {
+pub(crate) fn module_path_from_file_parts(parts: &[&str]) -> Vec<String> {
     let mut module_parts = parts.to_vec();
     let Some(last) = module_parts.pop() else {
         return Vec::new();

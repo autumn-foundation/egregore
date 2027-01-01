@@ -7744,6 +7744,7 @@ mod tests {
             manifest,
             crate::crate_attribution::ManifestParseOutcome::Package {
                 name: name.to_owned(),
+                targets: Vec::new(),
             },
         )])
     }
@@ -7925,12 +7926,14 @@ mod tests {
             "crates/a/Cargo.toml",
             crate::crate_attribution::ManifestParseOutcome::Package {
                 name: "foo".to_owned(),
+                targets: Vec::new(),
             },
         )];
         facts.push(crate::crate_attribution::ManifestPackageFact::new(
             "crates/b/Cargo.toml",
             crate::crate_attribution::ManifestParseOutcome::Package {
                 name: "foo".to_owned(),
+                targets: Vec::new(),
             },
         ));
         let attribution = CrateAttributionIndex::from_facts(facts);

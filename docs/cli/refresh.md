@@ -82,7 +82,9 @@ A repository without a remote is known by its first commit, and before that by i
 first commit, each of its records has another ID. The next refresh then moves the repository:
 
 1. It writes the code and the commits under the new identity, as far back as the store had them.
-   It does that also with `--no-history`, because the old commits go.
+   It does that also with `--no-history`, because the old commits go. A store that was filled with
+   `--no-history` gets the commits since the first one that a refresh read, so code that one of
+   them deleted is still found.
 2. Claims and other reports about the code are about the same code in the new one. The logs and
    spans come too.
 3. The old copy is removed. Its code is no longer live, and no name matches twice.
@@ -98,7 +100,7 @@ refresh. A store that has both copies from an earlier `eg` gets one again in the
   repository with the same first commit. Then nothing moves, and a note on stderr names it.
   `eg forget-repo` removes it.
 - When the store has both, and the new one began later in the history, both stay, because nothing
-  adds older commits to a history that is there. The note says how many commits each one has.
+  adds older commits to a history that is there. A note says how many commits only the old one has.
 - When the old one has commits that `HEAD` does not come from, as after an amend or on another
   branch, it stays, because the new one gets only the history of `HEAD`. A note says how many.
 - A changed or removed remote moves nothing.

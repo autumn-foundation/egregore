@@ -724,9 +724,8 @@ fn evidence_producer() -> Producer {
 /// The failure writer uses the request's `observed_at` here instead of the
 /// wall clock: identical failure inputs must re-emit byte-identical records
 /// (the issue #264 idempotency contract), and `observed_at` is the only
-/// deterministic timestamp the request carries. The MCP observation writer
-/// follows the same contract via `mcp_observation_producer`; the CLI
-/// observation writer keeps the wall-clock default.
+/// deterministic timestamp the request carries. The other writers keep the
+/// wall-clock default.
 fn evidence_producer_at(started_at: &str) -> Producer {
     Producer {
         egregore_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -734,6 +733,15 @@ fn evidence_producer_at(started_at: &str) -> Producer {
         producer_kind: ProducerKind::ObservationWriter,
         producer_components: BTreeMap::new(),
         producer_started_at: started_at.to_owned(),
+    }
+}
+
+/// The producer envelope of a claim that an MCP tool writes. Only its
+/// `transport` tells the claim from one of `eg write` (issue #183).
+pub(crate) fn mcp_producer() -> Producer {
+    Producer {
+        producer_components: BTreeMap::from([("transport".to_owned(), "mcp".to_owned())]),
+        ..evidence_producer()
     }
 }
 

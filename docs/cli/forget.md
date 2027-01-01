@@ -30,7 +30,7 @@ eg forget agent_memory:v1:doesnotexist --data-dir .egregore --reason "x"   # not
 
 | Option | Meaning |
 |--------|---------|
-| `<handle>` | Stable record ID of the record to retract. |
+| `<handle>` | Stable record ID of the record to retract, or the ID that an [MCP tool](../schema/lanes.md#the-ids-of-the-tools) gives, such as `Observation:<key>`. |
 | `--data-dir` | The store (default `.egregore`). |
 | `--reason` | Required retraction reason, recorded on the event (redaction policy v1 applies). |
 | `--retracted-by` | Operator handle recorded as the actor (default `operator`). |

@@ -495,6 +495,10 @@ pub fn package(attribution: &CrateAttributionIndex, path: &str) -> Properties {
     );
     let manifest = found.manifest_repo_relative_path;
     properties.extend(manifest.map(|path| ("manifest", Value::from(path))));
+    if !found.crate_paths.is_empty() {
+        let paths = found.crate_paths.join("\n");
+        properties.insert("crate_paths", Value::from(paths));
+    }
     let reason = found.unattributed_reason;
     properties.extend(reason.map(|reason| ("no_package", Value::from(reason.as_str()))));
     properties
