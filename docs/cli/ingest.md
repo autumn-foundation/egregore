@@ -72,9 +72,10 @@ never the text of the report:
 
 ## Evidence links become edges (issue #550)
 
-A report carries its evidence in `evidence_links`. `eg ingest` makes an edge of each one, as
-`record_observation` of [`eg mcp`](mcp.md) does, so both ways to write a claim give the same
-graph. An edge that the file has already is not made twice.
+A report carries its evidence in `evidence_links`. The store keeps each one as a link of the
+report, also for a claim of `record_observation` of [`eg mcp`](mcp.md), so both ways to write a
+claim give the same graph. Each lane and `eg export` read the link as an edge too
+(issue #907). An edge that the file has already is not made twice.
 
 - `as_of_commit` names the commit at which the citation holds. The report is skipped with
   `unresolved_evidence_commit` when the target was not there at that commit. A commit that left
@@ -82,6 +83,8 @@ graph. An edge that the file has already is not made twice.
 - A link without a commit goes to the target of now.
 - Two links that would make one edge and disagree skip their report with
   `conflicting_evidence_links`.
+- A link to code that was deleted gives an edge only where the answer has that code, such as with
+  `--all-history`.
 - A link that names only a path, a span and a commit gets no edge. The lanes that read it find
   its target later.
 

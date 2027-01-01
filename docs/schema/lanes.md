@@ -296,6 +296,8 @@ row has no `git_commit`: its version is the one before `deleted_in_commit`.
 
 Of the reports ([reports.md](reports.md#the-records-of-a-report)):
 
+- **An evidence link** comes with its edge. A file of `eg write` has only the link in the
+  claim, so `evidence-path` and `blind-spots` do not see it there.
 - **A kind of error** counts over the hours of all of its logs. In a file, its record has
   the numbers of one log.
 - **An agent or a session** that several reports have is that of the latest report. In a
