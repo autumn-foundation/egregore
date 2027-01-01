@@ -88,6 +88,17 @@ whole file. If the cited symbol was later removed or renamed and a different liv
 symbol reused the same path/span, the verdict is `unresolved` for the original
 identity rather than a silent re-point at the new occupant.
 
+### The cited span
+
+`cited_handle.span` is where the code was when the note saw it. That can differ from
+where it is now, also for a `current` verdict. It is, in order:
+
+1. the span that the evidence link recorded,
+2. the span at the anchor commit,
+3. the span at the last commit at or before the anchor time. Of commits with the same
+   time, the last on their line counts. A note older than every version gets the
+   oldest span.
+
 ### Liveness in a history graph
 
 A handle is resolved against the **frontier** — the set of **tip commits**
@@ -371,4 +382,5 @@ tombstoned or superseded citation edge is skipped.
 - **Span relocation.** A symbol moved without any content change (e.g. lines
   inserted above it) is **not** treated as drift: the observation about what the
   code does is still accurate, and flagging pure relocations would manufacture
-  false positives. The cited span is reported as recorded.
+  false positives. A citation that recorded a span keeps it. One that names a record
+  ID gets [the span that the note saw](#the-cited-span).

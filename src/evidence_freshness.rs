@@ -723,6 +723,82 @@ impl<'a> FreshnessIndex<'a> {
         seen
     }
 
+    /// The version of a handle that a note saw: the one at its anchor commit, else
+    /// the latest at or before its time. A note older than every version gets the
+    /// oldest, and a note without an anchor the newest. Record order never decides:
+    /// `scan-history` does not write versions in the order of their commits.
+    fn version_seen<'r>(
+        &self,
+        versions: &[&'r GraphRecord],
+        anchor_commit: Option<&str>,
+        anchor_vt: Option<&str>,
+    ) -> Option<&'r GraphRecord> {
+        let at_commit = anchor_commit.and_then(|commit| {
+            let mut all = versions.iter().copied();
+            all.find(|r| version_commit(r) == Some(commit))
+        });
+        if at_commit.is_some() {
+            return at_commit;
+        }
+        let Some(vt) = anchor_vt else {
+            return self.newest(versions);
+        };
+        self.at_or_before(versions, vt).or_else(|| {
+            let oldest = versions
+                .iter()
+                .copied()
+                .min_by(|a, b| by_valid_time(a, b))?;
+            self.break_tie(versions, oldest, std::cmp::Ordering::Less)
+        })
+    }
+
+    /// Latest version whose valid-time is at or before the anchor.
+    fn at_or_before<'r>(
+        &self,
+        versions: &[&'r GraphRecord],
+        anchor_vt: &str,
+    ) -> Option<&'r GraphRecord> {
+        let mut before = versions.to_vec();
+        before.retain(|r| version_valid(r).is_some_and(|vt| !time_after(vt, anchor_vt)));
+        self.newest(&before)
+    }
+
+    fn newest<'r>(&self, versions: &[&'r GraphRecord]) -> Option<&'r GraphRecord> {
+        let newest = versions
+            .iter()
+            .copied()
+            .max_by(|a, b| by_valid_time(a, b))?;
+        self.break_tie(versions, newest, std::cmp::Ordering::Greater)
+    }
+
+    /// Of the versions with the same time as `one`, the last on their line of
+    /// commits (`Greater`) or the first (`Less`). Commits of one second are common:
+    /// a rebase writes many.
+    fn break_tie<'r>(
+        &self,
+        versions: &[&'r GraphRecord],
+        one: &'r GraphRecord,
+        wanted: std::cmp::Ordering,
+    ) -> Option<&'r GraphRecord> {
+        let mut tied = versions.to_vec();
+        tied.retain(|r| by_valid_time(r, one).is_eq());
+        // Versions on separate branches have no order, so the SHA decides.
+        tied.sort_by_key(|r| version_commit(r));
+        let leads_to = |from: &GraphRecord, to: &GraphRecord| {
+            version_commit(from)
+                .zip(version_commit(to))
+                .is_some_and(|(from, to)| self.descendants_of(from).contains(to))
+        };
+        tied.into_iter().reduce(|best, other| {
+            let is_better = if wanted.is_gt() {
+                leads_to(best, other)
+            } else {
+                leads_to(other, best)
+            };
+            if is_better { other } else { best }
+        })
+    }
+
     /// True when `record_id` resolves to a codegraph record that is *not* a code
     /// handle (e.g. a `Commit`/`Change`), so a valid `EXPLAINS_CHANGE`-style link
     /// is skipped instead of being mis-reported as an `unresolved` handle.
@@ -1352,20 +1428,9 @@ fn classify_link(
     let live_versions = cited_id.and_then(|id| index.live_code_by_id.get(id));
 
     // The reported handle path/span prefers what the evidence link actually
-    // recorded (the span the agent cited), then the version at the anchor commit,
-    // then any live version — never an arbitrary `versions.first()` (which a
-    // history-inclusive read can make an older/unrelated version) when a more
-    // authoritative source is available.
-    let reference_version = anchor_commit
-        .and_then(|commit| {
-            live_versions.and_then(|versions| {
-                versions
-                    .iter()
-                    .copied()
-                    .find(|r| version_commit(r) == Some(commit))
-            })
-        })
-        .or_else(|| live_versions.and_then(|versions| versions.first().copied()));
+    // recorded (the span the agent cited), then that of the version the note saw.
+    let reference_version = live_versions
+        .and_then(|versions| index.version_seen(versions, anchor_commit, obs_valid_time));
     let (version_path, version_span) = reference_version.map_or((None, None), node_path_span);
     let handle_path = link.target_repo_relative_path.clone().or(version_path);
     let handle_span = link.target_span.or(version_span);
@@ -1471,6 +1536,7 @@ fn classify_link(
     )
     .or_else(|| {
         content_change_trigger(
+            index,
             versions,
             anchor_commit,
             anchor_valid_time.as_deref(),
@@ -1584,6 +1650,7 @@ fn after_anchor(
 /// the anchor version. Keyed on the same record ID, so only the cited handle's
 /// own content is compared — a neighbor changing the file does not count (AC5).
 fn content_change_trigger(
+    index: &FreshnessIndex<'_>,
     versions: &[&GraphRecord],
     anchor_commit: Option<&str>,
     anchor_valid_time: Option<&str>,
@@ -1594,7 +1661,7 @@ fn content_change_trigger(
     let anchor_version = anchor_commit
         .and_then(|commit| versions.iter().find(|r| version_commit(r) == Some(commit)))
         .copied()
-        .or_else(|| at_or_before(versions, anchor_vt))?;
+        .or_else(|| index.at_or_before(versions, anchor_vt))?;
 
     let commit_anchored = anchor_commit.is_some() && has_ancestry;
     let mut later: Vec<&GraphRecord> = versions
@@ -1650,20 +1717,6 @@ fn content_change_trigger(
     })
 }
 
-/// Latest version whose valid-time is at or before the anchor.
-fn at_or_before<'a>(versions: &[&'a GraphRecord], anchor_vt: &str) -> Option<&'a GraphRecord> {
-    versions
-        .iter()
-        .copied()
-        .filter(|r| version_valid(r).is_some_and(|vt| !time_after(vt, anchor_vt)))
-        .max_by(|a, b| {
-            time_cmp(
-                version_valid(a).unwrap_or_default(),
-                version_valid(b).unwrap_or_default(),
-            )
-        })
-}
-
 pub(crate) fn version_commit(record: &GraphRecord) -> Option<&str> {
     match record {
         GraphRecord::Node {
@@ -1688,6 +1741,12 @@ pub(crate) fn version_valid(record: &GraphRecord) -> Option<&str> {
         } if !vt.is_empty() => Some(vt.as_str()),
         _ => None,
     }
+}
+
+/// Orders two versions by valid-time.
+fn by_valid_time(a: &GraphRecord, b: &GraphRecord) -> std::cmp::Ordering {
+    let [a, b] = [a, b].map(|r| version_valid(r).unwrap_or_default());
+    time_cmp(a, b)
 }
 
 /// Parent commit SHAs recorded on a code-graph node version, empty when absent.

@@ -26,7 +26,7 @@ IDs**. `src/cli/engine_read.rs` says what each lane needs:
 | Every report, all the code, and at each commit what the frames of errors name | `error-context`, `log-deltas` |
 | Every report, all the code, and what the spans of an older build ran | `hot-paths`, `blast-radius`; with `--range` also what differs between the two commits |
 | Every report, all the code, and the commits with their files | `error-owners` |
-| Every report, the commits, and code of the past | `evidence-freshness` (each version), `origin` (one symbol), `changes` (the files of each commit in the range) |
+| Every report, the commits, and code of the past | `evidence-freshness` (each version, and each place of the code that claims cite), `origin` (one symbol), `changes` (the files of each commit in the range) |
 
 A handle that names nothing makes a lane of the first group read all the code,
 because its answer then suggests names.
@@ -292,6 +292,10 @@ Of the reports ([reports.md](reports.md#the-records-of-a-report)):
   merged commits and the files that they changed are there too.
 - **A span or an error of a merged commit** resolves as one of an unknown revision,
   because the store has no code for it.
+- **`evidence-freshness`** gives for a file that changed a `content_hash` of its own,
+  because the store has a hash for the text of a file. The verdict is the same.
+  A claim pinned to a merged commit cites the place at the time of the claim, because the
+  store has no code for that commit.
 - **`trust-audit`** skips the code as `legacy_records_skipped`, because it has no
   `producer`. It checks each report.
 - **Problems of an import** (`Diagnostic`) are not there. The feed answers with them.
