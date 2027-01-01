@@ -540,46 +540,28 @@ impl<'facts> DefinitionIndex<'facts> {
         simple_name: &str,
     ) -> Vec<&'facts DefinitionFact> {
         let mut found = self.methods_of_type(owner, methods.to_vec(), simple_name);
-        let of_type: Vec<(u8, bool)> = found
+        // Only an inherent method is the callee wherever it comes first. Which
+        // traits are in scope is not known here, so the method of one trait
+        // never rules out the method of another.
+        let inherent: Vec<u8> = found
             .iter()
-            .filter_map(|own| {
-                let step = probe_step(held, SelfForm::Value, own.self_form)?;
-                Some((step, !own.is_trait_impl && !own.is_trait_method))
-            })
+            .filter(|own| !own.is_trait_impl && !own.is_trait_method)
+            .filter_map(|own| probe_step(held, SelfForm::Value, own.self_form))
             .collect();
-        // Each with the step that finds it, when that is known.
-        let of_reference: Vec<(&DefinitionFact, Option<u8>)> = methods
-            .iter()
-            .filter_map(|&method| {
-                let ImplFor::Reference(form) = self.impl_form(method, owner)? else {
-                    return None;
-                };
-                let taken = method.self_form;
-                match (held, form) {
-                    (Some(_), Some(form)) if taken.is_some() => {
-                        probe_step(held, form, taken).map(|step| (method, Some(step)))
-                    }
-                    // A call borrows once, so two references are out of reach.
-                    (Some(SelfForm::Value), None) => None,
-                    (Some(_), None) if matches!(taken, Some(SelfForm::Ref | SelfForm::RefMut)) => {
-                        None
-                    }
-                    _ => Some((method, None)),
-                }
-            })
-            .collect();
-        // Which traits are in scope is not known here, so a method of the type
-        // gives way to no reference `impl`; both are candidates then.
-        for (method, step) in &of_reference {
-            let is_behind = step.is_some_and(|step| {
-                of_type
-                    .iter()
-                    .any(|&(own, inherent)| own < step || (own == step && inherent))
-                    || of_reference
-                        .iter()
-                        .any(|(_, other)| other.is_some_and(|other| other < step))
-            });
-            if !is_behind {
+        for &method in methods {
+            let Some(ImplFor::Reference(form)) = self.impl_form(method, owner) else {
+                continue;
+            };
+            let taken = method.self_form;
+            let is_reached = match (held, form, taken) {
+                (Some(_), Some(form), Some(_)) => probe_step(held, form, taken)
+                    .is_some_and(|step| inherent.iter().all(|own| *own > step)),
+                // A call borrows once, so two references are out of reach.
+                (Some(SelfForm::Value), None, _)
+                | (Some(_), None, Some(SelfForm::Ref | SelfForm::RefMut)) => false,
+                _ => true,
+            };
+            if is_reached {
                 found.push(method);
             }
         }

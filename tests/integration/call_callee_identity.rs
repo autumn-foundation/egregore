@@ -2403,7 +2403,7 @@ fn trait_implemented_for_a_reference_alias_is_not_the_pointees() {
 }
 
 /// A method in an `impl` for a reference alias belongs to the reference
-/// (issue #918). Each expected callee is the one that rustc picks.
+/// (issue #918). The callee that rustc picks is always a candidate.
 #[test]
 fn method_implemented_for_a_reference_alias_is_not_the_pointees() {
     let scan = scan(&[(
@@ -2411,9 +2411,13 @@ fn method_implemented_for_a_reference_alias_is_not_the_pointees() {
         "pub struct Buffer;\npub type Plain = Buffer;\npub type Held<'a> = &'a Buffer;\npub type HeldMut<'a> = &'a mut Buffer;\npub mod a {\n    pub trait A {\n        fn go(&self) {}\n    }\n}\nuse a::A;\npub trait B {\n    fn go(&self);\n    fn only(&self);\n    fn take(self);\n}\nimpl A for Buffer {}\nimpl B for Held<'_> {\n    fn go(&self) {}\n    fn only(&self) {}\n    fn take(self) {}\n}\nimpl Buffer {\n    pub fn grow(&mut self) {}\n}\npub trait C {\n    fn grow(&self);\n}\nimpl C for HeldMut<'_> {\n    fn grow(&self) {}\n}\npub fn plain(x: Plain) {\n    x.go();\n    x.only();\n}\npub fn plain_take(x: Plain) {\n    x.take();\n}\npub fn held(x: Held) {\n    x.go();\n    x.only();\n    x.take();\n}\npub fn plain_ref(x: &Plain) {\n    x.go();\n    x.only();\n}\npub fn held_mut(x: HeldMut) {\n    x.grow();\n}\n",
     )]);
     let of_held = |name: &str| format!("B for Held<'_>::{name}");
-    for caller in ["plain", "held", "plain_ref"] {
-        assert_eq!(scan.call(caller, "a::go"), Some("resolved"), "{caller}");
-        assert_eq!(scan.call(caller, &of_held("go")), None, "{caller}");
+    assert_eq!(scan.call("plain", "a::go"), Some("resolved"));
+    assert_eq!(scan.call("plain", &of_held("go")), None);
+    // `A::go` comes first, but only when `A` is in scope, which is not known.
+    for caller in ["held", "plain_ref"] {
+        for callee in ["a::go", &of_held("go")] {
+            assert_eq!(scan.call(caller, callee), Some("ambiguous"), "{caller}");
+        }
     }
     // `x.only()` on a `Buffer` is an error: `&Buffer` has the method, and a
     // call borrows once only.
@@ -2428,9 +2432,9 @@ fn method_implemented_for_a_reference_alias_is_not_the_pointees() {
     assert_eq!(scan.call("held_mut", "C for HeldMut<'_>::grow"), None);
 }
 
-/// Of two `impl`s for references, the first that method lookup tries is the
-/// callee, in any order of the file. An `impl` for two references is a method
-/// of a receiver with two.
+/// Two `impl`s for references are both candidates, in any order of the file: the
+/// trait of the first can be out of scope. An `impl` for two references is a
+/// method of a receiver with two.
 #[test]
 fn methods_of_several_reference_aliases_are_told_apart() {
     let head = "pub struct Buffer;\npub type Plain = Buffer;\npub type Shared<'a> = &'a Buffer;\npub type Mutable<'a> = &'a mut Buffer;\npub type Double<'a> = &'a Shared<'a>;\npub trait A {\n    fn go(self);\n}\npub trait B {\n    fn go(self);\n}\npub trait D {\n    fn twice(&self);\n}\nimpl D for Double<'_> {\n    fn twice(&self) {}\n}\npub fn plain(x: Plain) {\n    x.go();\n    x.twice();\n}\npub fn double(x: Double) {\n    x.twice();\n}\n";
@@ -2441,8 +2445,9 @@ fn methods_of_several_reference_aliases_are_told_apart() {
         format!("{head}{shared}{mutable}"),
     ] {
         let scan = scan(&[("src/lib.rs", &source)]);
-        assert_eq!(scan.call("plain", "B for Shared<'_>::go"), Some("resolved"));
-        assert_eq!(scan.call("plain", "A for Mutable<'_>::go"), None);
+        for callee in ["B for Shared<'_>::go", "A for Mutable<'_>::go"] {
+            assert_eq!(scan.call("plain", callee), Some("ambiguous"), "{callee}");
+        }
         let twice = "D for Double<'_>::twice";
         assert_eq!(scan.call("double", twice), Some("ambiguous"));
         assert_eq!(scan.call("plain", twice), None);

@@ -740,9 +740,9 @@ Three ways to write a call gave a wrong edge or none:
   An `impl` for an alias of a reference (`impl Show for Stream<'_>`) is for the
   reference, not for `Buffer` (#918). A receiver has its methods when Rust's method
   lookup gets there: `x: Stream` and `x: &Plain` do, and `x: Plain` only for a method
-  that takes `self` by value. A method of `Buffer` that lookup tries first is the only
-  candidate; when the method of the reference comes first, both are, `ambiguous`,
-  because the graph does not know which traits are in scope.
+  that takes `self` by value. An inherent method of `Buffer` that lookup tries first is
+  the only candidate. Otherwise every method in reach is one, `ambiguous`, because the
+  graph does not know which traits are in scope.
 
 A path call now takes the function at the path that its imports give before it matches
 the written path by its end. So `use my_crate::sync::oneshot; oneshot::channel()` in
