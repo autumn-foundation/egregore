@@ -305,6 +305,25 @@ impl<'s> View<'s> {
         self.commit_at(repo, entry.since)
     }
 
+    /// The commit that an answer about the code of now names for it. `None` for
+    /// code from a file with edits.
+    pub fn commit_now(&self, entry: &Entry) -> Result<Option<String>, ToolError> {
+        if self.is_edited(entry)? {
+            return Ok(None);
+        }
+        if let Some(commit) = self.commit(entry)? {
+            return Ok(Some(commit));
+        }
+        // An edit that somebody took back while others stayed made a version
+        // that no commit wrote, and `HEAD` has its content.
+        let Some(repo) = self.owner(entry)?.filter(|_| entry.live) else {
+            return Ok(None);
+        };
+        let head = repo.stored.text("head").map(str::to_owned);
+        let is_known = self.head_time(repo)?.is_some();
+        Ok(head.filter(|_| is_known))
+    }
+
     /// The commit whose code the store has from this time on.
     pub fn commit_at(&self, repo: &Entry, time: ValidTime) -> Result<Option<String>, ToolError> {
         let at = (time, repo.key().to_owned());

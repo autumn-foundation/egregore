@@ -43,6 +43,13 @@ impl Work {
         std::fs::write(self.root.path().join(name), text).unwrap();
     }
 
+    fn head(&self) -> String {
+        let mut command = Command::new("git");
+        command.current_dir(self.root.path());
+        let output = command.args(["rev-parse", "HEAD"]).output().unwrap();
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
     fn run(&self, words: &[&str]) -> Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_eg"));
         // The project file of this repository does not count.
@@ -413,12 +420,7 @@ fn code_that_nobody_committed_names_no_commit() {
     work.put("src/far.rs", "pub fn far() {}\n");
     save(work.root.path(), 200);
     work.refresh(&[]);
-    let head = {
-        let mut command = Command::new("git");
-        command.current_dir(work.root.path());
-        let output = command.args(["rev-parse", "HEAD"]).output().unwrap();
-        String::from_utf8(output.stdout).unwrap().trim().to_owned()
-    };
+    let head = work.head();
     let ask = |words: &[&str]| -> Value {
         let output = work.run(&[&["query"], words].concat());
         assert!(output.status.success(), "{words:?}: {output:?}");
@@ -510,17 +512,35 @@ fn code_that_nobody_committed_names_no_commit() {
     }
     drop(seen);
     drop(store);
+}
 
-    // The edits go away, so the files are those of the commit again, also while
-    // another file has an edit.
-    work.put("one.rs", first);
+/// A file whose edit is gone is that of the commit, while another has edits.
+#[test]
+fn code_whose_edit_was_taken_back_names_the_commit() {
+    let work = Work::new();
     work.refresh(&[]);
-    assert_eq!(commit("one"), json!(head));
-    assert_eq!(commit("new::fresh"), Value::Null);
-    // And the next commit has them.
+    let head = work.head();
+    let commits = |name: &str| {
+        let row = work.run(&["query", "symbol", name]);
+        let row: Value = serde_json::from_slice(&row.stdout).unwrap();
+        let store = Store::open(work.store.path()).unwrap();
+        let said = symbol_context(&store, name, None).unwrap();
+        let fact = &said["source_facts"][0];
+        assert_eq!(fact["name"], name, "{said}");
+        [row["git_commit"].clone(), fact["git_commit"].clone()]
+    };
+    work.put("one.rs", "pub fn one() -> u16 { 1 }\n");
+    work.put("two.rs", "pub fn two() -> u16 { 2 }\n");
+    work.refresh(&[]);
+    assert_eq!(commits("one"), [Value::Null, Value::Null]);
+    work.put("one.rs", "pub fn one() -> u8 { 1 }\n");
+    work.refresh(&[]);
+    assert_eq!(commits("one"), [json!(head), json!(head)]);
+    assert_eq!(commits("two"), [Value::Null, Value::Null]);
+    // The next commit has the other edit.
     save(work.root.path(), 300);
     work.refresh(&[]);
-    assert_ne!(commit("new::fresh"), Value::Null);
+    assert_eq!(commits("two"), [json!(work.head()), json!(work.head())]);
 }
 
 /// A range names what its commits changed, and no edit that came later.

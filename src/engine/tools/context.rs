@@ -243,7 +243,7 @@ fn fact(view: &View<'_>, entry: &Entry) -> Result<Value, ToolError> {
         "name": name.or_else(|| path.clone()),
         "repo_relative_path": path,
         "span": view.span(entry)?.as_ref().map(row::span),
-        "git_commit": if view.is_edited(entry)? { None } else { view.commit(entry)? },
+        "git_commit": view.commit_now(entry)?,
         "valid_time": row::time(entry.since),
         "language": row::language(view, entry)?,
         "symbol_kind": entry.stored.text("kind"),
