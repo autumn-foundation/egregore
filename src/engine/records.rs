@@ -19,7 +19,7 @@ pub use past::{Cited, Past};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::engine::store::read::Entry;
-use crate::engine::store::{NodeLabel, Store, ValidTime};
+use crate::engine::store::{NodeLabel, NodeRef, Store, ValidTime};
 use crate::engine::tools::view::record_key;
 use crate::engine::tools::{ToolError, questions, time};
 use crate::graph_index::{IndexView, Selector, Table, closure_offsets_in};
@@ -46,6 +46,20 @@ pub fn read(store: &Store, selectors: &[Selector]) -> Result<Vec<GraphRecord>, T
 /// When the store cannot be read.
 pub fn has_commit(store: &Store) -> Result<bool, ToolError> {
     Ok(Code::of_head(store)?.has_stamps())
+}
+
+/// The record ID of the node that a tool names `<Label>:<key>`, deleted or
+/// not. `None` for a text of another form, for a node that the store does not
+/// have, and for a node that stands for no record.
+///
+/// # Errors
+///
+/// As [`read`].
+pub fn id_of(store: &Store, node: &str) -> Result<Option<String>, ToolError> {
+    match NodeRef::from_tool(node) {
+        Some(node) => Code::new(store)?.id_of_node(&node),
+        None => Ok(None),
+    }
 }
 
 /// The records of `code` that `selectors` name, and its repositories.

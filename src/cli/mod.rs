@@ -158,6 +158,8 @@ mod task_evidence_gate;
 // cross-lane merge conflicts.
 mod task_list;
 mod test_hazards;
+#[cfg(feature = "embedded-aletheiadb")]
+mod tool_ids;
 mod transaction_time;
 mod transitive_callees;
 mod transitive_callers;
@@ -7806,12 +7808,12 @@ const PARSE_STACK_BYTES: usize = 64 * 1024 * 1024;
 /// The derived parser builds every subcommand in one function. Unoptimized,
 /// that takes more than the 8 MiB of a main thread, so a debug `eg` aborted on
 /// `--version` once one more subcommand was added.
-fn parse_args() -> Cli {
+fn parse_args() -> Result<Cli> {
     std::thread::Builder::new()
         .stack_size(PARSE_STACK_BYTES)
-        .spawn(Cli::parse)
+        .spawn(parse_named)
         .map_or_else(
-            |_| Cli::parse(),
+            |_| parse_named(),
             |parser| {
                 parser
                     .join()
@@ -7820,13 +7822,22 @@ fn parse_args() -> Cli {
         )
 }
 
+/// Parses the process arguments, with a record ID in place of each ID that an
+/// MCP tool gave.
+fn parse_named() -> Result<Cli> {
+    let words: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    #[cfg(feature = "embedded-aletheiadb")]
+    let words = tool_ids::name(words)?;
+    Ok(Cli::parse_from(words))
+}
+
 /// Parses process arguments and runs the CLI.
 ///
 /// # Errors
 ///
 /// Returns an error if scanning, serialization, file IO, or inspection fails.
 pub fn run() -> Result<()> {
-    run_cli(parse_args())
+    run_cli(parse_args()?)
 }
 
 /// Whether a command reads a whole store and never writes to one. `write` makes

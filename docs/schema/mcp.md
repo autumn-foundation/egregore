@@ -318,7 +318,7 @@ returns the same `record_id` without duplicating records.
 | Field | Type | Tier | Notes |
 |---|---|---|---|
 | `ok` | `true` | stable | |
-| `record_id` | string | stable | Stable content-addressed ID of the new `Observation` node (`agent_memory` domain); the citable evidence handle |
+| `record_id` | string | stable | Stable content-addressed ID of the new `Observation` node (`agent_memory` domain); the citable evidence handle. The CLI takes it with `--data-dir` ([the IDs of the tools](lanes.md#the-ids-of-the-tools)) |
 | `records_written` | integer | stable | Records that were written (Agent, AgentSession, Observation nodes plus `SESSION_OF` and `AUTHORED_BY` edges) |
 
 **Multi-commit targets** (issue #560): the store holds each
