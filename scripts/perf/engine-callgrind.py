@@ -167,8 +167,9 @@ class Server:
                                                   "params": {"name": tool, "arguments": arguments}}))
         return answer["result"]["content"][0]["text"] if "result" in answer else json.dumps(answer)
 
-    def rows(self, text, column="result"):
-        """All rows of a question about one thing."""
+    def rows(self, text):
+        """All rows of a question about one thing, which the text returns last."""
+        column = text.split()[-1]
         rows, asked = [], {"text": text}
         while True:
             page = json.loads(self.call("query", limit=1000, **asked))
@@ -261,8 +262,9 @@ def requests(options, server, days):
     yield "fresh", lambda: call("store_freshness")
 
 
-def profile_of(dump):
-    """The counters in one dump of callgrind."""
+def profile_of(dump, *functions):
+    """The counters in one dump of callgrind: the total, and then those of the
+    table, or the inclusive Ir and the calls of each of `functions`."""
     names, calls, total, callee = {}, {}, 0, None
     with open(dump) as profile:
         for line in profile:
@@ -286,6 +288,8 @@ def profile_of(dump):
         return sum(call[field] for number, call in calls.items()
                    if re.search(pattern, names.get(number, "")))
 
+    if functions:
+        return total, *((of(function, 1), of(function, 0)) for function in functions)
     return (total, of(r"tools::view::View::new$", 1), of(r"Store::links(_of)?$", 1),
             of(r"AletheiaDB>::get_(node|edge)$", 0))
 
@@ -385,7 +389,7 @@ def all_of(server):
     for label in json.loads(server.call("query"))["nodes"]:
         rows = server.rows(f"MATCH (n:{label}) RETURN n")
         yield from sorted(json.dumps(row, sort_keys=True) for row in rows)
-        rows = server.rows(f"MATCH (n:{label})-[r]->(m) RETURN r", "r")
+        rows = server.rows(f"MATCH (n:{label})-[r]->(m) RETURN r")
         yield from sorted(json.dumps(row, sort_keys=True) for row in rows)
 
 
