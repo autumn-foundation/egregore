@@ -406,11 +406,63 @@ fn a_copy_with_more_history_stays() {
         let output = work.run(&["refresh", work.path(), "--format", "json"]);
         assert!(output.status.success(), "{output:?}");
         let said = String::from_utf8(output.stderr).unwrap();
-        assert!(said.contains("with 2 commits of its history"), "{said}");
+        assert!(said.contains("cannot get 1 of its commits"), "{said}");
         assert_eq!(work.repositories().len(), 2);
         let gone = work.symbols("gone");
         assert!(gone[0].0.starts_with("commit-"), "{gone:?}");
     }
+}
+
+/// Without the history a store has the code of each commit that a refresh read,
+/// and no commit. The commits after the first of them can have deleted code.
+#[test]
+fn a_store_without_the_history_keeps_deleted_code() {
+    for reads in [1, 2] {
+        let work = Work::new();
+        work.put("pub fn older() {}\n");
+        work.save(50);
+        work.put("pub fn keep() {}\npub fn gone() {}\n");
+        work.save(100);
+        work.refresh(&["--no-history"]);
+        work.claim("gone");
+        work.put("pub fn keep() {}\n");
+        work.save(200);
+        if reads == 2 {
+            work.refresh(&["--no-history"]);
+        }
+        work.git(&["remote", "add", "origin", REMOTE]);
+        let done = work.refresh(&["--no-history"]);
+        assert!(done["moved_from"].is_array(), "{done}");
+        assert_eq!(work.repositories(), ["acme/demo"]);
+        assert_eq!(work.symbols("gone"), rows(&[("acme/demo", "deleted")]));
+        assert_eq!(work.symbols("keep"), rows(&[("acme/demo", "live")]));
+        let claims = work.exported("Observation");
+        let target = &claims[0]["evidence_links"][0]["target_record_id"];
+        assert_eq!(*target, *work.id("gone"));
+        // No commit from before the first one that the store read.
+        assert_eq!(work.exported("Commit").len(), 2);
+    }
+}
+
+/// A new copy that began after a commit that the old one read does not get it.
+#[test]
+fn a_copy_that_read_older_code_stays() {
+    let work = Work::new();
+    work.save(100);
+    work.refresh(&["--no-history"]);
+    work.put("pub fn keep() {}\n");
+    work.save(200);
+    work.git(&["remote", "add", "origin", REMOTE]);
+    let store = Store::open(work.store.path()).unwrap();
+    let now = Repository::of(work.root.path(), None);
+    Extractor::new(&store, now)
+        .replay(work.root.path(), Some(1), |_| true)
+        .unwrap();
+    store.save().unwrap();
+    drop(store);
+    work.refresh(&[]);
+    assert_eq!(work.repositories().len(), 2);
+    assert_eq!(work.symbols("gone").len(), 1);
 }
 
 /// The new copy gets the history of `HEAD`. Code that only another commit had
@@ -429,7 +481,7 @@ fn a_copy_with_commits_of_another_branch_stays() {
         let output = work.run(&["refresh", work.path(), "--format", "json"]);
         assert!(output.status.success(), "{output:?}");
         let said = String::from_utf8(output.stderr).unwrap();
-        assert!(said.contains("1 of its commits are not"), "{said}");
+        assert!(said.contains("cannot get 1 of its commits"), "{said}");
         assert_eq!(work.repositories().len(), 2);
         assert_eq!(work.symbols("only").len(), 1);
 
