@@ -34,7 +34,7 @@ not build or run code, and it should stay so.
 
 ## Consequences
 
-- All 26,386 mutants of `src/` at f88bf85 compile in one build.
+- The 26,487 mutants of `src/` on the day of this decision compile in one build.
 - A removed call can still fail the borrow checker, when the call ended a borrow.
   `drop` and `forget` are left alone for that reason. `--skip` leaves out any other.
 - The broken code is slower, because each place reads a switch.
