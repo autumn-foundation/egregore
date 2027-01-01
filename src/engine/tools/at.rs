@@ -380,8 +380,12 @@ impl<'s> Sightings<'s> {
             return Ok(None);
         };
         let owner = self.0.owner(&entry)?;
-        let head = owner.and_then(|repo| repo.stored.text("head"));
-        Ok(head.map(str::to_owned))
+        let Some(head) = owner.and_then(|repo| repo.stored.text("head")) else {
+            return Ok(None);
+        };
+        // Code that nobody has committed is at no commit.
+        let found = commits_with(&self.0, &entry, head)?;
+        Ok(found.into_iter().find(|found| found == head))
     }
 
     fn entry(&self, id: &str) -> Result<Option<Entry>, ToolError> {

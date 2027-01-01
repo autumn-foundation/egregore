@@ -316,7 +316,11 @@ fn code(
         records.gone.insert(id.clone(), gone);
     }
     let mut record = GraphRecord::node(id.clone(), kind, path, place, name, summary);
-    let commit = view.commit(entry)?;
+    let commit = if view.is_edited(entry)? {
+        None
+    } else {
+        view.commit(entry)?
+    };
     if let GraphRecord::Node {
         language,
         symbol_kind,

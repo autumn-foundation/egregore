@@ -3022,6 +3022,8 @@ pull-only, per-named-repo — no polling, no webhooks. See
 `eg refresh` writes the commits that the store does not have, and then what the working tree
 has besides them (`docs/cli/refresh.md`). Without a change it writes nothing.
 `history.status` is a stable code that the page lists. `--no-history` reads the tree only.
+A row from a file that differs from `HEAD` has no `git_commit`, and the other rows keep it (#892;
+[lanes.md](schema/lanes.md)).
 
 `eg refresh --watch` polls `HEAD` plus the changed tracked files' status, size
 and mtime (read-only `git status`, untracked/ignored/store paths excluded) and

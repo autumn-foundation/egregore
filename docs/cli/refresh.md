@@ -76,8 +76,8 @@ a new store for those. The run reads Git objects and the working tree, and chang
 ## Uncommitted edits
 
 A tree with an uncommitted edit is read after the commits, so the store has both. The query
-lanes answer for the tree, and `--at`, `--as-of` and `--all-history` read the commits. Code that
-the edit removed is `status: deleted` in `eg query symbol`.
+lanes answer for the tree, and `--at`, `--as-of` and `--all-history` read the commits. Rows from a
+file with an edit have no `git_commit`. Code that the edit removed is `status: deleted` in `eg query symbol`.
 
 ## Secrets
 

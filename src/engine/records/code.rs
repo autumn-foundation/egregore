@@ -119,7 +119,8 @@ impl<'s> Code<'s> {
     }
 
     /// The code of now. Each record names the commit of the code, where the
-    /// store has it, as a scan of the history does.
+    /// store has it, as a scan of the history does. Code that nobody has
+    /// committed names none.
     pub fn of_head(store: &'s Store) -> Outcome<Self> {
         let mut code = Self::new(store)?;
         let mut stamps = HashMap::new();
@@ -141,6 +142,11 @@ impl<'s> Code<'s> {
         }
         code.stamps = stamps;
         Ok(code)
+    }
+
+    /// Whether the store has the commit of the code of some repository.
+    pub fn has_stamps(&self) -> bool {
+        !self.stamps.is_empty()
     }
 
     /// The code of the repository with this record ID, as it was `at` a
@@ -369,7 +375,7 @@ impl<'s> Code<'s> {
             VALID_TIME_SOURCE_INFERRED_FROM_TRANSACTION_TIME
         };
         let record = make::since(record, entry.since, source);
-        if self.stamps.is_empty() || entry.label == NodeLabel::Repo {
+        if self.stamps.is_empty() || entry.label == NodeLabel::Repo || self.view.is_edited(entry)? {
             return Ok(record);
         }
         let owner = self.view.owner(entry)?.map(Entry::key).unwrap_or_default();
@@ -422,14 +428,21 @@ impl<'s> Code<'s> {
         if self.stamps.is_empty() {
             return edge;
         }
-        // The target has the commit of its repository. A repository has none.
-        let offset = self.offsets.borrow().get(target).copied();
-        let record = offset.and_then(|offset| self.record_at(offset));
-        match record.as_deref() {
-            Some(GraphRecord::Node {
-                temporal: Some(temporal),
-                ..
-            }) => edge.with_temporal(temporal.clone()),
+        // A commit has a link when it has both ends. A repository names none.
+        let stamp = |id: &str| {
+            let offset = self.offsets.borrow().get(id).copied();
+            match self.record_at(offset?).as_deref()? {
+                GraphRecord::Node { kind, temporal, .. } => Some((*kind, temporal.clone())),
+                _ => None,
+            }
+        };
+        if let Some((kind, None)) = stamp(source)
+            && kind != NodeKind::Repository
+        {
+            return edge;
+        }
+        match stamp(target) {
+            Some((_, Some(temporal))) => edge.with_temporal(temporal),
             _ => edge,
         }
     }

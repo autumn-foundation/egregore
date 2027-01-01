@@ -1,11 +1,15 @@
 //! `eg refresh` makes a new store say what the repository says.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::{Command, Output};
 
 use aletheia_egregore::engine::extract::{Extractor, Repository};
+use aletheia_egregore::engine::records::read;
 use aletheia_egregore::engine::store::{Batch, Store, ValidTime};
-use aletheia_egregore::engine::tools::Sightings;
+use aletheia_egregore::engine::tools::{Sightings, symbol_context};
+use aletheia_egregore::graph_index::Selector;
+use aletheia_egregore::ir::GraphRecord;
 use serde_json::{Value, json};
 
 use super::lanes::commit_as;
@@ -396,6 +400,135 @@ fn a_question_about_a_commit_does_not_see_the_edits_after_it() {
     work.refresh(&["--no-history"]);
     let output = work.run(&["query", "symbol", "five", "--at", &third]);
     assert!(output.status.success(), "{output:?}");
+}
+
+/// A row names a commit only when that commit has the lines of the row.
+#[test]
+fn code_that_nobody_committed_names_no_commit() {
+    let work = Work::new();
+    let manifest = "[package]\nname = \"d\"\nversion = \"0.1.0\"\n[dependencies]\nserde = \"1\"\n";
+    work.put("Cargo.toml", manifest);
+    std::fs::create_dir(work.root.path().join("src")).unwrap();
+    work.put("src/lib.rs", "pub mod far;\npub mod new;\n");
+    work.put("src/far.rs", "pub fn far() {}\n");
+    save(work.root.path(), 200);
+    work.refresh(&[]);
+    let head = {
+        let mut command = Command::new("git");
+        command.current_dir(work.root.path());
+        let output = command.args(["rev-parse", "HEAD"]).output().unwrap();
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let ask = |words: &[&str]| -> Value {
+        let output = work.run(&[&["query"], words].concat());
+        assert!(output.status.success(), "{words:?}: {output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let commit = |name: &str| ask(&["symbol", name])["git_commit"].clone();
+    assert_eq!(commit("one"), json!(head));
+
+    // `one` is the same as in the commit, and its line is not.
+    let first = "pub fn one() -> u8 { 1 }\n";
+    work.put("one.rs", &format!("pub fn draft() {{}}\n{first}"));
+    work.put("src/new.rs", "pub fn fresh() { crate::far::far(); }\n");
+    work.put("Cargo.toml", &format!("{manifest}rand = \"0.8\"\n"));
+    // A scan reads the files that Git knows.
+    commit_as(work.root.path(), "ann", 200, &["add", "src/new.rs"]);
+    work.refresh(&[]);
+    for name in ["draft", "one", "new::fresh"] {
+        assert_eq!(commit(name), Value::Null, "{name}");
+    }
+    assert_eq!(commit("far::far"), json!(head));
+    // The lane says which code answered, also for a file that is all new.
+    let rows = work.run(&["query", "file", "src/new.rs"]);
+    let row: Value = serde_json::from_slice(&rows.stdout).unwrap();
+    assert_eq!(row["corpus_mode"], "head_anchored", "{row}");
+    assert_eq!(row["git_commit"], Value::Null);
+
+    // A link belongs to the commit when both of its ends do.
+    let near = ask(&["blast-radius", "far::far"]);
+    let code = &near["code"];
+    let caller = &code["direct_callers"][0];
+    assert_eq!(caller["name"], "new::fresh", "{near}");
+    assert_eq!(caller["edge_git_commit"], Value::Null, "{near}");
+    let file = &code["containing_context"][0];
+    assert_eq!(file["edge_git_commit"], json!(head), "{near}");
+
+    // The records of each kind agree, and the tools say the same.
+    let store = Store::open(work.store.path()).unwrap();
+    let records = read(&store, &[Selector::Whole]).unwrap();
+    let mut ids = BTreeMap::new();
+    for record in &records {
+        let GraphRecord::Node {
+            kind,
+            name,
+            repo_relative_path: Some(path),
+            temporal,
+            ..
+        } = record
+        else {
+            continue;
+        };
+        let name = name.clone().unwrap_or_default();
+        // The manifest has no text in the store, so its own record says nothing
+        // that the commit does not.
+        let edited = ["one.rs", "src/new.rs"].contains(&path.as_str()) || name == "rand";
+        let named = temporal.as_ref().map(|at| at.git_commit.as_str());
+        let expected = (!edited).then_some(head.as_str());
+        assert_eq!(named, expected, "{kind:?} {name} in {path}");
+        ids.insert(name, record.id().to_owned());
+    }
+    assert!(ids.contains_key("rand") && ids.contains_key("serde"));
+    let seen = Sightings::new(&store).unwrap();
+    assert_eq!(seen.now(&ids["draft"]).unwrap(), None);
+    assert_eq!(seen.now(&ids["far::far"]).unwrap(), Some(head.clone()));
+    for name in ["draft", "one", "far::far"] {
+        let said = symbol_context(&store, name, None).unwrap();
+        let fact = &said["source_facts"][0];
+        assert_eq!(fact["name"], name, "{said}");
+        assert!(fact["valid_time"].is_string(), "{said}");
+        let edited = name != "far::far";
+        assert_eq!(fact["git_commit"].is_null(), edited, "{said}");
+    }
+    drop(seen);
+    drop(store);
+
+    // The edits go away, so the files are those of the commit again, also while
+    // another file has an edit.
+    work.put("one.rs", first);
+    work.refresh(&[]);
+    assert_eq!(commit("one"), json!(head));
+    assert_eq!(commit("new::fresh"), Value::Null);
+    // And the next commit has them.
+    save(work.root.path(), 300);
+    work.refresh(&[]);
+    assert_ne!(commit("new::fresh"), Value::Null);
+}
+
+/// A range names what its commits changed, and no edit that came later.
+#[test]
+fn a_range_does_not_start_from_code_that_nobody_committed() {
+    let work = Work::new();
+    work.put("one.rs", "pub fn one() -> u8 { 2 }\n");
+    save(work.root.path(), 200);
+    work.refresh(&[]);
+    let mut log = Command::new("git");
+    log.current_dir(work.root.path());
+    let log = log.args(["log", "--format=%H"]).output().unwrap();
+    let log = String::from_utf8(log.stdout).unwrap();
+    let (head, base) = log.trim().split_once('\n').unwrap();
+    let range = format!("{base}..{head}");
+    let anchors = || {
+        let output = work.run(&["query", "blast-radius", "--range", &range]);
+        let said: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let anchors = said["anchors"].as_array().unwrap().iter();
+        anchors.map(|a| a["name"].clone()).collect::<Vec<_>>()
+    };
+    let committed = anchors();
+    assert!(committed.contains(&json!("one")), "{committed:?}");
+    work.put("two.rs", "pub fn two() -> u8 { 3 }\npub fn draft() {}\n");
+    work.refresh(&[]);
+    assert_eq!(anchors(), committed);
 }
 
 #[test]
