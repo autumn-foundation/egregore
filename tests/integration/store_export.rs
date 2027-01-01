@@ -614,7 +614,7 @@ fn export_keeps_restored_code_live() {
 #[cfg(feature = "embedded-aletheiadb")]
 fn git_commit_all(repo: &Path, message: &str) {
     for args in [&["add", "-A"][..], &["commit", "-q", "-m", message]] {
-        let status = std::process::Command::new("git")
+        let status = aletheia_egregore::git_command::git()
             .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
             .args(["-c", "commit.gpgsign=false", "-C", text(repo)])
             .args(args)
@@ -639,7 +639,7 @@ fn assert_edit_exports_the_current_version(before: &str, after: &str, git: bool)
         fs::write(repo.join(format!("{name}.rs")), body).expect("caller");
     }
     if git {
-        let status = std::process::Command::new("git")
+        let status = aletheia_egregore::git_command::git()
             .args(["init", "-q", "-b", "main", text(&repo)])
             .status()
             .expect("git should run");
@@ -708,7 +708,7 @@ fn export_has_no_deleted_file_as_current() {
     let temp = tempfile::tempdir().expect("tempdir");
     let (repo, store) = (temp.path().join("r"), temp.path().join("store"));
     let git = |args: &[&str]| {
-        let output = std::process::Command::new("git")
+        let output = aletheia_egregore::git_command::git()
             .args(["-C", text(&repo)])
             .args(args)
             .output()
