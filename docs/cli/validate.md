@@ -121,7 +121,9 @@ same input is byte-identical.
    tombstone instead (check 4).
 4. **Tombstones stranding live edges** — no record is named by a tombstone yet
    still referenced by a live edge as source or target
-   (`tombstone_strands_live_edge`).
+   (`tombstone_strands_live_edge`). An edge that is stamped with a commit is not
+   live when the node has a version of a commit too: a tombstone ends the
+   current state and not the history.
 5. **Orphan nodes** — no topology node (`File`, `Module`, `Symbol`, `Import`,
    `DependencyDeclaration`, `LogEvent`, `LogOccurrenceBucket`, `ErrorSignature`)
    has zero incident edges (`orphan_node`). An orphaned symbol is invisible to

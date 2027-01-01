@@ -180,6 +180,18 @@ pub fn repository(store: &Store, id: &str) -> Result<Option<GraphRecord>, ToolEr
     Ok(repos.first().map(|repo| make::repository(repo, id)))
 }
 
+/// Says that the record with this ID is gone since a time.
+fn tombstone(id: &str, since: ValidTime) -> GraphRecord {
+    let at = time(since).unwrap_or_default();
+    GraphRecord::Tombstone {
+        id: stable_id(&["tombstone", id, &at]),
+        schema_version: SCHEMA_VERSION,
+        summary: format!("{id} was deleted at {at}"),
+        deleted_id: id.to_owned(),
+        producer: None,
+    }
+}
+
 /// The deleted code that `selectors` name by ID, name or path, or all of it.
 /// Another selector names none.
 ///
@@ -204,17 +216,10 @@ pub fn deleted(store: &Store, selectors: &[Selector]) -> Result<Deleted, ToolErr
             if seen.insert(entry.id()) {
                 let node = code.last_record(entry)?;
                 let id = node.id().to_owned();
-                let at = time(entry.since).unwrap_or_default();
                 if let Some(gone) = code.gone(entry)? {
                     found.deletions.insert(id.clone(), gone.deletion);
                 }
-                found.tombstones.push(GraphRecord::Tombstone {
-                    id: stable_id(&["tombstone", &id, &at]),
-                    schema_version: SCHEMA_VERSION,
-                    summary: format!("{id} was deleted at {at}"),
-                    deleted_id: id,
-                    producer: None,
-                });
+                found.tombstones.push(tombstone(&id, entry.since));
                 found.nodes.push(node);
                 code.holders(entry, &mut found.parents)?;
             }

@@ -87,7 +87,8 @@ The audits, `repos`, `freshness`, `brief`, `bundle export`, `export` and `export
 read the commits, all the code of now, and the reports. `since` reads the same.
 
 - **`export`** writes the code of now and the reports, and not the code of the past. Git
-  has that, and the code feed reads it again. What `forget` and `forget-repo` hid stays out, also
+  has that, and the code feed reads it again. A deleted file that a commit changed is there
+  with the stamp of the last commit that had it ([export.md](../cli/export.md)). What `forget` and `forget-repo` hid stays out, also
   when a later write brought it back. After `forget-repo`, that needs the repository: reports that
   come back without it have no owner, so they are in the export.
 - **`since`** gives reports only. The store does not say when it learned of the code, and

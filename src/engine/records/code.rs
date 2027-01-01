@@ -1174,8 +1174,9 @@ impl<'s> Code<'s> {
     }
 
     /// Every source file with the ID of its repository. A deleted one is as it
-    /// was last. A manifest is no source file: the history of a scan has none.
-    pub fn files(&self) -> Outcome<Vec<(String, GraphRecord)>> {
+    /// was last, and the third part says since when it is gone. A manifest is no
+    /// source file: the history of a scan has none.
+    pub fn files(&self) -> Outcome<Vec<(String, GraphRecord, Option<ValidTime>)>> {
         let files = self.source_files()?;
         let of = |file: &Entry| {
             let record = if file.live {
@@ -1183,7 +1184,8 @@ impl<'s> Code<'s> {
             } else {
                 self.last_record(file)?
             };
-            Ok((self.owner_id(file)?, record))
+            let gone = (!file.live).then_some(file.since);
+            Ok((self.owner_id(file)?, record, gone))
         };
         files.iter().map(of).collect()
     }
