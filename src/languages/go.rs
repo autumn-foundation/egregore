@@ -441,6 +441,8 @@ impl<'graph, 'source> GoExtractor<'graph, 'source> {
             self.graph,
             &self.definitions,
             &self.symbol_bodies,
+            // `load[int]()` has the syntax of a call of an element, `handlers[i]()`.
+            &BTreeSet::new(),
             &BTreeSet::new(),
             &BTreeMap::new(),
         );

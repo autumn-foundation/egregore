@@ -666,9 +666,9 @@ Measured with `eg scan` before and after (2026-12-30), `CALLS` edges:
 | hyper 1.13.1 | 4,651 | 6 | 11 | 3 |
 
 aho-corasick, bstr, jsonschema, rayon-core, serde_json, syn and url did not change. In
-tokio, one test lost its seven candidates and has no `CALLS` edge now: it calls
-`channel::<i32>(16)`, and the text pass reads a call with type arguments as a
-`REFERENCES` edge, as it does for a function of the caller's own module.
+tokio, one test lost its seven candidates and had no `CALLS` edge: it calls
+`channel::<i32>(16)`, and the text pass read a call with type arguments as a
+`REFERENCES` edge until #871 below.
 
 Honest limits: `use super::*` in an out-of-line `tests.rs` opens another file, so its
 calls stay `ambiguous`. A function that a macro generates is not in the graph. A
@@ -708,11 +708,66 @@ with `eg scan` before and after (2026-12-30), release build:
 
 syn is the shape that grows: generated files with hundreds of `impl`s of one method.
 
-Honest limits: a receiver whose type is a type alias (`input: ParseStream` in syn) is
-narrowed to the alias, which has no methods, so it has no edge. No record shape
+A receiver whose type is a type alias follows the rules of #885 below. No record shape
 changed, so `SCHEMA_VERSION` is unchanged; `CACHE_SCHEMA_VERSION` went 53 → 54.
 Tests: `tests/integration/call_callee_identity.rs`,
 `tests/integration/scan_memory_peak.rs`.
+
+### Renamed imports, type arguments and type aliases lead to the callee (#873, #871, #885)
+
+Three ways to write a call gave a wrong edge or none:
+
+- **A renamed import** (#873). `use crate::tests::loom_oneshot as oneshot;
+  oneshot::channel()` means the function at the path that the import names. The edge
+  went, as `resolved`, to a module that is really called `oneshot`. A re-export that
+  renames a module (`pub use crate::loom::mocked as oneshot;`) is followed too, and
+  `use a::Widget as W;` gives `W::new()` and `w.go()` with `w: &W` the methods of
+  `Widget`. Without a function or type at that path the call is `unresolved`. A bare
+  call of a renamed function of the caller's own file (`use crate::load as top;
+  top()`) had no edge and has a `resolved` one.
+- **Type arguments** (#871). `load::<u8>()` to a function of the same file is a
+  `CALLS` edge with the label that `load()` has, in a macro's arguments too. It was a
+  `REFERENCES` edge, so `eg query tests` missed the caller. The same holds for
+  `load<number>()` in TypeScript.
+- **A type alias** (#885). With `type Stream<'a> = &'a Buffer;`, `x.go()` on
+  `x: Stream` means `Buffer::go`, through aliases of aliases too. It had no edge. The
+  aliased type is on the `ImplTargetFact` (`alias_of`). An alias of a type from
+  outside, of a primitive type or of its own parameter, and an alias with a different
+  type under each `cfg`, leave every method of the name a candidate, `ambiguous`. So does a
+  raw pointer, with or without an alias: a method call never dereferences it, so
+  `x.is_null()` on `x: *const Buffer` is not `Buffer::is_null`.
+
+A path call now takes the function at the path that its imports give before it matches
+the written path by its end. So `use my_crate::sync::oneshot; oneshot::channel()` in
+`tests/` reaches the library, where it was `unresolved`. And a receiver of a known type
+has no edge to the only method of the name in the caller's file when that is another
+type's.
+
+Measured with `eg scan` before and after (2027-01-01), `CALLS` edges:
+
+| Repository | records before | after | newly `resolved` | new `ambiguous` | wrong `resolved` gone | other candidates gone | `unresolved` gone |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| tokio 1.53.4 | 145,293 | 145,200 | 201 | 11 | 2 | 62 | 176 |
+| syn 3.0.10 | 157,899 | 157,086 | 557 | 0 | 0 | 1,265 | 0 |
+| clap_builder 4.6.0 | 15,017 | 15,000 | 32 | 7 | 0 | 1 | 19 |
+| regex-automata 0.4.19 | 42,640 | 42,602 | 34 | 0 | 0 | 31 | 8 |
+| hyper 1.13.1 | 12,403 | 12,388 | 10 | 14 | 0 | 0 | 0 |
+| serde_json 1.0.157 | 12,068 | 12,068 | 25 | 0 | 0 | 0 | 0 |
+| rustls 0.23.46 | 42,461 | 42,574 | 30 | 100 | 0 | 4 | 1 |
+| h2 0.4.21 | 11,986 | 11,978 | 4 | 6 | 0 | 10 | 4 |
+| rayon-core 1.13.0 | 4,392 | 4,392 | 1 | 0 | 0 | 0 | 0 |
+| this repository | 579,013 | 579,087 | 219 | 199 | 0 | 40 | 212 |
+
+Honest limits: the facts do not hold the package's name. So in `tests/`, `benches/`,
+`examples/` and `src/bin/`, an unknown crate is read as the package's own library only
+when a module and the function both match (`my_crate::sync::open`); `dep::load()` for
+`use third_party as dep;` has no edge to the library's `load`, and neither has
+`my_crate::load()` through a renamed crate. A path call through a type alias (`Plain::new()`) is `unresolved`. An
+alias in a function body, or an associated type, leaves the receiver's type unknown.
+`load[int]()` in Go stays a `REFERENCES` edge: `handlers[i]()` has the same syntax.
+`#[derive]` and macros can declare methods that the graph does not have. No record
+shape changed, so `SCHEMA_VERSION` is unchanged; `CACHE_SCHEMA_VERSION` went 56 → 57.
+Tests: `tests/integration/call_callee_identity.rs`.
 
 ### Attribute-macro route registration (#445)
 

@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 
 use super::super::{
-    BlockLocalDefinitionFact, CallKind, CallPathRoot, CallSiteFact, DefinitionFact, FileFacts,
-    ImplTargetFact, ImplTraitRelationFact, ModuleImportFact, OutOfLineModFact, PathBinding,
-    SelfForm, Visibility, cross_file_call_records, cross_file_call_records_with_same_file,
-    is_free_function, same_file_call_resolutions,
+    AliasedTypeFact, BlockLocalDefinitionFact, CallKind, CallPathRoot, CallSiteFact,
+    DefinitionFact, FileFacts, ImplTargetFact, ImplTraitRelationFact, ModuleImportFact,
+    OutOfLineModFact, PathBinding, SelfForm, Visibility, cross_file_call_records,
+    cross_file_call_records_with_same_file, is_free_function, same_file_call_resolutions,
 };
 use super::*;
 use crate::ir::SourceSpan;
@@ -160,6 +160,14 @@ fn random_facts(rng: &mut Rng, path: &str) -> FileFacts {
             crate_root: crate_root.clone(),
             module_path: module.clone(),
             symbol_kind: kind.to_owned(),
+            alias_of: (kind == "type_alias" && rng.below(4) > 0).then(|| {
+                let path = rng.pick(TYPES);
+                AliasedTypeFact {
+                    path: path.to_owned(),
+                    binding: random_binding(rng, path),
+                    form: random_self_form(rng).unwrap_or(SelfForm::Value),
+                }
+            }),
         });
     }
     for _ in 0..rng.below(3) {
@@ -446,6 +454,7 @@ fn a_new_trait_impl_elsewhere_invalidates_dispatch_callers() {
         crate_root: "lib".to_owned(),
         module_path: Vec::new(),
         symbol_kind: kind.to_owned(),
+        alias_of: None,
     };
     let lib = FileFacts {
         impl_targets: vec![

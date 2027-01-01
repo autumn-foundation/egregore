@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     CallKind, CallPathRoot, CallSiteFact, DefinitionFact, DefinitionIndex, FileFacts,
-    crate_root_id, incremental, is_free_function, qualified_leaf, segments_end_with,
+    crate_root_id, incremental, is_free_function, is_method, qualified_leaf, segments_end_with,
 };
 
 /// What a path as written refers to, decided from the file that holds it: the
@@ -200,9 +200,33 @@ pub enum SelfForm {
     RefMut,
 }
 
+impl SelfForm {
+    /// How a binding of this form holds the type behind an alias of form
+    /// `inner`; `None` behind two references.
+    const fn through(self, inner: Self) -> Option<Self> {
+        match (self, inner) {
+            (Self::Value, form) | (form, Self::Value) => Some(form),
+            _ => None,
+        }
+    }
+}
+
+/// What the type alias in a receiver's type stands for (issue #885).
+#[derive(Debug)]
+pub(super) enum AliasedReceiver {
+    /// One type of the repository that is no alias.
+    Type {
+        owner: TypeIdentity,
+        /// How the caller holds `owner`; `None` behind two references.
+        held: Option<SelfForm>,
+    },
+    /// A type from outside, a `cfg` alternative or a form without a name.
+    Undecided,
+}
+
 /// The type a [`PathBinding`] identifies in the repository.
 #[derive(Debug, Clone, Eq, PartialEq)]
-enum TypeIdentity {
+pub(super) enum TypeIdentity {
     /// One type of the repository.
     Local {
         crate_root: String,
@@ -345,7 +369,7 @@ impl<'facts> DefinitionIndex<'facts> {
     fn callee_owner(&self, call: &CallSiteFact, caller_crate_root: &str) -> Option<TypeIdentity> {
         let leaf = match call.call_kind {
             CallKind::Direct => return None,
-            CallKind::Method => qualified_leaf(call.receiver_type.as_deref()?),
+            CallKind::Method => qualified_leaf(call.receiver_type_name()?),
             CallKind::SelfMethod => call.receiver_owner.as_deref()?,
             CallKind::Path => call.callee_segments.iter().rev().nth(1)?,
         };
@@ -365,6 +389,229 @@ impl<'facts> DefinitionIndex<'facts> {
             definition.owner_path.as_ref(),
             leaf,
         )
+    }
+
+    /// Follows the type alias that types the receiver of `call` to the type it
+    /// stands for, through other aliases too. `None` when the receiver's type
+    /// is no alias of the repository.
+    pub(super) fn aliased_receiver(
+        &self,
+        call: &CallSiteFact,
+        caller_crate_root: &str,
+    ) -> Option<AliasedReceiver> {
+        let owner = self.callee_owner(call, caller_crate_root)?;
+        matches!(owner, TypeIdentity::Local { is_alias: true, .. })
+            .then(|| self.follow_alias(owner, call.self_form))
+    }
+
+    /// The type behind `owner`, which the caller holds as `held`.
+    fn follow_alias(&self, mut owner: TypeIdentity, mut held: Option<SelfForm>) -> AliasedReceiver {
+        for _ in 0..=MAX_REEXPORT_HOPS {
+            let TypeIdentity::Local {
+                crate_root,
+                qualified_name,
+                is_alias,
+            } = &owner
+            else {
+                break;
+            };
+            // `types_named` has noted the read of these declarations.
+            let declared = self.impl_index.lookup(crate_root, qualified_name);
+            if !is_alias {
+                let is_type =
+                    !declared.is_empty() && declared.iter().all(|fact| fact.symbol_kind != "trait");
+                if !is_type {
+                    break;
+                }
+                return AliasedReceiver::Type { owner, held };
+            }
+            let Some(target) = declared.first().and_then(|fact| fact.alias_of.as_ref()) else {
+                break;
+            };
+            if declared
+                .iter()
+                .any(|fact| fact.alias_of.as_ref() != Some(target))
+            {
+                // The declarations depend on a `cfg`.
+                break;
+            }
+            held = held.and_then(|held| held.through(target.form));
+            owner = self.type_identity(
+                crate_root,
+                target.binding.as_ref(),
+                qualified_leaf(&target.path),
+            );
+        }
+        AliasedReceiver::Undecided
+    }
+
+    /// The simple name of the type that `alias` stands for, when it is one type
+    /// of the alias's own crate, held by value, and the only one of its name
+    /// there.
+    pub(super) fn type_behind_alias(&self, alias: &super::ImplTargetFact) -> Option<String> {
+        let written = TypeIdentity::Local {
+            crate_root: alias.crate_root.clone(),
+            qualified_name: alias.qualified_name.clone(),
+            is_alias: true,
+        };
+        let AliasedReceiver::Type {
+            owner:
+                TypeIdentity::Local {
+                    crate_root,
+                    qualified_name,
+                    ..
+                },
+            held: Some(SelfForm::Value),
+        } = self.follow_alias(written, Some(SelfForm::Value))
+        else {
+            return None;
+        };
+        let leaf = qualified_leaf(&qualified_name);
+        (crate_root == alias.crate_root
+            && !self
+                .impl_index
+                .bare_simple_name_is_ambiguous(&crate_root, leaf))
+        .then(|| leaf.to_owned())
+    }
+
+    /// Whether `candidate` is the only method that a receiver behind a type
+    /// alias can mean; the rules are those of [`Self::owner_pins_callee`].
+    pub(super) fn alias_pins_callee(
+        &self,
+        aliased: &AliasedReceiver,
+        candidate: &DefinitionFact,
+    ) -> bool {
+        match aliased {
+            AliasedReceiver::Undecided => false,
+            AliasedReceiver::Type { owner, held } => {
+                !candidate.is_trait_impl
+                    || (self.is_method_of(candidate, owner)
+                        && held.is_some()
+                        && !reference_impl_may_win(*held, candidate.self_form))
+            }
+        }
+    }
+
+    /// Whether the `impl` block of `method` is for the type `owner`, by its
+    /// own name, a renamed import or a type alias.
+    fn is_method_of(&self, method: &DefinitionFact, owner: &TypeIdentity) -> bool {
+        let written = self.definition_owner(method);
+        written == *owner
+            || (matches!(written, TypeIdentity::Local { is_alias: true, .. })
+                && matches!(
+                    self.follow_alias(written, None),
+                    AliasedReceiver::Type { owner: real, .. } if real == *owner
+                ))
+    }
+
+    /// The methods among `methods`, which all have the name `simple_name`, that
+    /// a value of the type `owner` has: its own, else the default of a trait
+    /// that it implements.
+    pub(super) fn methods_of_type(
+        &self,
+        owner: &TypeIdentity,
+        methods: Vec<&'facts DefinitionFact>,
+        simple_name: &str,
+    ) -> Vec<&'facts DefinitionFact> {
+        let TypeIdentity::Local {
+            crate_root,
+            qualified_name,
+            ..
+        } = owner
+        else {
+            return Vec::new();
+        };
+        let leaf = qualified_leaf(qualified_name);
+        let (defaults, own): (Vec<_>, Vec<_>) = methods
+            .into_iter()
+            .partition(|definition| definition.is_trait_method);
+        let own: Vec<&DefinitionFact> = own
+            .into_iter()
+            .filter(|method| {
+                self.is_method_of(method, owner)
+                    // The file of an `impl` does not always decide its type.
+                    || (segments_end_with(&method.match_segments, &[leaf, simple_name])
+                        && self.definition_owner(method) == TypeIdentity::Unknown)
+            })
+            .collect();
+        if own.is_empty() {
+            self.narrow_methods_to_owner(leaf, defaults, simple_name, crate_root)
+        } else {
+            own
+        }
+    }
+
+    /// The methods that a path call means whose type an import renames
+    /// (`use crate::a::Widget as W; W::new()`). `pool` holds every definition
+    /// of the callee's name.
+    pub(super) fn methods_of_renamed_type(
+        &self,
+        call: &CallSiteFact,
+        caller_crate_root: &str,
+        pool: &[&'facts DefinitionFact],
+    ) -> Vec<&'facts DefinitionFact> {
+        let (Some(owner), Some(name)) = (
+            self.callee_owner(call, caller_crate_root),
+            call.callee_segments.last(),
+        ) else {
+            return Vec::new();
+        };
+        let methods = pool.iter().copied().filter(|it| is_method(it)).collect();
+        self.methods_of_type(&owner, methods, name)
+    }
+
+    /// The free functions at the path that a path call means once the imports
+    /// of its file are applied: `b::f` in `a` for `use crate::a::b as c; c::f()`
+    /// (issue #873). When no function is there, a module on the path can be a
+    /// re-export (`pub use crate::a::b as c;`), which is followed too.
+    pub(super) fn functions_on_path(
+        &self,
+        call: &CallSiteFact,
+        caller_crate_root: &str,
+    ) -> Vec<&'facts DefinitionFact> {
+        let (Some(owner), Some(name)) = (&call.callee_path, call.callee_segments.last()) else {
+            return Vec::new();
+        };
+        let callee = match owner {
+            PathBinding::InCrate(path) => PathBinding::InCrate(join_path(path, name)),
+            PathBinding::Named(path) => PathBinding::Named(join_path(path, name)),
+            PathBinding::External => return Vec::new(),
+        };
+        let Some((path, root)) = self.path_and_root(&callee, caller_crate_root) else {
+            return Vec::new();
+        };
+        let module = parent_module(path);
+        if qualified_leaf(module).starts_with(char::is_uppercase) {
+            // A type holds no free function.
+            return Vec::new();
+        }
+        let mut functions = self.functions_defined_at(path, root, caller_crate_root);
+        if root.is_none() && !module.contains("::") {
+            // `dep::load`: a crate that the facts do not name can hold any
+            // single name, so it is no evidence of the package's own library.
+            functions.retain(|it| self.definition_crate_root(it) == caller_crate_root);
+        }
+        let Some(root) = root.filter(|_| functions.is_empty()) else {
+            return functions;
+        };
+        let mut opened = BTreeSet::from([(root.to_owned(), module.to_owned())]);
+        let mut seen = opened.clone();
+        for _ in 0..MAX_REEXPORT_HOPS {
+            opened = opened
+                .iter()
+                .flat_map(|(root, module)| self.module_alias_targets(module, root))
+                .filter_map(|(written_in, target)| self.module_named(&written_in, &target))
+                .filter(|module| seen.insert(module.clone()))
+                .collect();
+            for (root, module) in &opened {
+                let path = join_path(module, name);
+                functions.extend(self.functions_defined_at(&path, Some(root), root));
+            }
+            if opened.is_empty() || !functions.is_empty() {
+                break;
+            }
+        }
+        functions
     }
 
     /// Drops the methods that belong to another type than the one `call`
@@ -589,7 +836,8 @@ impl<'facts> DefinitionIndex<'facts> {
             globs.into_iter().map(|glob| open(glob, None)).collect();
         let mut visited = BTreeSet::new();
         while let Some(opened) = queue.pop_front() {
-            let Some((target_root, module)) = self.module_opened(&opened) else {
+            let Some((target_root, module)) = self.module_named(&opened.written_in, &opened.target)
+            else {
                 continue;
             };
             // Another way to the same module can see more of it.
@@ -674,15 +922,19 @@ impl<'facts> DefinitionIndex<'facts> {
         Vec::new()
     }
 
-    /// The crate root and path of the module that `opened` names, or `None`
-    /// outside the repository.
+    /// The crate root and path of the module that `target`, written in
+    /// `written_in`, names, or `None` outside the repository.
     ///
     /// A relative path is read from the module that writes it. Edition 2015
     /// reads it from the crate root; its calls then stay `ambiguous`, because
     /// the facts hold neither the edition nor which modules exist.
-    fn module_opened(&self, opened: &OpenedModule) -> Option<(String, String)> {
-        let ModuleSite { crate_root, module } = &opened.written_in;
-        match &opened.target {
+    fn module_named(
+        &self,
+        written_in: &ModuleSite,
+        target: &PathBinding,
+    ) -> Option<(String, String)> {
+        let ModuleSite { crate_root, module } = written_in;
+        match target {
             PathBinding::External => None,
             PathBinding::InCrate(path) => Some((crate_root.clone(), path.clone())),
             PathBinding::Named(path) => {

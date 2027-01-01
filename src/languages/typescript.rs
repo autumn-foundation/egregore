@@ -14,7 +14,7 @@ use crate::{
     languages::common::{
         SymbolBody, add_graph_edge, collapse_whitespace, emit_reference_edges, identifier_text,
         next_symbol_ordinal, node_name, normalize_c_like_code, path_segments, record_syntax_errors,
-        reference_text, repeatable_node_id, span,
+        reference_text, repeatable_node_id, span, typed_calls_in,
     },
 };
 
@@ -160,6 +160,8 @@ struct TypeScriptExtractor<'graph, 'source> {
     scope_stack: Vec<Scope>,
     definitions: BTreeMap<String, String>,
     symbol_bodies: Vec<SymbolBody>,
+    /// The calls of the bodies that are written with type arguments.
+    typed_calls: BTreeSet<(String, String)>,
     symbol_ordinals: BTreeMap<(String, String), u64>,
     /// Occurrences so far of each plain `Import` / `Module` ID.
     repeat_ordinals: BTreeMap<String, u64>,
@@ -186,6 +188,7 @@ impl<'graph, 'source> TypeScriptExtractor<'graph, 'source> {
             scope_stack: Vec::new(),
             definitions: BTreeMap::new(),
             symbol_bodies: Vec::new(),
+            typed_calls: BTreeSet::new(),
             symbol_ordinals: BTreeMap::new(),
             repeat_ordinals: BTreeMap::new(),
             is_test_file,
@@ -340,6 +343,8 @@ impl<'graph, 'source> TypeScriptExtractor<'graph, 'source> {
         let id = self.add_symbol(node, symbol_kind, &qualified_name);
         self.definitions.insert(local_name.clone(), id.clone());
         self.definitions.insert(qualified_name.clone(), id.clone());
+        self.typed_calls
+            .extend(typed_calls_in(&id, node, self.source));
         self.symbol_bodies.push(SymbolBody {
             id: id.clone(),
             name: qualified_name,
@@ -370,6 +375,8 @@ impl<'graph, 'source> TypeScriptExtractor<'graph, 'source> {
         let id = self.add_symbol(node, symbol_kind, &qualified_name);
         self.definitions.insert(local_name.clone(), id.clone());
         self.definitions.insert(qualified_name.clone(), id.clone());
+        self.typed_calls
+            .extend(typed_calls_in(&id, node, self.source));
         self.symbol_bodies.push(SymbolBody {
             id: id.clone(),
             name: qualified_name,
@@ -419,6 +426,8 @@ impl<'graph, 'source> TypeScriptExtractor<'graph, 'source> {
                 let id = self.add_symbol(declarator, symbol_kind, &qualified_name);
                 self.definitions.insert(local_name.clone(), id.clone());
                 self.definitions.insert(qualified_name.clone(), id.clone());
+                self.typed_calls
+                    .extend(typed_calls_in(&id, declarator, self.source));
                 self.symbol_bodies.push(SymbolBody {
                     id,
                     name: qualified_name,
@@ -483,6 +492,7 @@ impl<'graph, 'source> TypeScriptExtractor<'graph, 'source> {
             self.graph,
             &self.definitions,
             &self.symbol_bodies,
+            &self.typed_calls,
             &BTreeSet::new(),
             &BTreeMap::new(),
         );
