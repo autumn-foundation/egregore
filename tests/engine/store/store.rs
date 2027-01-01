@@ -639,6 +639,47 @@ fn an_open_writes_no_rule_that_is_there() {
     assert_eq!(size(), before);
 }
 
+/// The sizes of the files of the log after 24 writes of 1 MB, with a save after each. The
+/// store still has every version after that.
+fn log_after_writes(dir: &TempDir) -> Vec<u64> {
+    let docs = |turn: i64| format!("{turn:08}").repeat(128 * 1024);
+    let store = Store::open(dir.path()).unwrap();
+    for turn in 0..24 {
+        put(&store, turn, "a", &docs(turn));
+        store.save().unwrap();
+    }
+    drop(store);
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(doc(store.get(&symbol("a")).unwrap()).unwrap(), docs(23));
+    assert_eq!(store.history(&symbol("a")).unwrap().len(), 24);
+    drop(store);
+    std::fs::read_dir(dir.path().join("wal"))
+        .unwrap()
+        .map(|file| file.unwrap().metadata().unwrap().len())
+        .collect()
+}
+
+#[test]
+fn a_new_store_deletes_the_old_files_of_its_log() {
+    let dir = TempDir::new().unwrap();
+    drop(Store::open(dir.path()).unwrap());
+    let files = log_after_writes(&dir);
+    // A file is full at 4 MB, and the last write can go past that. The first file stays for
+    // the rules in it, and so does one full file beside the open one.
+    assert!(files.iter().all(|size| *size < 6 << 20), "{files:?}");
+    assert!(files.iter().sum::<u64>() < 16 << 20, "{files:?}");
+}
+
+#[test]
+fn a_store_from_before_the_small_log_keeps_its_log() {
+    let dir = TempDir::new().unwrap();
+    drop(Store::open(dir.path()).unwrap());
+    std::fs::remove_file(dir.path().join("egregore-small-log")).unwrap();
+    let files = log_after_writes(&dir);
+    assert!(files.iter().sum::<u64>() > 24 << 20, "{files:?}");
+    assert!(!dir.path().join("egregore-small-log").exists());
+}
+
 #[test]
 fn writes_from_two_threads_make_one_node_per_key() {
     let dir = TempDir::new().unwrap();
@@ -724,6 +765,7 @@ fn only_a_new_directory_or_a_store_opens() {
 fn a_first_start_that_stopped_half_way_starts_again() {
     let dir = TempDir::new().unwrap();
     std::fs::write(dir.path().join("egregore-store.new"), "lay").unwrap();
+    std::fs::write(dir.path().join("egregore-small-log"), "").unwrap();
     assert!(Store::open(dir.path()).is_ok());
 }
 
