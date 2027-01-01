@@ -212,4 +212,7 @@
 /// 55 -> 56: redaction leaves a name such as `task_priority_queue_store` alone.
 /// A cache written before would replay the `<REDACTED:api_token:...>` that hides
 /// a doc comment with such a name; caches must rebuild.
-pub(crate) const CACHE_SCHEMA_VERSION: u32 = 56;
+/// 56 -> 57: crate attribution has the path of a file in the crates of renamed
+/// targets (issue #872). It is not cached, but a store must know the files that
+/// an older `eg` read without it.
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 57;

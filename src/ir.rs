@@ -5863,6 +5863,12 @@ pub struct CrateAttribution {
     /// Why no package owns this node. Present iff `status` is `unattributed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unattributed_reason: Option<CrateAttributionReason>,
+    /// The path of the file in each crate that can have it, such as
+    /// `rg::store`, sorted (issue #872). Absent when the package declares no
+    /// target that changes it: the crate then has the name of the package, or
+    /// of the file in `src/bin`, `tests`, `examples` or `benches`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub crate_paths: Vec<String>,
 }
 
 impl CrateAttribution {
@@ -5878,7 +5884,7 @@ impl CrateAttribution {
     /// any check owns nothing, which reads downstream exactly like an absent
     /// attribution — never like a proven-ownerless one.
     ///
-    /// Three checks, each closing a distinct way a crafted record could assert
+    /// Four checks, each closing a distinct way a crafted record could assert
     /// ownership the ancestor walk is structurally unable to reach:
     ///
     /// 1. **Internal consistency** — `status: attributed`, both strings
@@ -5895,7 +5901,10 @@ impl CrateAttribution {
     ///    so it must have that shape:
     ///    [`crate::crate_attribution::manifest_path_is_repo_relative`].
     ///
-    /// The last two matter most on the raw-text path, where the value is
+    /// 4. **Crate paths**: each is one that
+    ///    [`crate::cargo_targets::crate_paths`] can make.
+    ///
+    /// The last three matter most on the raw-text path, where the value is
     /// interpolated verbatim: without them a newline in either field forges an
     /// entire additional output line.
     #[must_use]
@@ -5907,6 +5916,10 @@ impl CrateAttribution {
         let manifest = self.manifest_repo_relative_path.as_deref()?;
         if !crate::manifest_deps::package_name_is_valid(name)
             || !crate::crate_attribution::manifest_path_is_repo_relative(manifest)
+            || !self
+                .crate_paths
+                .iter()
+                .all(|path| crate::cargo_targets::is_crate_path(path))
         {
             return None;
         }
@@ -6002,6 +6015,7 @@ impl CrateAttribution {
         if self.status != CrateAttributionStatus::Unattributed
             || self.package_name.is_some()
             || self.manifest_repo_relative_path.is_some()
+            || !self.crate_paths.is_empty()
         {
             return None;
         }
@@ -6019,7 +6033,15 @@ impl CrateAttribution {
             package_name: Some(package_name.into()),
             manifest_repo_relative_path: Some(manifest_repo_relative_path.into()),
             unattributed_reason: None,
+            crate_paths: Vec::new(),
         }
+    }
+
+    /// Adds the paths of the file in its crates.
+    #[must_use]
+    pub fn with_crate_paths(mut self, crate_paths: Vec<String>) -> Self {
+        self.crate_paths = crate_paths;
+        self
     }
 
     /// Builds an unattributed value carrying the closed-set reason.
@@ -6030,6 +6052,7 @@ impl CrateAttribution {
             package_name: None,
             manifest_repo_relative_path: None,
             unattributed_reason: Some(reason),
+            crate_paths: Vec::new(),
         }
     }
 }

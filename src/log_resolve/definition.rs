@@ -17,6 +17,8 @@ use super::frame_name::{
     without_generics,
 };
 use super::type_shape::{Bound, FnPointer, bounds_of, unwrapped};
+use crate::cargo_targets::default_crate;
+use crate::languages::rust::file_module_path;
 
 /// What a match reads of one symbol.
 #[derive(Debug, Clone, Copy)]
@@ -82,20 +84,119 @@ pub fn last_name(name: &str) -> &str {
     last.strip_prefix("r#").unwrap_or(last)
 }
 
-/// The crate that Cargo compiles a file into, as far as its path and its
-/// package say. A target that `[lib]` or `[[bin]]` names is not in the graph.
-pub fn crate_of(path: &str, package: &str, manifest: &str) -> String {
-    let directory = manifest.strip_suffix("Cargo.toml").unwrap_or_default();
-    let inside = path.strip_prefix(directory).unwrap_or(path);
-    let parts: Vec<&str> = inside.split('/').collect();
-    let target = match parts.as_slice() {
-        ["build.rs"] => "build_script_build",
-        ["src", "bin", target, ..] | ["tests" | "examples" | "benches", target, ..] => {
-            target.strip_suffix(".rs").unwrap_or(target)
+/// The crates of a file, and where it is in them.
+#[derive(Debug, Clone, Default)]
+pub struct Home {
+    /// The module that the names of its symbols start with.
+    module: String,
+    /// Each crate and the module that the file is in it. Empty when no manifest
+    /// says it.
+    crates: Vec<(String, String)>,
+}
+
+impl Home {
+    /// `crate_paths` are those of [`crate::cargo_targets::crate_paths`].
+    pub fn new(path: &str, package: &str, manifest: &str, crate_paths: &[String]) -> Self {
+        let module = file_module_path(path).join("::");
+        let crates = if crate_paths.is_empty() {
+            let directory = manifest.strip_suffix("Cargo.toml").unwrap_or_default();
+            let inside = path.strip_prefix(directory).unwrap_or(path);
+            vec![(default_crate(inside, package), module.clone())]
+        } else {
+            let paths = crate_paths.iter();
+            paths
+                .map(|path| path.split_once("::").unwrap_or((path, "")))
+                .map(|(krate, module)| (krate.to_owned(), module.to_owned()))
+                .collect()
+        };
+        Self { module, crates }
+    }
+
+    /// Whether `frame` can be in the file.
+    pub fn may_have(&self, frame: &FrameName) -> bool {
+        self.crates.is_empty()
+            || self
+                .crates
+                .iter()
+                .any(|(krate, _)| frame.is_in_crate(krate))
+    }
+
+    /// The places of the file in the repository `repo`, each with its module.
+    fn places(&self, repo: &str) -> Vec<(Place, &str)> {
+        let place = |krate: Option<String>| Place {
+            repo: repo.to_owned(),
+            krate,
+        };
+        if self.crates.is_empty() {
+            return vec![(place(None), &self.module)];
         }
-        _ => package,
-    };
-    target.replace('-', "_")
+        let crates = self.crates.iter();
+        crates
+            .map(|(krate, module)| (place(Some(krate.clone())), module.as_str()))
+            .collect()
+    }
+
+    /// The name of a symbol when the file is the module `module`.
+    fn moved(&self, name: &str, module: &str) -> String {
+        if module == self.module {
+            return name.to_owned();
+        }
+        let rest = if self.module.is_empty() {
+            Some(name)
+        } else {
+            name.strip_prefix(self.module.as_str())
+                .and_then(|rest| rest.strip_prefix("::"))
+        };
+        match rest {
+            Some(rest) if module.is_empty() => rest.to_owned(),
+            Some(rest) => format!("{module}::{rest}"),
+            None => name.to_owned(),
+        }
+    }
+
+    /// The definitions of a symbol of the file, one for each crate.
+    pub fn definitions(
+        &self,
+        symbol: Named<'_>,
+        around: &[Named<'_>],
+        repo: &str,
+    ) -> Vec<Definition> {
+        let places = self.places(repo).into_iter();
+        places
+            .filter_map(|(place, module)| {
+                let names: Vec<String> = around
+                    .iter()
+                    .chain([&symbol])
+                    .map(|named| self.moved(named.name, module))
+                    .collect();
+                let (own, others) = names.split_last()?;
+                let around: Vec<Named<'_>> = around
+                    .iter()
+                    .zip(others)
+                    .map(|(named, name)| Named { name, ..*named })
+                    .collect();
+                Definition::of(
+                    Named {
+                        name: own,
+                        ..symbol
+                    },
+                    &around,
+                    place,
+                )
+            })
+            .collect()
+    }
+
+    /// The type `name` of the file, one for each crate.
+    pub fn types(&self, name: &str, repo: &str) -> Vec<Type> {
+        let places = self.places(repo).into_iter();
+        places
+            .map(|(place, module)| Type {
+                place,
+                path: path_of(&self.moved(name, module)),
+            })
+            .collect()
+    }
 }
 
 /// The path that the name of a symbol writes.
@@ -200,15 +301,19 @@ enum Fit {
     Exact,
 }
 
-/// Which of `definitions` a frame can be, by index. More than one is an
-/// ambiguous frame. `types` has at least those with one of the names that
+/// Which symbols a frame can be, by index. More than one is an ambiguous frame.
+/// `definitions` has those of each symbol: a file can be in several crates. `types` has at least those with one of the names that
 /// [`type_names`] says.
-pub fn choose(frame: &FrameName, definitions: &[Definition], types: &[Type]) -> Vec<usize> {
+pub fn choose(frame: &FrameName, definitions: &[Vec<Definition>], types: &[Type]) -> Vec<usize> {
     let best = |frame: &FrameName| {
         let mut found: Vec<(Fit, usize)> = Vec::new();
         for (index, definition) in definitions.iter().enumerate() {
-            if definition.place.may_be_in(frame) {
-                found.push((fit(frame, definition, types), index));
+            let here = definition.iter();
+            let fits = here
+                .filter(|definition| definition.place.may_be_in(frame))
+                .map(|definition| fit(frame, definition, types));
+            if let Some(fit) = fits.max() {
+                found.push((fit, index));
             }
         }
         let best = found.iter().map(|(fit, _)| *fit).max().unwrap_or(Fit::No);

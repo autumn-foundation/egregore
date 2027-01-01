@@ -146,6 +146,10 @@ pub fn package(file: &Entry) -> Option<CrateAttribution> {
         package_name,
         manifest_repo_relative_path: owned(file, "manifest"),
         unattributed_reason: reason,
+        crate_paths: file
+            .stored
+            .text("crate_paths")
+            .map_or_else(Vec::new, |paths| paths.lines().map(str::to_owned).collect()),
     })
 }
 
