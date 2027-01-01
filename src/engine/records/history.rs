@@ -56,7 +56,10 @@ impl Trees {
 }
 
 /// Every repository, file and commit, and which commit changed which file. A
-/// deleted file is here as it was last, because its commits count.
+/// deleted file is here as it was last, because its commits count. It has the
+/// stamp of the last commit that had it, so no reader takes it for code of now.
+/// One that `HEAD` still has, because nobody committed the deletion, also has a
+/// tombstone.
 pub fn changes(code: &Code<'_>, trees: &Trees, window: Window<'_>) -> Outcome<Vec<GraphRecord>> {
     let mut records = Vec::new();
     let mut all_files = Vec::new();
@@ -67,14 +70,19 @@ pub fn changes(code: &Code<'_>, trees: &Trees, window: Window<'_>) -> Outcome<Ve
         heads.extend(head.map(|head| (repository.id().to_owned(), head)));
         records.push(repository);
     }
-    for (repository, file) in code.files()? {
+    let mut gone = Vec::new();
+    for (repository, file, deleted) in code.files()? {
         if let GraphRecord::Node {
             id,
             repo_relative_path: Some(path),
             ..
         } = &file
         {
-            records.push(edge(EdgeLabel::Contains, &repository, id, "contains", None));
+            if let Some(since) = deleted {
+                gone.push((repository.clone(), path.clone(), file.clone(), since));
+            } else {
+                records.push(edge(EdgeLabel::Contains, &repository, id, "contains", None));
+            }
             files.insert((repository, path.clone()), id.clone());
         }
         all_files.push(file);
@@ -95,6 +103,7 @@ pub fn changes(code: &Code<'_>, trees: &Trees, window: Window<'_>) -> Outcome<Ve
             |parent: &str| known.contains(&(repository, parent)) && is_in(repository, parent);
         write(repository, commit, known, &files, &mut records);
     }
+    let mut written = HashSet::new();
     for place in trees.of(&heads, &all) {
         let (repository, commit) = &all[place];
         if !is_in(repository, &commit.sha) {
@@ -104,12 +113,35 @@ pub fn changes(code: &Code<'_>, trees: &Trees, window: Window<'_>) -> Outcome<Ve
         let temporal = temporal(commit);
         for ((owner, path), id) in &files {
             if owner == repository && tree.has(path) {
+                written.insert((id.clone(), commit.sha.clone()));
                 let file = all_files.iter().find(|file| file.id() == id);
                 records.extend(file.map(|file| file.clone().with_temporal(temporal.clone())));
             }
         }
     }
+    let gone_ids: HashSet<&str> = gone.iter().map(|(_, _, file, _)| file.id()).collect();
+    all_files.retain(|file| !gone_ids.contains(file.id()));
     records.extend(all_files);
+    let lasts = heads.iter().map(|(repository, head)| {
+        let last = Last::of(repository, head, &all);
+        (&**repository, last)
+    });
+    let lasts: HashMap<&str, Last<'_>> = lasts.collect();
+    for (repository, path, file, since) in &gone {
+        // Without commits, no link names the file.
+        let Some(commit) = lasts.get(&**repository).and_then(|last| last.had(path)) else {
+            continue;
+        };
+        let at = temporal(commit);
+        let contains = EdgeLabel::Contains;
+        records.push(edge(contains, repository, file.id(), "contains", Some(&at)));
+        if !written.contains(&(file.id().to_owned(), commit.sha.clone())) {
+            records.push(file.clone().with_temporal(at));
+        }
+        if heads.get(repository) == Some(&commit.sha) {
+            records.push(super::tombstone(file.id(), *since));
+        }
+    }
     Ok(records)
 }
 
@@ -176,6 +208,62 @@ impl<'c> Tree<'c> {
     fn has(&self, path: &str) -> bool {
         let changed = self.changed.get(path).copied();
         changed.unwrap_or_else(|| !self.later.contains(path))
+    }
+}
+
+/// Which commit had a deleted file last.
+struct Last<'c> {
+    own: HashMap<&'c str, &'c MergedCommit>,
+    head: Option<&'c MergedCommit>,
+    /// The last change of each file on the line of `HEAD`.
+    on_line: HashMap<&'c str, (&'c str, &'c MergedCommit)>,
+    /// The newest other commit that left a file there.
+    elsewhere: HashMap<&'c str, &'c MergedCommit>,
+}
+
+impl<'c> Last<'c> {
+    fn of(repository: &str, head: &str, all: &'c [(String, MergedCommit)]) -> Self {
+        let own = all.iter().filter(|(owner, _)| owner == repository);
+        let own: HashMap<&str, &MergedCommit> = own.map(|(_, c)| (&*c.sha, c)).collect();
+        let head = own.get(head).copied();
+        let (mut on_line, mut line) = (HashMap::new(), HashSet::new());
+        let mut next = head;
+        while let Some(commit) = next.filter(|commit| line.insert(&*commit.sha)) {
+            for (how, path) in commit.changes() {
+                on_line.entry(path).or_insert((how, commit));
+            }
+            let parent = commit.parents.first();
+            next = parent.and_then(|parent| own.get(&**parent).copied());
+        }
+        let mut others: Vec<&MergedCommit> = own.values().copied().collect();
+        others.retain(|commit| !line.contains(&*commit.sha));
+        others.sort_by_key(|commit| (commit.committed, &commit.sha));
+        let mut elsewhere = HashMap::new();
+        for commit in others {
+            let left = commit.changes().filter(|(how, _)| *how != "D");
+            elsewhere.extend(left.map(|(_, path)| (path, commit)));
+        }
+        Self {
+            own,
+            head,
+            on_line,
+            elsewhere,
+        }
+    }
+
+    /// `None` when the store does not have the commit of `HEAD`.
+    fn had(&self, path: &str) -> Option<&'c MergedCommit> {
+        let on_line = match self.on_line.get(path) {
+            Some(("D", commit)) => {
+                let parent = commit.parents.first();
+                parent.and_then(|parent| self.own.get(&**parent).copied())
+            }
+            Some(_) => self.head,
+            None => None,
+        };
+        // A file that no commit changed was there before the first one.
+        let elsewhere = || self.elsewhere.get(path).copied();
+        on_line.or_else(elsewhere).or(self.head)
     }
 }
 

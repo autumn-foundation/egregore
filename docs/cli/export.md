@@ -26,6 +26,11 @@ names the JSONL file to create or overwrite.
 - **The code of now**, with the record IDs of `eg scan`. The code of the past is not there: Git
   has it, and `eg init` reads it again. A symbol that the code no longer has is not there either.
   `eg scan-history` writes a file with the history.
+- **The commits, and which files each one changed**, for `churn`, `coupling` and `ownership`.
+  A file that the code no longer has is there for them, with the stamp (`temporal`) of the last
+  commit that had it. So the lanes about the code of now leave it out, as they do over the store.
+  When nobody has committed the deletion, that commit is `HEAD`, and a `Tombstone` says that the
+  file is gone. A source file of now is there twice: as it is, and with the stamp of `HEAD`.
 - **Every report**: tasks, reviews, checks, claims, posts, errors and spans
   ([reports.md](../schema/reports.md)).
 
@@ -67,7 +72,7 @@ un-redacts them.
 
 ### Order and determinism
 
-Edges come first, then nodes, then tombstones, each by record ID. Each record is there once.
+Edges come first, then nodes, then tombstones, each by record ID. Each version of a record is there once.
 
 The output carries no header, manifest, run id, or timestamp, and does not
 depend on physical store iteration order. Repeated exports of an unchanged store
