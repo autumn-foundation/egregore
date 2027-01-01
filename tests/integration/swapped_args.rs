@@ -229,6 +229,7 @@ fn a_swap_that_the_code_explains_says_so() {
     assert_eq!(report.total_row_count, 1);
     assert_eq!(report.coverage.explained_swap_count, 3);
     assert_eq!(report.coverage.judged_call_count, 5);
+    assert_eq!(report.coverage.unclear_call_count, 0);
 }
 
 #[test]
@@ -657,6 +658,8 @@ fn the_answer_does_not_depend_on_record_order() {
     assert_eq!(cut["total_row_count"], 3);
     assert_eq!(cut["rows"].as_array().unwrap().len(), 1);
     assert_eq!(cut["disclaimer"], SWAPPED_ARGS_DISCLAIMER);
+    let whole: serde_json::Value = serde_json::from_str(&answer(&records, 3)).unwrap();
+    assert_eq!(whole["truncated"], false, "the limit is the number of rows");
 }
 
 #[test]

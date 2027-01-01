@@ -78,6 +78,15 @@ fn each_side_of_and_and_or_is_ignored_once() {
             "condition_ignored c",
         ],
     );
+    // Brackets and comments are not sides.
+    assert_breaks(
+        "let d = (a && b) /* or */ && c;",
+        &[
+            "condition_ignored c",
+            "condition_ignored a",
+            "condition_ignored b",
+        ],
+    );
     assert_breaks(
         "let d = a == b && c;",
         &["condition_ignored a == b", "condition_ignored c"],
@@ -105,6 +114,10 @@ fn a_while_is_never_made_to_run_for_ever() {
             "call_removed g();",
         ],
     );
+    assert_breaks(
+        "while a || b { }",
+        &["condition_ignored a", "condition_ignored b"],
+    );
     // A closure in the condition is not the condition.
     assert_breaks(
         "while p(|x| x && y) { }",
@@ -113,6 +126,29 @@ fn a_while_is_never_made_to_run_for_ever() {
             "condition_ignored x",
             "condition_ignored y",
         ],
+    );
+}
+
+#[test]
+fn a_function_inside_a_constant_is_an_ordinary_one() {
+    assert_breaks(
+        "const A: u8 = { fn g() { h(); } 1 + 1 };",
+        &["call_removed h();"],
+    );
+}
+
+#[test]
+fn code_that_did_not_parse_is_left_alone() {
+    let source = "fn f() { g(); }\nfn h() { g(); let = a < b; }\nfn i() { g(); }\n";
+    let tree = rust_parser()
+        .expect("the grammar loads")
+        .parse(source, None)
+        .expect("a tree");
+    assert!(tree.root_node().has_error());
+    let sites = find(tree.root_node(), source, &BTreeSet::new()).sites;
+    assert_eq!(
+        sites.iter().map(|site| site.line).collect::<Vec<_>>(),
+        [1, 3]
     );
 }
 
@@ -268,6 +304,10 @@ diff --git a/x y.rs b/x y.rs
     );
     let near = unified_diff("x", "a\nb\nc\nd\ne\nf\ng\nh\n", "A\nb\nc\nd\ne\nf\nG\nh\n");
     assert_eq!(near.matches("@@ -").count(), 1, "{near}");
+    assert!(
+        near.contains("\n+++ b/x\n"),
+        "no tab without a space: {near}"
+    );
 }
 
 #[test]

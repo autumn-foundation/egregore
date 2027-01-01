@@ -283,7 +283,7 @@ fn choose_files(repo: &Path, selection: Selection<'_>) -> Result<Chosen, Mutants
         Selection::Change(request) => request,
         Selection::Under(under) => {
             let wanted = under.trim_start_matches("./").trim_end_matches('/');
-            let mut files: Vec<(String, Lines)> = crate::fs::discover_source_files(repo)
+            let files: Vec<(String, Lines)> = crate::fs::discover_source_files(repo)
                 .map_err(anyhow::Error::from)?
                 .into_iter()
                 .map(|file| file.repo_relative_path)
@@ -296,7 +296,6 @@ fn choose_files(repo: &Path, selection: Selection<'_>) -> Result<Chosen, Mutants
                 .filter(|path| crate::languages::detect(path) == Some(Language::Rust))
                 .map(|path| (path, Lines::All))
                 .collect();
-            files.sort_by(|a, b| a.0.cmp(&b.0));
             if files.is_empty() {
                 return Err(MutantsError::NoRustFiles(under.to_owned()));
             }
@@ -476,7 +475,7 @@ impl<'a> Functions<'a> {
             else {
                 continue;
             };
-            if !matches!(kind.as_str(), "function" | "method" | "test") {
+            if !matches!(kind.as_str(), "function" | "method") {
                 continue;
             }
             functions.by_path.entry(path).or_default().push(Function {
@@ -486,7 +485,7 @@ impl<'a> Functions<'a> {
                 line: span.start_line,
                 start: span.start_byte,
                 end: span.end_byte,
-                test: *role == Some(SymbolRole::Test) || kind == "test",
+                test: *role == Some(SymbolRole::Test),
             });
             if signature
                 .as_deref()

@@ -145,10 +145,9 @@ pub fn find(root: Node<'_>, source: &str, never: &BTreeSet<String>) -> Sites {
             continue;
         }
         finder.visit(node, around);
-        let below = around_children(node, around, source);
         let mut inner: Vec<_> = children(node)
             .into_iter()
-            .map(|child| (child, around_child(node, child, below)))
+            .map(|child| (child, around_child(node, child, around, source)))
             .collect();
         inner.reverse();
         stack.append(&mut inner);
@@ -284,10 +283,7 @@ impl Finder<'_> {
         let has_attribute = node
             .prev_named_sibling()
             .is_some_and(|before| before.kind() == "attribute_item");
-        if call.kind() != "call_expression"
-            || has_attribute
-            || !self.source[node.byte_range()].ends_with(';')
-        {
+        if call.kind() != "call_expression" || has_attribute {
             return;
         }
         let name = call
@@ -336,9 +332,10 @@ fn children(node: Node<'_>) -> Vec<Node<'_>> {
 }
 
 /// Nodes with nothing inside that can be broken: tokens of a macro, types,
-/// attributes and code that did not parse.
+/// attributes, and a function that did not parse as a whole.
 fn is_opaque(node: Node<'_>) -> bool {
     node.is_error()
+        || (node.kind() == "function_item" && node.has_error())
         || matches!(
             node.kind(),
             "attribute_item"
@@ -350,47 +347,29 @@ fn is_opaque(node: Node<'_>) -> bool {
         )
 }
 
-/// What `node` says about everything in it.
-fn around_children(node: Node<'_>, around: Around, source: &str) -> Around {
+/// What `node` says about its child `child`.
+fn around_child(node: Node<'_>, child: Node<'_>, around: Around, source: &str) -> Around {
     let constant = match node.kind() {
         "const_item" | "static_item" | "const_block" | "enum_variant" | "array_type" => true,
+        "array_expression" if node.child_by_field_name("length") == Some(child) => true,
+        // A function inside a constant is not one.
         "function_item" => children(node)
             .iter()
-            .find(|child| child.kind() == "function_modifiers")
+            .find(|part| part.kind() == "function_modifiers")
             .is_some_and(|words| {
                 source[words.byte_range()]
                     .split_whitespace()
                     .any(|word| word == "const")
             }),
-        // The body of a loop or a closure is no part of the condition.
-        "block" | "closure_expression" => {
-            return Around {
-                repeats: false,
-                ..around
-            };
-        }
-        _ => return around,
+        _ => around.constant,
     };
-    Around {
-        constant: around.constant || constant,
-        repeats: false,
-    }
-}
-
-/// What `node` says about its child alone.
-fn around_child(node: Node<'_>, child: Node<'_>, around: Around) -> Around {
-    let is = |field: &str| node.child_by_field_name(field) == Some(child);
-    match node.kind() {
-        "array_expression" if is("length") => Around {
-            constant: true,
-            ..around
-        },
-        "while_expression" if is("condition") => Around {
-            repeats: true,
-            ..around
-        },
-        _ => around,
-    }
+    let repeats = match node.kind() {
+        "while_expression" => true,
+        // The body of a loop or a closure is no part of the condition.
+        "block" | "closure_expression" => false,
+        _ => around.repeats,
+    };
+    Around { constant, repeats }
 }
 
 /// `&&` or `||` when `node` joins two conditions, in brackets or not.

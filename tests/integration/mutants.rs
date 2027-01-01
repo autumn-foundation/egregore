@@ -380,6 +380,20 @@ fn only_added_lines_outside_tests_have_mutants() {
         plan["base"].as_str(),
         Some(fixture.git(&["rev-parse", "HEAD"]).trim())
     );
+    // The lines next to a change are not part of it.
+    fixture.write(
+        "src/lib.rs",
+        &LIB.replace(
+            "pub fn alone(n: u32) -> u32 {",
+            "pub fn alone(n: u32) -> u32 { // one",
+        )
+        .replace("n + 1\n}", "n + 1\n} // two"),
+    );
+    assert_eq!(rows(&fixture.plan(&[])), Vec::<String>::new());
+    fixture.write(
+        "src/lib.rs",
+        &LIB.replace("n + 1", "n + 2").replace("n > 3", "n > 2"),
+    );
     // A new file counts before Git knows it.
     fixture.write("src/new.rs", "pub fn new(a: u8) -> bool {\n    a == 1\n}\n");
     assert_eq!(
@@ -434,6 +448,26 @@ fn each_function_names_the_tests_that_reach_it() {
     ] {
         assert!(text.lines().any(|found| found == line), "{line}\n{text}");
     }
+}
+
+#[test]
+fn tests_are_listed_by_distance_then_place_and_five_are_shown() {
+    let mut source = "pub fn f(a: u8) -> bool { a == 1 }\n#[cfg(test)]\nmod t {\n".to_owned();
+    for name in ["g", "c", "a", "f", "b", "e", "d"] {
+        source += &format!("    #[test]\n    fn {name}() {{ super::f(1); }}\n");
+    }
+    source += "}\n";
+    let fixture = Fixture::new(&[("src/lib.rs", source.as_str())]);
+    let plan = fixture.plan(&["--under", "src"]);
+    let tests = &plan["functions"][0]["tests"];
+    let names: Vec<&str> = tests["rows"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .filter_map(|test| test["name"].as_str())
+        .collect();
+    assert_eq!(names, ["t::a", "t::b", "t::c", "t::d", "t::e"]);
+    assert_eq!(tests["total"], 7);
 }
 
 #[test]
@@ -538,6 +572,41 @@ pub fn f(v: Vec<u8>) {
 }
 
 #[test]
+fn only_what_the_change_touches_and_the_scope_admits_is_counted() {
+    let source =
+        "pub fn f(v: Vec<u8>, w: Vec<u8>) -> bool {\n    drop(v);\n    w.len()\n        < 2\n}\n";
+    let fixture = Fixture::new(&[
+        ("src/lib.rs", source),
+        ("egregore.toml", "[scan]\nexclude = [\"gen/**\"]\n"),
+    ]);
+    fixture.write("src/lib.rs", &source.replace("< 2", "< 3"));
+    fixture.write("gen/a.rs", "pub fn g(a: u8) -> bool { a == 1 }\n");
+    fixture.write("gen/b.py", "print(1)\n");
+    let plan = fixture.plan(&[]);
+    assert_eq!(plan["total"], 0);
+    assert_eq!(
+        plan["skipped"],
+        serde_json::json!({"multi_line_operand": 1})
+    );
+    assert_eq!(plan["not_read"], serde_json::json!([]));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_path_that_a_patch_cannot_name_plainly_is_not_read() {
+    let fixture = Fixture::new(&[("src/a\"b.rs", LIB), ("src/a\tb.rs", LIB)]);
+    let plan = fixture.plan(&["--under", "src"]);
+    assert_eq!(plan["total"], 0);
+    assert_eq!(
+        plan["not_read"],
+        serde_json::json!([
+            {"path": "src/a\tb.rs", "reason": "unusual_path"},
+            {"path": "src/a\"b.rs", "reason": "unusual_path"},
+        ])
+    );
+}
+
+#[test]
 fn a_change_without_mutants_empties_an_old_patch() {
     let fixture = Fixture::new(&[("src/lib.rs", LIB)]);
     fs::write(fixture.patch(), "old").expect("write");
@@ -545,6 +614,10 @@ fn a_change_without_mutants_empties_an_old_patch() {
     assert_eq!(plan["total"], 0);
     assert_eq!(plan["functions"], serde_json::json!([]));
     assert_eq!(fs::read_to_string(fixture.patch()).expect("read"), "");
+    let patch = fixture.patch();
+    let (_, text) = fixture.run(&["--patch", patch.to_str().expect("utf8")]);
+    assert!(text.starts_with("0 mutants in 0 functions\n"), "{text}");
+    assert!(!text.contains("patch for"), "{text}");
 }
 
 #[test]
