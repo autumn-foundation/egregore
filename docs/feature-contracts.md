@@ -736,6 +736,12 @@ Three ways to write a call gave a wrong edge or none:
   type under each `cfg`, leave every method of the name a candidate, `ambiguous`. So does a
   raw pointer, with or without an alias: a method call never dereferences it, so
   `x.is_null()` on `x: *const Buffer` is not `Buffer::is_null`.
+  An `impl` for an alias of a reference (`impl Show for Stream<'_>`) is for the
+  reference, not for `Buffer` (#918). A receiver has its methods when Rust's method
+  lookup gets there: `x: Stream` and `x: &Plain` do, and `x: Plain` only for a method
+  that takes `self` by value. A method of `Buffer` that lookup tries first is the only
+  candidate; when the method of the reference comes first, both are, `ambiguous`,
+  because the graph does not know which traits are in scope.
 
 A path call now takes the function at the path that its imports give before it matches
 the written path by its end. So `use my_crate::sync::oneshot; oneshot::channel()` in
@@ -766,7 +772,7 @@ when a module and the function both match (`my_crate::sync::open`); `dep::load()
 alias in a function body, or an associated type, leaves the receiver's type unknown.
 `load[int]()` in Go stays a `REFERENCES` edge: `handlers[i]()` has the same syntax.
 `#[derive]` and macros can declare methods that the graph does not have. No record
-shape changed, so `SCHEMA_VERSION` is unchanged; `CACHE_SCHEMA_VERSION` went 56 → 57.
+shape changed, so `SCHEMA_VERSION` is unchanged; `CACHE_SCHEMA_VERSION` went 56 → 57, and to 59 for #918.
 Tests: `tests/integration/call_callee_identity.rs`.
 
 ### Attribute-macro route registration (#445)

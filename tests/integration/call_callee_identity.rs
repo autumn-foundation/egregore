@@ -2402,6 +2402,32 @@ fn trait_implemented_for_a_reference_alias_is_not_the_pointees() {
     assert_eq!(scan.call("held", "b::only"), Some("resolved"));
 }
 
+/// A method in an `impl` for a reference alias belongs to the reference
+/// (issue #918). Each expected callee is the one that rustc picks.
+#[test]
+fn method_implemented_for_a_reference_alias_is_not_the_pointees() {
+    let scan = scan(&[(
+        "src/lib.rs",
+        "pub struct Buffer;\npub type Plain = Buffer;\npub type Held<'a> = &'a Buffer;\npub type HeldMut<'a> = &'a mut Buffer;\npub mod a {\n    pub trait A {\n        fn go(&self) {}\n    }\n}\nuse a::A;\npub trait B {\n    fn go(&self);\n    fn only(&self);\n    fn take(self);\n}\nimpl A for Buffer {}\nimpl B for Held<'_> {\n    fn go(&self) {}\n    fn only(&self) {}\n    fn take(self) {}\n}\nimpl Buffer {\n    pub fn grow(&mut self) {}\n}\npub trait C {\n    fn grow(&self);\n}\nimpl C for HeldMut<'_> {\n    fn grow(&self) {}\n}\npub fn plain(x: Plain) {\n    x.go();\n    x.only();\n}\npub fn plain_take(x: Plain) {\n    x.take();\n}\npub fn held(x: Held) {\n    x.go();\n    x.only();\n    x.take();\n}\npub fn plain_ref(x: &Plain) {\n    x.go();\n    x.only();\n}\npub fn held_mut(x: HeldMut) {\n    x.grow();\n}\n",
+    )]);
+    let of_held = |name: &str| format!("B for Held<'_>::{name}");
+    for caller in ["plain", "held", "plain_ref"] {
+        assert_eq!(scan.call(caller, "a::go"), Some("resolved"), "{caller}");
+        assert_eq!(scan.call(caller, &of_held("go")), None, "{caller}");
+    }
+    // `x.only()` on a `Buffer` is an error: `&Buffer` has the method, and a
+    // call borrows once only.
+    assert_eq!(scan.call("plain", &of_held("only")), None);
+    for caller in ["held", "plain_ref"] {
+        assert_eq!(scan.call(caller, &of_held("only")), Some("resolved"));
+    }
+    for caller in ["held", "plain_take"] {
+        assert_eq!(scan.call(caller, &of_held("take")), Some("resolved"));
+    }
+    assert_eq!(scan.call("held_mut", "Buffer::grow"), Some("resolved"));
+    assert_eq!(scan.call("held_mut", "C for HeldMut<'_>::grow"), None);
+}
+
 /// A method call never dereferences a raw pointer: `x.is_null()` is the
 /// pointer's own method, also behind a type alias.
 #[test]

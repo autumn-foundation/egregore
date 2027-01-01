@@ -216,4 +216,7 @@
 /// (issue #871), a renamed import leads to what it names (issue #873), and a
 /// type alias carries the type that it stands for (issue #885). A cache written
 /// before would keep the missing and wrong edges; caches must rebuild.
-pub(crate) const CACHE_SCHEMA_VERSION: u32 = 57;
+/// 58 -> 59: a method in an `impl` for an alias of a reference is not a method of
+/// the type behind it (issue #918). A cache written before would keep the wrong
+/// edges; caches must rebuild.
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 59;

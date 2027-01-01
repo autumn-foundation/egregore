@@ -485,23 +485,76 @@ impl<'facts> DefinitionIndex<'facts> {
             AliasedReceiver::Undecided => false,
             AliasedReceiver::Type { owner, held } => {
                 !candidate.is_trait_impl
-                    || (self.is_method_of(candidate, owner)
-                        && held.is_some()
-                        && !reference_impl_may_win(*held, candidate.self_form))
+                    || match self.impl_form(candidate, owner) {
+                        None => false,
+                        Some(SelfForm::Value) => {
+                            held.is_some() && !reference_impl_may_win(*held, candidate.self_form)
+                        }
+                        // A later step is behind methods that the graph may
+                        // not have.
+                        Some(reference) => probe_step(*held, reference, candidate.self_form)
+                            .is_some_and(|step| step <= 1),
+                    }
             }
         }
     }
 
-    /// Whether the `impl` block of `method` is for the type `owner`, by its
-    /// own name, a renamed import or a type alias.
-    fn is_method_of(&self, method: &DefinitionFact, owner: &TypeIdentity) -> bool {
+    /// How the type that the `impl` block of `method` is for holds `owner`, by
+    /// its own name, a renamed import or a type alias: `Ref` for `impl T for
+    /// Held` with `type Held<'a> = &'a Owner;`. `None` for another type.
+    fn impl_form(&self, method: &DefinitionFact, owner: &TypeIdentity) -> Option<SelfForm> {
         let written = self.definition_owner(method);
-        written == *owner
-            || (matches!(written, TypeIdentity::Local { is_alias: true, .. })
-                && matches!(
-                    self.follow_alias(written, None),
-                    AliasedReceiver::Type { owner: real, .. } if real == *owner
-                ))
+        if written == *owner {
+            return Some(SelfForm::Value);
+        }
+        if !matches!(written, TypeIdentity::Local { is_alias: true, .. }) {
+            return None;
+        }
+        match self.follow_alias(written, Some(SelfForm::Value)) {
+            AliasedReceiver::Type { owner: real, held } if real == *owner => held,
+            _ => None,
+        }
+    }
+
+    /// The methods among `methods`, which all have the name `simple_name`, that
+    /// a receiver behind a type alias can mean: those of the type `owner`, and
+    /// those of a trait that is implemented for a reference to it (issue #918).
+    pub(super) fn methods_behind_alias(
+        &self,
+        owner: &TypeIdentity,
+        held: Option<SelfForm>,
+        methods: &[&'facts DefinitionFact],
+        simple_name: &str,
+    ) -> Vec<&'facts DefinitionFact> {
+        let mut found = self.methods_of_type(owner, methods.to_vec(), simple_name);
+        for &method in methods {
+            let Some(reference @ (SelfForm::Ref | SelfForm::RefMut)) =
+                self.impl_form(method, owner)
+            else {
+                continue;
+            };
+            let step = probe_step(held, reference, method.self_form);
+            let is_known = held.is_some() && method.self_form.is_some();
+            if is_known && step.is_none() {
+                continue;
+            }
+            // Which traits are in scope is not known here, so a method of the
+            // type gives way to no reference `impl`; both are candidates then.
+            let is_behind = found.iter().any(|own| {
+                let own_step = probe_step(held, SelfForm::Value, own.self_form);
+                match (own_step, step) {
+                    (Some(own_step), Some(step)) => {
+                        own_step < step
+                            || (own_step == step && !own.is_trait_impl && !own.is_trait_method)
+                    }
+                    _ => false,
+                }
+            });
+            if !is_behind {
+                found.push(method);
+            }
+        }
+        found
     }
 
     /// The methods among `methods`, which all have the name `simple_name`, that
@@ -528,7 +581,7 @@ impl<'facts> DefinitionIndex<'facts> {
         let own: Vec<&DefinitionFact> = own
             .into_iter()
             .filter(|method| {
-                self.is_method_of(method, owner)
+                self.impl_form(method, owner) == Some(SelfForm::Value)
                     // The file of an `impl` does not always decide its type.
                     || (segments_end_with(&method.match_segments, &[leaf, simple_name])
                         && self.definition_owner(method) == TypeIdentity::Unknown)
@@ -1110,6 +1163,41 @@ fn own_module_holds(written: &str, qualified: &str) -> bool {
                 .is_some_and(|inside| inside.starts_with("::"))
         })
     })
+}
+
+/// The step at which method lookup on a receiver that holds `T` as `held` tries
+/// a method that takes `self` as `taken`, in an `impl` for `T` itself
+/// (`implemented` is `Value`) or for a reference to it. `None` when no step
+/// does, or when a form is not known.
+///
+/// Lookup tries the receiver's own type, then `&` and `&mut` of it, and then
+/// the same three for the type behind the reference.
+fn probe_step(
+    held: Option<SelfForm>,
+    implemented: SelfForm,
+    taken: Option<SelfForm>,
+) -> Option<u8> {
+    use SelfForm::{Ref, RefMut, Value};
+    let borrow = |form| match form {
+        Value => 0,
+        Ref => 1,
+        RefMut => 2,
+    };
+    let (held, taken) = (held?, taken?);
+    if held != Value && implemented == held {
+        return Some(borrow(taken));
+    }
+    // What the method takes, as a form of `T`.
+    let ((Value, of_type) | (of_type, Value)) = (implemented, taken) else {
+        return None;
+    };
+    match held {
+        Value => Some(borrow(of_type)),
+        _ if of_type == held => Some(0),
+        // `&mut T` is out of reach behind a `&T`.
+        Ref if of_type == RefMut => None,
+        _ => Some(3 + borrow(of_type)),
+    }
 }
 
 /// Whether `impl Trait for &T` or `&mut T` is probed before `impl Trait for T`.
