@@ -3,7 +3,7 @@
 //!
 //! `--data-dir` can name the old store or the new one. The new one gives a lane
 //! only the records of its answer: [`crate::engine::records`] finds them
-//! through the indexes and the links. A lane that is not in [`plan`] refuses
+//! through the indexes and the links. A lane that is not in [`plan_code`] refuses
 //! the new store. `docs/schema/lanes.md` has the list.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -160,10 +160,25 @@ fn drifts(store: &Store, least: f64, only: Option<&[String]>) -> Result<records:
     Ok(found.unwrap_or_default())
 }
 
+/// What a lane reads, with the changes of meaning for a lane that has a place
+/// for them.
+fn plan(subcommand: &QuerySubcommand) -> Option<EngineRead> {
+    use QuerySubcommand as Q;
+    let read = plan_code(subcommand)?;
+    Some(match subcommand {
+        Q::Context { .. }
+        | Q::Subsystem { .. }
+        | Q::Deltas { .. }
+        | Q::Changes { .. }
+        | Q::Lifeline { .. } => EngineRead::WithDrifts(DRIFT_THRESHOLD, Box::new(read)),
+        _ => read,
+    })
+}
+
 /// What a lane reads. `None` for a lane, or a use of it, that cannot read the
 /// new store yet: it needs records that [`records`] does not give, such as what
 /// agents wrote.
-fn plan(subcommand: &QuerySubcommand) -> Option<EngineRead> {
+fn plan_code(subcommand: &QuerySubcommand) -> Option<EngineRead> {
     use QuerySubcommand as Q;
     match subcommand {
         Q::Churn { .. } | Q::Coupling { .. } | Q::HiddenCoupling { .. } => {
@@ -217,13 +232,7 @@ fn plan(subcommand: &QuerySubcommand) -> Option<EngineRead> {
         _ => {}
     }
     if let Some(beside) = plan_reports(subcommand) {
-        let read = EngineRead::Reports(beside);
-        return Some(match subcommand {
-            Q::Context { .. } | Q::Subsystem { .. } => {
-                EngineRead::WithDrifts(DRIFT_THRESHOLD, Box::new(read))
-            }
-            _ => read,
-        });
+        return Some(EngineRead::Reports(beside));
     }
     let read = plan_now(subcommand)?;
     if let EngineRead::Resolved(handle, _) = &read
@@ -592,11 +601,13 @@ impl EngineRead {
     /// The record IDs of the symbols that an answer about one symbol is about.
     /// `None` for another answer.
     fn symbols_of(&self, records: &[GraphRecord]) -> Option<Vec<String>> {
-        let Self::Reports(Beside::Each(read)) = self else {
-            return None;
-        };
-        let Self::Symbol(handle) = &**read else {
-            return None;
+        let handle = match self {
+            Self::Reports(Beside::Each(read)) => match &**read {
+                Self::Symbol(handle) => handle,
+                _ => return None,
+            },
+            Self::Past(Past::Symbol(handle)) => handle,
+            _ => return None,
         };
         let own = records.iter().filter_map(|record| match record {
             GraphRecord::Node {

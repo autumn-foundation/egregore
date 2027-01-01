@@ -657,21 +657,19 @@ fn query_drift_exits_2_when_no_drift_nodes() {
         .code(2)
         .stdout(predicate::str::is_empty())
         .stderr(predicate::str::contains("no match"))
-        // Issue #675: name the real cause. No eg command mints drift records,
-        // so the message must not send the reader to an eg step.
-        .stderr(predicate::str::contains("no eg command writes them"))
-        .stderr(predicate::str::contains("external producer"))
-        .stderr(predicate::str::contains("--embed").not());
+        // Issue #675: name the real cause, for a file and for a store.
+        .stderr(predicate::str::contains("a graph file has none"))
+        .stderr(predicate::str::contains("--threshold"));
 }
 
 #[test]
-fn drift_lane_help_says_no_eg_command_writes_the_records() {
+fn drift_lane_help_says_where_the_drifts_come_from() {
     for lane in ["drift", "drift-reach"] {
         egregore()
             .args(["query", lane, "--help"])
             .assert()
             .success()
-            .stdout(predicate::str::contains("external producer"));
+            .stdout(predicate::str::contains("eg embed"));
     }
 }
 

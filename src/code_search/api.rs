@@ -167,10 +167,11 @@ impl ApiModel {
             }
         }
         let made = self.send(texts, self.asks_width.get() == Some(&true))?;
-        match wrong(&made) {
-            Some(has) => Err(self.wrong(&format!("a vector has {has} numbers and not {width}"))),
-            None => Ok(made),
+        if let Some(has) = wrong(&made) {
+            let problem = format!("a vector has {has} numbers and not {width}");
+            return Err(self.wrong(&problem));
         }
+        Ok(made)
     }
 
     fn send(&self, texts: &[&str], with_width: bool) -> Result<Vec<Vec<f32>>, String> {
@@ -191,7 +192,6 @@ impl ApiModel {
             }
             let problem = match request.send_json(&body) {
                 Ok(answer) if answer.status() == 200 => return self.read(answer, texts.len()),
-                Ok(answer) => return Err(self.refused(answer)),
                 Err(ureq::Error::Status(429 | 500..=599, answer)) => {
                     let asked = answer
                         .header("Retry-After")
@@ -201,7 +201,9 @@ impl ApiModel {
                     }
                     self.refused(answer)
                 }
-                Err(ureq::Error::Status(_, answer)) => return Err(self.refused(answer)),
+                Ok(answer) | Err(ureq::Error::Status(_, answer)) => {
+                    return Err(self.refused(answer));
+                }
                 Err(ureq::Error::Transport(problem)) => {
                     format!("{} does not answer: {}", self.url, problem.kind())
                 }

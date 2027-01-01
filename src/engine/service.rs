@@ -125,12 +125,11 @@ impl Search {
 
     fn model(&self, store: &Store) -> Result<Arc<dyn Embed>, String> {
         let mut kept = lock(&self.model);
-        let model = match kept.take() {
-            Some((model, _)) => model,
-            None => {
-                let made = generation(store).map_err(|error| error.to_string())?;
-                (self.loader)(made.as_ref().map(|made| &made.model))?
-            }
+        let model = if let Some((model, _)) = kept.take() {
+            model
+        } else {
+            let made = generation(store).map_err(|error| error.to_string())?;
+            (self.loader)(made.as_ref().map(|made| &made.model))?
         };
         *kept = Some((Arc::clone(&model), Instant::now()));
         drop(kept);

@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted, 2026-12-26. Mark asked for "embeddings on the egregore index" and for
+Replaced on 2027-01-01 by [Vectors in the Store](vectors-in-the-store.md). Accepted,
+2026-12-26. Mark asked for "embeddings on the egregore index" and for
 a fix of its search by meaning.
 
 ## Context

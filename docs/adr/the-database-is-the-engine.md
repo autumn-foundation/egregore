@@ -278,6 +278,9 @@ the new store. They work on a store of the old layout until step 7 deletes it. N
 `eg` command writes the records that the two drift lanes read. The new store checks
 each write against its own schema, which is what `schema-constraints` is for. The
 record of issues and pull requests shows no use of any of the three (#870).
+*Changed on 2027-01-01 by Mark:* the two drift lanes stay. The store has the vectors of each
+version, and the temporal vector index answers them
+([Vectors in the Store](vectors-in-the-store.md)).
 
 ## Invariants
 

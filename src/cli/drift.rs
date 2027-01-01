@@ -39,7 +39,7 @@ pub(crate) fn query_drift(
     let completeness = RowCompleteness::capped(total_matches, limit);
 
     if drifts.is_empty() {
-        if engine_read::has_no_vectors() {
+        if store_has_no_vectors() {
             eprintln!("error: no_vectors: {}", query::NO_VECTORS_MESSAGE);
         } else {
             eprintln!(
@@ -112,4 +112,16 @@ impl PrintText for DriftResult<'_> {
             self.score, self.before_commit, self.after_commit
         )
     }
+}
+
+/// If the records came from a store that has no vectors to work drifts out from.
+#[cfg(feature = "embedded-aletheiadb")]
+pub(super) fn store_has_no_vectors() -> bool {
+    engine_read::has_no_vectors()
+}
+
+/// This build opens no store, so the records came from a graph file.
+#[cfg(not(feature = "embedded-aletheiadb"))]
+pub(super) const fn store_has_no_vectors() -> bool {
+    false
 }

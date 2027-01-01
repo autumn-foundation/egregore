@@ -22,8 +22,9 @@ code 2 and `not_a_new_store`: name a new directory. The code comes from Git agai
 
 ## Search by meaning
 
-The store has no vectors. A search by meaning makes them itself
-([lanes.md](../schema/lanes.md#search-by-meaning)). `--no-embed` has no
+A new store has no vectors. A search by meaning makes them itself
+([lanes.md](../schema/lanes.md#search-by-meaning)), and [`eg embed`](embed.md) keeps them in the
+store. Once it has some, a later `init` gives new code its vectors. `--no-embed` has no
 effect. `semantics.present` says whether this `eg` can search by meaning. It is `false` for a build without the
 `embeddings` feature.
 

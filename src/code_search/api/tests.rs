@@ -53,10 +53,11 @@ fn vectors(body: &Value, width: usize) -> (u16, String) {
     let texts = body["input"].as_array().expect("texts");
     let width = body["dimensions"]
         .as_u64()
-        .map_or(width, |asked| asked as usize);
+        .map_or(width, |asked| usize::try_from(asked).expect("a width"));
     let made = texts.iter().enumerate().rev().map(|(index, text)| {
         let mut vector = vec![1.0; width];
-        vector[0] = text.as_str().expect("a text").len() as f64;
+        let length = text.as_str().expect("a text").len();
+        vector[0] = f64::from(u32::try_from(length).expect("a short text"));
         json!({ "index": index, "embedding": vector })
     });
     (200, json!({ "data": made.collect::<Vec<_>>() }).to_string())
@@ -136,10 +137,9 @@ fn a_request_stays_in_the_limits_of_the_api() {
 #[test]
 fn a_busy_server_is_asked_again_and_a_refusal_is_not() {
     let (url, seen) = server(|number, body| match number {
-        0 => vectors(body, 4),
+        0 | 3 => vectors(body, 4),
         1 => (429, "{}".to_owned()),
         2 => (503, "<html>".to_owned()),
-        3 => vectors(body, 4),
         _ => (
             401,
             json!({ "error": { "code": "invalid_api_key", "message": "sk-12 is wrong" } })
@@ -224,8 +224,8 @@ fn requests_that_wait_together_keep_the_order_of_the_texts() {
     let texts: Vec<String> = (1..=600).map(|length| "a".repeat(length)).collect();
     let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
     let made = model.embed(&texts).expect("vectors");
-    let lengths: Vec<usize> = made.iter().map(|vector| vector[0] as usize).collect();
-    assert_eq!(lengths, (1..=600).collect::<Vec<_>>());
+    let lengths: Vec<f32> = made.iter().map(|vector| vector[0]).collect();
+    assert_eq!(lengths, (1..=600_u16).map(f32::from).collect::<Vec<_>>());
     assert_eq!(
         seen.lock().expect("the list").len(),
         600_usize.div_ceil(MOST_TEXTS)

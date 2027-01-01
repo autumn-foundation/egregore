@@ -289,6 +289,18 @@ fn the_temporal_index_of_the_store_answers_the_drift_lanes() {
     assert_eq!(history[0]["record_id"], drift["record_id"]);
     let context = ok(&repo.query("", &["context", "steady"])).remove(0);
     assert_eq!(context["drift_history"], json!([]));
+
+    // The lanes about a range and about one symbol have a place for it too.
+    let range = ["deltas", &repo.shas[0][..], &repo.shas[1]];
+    let deltas = ok(&repo.query("", &range)).remove(0);
+    let rows = &deltas["semantic_drift"]["rows"];
+    assert_eq!(rows[0]["record_id"], drift["record_id"], "{deltas}");
+    let life = ok(&repo.query("", &["lifeline", "total"]));
+    let life = serde_json::to_string(&life).expect("JSON");
+    assert!(
+        life.contains(drift["record_id"].as_str().unwrap()),
+        "{life}"
+    );
 }
 
 #[test]

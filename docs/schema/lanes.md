@@ -109,10 +109,21 @@ for the record ID before the command runs, and the answer shows the record ID.
   when an export comes back.
 - A name of a store node that stands for no record, such as `Frame:<key>`, names nothing here.
 
-## Lanes that read a file only
+## Changes of meaning
 
-`drift` and `drift-reach` need records that no `eg` command writes. They take `--graph`, and
-refuse `--data-dir` with an error. They never give an empty answer.
+`drift` and `drift-reach` ask the temporal vector index of the store
+([vectors-in-the-store](../adr/vectors-in-the-store.md)). `context`, `subsystem`, `deltas`,
+`changes` and `lifeline` show the changes that they are about.
+
+- The store needs vectors: [`eg embed`](../cli/embed.md). Without them, the two drift lanes end
+  with `no_vectors` and exit code 2. The others show no drift.
+- The store holds no `SemanticDrift` record. The answer makes one for each change, with the ID
+  that [semantic-drift.md](semantic-drift.md) gives it. So it has the same ID in each answer, and
+  `eg export` has none.
+- `before_commit` is the commit that wrote the older text, not the last one that had it.
+- The first commit that has a text counts, also when an edit was in the store before. A text that
+  no commit ever had does not count.
+- A commit that a merge brought in counts as the merge, as in [`lifeline`](../cli/lifeline.md).
 
 ## The other commands that read a store
 
@@ -130,15 +141,18 @@ read the commits, all the code of now, and the reports. `since` reads the same.
 ## Search by meaning
 
 `semantic`, `similar`, `semantic-context`, `semantic-memory`, `audit semantic-relevance`,
-`audit citations`, `eval-semantic` and `eval-memory-recall` need no vectors in the store
-([vectors-beside-the-store](../adr/vectors-beside-the-store.md)). The command makes them
-itself with the small code model of `eg serve`, for the code or for the memory that the
-question is about (`src/cli/meaning.rs`). So each store can answer:
+`audit citations`, `eval-semantic` and `eval-memory-recall` use the vectors of the store
+([embed.md](../cli/embed.md)). A store without any can answer too: the command then makes them
+itself with the default model, for the code or for the memory that the question is about
+(`src/cli/meaning.rs`).
 
-- The model is `minishlab/blink-code-16M-int8`, and `embedding_provenance` says so.
-  `--embed-model` with another model is refused.
-- The scores are on the scale of that model: confident from 0.50, weak from 0.37. The rows
-  and the verdict give these numbers.
+- The model is the one that made the vectors, or `minishlab/blink-code-16M-int8`.
+  `embedding_provenance` names it. `--embed-model` with another one is refused: `eg embed` changes
+  the model.
+- A text that has no vector yet gets one for this answer from a model on this machine. For a model
+  behind an API it stays out, and stderr says how many. Only the question goes to the API.
+- The scores are on the scale of the model. For the default one: confident from 0.50, weak from
+  0.37. The rows and the verdict give these numbers. For another one they say `uncalibrated`.
 - Tests and modules are not ranked, as in the tools of `eg serve`.
 - `eg audit semantic-relevance` works, but its floors are those of the issue that asked for
   them, and the model does not reach them over this whole repository. The first five answers

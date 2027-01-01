@@ -100,8 +100,9 @@ pub fn changes(
 /// later.
 pub type Window<'w> = Option<&'w HashSet<(String, String)>>;
 
-/// Each change of what a symbol means that moved its vector by `least` or more,
-/// from the temporal vector index of the store. `only` names symbols by their
+/// Each change that moved the vector of a symbol by `least` or more.
+///
+/// They come from the temporal vector index of the store. `only` names symbols by their
 /// record IDs. `None` when the store has no vectors, or not all of them yet.
 ///
 /// # Errors

@@ -18,9 +18,12 @@ store and the tools ask it.
   or empty. A store that an older `eg` made is refused, and stays as it is
   ([store-upgrade.md](store-upgrade.md)).
 - While it runs, other `eg` commands can read the store and not write to it.
-- `--embed` makes a vector for each function and type, in the background and in memory only
-  ([`vectors-beside-the-store`](../adr/vectors-beside-the-store.md)). Without it `search_code`
+- `--embed` keeps a vector for each function, type and claim in the store, made in the
+  background ([`vectors-in-the-store`](../adr/vectors-in-the-store.md)). Without it `search_code`
   answers `embeddings_unavailable`.
+- `--embed-model`, `--embed-url` and `--embed-dimensions` choose the model, as in
+  [`eg embed`](embed.md), and turn `--embed` on. A model behind an API gets the code. A start with
+  another model makes all vectors again. Without them, the model of the store goes on.
 - `--engine` has no effect. Older scripts pass it.
 
 On start it prints one line, `{"listening":"127.0.0.1:8080"}`. With

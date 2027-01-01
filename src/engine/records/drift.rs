@@ -91,8 +91,8 @@ pub fn drifts(store: &Store, least: f64, only: Option<&[String]>) -> Outcome<Opt
             let [(before, prior), (after, commit)] = pair else {
                 continue;
             };
-            let score = before.distance(after);
-            if score < least || score <= 0.0 || prior.git_commit == commit.git_commit {
+            let distance = before.distance(after);
+            if distance < least || distance <= 0.0 || prior.git_commit == commit.git_commit {
                 continue;
             }
             has_drift = true;
@@ -106,7 +106,7 @@ pub fn drifts(store: &Store, least: f64, only: Option<&[String]>) -> Outcome<Opt
                 _ => (None, None),
             };
             let side = |temporal| DriftSide {
-                record_id: &*id,
+                record_id: &id,
                 path,
                 name,
                 temporal,
@@ -116,7 +116,7 @@ pub fn drifts(store: &Store, least: f64, only: Option<&[String]>) -> Outcome<Opt
                 &side(commit),
                 generation.model.clone(),
                 least,
-                score,
+                distance,
             ));
             found.targets.extend(then);
         }

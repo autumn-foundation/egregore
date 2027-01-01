@@ -256,7 +256,7 @@ fn a_question_sends_no_code_to_a_model_behind_an_api() {
         "pub fn first() {}\npub fn second() {}\n",
     );
     let mut agent = Agent::with(store.path(), &[("EGREGORE_EMBED_URL", &url)]);
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let end = std::time::Instant::now() + std::time::Duration::from_mins(1);
     let answer = loop {
         let answer = agent.call("search_code", &json!({ "query": "the question" }));
         if answer["ok"] == true {

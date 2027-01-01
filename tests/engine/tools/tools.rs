@@ -1575,11 +1575,6 @@ mod by_meaning {
 
     #[test]
     fn a_model_that_does_not_work_does_not_take_the_place_of_one_that_does() {
-        let demo = Demo::new();
-        let good = Words::default();
-        let vectors = CodeVectors::default();
-        vectors.follow(&demo.store, &good, |_| true).unwrap();
-        let before = generation(&demo.store).unwrap();
         struct Broken;
         impl Embed for Broken {
             fn embed(&self, _: &[&str]) -> Result<Vec<Vec<f32>>, String> {
@@ -1589,6 +1584,12 @@ mod by_meaning {
                 Other("broken", 64).identity()
             }
         }
+
+        let demo = Demo::new();
+        let good = Words::default();
+        let vectors = CodeVectors::default();
+        vectors.follow(&demo.store, &good, |_| true).unwrap();
+        let before = generation(&demo.store).unwrap();
         assert!(vectors.follow(&demo.store, &Broken, |_| true).is_err());
         assert_eq!(generation(&demo.store).unwrap(), before);
     }

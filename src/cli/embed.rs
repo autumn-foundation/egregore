@@ -23,6 +23,8 @@ use crate::ir::EmbeddingModel;
 const TELL_EVERY: Duration = Duration::from_secs(10);
 
 /// The flags that name a model.
+// Each field has the name of its flag.
+#[allow(clippy::struct_field_names)]
 #[derive(Debug, Clone, Default, clap::Args)]
 pub(crate) struct ModelArgs {
     /// The model that makes the vectors: `<owner>/<name>` of the Hugging Face
@@ -98,10 +100,9 @@ pub(crate) fn embed_cmd(data_dir: &Path, model: &ModelArgs, format: OutputFormat
     let before = generation(&store)?.map(|before| before.model);
     // Before anything is written, so that a model that does not load leaves the
     // vectors as they are.
-    let model = match &choice {
-        Some(choice) => choice.load(),
-        None => load_for(before.as_ref()),
-    };
+    let model = choice
+        .as_ref()
+        .map_or_else(|| load_for(before.as_ref()), Choice::load);
     let model =
         model.map_err(|problem| anyhow!("failed to load the embedding model: {problem}"))?;
     if model.is_remote() {

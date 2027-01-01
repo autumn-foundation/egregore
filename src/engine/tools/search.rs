@@ -266,8 +266,8 @@ fn near(
             continue;
         };
         #[allow(clippy::cast_possible_truncation)]
-        let score = similarity(vector.numbers(), numbers) as f32;
-        hits.push((score, symbol));
+        let near = similarity(vector.numbers(), numbers) as f32;
+        hits.push((near, symbol));
     }
     hits.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.key().cmp(b.1.key())));
     Ok((hits, all))

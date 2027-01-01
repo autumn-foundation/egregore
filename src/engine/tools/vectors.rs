@@ -737,8 +737,9 @@ impl Meant {
 /// A distance that the index and this file work out can differ by this.
 const SLACK: f64 = 1e-4;
 
-/// The symbols that had a change of their text that moved the vector by
-/// `least` or more, in the order of their keys. The temporal vector index of
+/// The symbols with a change that moved their vector by `least` or more.
+///
+/// They are in the order of their keys. The temporal vector index of
 /// the database names them, and [`meant`] says when each one changed.
 ///
 /// # Errors

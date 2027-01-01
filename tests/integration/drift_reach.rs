@@ -608,11 +608,20 @@ fn cli_exit_codes_for_no_drift_and_bad_input() {
     let (code, stdout) = cli(&path, &[]);
     assert_eq!(code, 2);
     assert!(stdout.contains("no_drift"), "{stdout}");
-    // Issue #675: the remedy must not name an eg step that cannot help.
-    assert!(stdout.contains("no eg command writes them"), "{stdout}");
-    assert!(stdout.contains("external producer"), "{stdout}");
-    assert!(!stdout.contains("--embed"), "{stdout}");
-    assert!(!stdout.contains("scan-history"), "{stdout}");
+    // Issue #675: name the real cause, for a file and for a store.
+    assert!(stdout.contains("a graph file has none"), "{stdout}");
+    assert!(!stdout.contains("no_vectors"), "{stdout}");
+
+    // A threshold leaves the small drifts of a file out.
+    let f = seed();
+    let (_t, path) = write_graph(&f.graph);
+    let count = |args: &[&str]| {
+        let (code, stdout) = cli(&path, args);
+        assert_eq!(code, 0, "{stdout}");
+        let answer: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        answer["total_drift_records"].as_u64().unwrap()
+    };
+    assert!(count(&["--threshold", "0.3"]) < count(&[]));
 
     let f = seed();
     let (_t2, path) = write_graph(&f.graph);

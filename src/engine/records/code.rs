@@ -1178,19 +1178,19 @@ impl<'s> Code<'s> {
 
     /// The commit that the repository of a node had at just this time.
     pub fn committed(&self, entry: &Entry, time: ValidTime) -> Outcome<Option<Entry>> {
-        match self.view.owner(entry)? {
-            Some(repo) => self.view.committed(repo, time),
-            None => Ok(None),
-        }
+        let Some(repo) = self.view.owner(entry)? else {
+            return Ok(None);
+        };
+        self.view.committed(repo, time)
     }
 
     /// The SHA of the commit whose code the repository of a node had from a time
     /// on.
     pub fn commit_at(&self, entry: &Entry, time: ValidTime) -> Outcome<Option<String>> {
-        match self.view.owner(entry)? {
-            Some(repo) => self.view.commit_at(repo, time),
-            None => Ok(None),
-        }
+        let Some(repo) = self.view.owner(entry)? else {
+            return Ok(None);
+        };
+        self.view.commit_at(repo, time)
     }
 
     /// The place of a symbol at a time.

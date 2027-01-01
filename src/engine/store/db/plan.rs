@@ -181,7 +181,7 @@ impl Plan {
                     if node.label == NodeLabel::Vector {
                         properties = VECTORS
                             .into_iter()
-                            .fold(properties, |map, name| map.remove(name));
+                            .fold(properties, PropertyMapBuilder::remove);
                     }
                     let properties = properties
                         .insert(LIVE, false)

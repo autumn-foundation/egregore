@@ -80,8 +80,8 @@ pub struct RangeDriftRow<'a> {
 
 /// Semantic-drift section of a range-deltas response.
 ///
-/// Structural deltas are always returned; when the store carries no drift
-/// records (no `eg` command writes them) the section reports
+/// Structural deltas are always returned. When the records have no drift, as
+/// those of a graph file or of a store without vectors, the section reports
 /// `status: "unavailable"` with a reason instead of an indistinguishable empty
 /// list.
 #[derive(Debug, Clone, serde::Serialize)]

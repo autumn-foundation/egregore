@@ -245,8 +245,8 @@ fn init_honors_a_config_only_repo_id_override() {
     assert_eq!(second["status"], "already_current");
 }
 
-/// `--no-embed` still parses and changes nothing: the store holds no vectors,
-/// so each search makes them. The checkout stays as it was.
+/// `--no-embed` still parses and changes nothing: only `eg embed` gives a store
+/// its first vectors. The checkout stays as it was.
 #[test]
 fn init_with_no_embed_answers_and_leaves_the_checkout_alone() {
     let repo_temp = fixture_git_repo();

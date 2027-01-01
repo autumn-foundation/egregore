@@ -5,7 +5,7 @@ reach**, and name the nearest callers to re-test first. The lane joins two
 answers Egregore already gives but never put side by side:
 
 - `eg query drift` ([query.md](query.md#eg-query-drift)) ranks the
-  store's `SemanticDrift` records: "which symbols changed *meaning* the most
+  changes of a symbol: "which symbols changed *meaning* the most
   between two commits?"
 - `eg query transitive-callers` ([transitive-callers.md](transitive-callers.md),
   issue #139) walks a symbol's inbound `CALLS`/`REFERENCES` closure.
@@ -24,20 +24,21 @@ reach_weight(symbol) = max_drift_score(symbol) × transitive_caller_count(symbol
 > the graph, never proof that caller breaks. Absence of drift or of callers is
 > not proof of safety.
 
-> **No `eg` command writes `SemanticDrift` records** (issue #675). The lane answers only over records an external producer
-> wrote in the [semantic drift schema](../schema/semantic-drift.md); on any
-> other graph or store it exits 2 with `no_drift`.
+The drifts of a store come from its vectors ([`eg embed`](embed.md)) through the temporal vector
+index of AletheiaDB. A graph file has them only from an external producer, in the
+[semantic drift schema](../schema/semantic-drift.md).
 
 ## Synopsis
 
 ```text
-eg query drift-reach --graph <PATH>   [--repo <SELECTOR>] [--max-depth N] [--limit N] [--callers-per-row N] [--at-head | --all-history] [--format json|text]
-eg query drift-reach --data-dir <DIR> [--repo <SELECTOR>] [--max-depth N] [--limit N] [--callers-per-row N] [--at-head | --all-history] [--format json|text]
+eg query drift-reach --graph <PATH>   [--repo <SELECTOR>] [--threshold D] [--max-depth N] [--limit N] [--callers-per-row N] [--at-head | --all-history] [--format json|text]
+eg query drift-reach --data-dir <DIR> [--repo <SELECTOR>] [--threshold D] [--max-depth N] [--limit N] [--callers-per-row N] [--at-head | --all-history] [--format json|text]
 ```
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `--max-depth` | 5 | Hop bound for each caller walk (`>= 1`), the same bound `transitive-callers` uses. Callers beyond it are counted under `callers_beyond_max_depth`, never walked. |
+| `--threshold` | 0.20 for a store | How far a change must move the vector of a symbol, as in [`eg query drift`](query.md#eg-query-drift). |
 | `--limit` | 20 | Ranked rows returned (`1..=500`); `truncated` says whether it cut. |
 | `--callers-per-row` | 5 | Nearest callers listed under `retest_first` (`0..=50`). Bounds the listing, never the count. |
 | `--repo` | — | Keep only drift records attributed to one repository. A drift whose target is absent cannot be attributed and is left out of a scoped answer. |
@@ -114,7 +115,7 @@ then `absent target` lines. Store-read names and paths are control-sanitized.
 |---|---|
 | 0 | Answer (including the `no_live_drift_targets` empty answer). |
 | 1 | `invalid_max_depth`, `invalid_limit`, `invalid_callers_per_row`, or `unsupported_combination` (`--at-head` with `--all-history`). |
-| 2 | `no_drift`: no live `SemanticDrift` record in scope. No `eg` command writes these records; an external producer must supply them. |
+| 2 | `no_vectors`: the store has no vectors, or not all of them yet, and `eg embed` makes them. `no_drift`: no change in scope moved a vector that far, or the graph file has no live `SemanticDrift` record. |
 
 Errors print `{"ok":false,"error":{"code":…}}` on stdout.
 
@@ -127,9 +128,8 @@ order, and across `--graph` vs `--data-dir` for the same records.
 
 ## Limits
 
-- One caller walk per distinct drifted target, each over the walk corpus, so
-  cost is `O(targets × records)`. Fine for small drift
-  sets; a shared inbound index is the obvious follow-up if they grow.
+- One caller walk per distinct drifted target, over one shared index of the calls. 58 targets over
+  this repository took 20 s with the load.
 - `--repo` scopes drift records, not callers: a cross-repository call edge in a
   shared store still counts toward reach.
 - No `--at`/`--as-of` in this slice.
