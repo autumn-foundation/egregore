@@ -394,8 +394,9 @@ write time:
    fast single-record reads without traversal.
 2. **Graph edge** — for traversal queries (e.g. `eg query context X`).
 
-Each write makes the edge for each inline link that names a `target_record_id`, unless the
-batch already carries it (issue #550). A citation of a record that is not there is left out,
+The store keeps one link for each inline link that names a `target_record_id`, and each read
+gives it in both representations (issues #550 and #907). The edge has no commit: `as_of_commit`
+is only in the array. A citation of a record that is not there is left out,
 and the answer lists it. See `docs/cli/ingest.md`.
 
 ### EvidenceLink fields

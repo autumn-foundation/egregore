@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{Context, Result};
 
 use super::{QuerySubcommand, RetiredCode, head_view_eligible, symbol_handle_selector};
+use crate::adapters::evidence_edges::missing_inline_evidence_edges;
 use crate::adapters::read_copy::{ReadCopyDir, copy_store_tree};
 use crate::current_view::SpanPins;
 use crate::engine::records::{self, Cited, Past, Trees, Window};
@@ -664,7 +665,48 @@ pub(super) fn reports(
     let known: HashSet<String> = code.iter().map(|record| record.id().to_owned()).collect();
     records.retain(|record| !known.contains(record.id()));
     records.extend(code);
+    let links = links_of_claims(&records);
+    records.extend(links);
     Ok(records)
+}
+
+/// The edge of each evidence link whose target is in `records` (issue #907).
+///
+/// The store has such a link as a field of its report, and the lanes that walk
+/// edges need the edge too. A link to something that is not there stays in the
+/// report only, and an edge that somebody forgot does not come back.
+///
+/// The commit of a link stays in the report: it says at which commit the claim
+/// saw the code, and is no version of the edge. An edge with that commit would
+/// go from each answer about the code of now.
+fn links_of_claims(records: &[GraphRecord]) -> Vec<GraphRecord> {
+    let mut links = missing_inline_evidence_edges(records, &|_| false);
+    if links.is_empty() {
+        return links;
+    }
+    let mut nodes: HashSet<&str> = HashSet::new();
+    let mut gone: HashSet<&str> = HashSet::new();
+    for record in records {
+        match record {
+            GraphRecord::Node { id, .. } => {
+                nodes.insert(id);
+            }
+            GraphRecord::Tombstone { deleted_id, .. } => {
+                gone.insert(deleted_id);
+            }
+            GraphRecord::Edge { .. } => {}
+        }
+    }
+    links.retain(|link| {
+        matches!(link, GraphRecord::Edge { id, target, .. }
+            if nodes.contains(target.as_str()) && !gone.contains(id.as_str()))
+    });
+    for link in &mut links {
+        if let GraphRecord::Edge { temporal, .. } = link {
+            *temporal = None;
+        }
+    }
+    links
 }
 
 /// Code of the past, and every commit with the files that it changed.

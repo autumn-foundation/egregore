@@ -4,7 +4,9 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use aletheia_egregore::engine::extract::{Extractor, Repository, feeds, find};
+use aletheia_egregore::engine::extract::{
+    Dangling, Extractor, Repository, feeds, find, write_reports,
+};
 use aletheia_egregore::engine::store::{Store, ValidTime};
 use aletheia_egregore::engine::tools::{
     Author, Evidence, Failure, Observation, record_failure, record_observation,
@@ -625,6 +627,104 @@ fn a_claim_of_a_tool_joins_its_code_in_the_lanes() {
         assert_eq!(count(&answer, "observations"), 0, "{lane:?}: {answer}");
         assert_eq!(answer["unjoined_claims"]["count"], 2, "{lane:?}: {answer}");
     }
+}
+
+/// The store keeps the evidence of a claim as a field. A lane that walks edges
+/// needs the edge, and so does a file that `eg export` writes (issue #907).
+#[test]
+fn a_cited_symbol_is_joined_to_its_claim_by_an_edge() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("lib.rs");
+    std::fs::write(&file, "pub fn seen() {}\npub fn spare() {}\n").unwrap();
+    let pair = Pair::of(&[(root.path(), "demo")]);
+    let mut made = Made {
+        dir: tempfile::tempdir().unwrap(),
+        batches: Vec::new(),
+    };
+    let seen = symbol(&pair.scan, "seen");
+    let about = format!("--confidence|0.9|--evidence-target|{seen}|--evidence-domain|codegraph");
+    let claims = [
+        ("observation", "OBSERVES", "--text|it is hot".to_owned()),
+        (
+            "decision",
+            "HAS_EVIDENCE",
+            "--decision|keep it|--rationale|it works|--scope|lib.rs".to_owned(),
+        ),
+        (
+            "failure",
+            "FAILED_ON",
+            format!("--failure-kind|assumption_rejected|--text|it broke|--failed-on|{seen}"),
+        ),
+    ]
+    .map(|(what, label, said)| {
+        let args = if what == "failure" {
+            said
+        } else {
+            format!("{said}|{about}")
+        };
+        let kind = match what {
+            "observation" => NodeKind::Observation,
+            "decision" => NodeKind::Decision,
+            _ => NodeKind::Failure,
+        };
+        (id_of(&made.write(what, AT, &args), kind), label)
+    });
+    for batch in &made.batches {
+        write_reports(&pair.store, batch, None, Dangling::Refuse).unwrap();
+    }
+    let both = Both::of(pair);
+    let ask = |lane: &[&str]| Both::ask("--data-dir", &both.store, lane);
+    for (claim, label) in &claims {
+        let (status, said) = ask(&["evidence-path", claim, &seen]);
+        assert_eq!(status, Some(0), "{label}: {said:?}");
+        assert!(said.concat().contains(label), "{label}: {said:?}");
+    }
+    let (_, blind) = ask(&["blind-spots", "--kind", "symbol"]);
+    let blind: Value = serde_json::from_str(&blind.concat()).unwrap();
+    let blind = blind["blind_spots"].as_array().unwrap();
+    assert_eq!(blind.len(), 1, "{blind:?}");
+    assert_ne!(blind[0]["record_id"], *seen, "{blind:?}");
+    let (status, health) = ask(&["eg", "audit", "memory-evidence-health"]);
+    assert_eq!(status, Some(0), "{health:?}");
+    assert!(
+        !health.concat().contains("array_without_edge"),
+        "{health:?}"
+    );
+
+    // Each link is one edge, and a new store takes the file.
+    let out = made.dir.path().join("export.jsonl");
+    let export = |out: &Path| -> Vec<(String, String)> {
+        let done = eg(&["export", "--out", out.to_str().unwrap()], &both.store);
+        assert!(done.status.success(), "{done:?}");
+        let text = std::fs::read_to_string(out).unwrap();
+        let records = text
+            .lines()
+            .map(|line| GraphRecord::from_json_str(line).unwrap());
+        let edges = records.filter_map(|record| match record {
+            GraphRecord::Edge {
+                id, label, target, ..
+            } if target == seen => Some((label.as_str().to_owned(), id)),
+            _ => None,
+        });
+        let labels = claims.iter().map(|(_, label)| *label).collect::<Vec<_>>();
+        edges
+            .filter(|(label, _)| labels.contains(&label.as_str()))
+            .collect()
+    };
+    let edges = export(&out);
+    assert_eq!(edges.len(), 3, "{edges:?}");
+
+    // An edge that somebody forgot does not come back.
+    let (_, forgotten) = edges
+        .iter()
+        .find(|(label, _)| label == "OBSERVES")
+        .unwrap()
+        .clone();
+    let done = eg(&["forget", &forgotten, "--reason", "wrong"], &both.store);
+    assert!(done.status.success(), "{done:?}");
+    assert!(!export(&out).iter().any(|(_, id)| *id == forgotten));
+    let (status, _) = ask(&["evidence-path", &claims[0].0, &seen]);
+    assert_eq!(status, Some(1));
 }
 
 /// A graph file with an index is read in part. The claims about code that is not

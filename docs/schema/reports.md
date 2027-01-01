@@ -88,6 +88,9 @@ packed: its own record first, then its links and the parts that belong to it
   not push it out.
 - A feed that sends a report again, with no change but the time of the import or of the writer, writes
   nothing. A signature keeps its first record, because its hours say the rest.
+- The edge of an evidence link is not kept, because the link is in the record of its report.
+  `reports` in `src/cli/engine_read.rs` makes the edge when its target is in the answer, unless
+  somebody forgot that edge.
 - `engine::records::reports` reads them all. When several reports have a part, the latest
   one counts. A row of a `SpanHour` becomes a `SpanBucket` again.
 
