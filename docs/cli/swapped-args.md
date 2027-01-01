@@ -69,12 +69,15 @@ function and all its calls are written alike, or when its path names the type or
 module, as `fs::copy(..)`; the row says
 `call_span_absent_reason: graph_has_no_place_for_this_call`. A name that the calling
 function may declare itself, as in `let copy = |a, b| ..`, is not bound this way. A call
-that neither rule binds is counted in `coverage.unproven_call_count`.
+that neither rule binds is counted in `coverage.unproven_call_count`. So is a call of a
+function whose stored signature is missing or does not parse, when the same function
+also calls one of that name that can be judged.
 
 A method on a value of unknown type is linked to every method of that name. Such
 calls are counted in `coverage.ambiguous_call_count`. `--include-ambiguous` reads the
 ones whose candidates all take the same parameters; their rows say
-`resolution: ambiguous`.
+`resolution: ambiguous`. When the signature of one candidate cannot be read, the call
+is counted in `coverage.unproven_call_count`.
 
 ## Checked with planted swaps
 
