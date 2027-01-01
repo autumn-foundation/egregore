@@ -6,4 +6,4 @@
   claims and the source and commits of an evicted repository. A store on which
   an older `eg` forgot something keeps that content until you run the same
   command again. A `query` with `AS OF` or `BETWEEN` still reads the versions
-  from before ([forget.md](/docs/cli/forget.md)).
+  from before ([forget.md](docs/cli/forget.md)).
