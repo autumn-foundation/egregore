@@ -10,6 +10,7 @@ use aletheia_egregore::engine::tools::{
     Author, BrowseQuery, Decision, Evidence, Failure, Observation, browse_nodes, record_decision,
     record_failure, record_observation,
 };
+use aletheia_egregore::ir::{NodeKind, ProducerKind};
 use serde_json::{Value, json};
 
 const TASKS: &str = r#"{"kind":"header","schema_version":1,"project_slug":"demo","created_at":"2026-09-16T05:30:00Z"}
@@ -314,6 +315,66 @@ fn a_failure_is_on_code_and_for_a_task() {
         ..claim
     };
     assert_eq!(error(&ask(kind)), ("invalid_field", "failure_kind"));
+}
+
+/// An audit can tell a claim of a tool from one of `eg write` (issue 908).
+#[test]
+fn a_claim_of_a_tool_says_that_it_came_over_mcp() {
+    let demo = Demo::new();
+    let hello = demo.hello();
+    let evidence = about(&hello);
+    let observation = Observation {
+        author: AUTHOR,
+        text: "hello is hot",
+        confidence: Some(0.9),
+        evidence: &evidence,
+    };
+    let decision = Decision {
+        author: AUTHOR,
+        text: "Keep hello",
+        rationale: "Callers use it.",
+        scope: "crate: demo",
+        confidence: Some(0.5),
+        evidence: &evidence,
+    };
+    let failure = Failure {
+        author: AUTHOR,
+        kind: "assumption_rejected",
+        text: "hello is not pure",
+        failed_on: &[&hello],
+        ..Failure::default()
+    };
+    for answer in [
+        record_observation(&demo.store, &observation).unwrap(),
+        record_decision(&demo.store, &decision).unwrap(),
+        record_failure(&demo.store, &failure).unwrap(),
+    ] {
+        assert_eq!(answer["ok"], json!(true), "{answer}");
+    }
+
+    let kept = aletheia_egregore::engine::records::reports(&demo.store).unwrap();
+    for kind in [
+        NodeKind::Observation,
+        NodeKind::Decision,
+        NodeKind::Failure,
+        NodeKind::AgentSession,
+    ] {
+        let mut of_kind = kept
+            .records
+            .iter()
+            .filter(|record| record.node_kind_ref() == Some(kind))
+            .peekable();
+        assert!(of_kind.peek().is_some(), "no {kind:?}");
+        for record in of_kind {
+            let producer = record.producer().unwrap();
+            assert_eq!(producer.producer_kind, ProducerKind::ObservationWriter);
+            assert_eq!(
+                json!(producer.producer_components),
+                json!({ "transport": "mcp" }),
+                "{kind:?}"
+            );
+        }
+    }
 }
 
 #[test]

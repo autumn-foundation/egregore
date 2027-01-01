@@ -291,7 +291,8 @@ every required field must be present and non-empty, and at least one evidence
 target with its evidence domain must be cited. The persisted records carry an
 MCP-origin producer envelope (`producer_kind: observation_writer`,
 `producer_components.transport: "mcp"`), distinct from CLI-originated writes
-(which stamp empty components). The write is ingested under the `agent_memory`
+(which stamp empty components; see [producer-version.md](producer-version.md) §4
+for older claims). The write is ingested under the `agent_memory`
 domain only — the tool exposes no domain parameter, so agent-authored observations can never
 land in the deterministic `codegraph` domain. A dangling evidence target
 rejects the whole batch atomically (`RejectBatch`): no partial record is ever
