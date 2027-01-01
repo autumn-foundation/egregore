@@ -4981,8 +4981,8 @@ impl<'facts> DefinitionIndex<'facts> {
                 // A type alias has no methods: they are those of the aliased
                 // type, or of any type when that is not in the graph (#885).
                 match self.aliased_receiver(call, caller_crate_root) {
-                    Some(AliasedReceiver::Type { owner, .. }) => {
-                        let found = self.methods_of_type(&owner, methods.clone(), simple_name);
+                    Some(AliasedReceiver::Type { owner, held }) => {
+                        let found = self.methods_behind_alias(&owner, held, &methods, simple_name);
                         let Some(alias) = call.receiver_type_name().filter(|_| found.is_empty())
                         else {
                             return found;
