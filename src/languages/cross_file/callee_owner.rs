@@ -224,6 +224,15 @@ pub(super) enum AliasedReceiver {
     Undecided,
 }
 
+/// What an `impl` block is for, seen from one type.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum ImplFor {
+    /// The type itself.
+    Type,
+    /// A reference to the type; `None` for two references.
+    Reference(Option<SelfForm>),
+}
+
 /// The type a [`PathBinding`] identifies in the repository.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub(super) enum TypeIdentity {
@@ -487,31 +496,35 @@ impl<'facts> DefinitionIndex<'facts> {
                 !candidate.is_trait_impl
                     || match self.impl_form(candidate, owner) {
                         None => false,
-                        Some(SelfForm::Value) => {
+                        Some(ImplFor::Type) => {
                             held.is_some() && !reference_impl_may_win(*held, candidate.self_form)
                         }
                         // A later step is behind methods that the graph may
                         // not have.
-                        Some(reference) => probe_step(*held, reference, candidate.self_form)
+                        Some(ImplFor::Reference(form)) => form
+                            .and_then(|form| probe_step(*held, form, candidate.self_form))
                             .is_some_and(|step| step <= 1),
                     }
             }
         }
     }
 
-    /// How the type that the `impl` block of `method` is for holds `owner`, by
-    /// its own name, a renamed import or a type alias: `Ref` for `impl T for
-    /// Held` with `type Held<'a> = &'a Owner;`. `None` for another type.
-    fn impl_form(&self, method: &DefinitionFact, owner: &TypeIdentity) -> Option<SelfForm> {
+    /// Whether the `impl` block of `method` is for `owner` or for a reference to
+    /// it, by its own name, a renamed import or a type alias. `None` when it is
+    /// for another type.
+    fn impl_form(&self, method: &DefinitionFact, owner: &TypeIdentity) -> Option<ImplFor> {
         let written = self.definition_owner(method);
         if written == *owner {
-            return Some(SelfForm::Value);
+            return Some(ImplFor::Type);
         }
         if !matches!(written, TypeIdentity::Local { is_alias: true, .. }) {
             return None;
         }
         match self.follow_alias(written, Some(SelfForm::Value)) {
-            AliasedReceiver::Type { owner: real, held } if real == *owner => held,
+            AliasedReceiver::Type { owner: real, held } if real == *owner => Some(match held {
+                Some(SelfForm::Value) => ImplFor::Type,
+                reference => ImplFor::Reference(reference),
+            }),
             _ => None,
         }
     }
@@ -527,28 +540,44 @@ impl<'facts> DefinitionIndex<'facts> {
         simple_name: &str,
     ) -> Vec<&'facts DefinitionFact> {
         let mut found = self.methods_of_type(owner, methods.to_vec(), simple_name);
-        for &method in methods {
-            let Some(reference @ (SelfForm::Ref | SelfForm::RefMut)) =
-                self.impl_form(method, owner)
-            else {
-                continue;
-            };
-            let step = probe_step(held, reference, method.self_form);
-            let is_known = held.is_some() && method.self_form.is_some();
-            if is_known && step.is_none() {
-                continue;
-            }
-            // Which traits are in scope is not known here, so a method of the
-            // type gives way to no reference `impl`; both are candidates then.
-            let is_behind = found.iter().any(|own| {
-                let own_step = probe_step(held, SelfForm::Value, own.self_form);
-                match (own_step, step) {
-                    (Some(own_step), Some(step)) => {
-                        own_step < step
-                            || (own_step == step && !own.is_trait_impl && !own.is_trait_method)
+        let of_type: Vec<(u8, bool)> = found
+            .iter()
+            .filter_map(|own| {
+                let step = probe_step(held, SelfForm::Value, own.self_form)?;
+                Some((step, !own.is_trait_impl && !own.is_trait_method))
+            })
+            .collect();
+        // Each with the step that finds it, when that is known.
+        let of_reference: Vec<(&DefinitionFact, Option<u8>)> = methods
+            .iter()
+            .filter_map(|&method| {
+                let ImplFor::Reference(form) = self.impl_form(method, owner)? else {
+                    return None;
+                };
+                let taken = method.self_form;
+                match (held, form) {
+                    (Some(_), Some(form)) if taken.is_some() => {
+                        probe_step(held, form, taken).map(|step| (method, Some(step)))
                     }
-                    _ => false,
+                    // A call borrows once, so two references are out of reach.
+                    (Some(SelfForm::Value), None) => None,
+                    (Some(_), None) if matches!(taken, Some(SelfForm::Ref | SelfForm::RefMut)) => {
+                        None
+                    }
+                    _ => Some((method, None)),
                 }
+            })
+            .collect();
+        // Which traits are in scope is not known here, so a method of the type
+        // gives way to no reference `impl`; both are candidates then.
+        for (method, step) in &of_reference {
+            let is_behind = step.is_some_and(|step| {
+                of_type
+                    .iter()
+                    .any(|&(own, inherent)| own < step || (own == step && inherent))
+                    || of_reference
+                        .iter()
+                        .any(|(_, other)| other.is_some_and(|other| other < step))
             });
             if !is_behind {
                 found.push(method);
@@ -581,7 +610,7 @@ impl<'facts> DefinitionIndex<'facts> {
         let own: Vec<&DefinitionFact> = own
             .into_iter()
             .filter(|method| {
-                self.impl_form(method, owner) == Some(SelfForm::Value)
+                self.impl_form(method, owner) == Some(ImplFor::Type)
                     // The file of an `impl` does not always decide its type.
                     || (segments_end_with(&method.match_segments, &[leaf, simple_name])
                         && self.definition_owner(method) == TypeIdentity::Unknown)

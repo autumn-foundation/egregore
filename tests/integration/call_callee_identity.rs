@@ -2428,6 +2428,27 @@ fn method_implemented_for_a_reference_alias_is_not_the_pointees() {
     assert_eq!(scan.call("held_mut", "C for HeldMut<'_>::grow"), None);
 }
 
+/// Of two `impl`s for references, the first that method lookup tries is the
+/// callee, in any order of the file. An `impl` for two references is a method
+/// of a receiver with two.
+#[test]
+fn methods_of_several_reference_aliases_are_told_apart() {
+    let head = "pub struct Buffer;\npub type Plain = Buffer;\npub type Shared<'a> = &'a Buffer;\npub type Mutable<'a> = &'a mut Buffer;\npub type Double<'a> = &'a Shared<'a>;\npub trait A {\n    fn go(self);\n}\npub trait B {\n    fn go(self);\n}\npub trait D {\n    fn twice(&self);\n}\nimpl D for Double<'_> {\n    fn twice(&self) {}\n}\npub fn plain(x: Plain) {\n    x.go();\n    x.twice();\n}\npub fn double(x: Double) {\n    x.twice();\n}\n";
+    let mutable = "impl A for Mutable<'_> {\n    fn go(self) {}\n}\n";
+    let shared = "impl B for Shared<'_> {\n    fn go(self) {}\n}\n";
+    for source in [
+        format!("{head}{mutable}{shared}"),
+        format!("{head}{shared}{mutable}"),
+    ] {
+        let scan = scan(&[("src/lib.rs", &source)]);
+        assert_eq!(scan.call("plain", "B for Shared<'_>::go"), Some("resolved"));
+        assert_eq!(scan.call("plain", "A for Mutable<'_>::go"), None);
+        let twice = "D for Double<'_>::twice";
+        assert_eq!(scan.call("double", twice), Some("ambiguous"));
+        assert_eq!(scan.call("plain", twice), None);
+    }
+}
+
 /// A method call never dereferences a raw pointer: `x.is_null()` is the
 /// pointer's own method, also behind a type alias.
 #[test]
