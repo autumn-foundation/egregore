@@ -2395,6 +2395,23 @@ fn receiver_held_by_a_raw_pointer_is_not_the_pointee() {
     );
 }
 
+/// A crate that the graph does not name is not read as the package's own
+/// library when only the function's name is the same.
+#[test]
+fn renamed_foreign_crate_in_a_test_is_not_the_own_library() {
+    let scan = scan(&[
+        ("src/lib.rs", "pub mod sync;\npub fn load() {}\n"),
+        ("src/sync.rs", "pub fn open() {}\n"),
+        (
+            "tests/it.rs",
+            "use my_crate::sync;\nuse third_party as dep;\n\nmod near {\n    pub fn load() {}\n}\nuse near as close;\n\nfn foreign() {\n    dep::load();\n}\nfn own() {\n    sync::open();\n}\nfn child() {\n    close::load();\n}\n",
+        ),
+    ]);
+    assert_eq!(scan.call("foreign", "load"), None);
+    assert_eq!(scan.call("own", "sync::open"), Some("resolved"));
+    assert_eq!(scan.call("child", "near::load"), Some("resolved"));
+}
+
 /// The same holds for the type arguments of TypeScript.
 #[test]
 fn call_with_type_arguments_is_a_call_in_typescript() {

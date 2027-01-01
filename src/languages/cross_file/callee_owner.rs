@@ -557,6 +557,11 @@ impl<'facts> DefinitionIndex<'facts> {
             return Vec::new();
         }
         let mut functions = self.functions_defined_at(path, root, caller_crate_root);
+        if root.is_none() && !module.contains("::") {
+            // `dep::load`: a crate that the facts do not name can hold any
+            // single name, so it is no evidence of the package's own library.
+            functions.retain(|it| self.definition_crate_root(it) == caller_crate_root);
+        }
         let Some(root) = root.filter(|_| functions.is_empty()) else {
             return functions;
         };

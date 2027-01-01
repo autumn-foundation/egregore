@@ -747,18 +747,22 @@ Measured with `eg scan` before and after (2027-01-01), `CALLS` edges:
 
 | Repository | records before | after | newly `resolved` | new `ambiguous` | wrong `resolved` gone | other candidates gone | `unresolved` gone |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| tokio 1.53.4 | 145,293 | 145,198 | 201 | 9 | 2 | 62 | 176 |
+| tokio 1.53.4 | 145,293 | 145,200 | 201 | 11 | 2 | 62 | 176 |
 | syn 3.0.10 | 157,899 | 157,086 | 557 | 0 | 0 | 1,265 | 0 |
 | clap_builder 4.6.0 | 15,017 | 15,000 | 32 | 7 | 0 | 1 | 19 |
 | regex-automata 0.4.19 | 42,640 | 42,602 | 34 | 0 | 0 | 31 | 8 |
-| hyper 1.13.1 | 12,403 | 12,390 | 10 | 14 | 0 | 0 | 0 |
+| hyper 1.13.1 | 12,403 | 12,388 | 10 | 14 | 0 | 0 | 0 |
 | serde_json 1.0.157 | 12,068 | 12,068 | 25 | 0 | 0 | 0 | 0 |
 | rustls 0.23.46 | 42,461 | 42,574 | 30 | 100 | 0 | 4 | 1 |
 | h2 0.4.21 | 11,986 | 11,978 | 4 | 6 | 0 | 10 | 4 |
 | rayon-core 1.13.0 | 4,392 | 4,392 | 1 | 0 | 0 | 0 | 0 |
 | this repository | 579,013 | 579,087 | 219 | 199 | 0 | 40 | 212 |
 
-Honest limits: a path call through a type alias (`Plain::new()`) is `unresolved`. An
+Honest limits: the facts do not hold the package's name. So in `tests/`, `benches/`,
+`examples/` and `src/bin/`, an unknown crate is read as the package's own library only
+when a module and the function both match (`my_crate::sync::open`); `dep::load()` for
+`use third_party as dep;` has no edge to the library's `load`, and neither has
+`my_crate::load()` through a renamed crate. A path call through a type alias (`Plain::new()`) is `unresolved`. An
 alias in a function body, or an associated type, leaves the receiver's type unknown.
 `load[int]()` in Go stays a `REFERENCES` edge: `handlers[i]()` has the same syntax.
 `#[derive]` and macros can declare methods that the graph does not have. No record
