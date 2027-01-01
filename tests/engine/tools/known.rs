@@ -353,7 +353,8 @@ fn an_error_with_no_line_finds_the_whole_path_in_its_crate() {
     };
     put(
         "Cargo.toml",
-        "[package]\nname = \"my-demo\"\nversion = \"0.1.0\"\n",
+        "[package]\nname = \"my-demo\"\nversion = \"0.1.0\"\n\
+         [[bin]]\nname = \"rg\"\npath = \"src/dump.rs\"\n",
     );
     put(
         "src/store.rs",
@@ -361,6 +362,7 @@ fn an_error_with_no_line_finds_the_whole_path_in_its_crate() {
          impl Job for Pool {\n    fn run(&self) {}\n}\nimpl Pool {\n    pub fn open(&self) {\n        \
          fn inner() {}\n        inner();\n    }\n}\npub fn r#type() {}\n#[test]\nfn checks() {}\n",
     );
+    put("src/dump.rs", "fn dumped() {}\nfn main() {}\n");
     demo.scan("demo", 20);
     let frames = [
         "my_demo::store::far",
@@ -373,12 +375,18 @@ fn an_error_with_no_line_finds_the_whole_path_in_its_crate() {
         "<my_demo::Pool as my_demo::store::Job>::run",
         "my_demo::store::r#type",
         "my_demo::store::checks",
+        "rg::dumped",
+        "rg::dump::dumped",
+        "rg::store::far",
     ];
     let lines = frames.iter().enumerate();
     let lines = lines.map(|(index, name)| format!("   {index}: {name}\n"));
     feeds::logs(&demo.store, "vesper", &log(&lines.collect::<String>())).unwrap();
     for (name, places) in [
-        ("store::far", vec![0]),
+        // The program can have the module too.
+        ("store::far", vec![0, 12]),
+        // The file is the first one of a program with another name.
+        ("dump::dumped", vec![10]),
         ("far", vec![1]),
         // The function in it is in its radius, and it calls that function.
         ("store::Pool::open", vec![3, 4]),

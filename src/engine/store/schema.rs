@@ -214,6 +214,9 @@ const FILE: &[Property] = &[
     plain("package", Kind::Text),
     plain("manifest", Kind::Text),
     plain("no_package", Kind::Text),
+    // The path of the file in each of its crates, one in each line. There when
+    // the manifest names or places a target otherwise than Cargo does.
+    plain("crate_paths", Kind::Text),
     plain("content_hash", Kind::Text),
     // The hash of the code without its layout and comments.
     plain("code_hash", Kind::Text),

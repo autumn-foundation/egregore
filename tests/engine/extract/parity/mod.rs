@@ -184,13 +184,17 @@ fn scanned(records: &[GraphRecord]) -> Facts {
                         &found.package_name,
                         &found.manifest_repo_relative_path,
                         reason,
+                        // The store has no list for a file with the usual name.
+                        (!found.crate_paths.is_empty()).then(|| found.crate_paths.join("\n")),
                     )
                 });
-                let (package, manifest, reason) = owner.unwrap_or((&None, &None, None));
+                let (package, manifest, reason, crates) =
+                    owner.unwrap_or((&None, &None, None, None));
                 facts.say(
                     "files",
                     format!(
-                        "{} {path} {:?} {role:?} {cfg:?} {package:?} {manifest:?} {reason:?}",
+                        "{} {path} {:?} {role:?} {cfg:?} {package:?} {manifest:?} {reason:?} \
+                         {crates:?}",
                         key(id),
                         span.map(|span| span.end_line)
                     ),
@@ -358,7 +362,7 @@ fn stored(store: &Store, repo: &NodeRef) -> Outcome<Facts> {
         facts.say(
             "files",
             format!(
-                "{} {path} {:?} {:?} {:?} {:?} {:?} {:?}",
+                "{} {path} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
                 file.key,
                 whole(&content, "line_count"),
                 text(&content, "role").as_deref(),
@@ -366,6 +370,7 @@ fn stored(store: &Store, repo: &NodeRef) -> Outcome<Facts> {
                 text(&content, "package"),
                 text(&content, "manifest"),
                 text(&content, "no_package").as_deref(),
+                text(&content, "crate_paths"),
             ),
         );
         for (at, mark) in unpack_marks(bytes(&content, "marks"))? {

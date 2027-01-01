@@ -180,6 +180,14 @@ ID. The incremental `CACHE_SCHEMA_VERSION` bumped 49 → 50, because a cached fi
 with an error would otherwise keep answering `complete`. A store written before
 says `complete` until its next refresh.
 
+Issue #872 added the optional `crate_paths` list on `crate_attribution` WITHOUT
+a version bump: it is `additive`
+(`#[serde(default, skip_serializing_if = "Vec::is_empty")]`), it is there only
+for a package that renames or moves a target, and it is never an identity
+input. `CACHE_SCHEMA_VERSION` bumped 57 → 58, so that `eg query producer-drift`
+names the files of a store that an older `eg` read without it. The next
+`eg refresh` that writes adds it.
+
 Issue #162 added the optional `complexity` field (`u32`) on Rust callable
 `Symbol` node records (`function` / `method` / `test` symbol kinds) WITHOUT a
 version bump: the addition is `additive` —

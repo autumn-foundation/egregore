@@ -276,6 +276,7 @@ fn package(name: &str) -> Vec<ManifestPackageFact> {
         manifest_repo_relative_path: "Cargo.toml".to_owned(),
         outcome: ManifestParseOutcome::Package {
             name: name.to_owned(),
+            targets: Vec::new(),
         },
     }]
 }

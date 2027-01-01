@@ -65,6 +65,34 @@ fn what_never_runs_has_no_path() {
     assert_eq!(path(declared, &[named("a::Job", "trait")]), None);
 }
 
+fn crate_of(path: &str, package: &str, manifest: &str) -> String {
+    let home = Home::new(path, package, manifest, &[]);
+    home.places("r")[0].0.krate.clone().unwrap()
+}
+
+#[test]
+fn a_symbol_has_a_path_in_each_crate() {
+    let paths = ["one", "two::x::y"].map(str::to_owned);
+    let home = Home::new("src/cli/a.rs", "app", "Cargo.toml", &paths);
+    let found = |name: &str| -> Vec<String> {
+        let types = home.types(name, "r").into_iter();
+        types
+            .map(|found| format!("{} {}", found.place.krate.unwrap(), found.path.join("::")))
+            .collect()
+    };
+    assert_eq!(found("cli::a::b::T"), ["one b::T", "two x::y::b::T"]);
+    // A name that is not of the file stays.
+    assert_eq!(found("cli::ab::T"), ["one cli::ab::T", "two cli::ab::T"]);
+    let block = named("cli::a::impl super::Job for T", "impl");
+    let method = named("cli::a::Job for T::go", "method");
+    let found = home.definitions(method, &[block], "r");
+    let modules: Vec<String> = found
+        .iter()
+        .map(|found| found.block.as_ref().unwrap().module.join("::"))
+        .collect();
+    assert_eq!(modules, ["", "x::y"]);
+}
+
 #[test]
 fn a_target_with_its_own_file_is_its_own_crate() {
     let of = |path: &str| crate_of(path, "my-app", "crates/my/Cargo.toml");
