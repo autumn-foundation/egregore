@@ -17,6 +17,8 @@ pub mod bench_capture;
 pub mod broken_pipe;
 /// Evidence bundle export, verification, and inspection (issue #68).
 pub mod bundle;
+/// The crates that the targets of a package compile a file into (issue #872).
+pub mod cargo_targets;
 /// Citation-completeness audit over public query workflows (issue #65).
 pub mod citation_audit;
 /// Claude Code transcript JSONL importer (M4 agent-memory source, issue #52).

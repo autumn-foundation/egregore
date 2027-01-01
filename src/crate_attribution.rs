@@ -55,6 +55,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::cargo_targets::{CargoTarget, crate_paths};
 use crate::ir::{CrateAttribution, CrateAttributionReason, GraphRecord, NodeKind};
 
 /// What one discovered `Cargo.toml` says about the package it declares.
@@ -69,6 +70,8 @@ pub enum ManifestParseOutcome {
     Package {
         /// The declared package name, exactly as written.
         name: String,
+        /// The targets that it names or places otherwise than Cargo does.
+        targets: Vec<CargoTarget>,
     },
     /// Parsed and carries a `[package]` table, but its `name` is absent or
     /// Cargo-invalid (empty, whitespace-bearing, or otherwise rejected). The
@@ -322,8 +325,10 @@ impl CrateAttributionIndex {
                 .cloned()
                 .unwrap_or_default();
             match outcome {
-                ManifestParseOutcome::Package { name } => {
-                    return CrateAttribution::attributed(name.clone(), manifest);
+                ManifestParseOutcome::Package { name, targets } => {
+                    let paths = crate_paths(targets, name, &manifest, repo_relative_path);
+                    return CrateAttribution::attributed(name.clone(), manifest)
+                        .with_crate_paths(paths);
                 }
                 ManifestParseOutcome::UnnamedPackage => {
                     return CrateAttribution::unattributed(CrateAttributionReason::UnnamedPackage);
@@ -363,7 +368,7 @@ impl CrateAttributionIndex {
             .by_dir
             .values()
             .filter_map(|outcome| match outcome {
-                ManifestParseOutcome::Package { name } => Some(name.as_str()),
+                ManifestParseOutcome::Package { name, .. } => Some(name.as_str()),
                 _ => None,
             })
             .collect();
@@ -608,6 +613,7 @@ mod tests {
             path,
             ManifestParseOutcome::Package {
                 name: name.to_owned(),
+                targets: Vec::new(),
             },
         )
     }
@@ -931,6 +937,7 @@ mod tests {
                 "crates/foo/Cargo.toml",
                 ManifestParseOutcome::Package {
                     name: "first".to_owned(),
+                    targets: Vec::new(),
                 },
             ),
         ];
@@ -1134,12 +1141,14 @@ mod tests {
                 "Cargo.toml",
                 ManifestParseOutcome::Package {
                     name: "root".to_owned(),
+                    targets: Vec::new(),
                 },
             ),
             ManifestPackageFact::new(
                 "crates/alpha/Cargo.toml",
                 ManifestParseOutcome::Package {
                     name: "alpha".to_owned(),
+                    targets: Vec::new(),
                 },
             ),
             ManifestPackageFact::new("crates/beta/Cargo.toml", ManifestParseOutcome::Virtual),

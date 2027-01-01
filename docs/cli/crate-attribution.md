@@ -148,6 +148,28 @@ What the total-function property does guarantee is narrower and still useful:
 kind alone — every path-bearing code-graph node carries it and no other node
 does — so an absent field never means "this kind happens not to be covered".
 
+### The crates of a file (`crate_paths`)
+
+A target can have another name than its package, or its first file in another
+place (`[lib]`, `[[bin]]`, `[[test]]`, `[[example]]`, `[[bench]]`,
+`package.build`). Then an attributed Rust file has `crate_paths`: its path in
+each crate that can have it, sorted (issue #872). For the package `ripgrep` with
+`[[bin]] name = "rg"` and `path = "src/main.rs"`:
+
+| File | `crate_paths` |
+|---|---|
+| `src/main.rs` | `["rg"]` |
+| `src/store.rs` | `["rg::store", "ripgrep::store"]` |
+| `src/lib.rs` | absent: the crate has the name of the package |
+
+- Absent means that no target changes the answer, or that an older `eg` made the
+  record. The crate then has the name of the package, or of the file in
+  `src/bin`, `tests`, `examples` or `benches`.
+- It comes from the manifest and the place of the file. No `mod` declaration is
+  read, so a path in the list is possible and not proven.
+- [`resolve-frames`](resolve-frames.md#names-without-a-line) reads it. `--package`
+  does not.
+
 ### Unattributed reasons (closed set)
 
 | Reason | Meaning |
