@@ -392,7 +392,7 @@ use crate::{
         SnapshotHead, SourceSpan,
     },
     link_evidence::{self, LinkOptions},
-    local_project, query, scan_repository_with_exclusions,
+    local_project, query,
     schema_version::{RecordVersion, record_version},
     traj::{self, ImportOptions},
 };

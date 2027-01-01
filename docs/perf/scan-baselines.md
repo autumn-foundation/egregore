@@ -823,3 +823,65 @@ A native `eg scan` of this repository (640,554 records) and
 `eg scan-history --max-commits 10` of serde_json give the same masked digest
 before and after. Test:
 `the_same_named_type_check_matches_a_count_over_the_whole_index`.
+
+## `eg scan`: where many types share method names, baseline (2027-01-01, trunk `f88bf85`)
+
+A call on a receiver of unknown type has an edge to every method of its name.
+In a crate such as glam, where some hundred types all have `dot`, `new` and
+`mul`, over 90% of the records are these edges. Each was a `GraphRecord` in one
+list, and a record is 1,480 bytes wide, mostly for fields that only nodes have.
+`eg scan` of glam 0.32.1 (246,000 lines of Rust) is killed on a machine with
+15 GB. `glam_a`, `glam_b` and `glam_c` are parts of it:
+
+```bash
+git clone --branch 0.32.1 https://github.com/bitshifter/glam-rs glam
+part() { # <name> <directories of src>
+  mkdir -p "$1/src"; cp glam/Cargo.toml "$1"; cp glam/src/*.rs "$1/src"
+  for dir in "${@:2}"; do cp -r "glam/src/$dir" "$1/src"; done
+  git -C "$1" init -q; git -C "$1" add -A; git -C "$1" commit -qm part
+}
+part glam_a f32; part glam_b f32 f64; part glam_c f32 f64 i32 u32
+CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --release --bin eg
+scripts/perf/scan-callgrind.sh glam_a --peak
+```
+
+| Workload | Records | Ambiguous edges | Ir | Peak memory |
+|---|---:|---:|---:|---:|
+| serde_json | 12,091 | 2,321 | 2,509,564,380 | 76 MB |
+| ripgrep | 51,590 | 28,191 | 6,815,407,943 | 180 MB |
+| bevy_ecs | 189,287 | 133,547 | 18,222,628,148 | 550 MB |
+| tokio | 281,764 | 203,305 | 25,126,495,943 | 991 MB |
+| glam_a | 418,615 | 388,907 | 18,571,990,930 | 1,089 MB |
+| glam_b | 613,954 | 577,732 | 25,832,027,013 | 1,857 MB |
+| glam_c | 925,995 | 878,562 | 36,664,648,109 | 2,346 MB |
+| glam | | | | killed at 15 GB |
+
+On `glam_a`, `Graph::into_jsonl_lines` is 29.2% of the instructions. Each line
+grows by doubling while it is written (`__rust_realloc`: 9.9% of the scan), and
+each writes the same producer again (8.5%). Moving the edges into the graph is
+another 12.7%.
+
+## `eg scan`: after: a call edge is built when its line is written
+
+Same harness, machine and session. `eg scan` now keeps the edges between files
+as the pairs that the resolution made (`ScanToWrite`) and builds each record
+when it writes its line. No later pass reads or changes these edges. A line
+gets an allocation of its own length, and the JSON of the producer is made once
+for all of them.
+
+| Workload | Ir after | Δ Ir | Peak before | Peak after | Δ peak | graph_sha256 |
+|---|---:|---:|---:|---:|---:|---|
+| serde_json | 2,472,286,436 | −1.49% | 76 MB | 78 MB | +2.4% | unchanged |
+| ripgrep | 6,566,595,927 | −3.65% | 180 MB | 124 MB | −31.2% | unchanged |
+| bevy_ecs | 17,126,454,180 | **−6.02%** | 550 MB | 263 MB | **−52.1%** | unchanged |
+| tokio | 23,485,998,215 | **−6.53%** | 991 MB | 423 MB | **−57.3%** | unchanged |
+| glam_a | 15,620,794,677 | **−15.89%** | 1,089 MB | 403 MB | **−63.0%** | unchanged |
+| glam_b | 21,425,634,158 | **−17.06%** | 1,857 MB | 568 MB | **−69.4%** | unchanged |
+| glam_c | 30,420,894,813 | **−17.03%** | 2,346 MB | 838 MB | **−64.3%** | unchanged |
+| glam (4,504,626 records, 3.1 GB) | | | killed at 15 GB | 3,691 MB | | no graph before |
+
+The whole glam crate with its sidecar index (the default) peaks at 6,065 MB.
+The library functions that return a `Graph` still hold every edge as a record.
+Tests: `a_scan_to_write_has_the_lines_of_the_scanned_graph` compares the lines
+with those of the library's graph, and `scan_memory_peak` holds 160,000 such
+edges to a limit that the old code went over.
