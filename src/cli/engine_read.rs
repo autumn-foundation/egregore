@@ -263,7 +263,6 @@ fn plan_now(subcommand: &QuerySubcommand) -> Option<EngineRead> {
         | Q::DeprecatedSymbols { .. }
         | Q::Complexity { .. }
         | Q::Diagnostics { .. }
-        | Q::BlindSpots { .. }
         | Q::RiskMarkers { .. }
         | Q::Suppressions { .. }
         | Q::UnsafeSites { .. }
@@ -306,8 +305,6 @@ fn plan_reports(subcommand: &QuerySubcommand) -> Option<Beside> {
         | Q::Audit { .. }
         | Q::Retirement { .. }
         | Q::Memory { .. }
-        | Q::BeliefTimeline { .. }
-        | Q::Conflicts { .. }
         | Q::Sessions { .. }
         | Q::Session { .. }
         | Q::TrackRecord { .. }
@@ -319,6 +316,10 @@ fn plan_reports(subcommand: &QuerySubcommand) -> Option<Beside> {
             all_history: false, ..
         }
         | Q::FailureHotspots { .. }
+        | Q::BlindSpots { .. }
+        // The code that they ask about can be code that no report names.
+        | Q::BeliefTimeline { .. }
+        | Q::Conflicts { .. }
         | Q::Subsystem {
             all_history: false, ..
         }
