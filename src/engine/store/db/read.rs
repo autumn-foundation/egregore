@@ -76,6 +76,15 @@ impl Stored {
             _ => None,
         }
     }
+
+    /// A vector, or `None` when it is not there.
+    #[must_use]
+    pub fn vector(&self, name: &str) -> Option<&[f32]> {
+        match self.0.get(name) {
+            Some(PropertyValue::Vector(vector)) => Some(vector),
+            _ => None,
+        }
+    }
 }
 
 /// A node with its content. It can be deleted: see [`Entry::live`].
@@ -439,8 +448,8 @@ pub(super) fn parameters(with: Parameters<'_>) -> HashMap<String, CypherParamete
                 Value::Text(text) => CypherParameterValue::String(text.clone()),
                 Value::Integer(number) => CypherParameterValue::Int(*number),
                 Value::Flag(flag) => CypherParameterValue::Bool(*flag),
-                // No query compares packed data.
-                Value::Bytes(_) => return None,
+                // No query compares packed data, and `near` compares vectors.
+                Value::Bytes(_) | Value::Vector(_) => return None,
             };
             Some(((*name).to_owned(), value))
         })

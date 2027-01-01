@@ -79,6 +79,21 @@ This table is `rule::choose`, and Verus proves what follows from it
   columns and applies `DISTINCT` where AletheiaDB 0.6.0 does not.
 - Every query stops at 300 s or 256 MB of its own memory.
 
+## Vectors
+
+`src/engine/store/db/vectors.rs` has the two questions of the vector index: what is near to a
+vector, and which nodes had a change of at least a distance. Both are approximate about which
+node to look at, and the versions of the nodes give the exact answer.
+
+- A property of the kind `Vector` holds one. `index_vectors` gives the property an index with a
+  width, which stays for the life of the store.
+- A `Vector` node says in `of` what its text is of, and in `model` which `EmbeddingModel` made
+  it. `src/engine/tools/vectors.rs` keeps these in step with the code.
+- The index of the past has a snapshot for each transaction. The last two are in memory.
+- With encryption, the files of the index are encrypted too.
+
+ADR [vectors-in-the-store](../adr/vectors-in-the-store.md) has the reasons and the numbers.
+
 ## Old versions are on disk
 
 Memory holds the current version of each node and link. The versions before it are in the

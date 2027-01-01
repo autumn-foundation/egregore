@@ -262,6 +262,13 @@ pub const FRAMES_NAMED: Question = Question {
     reads: Reads::Index("function"),
 };
 
+/// The vectors of a text.
+pub const VECTOR_OF_TEXT: Question = Question {
+    text: "MATCH (v:Vector) WHERE v.text_hash = $hash RETURN v",
+    parameters: &[("hash", Sample::Text)],
+    reads: Reads::Index("text_hash"),
+};
+
 /// The questions about any label. Cypher takes no label as a parameter, so
 /// each label has its own text.
 macro_rules! of_each_label {
@@ -373,6 +380,8 @@ of_each_label!(
     SpanSignature,
     SpanHour,
     Note,
+    EmbeddingModel,
+    Vector,
 );
 
 /// Every fixed query.
@@ -403,6 +412,7 @@ pub fn all() -> Vec<Question> {
         SPANS_NAMED,
         FRAMES_IN,
         FRAMES_NAMED,
+        VECTOR_OF_TEXT,
     ];
     all.extend(ATTEMPTS_OF);
     for label in NodeLabel::ALL {

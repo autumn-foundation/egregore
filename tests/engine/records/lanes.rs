@@ -325,13 +325,14 @@ fn a_lane_names_deleted_code() {
 /// A lane about records that the store does not have says so. An empty answer would
 /// read as "no such thing".
 #[test]
-fn a_lane_that_cannot_read_the_store_says_so() {
+fn a_drift_lane_without_vectors_says_how_to_get_them() {
     let both = Both::of(Pair::fixtures());
     for lane in [&["drift"][..], &["drift-reach"]] {
         let (status, lines) = Both::ask("--data-dir", &both.store, lane);
-        assert_ne!(status, Some(0), "{lane:?}");
+        assert_eq!(status, Some(2), "{lane:?}");
         let said = lines.join("\n");
-        assert!(said.contains("pass --graph <path>"), "{lane:?}: {said}");
+        assert!(said.contains("no_vectors"), "{lane:?}: {said}");
+        assert!(said.contains("eg embed"), "{lane:?}: {said}");
     }
 }
 

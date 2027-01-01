@@ -1,10 +1,13 @@
 //! `symbol_context`: what the store knows about one symbol.
 
+use crate::engine::records;
 use crate::engine::store::read::{Entry, Way};
 use crate::engine::store::{EdgeLabel, Store, Value as Stored};
-use crate::evidence_answers::{tell_deleted_code, tool_symbol_context_from_records_with_candidate};
+use crate::evidence_answers::{
+    drift_rows, tell_deleted_code, tool_symbol_context_from_records_with_candidate,
+};
 use crate::ir::{EdgeLabel as Relation, GraphRecord};
-use crate::query::HandleScope;
+use crate::query::{DRIFT_THRESHOLD, HandleScope};
 use serde_json::{Value, json};
 
 use crate::engine::tools::error::ToolError;
@@ -202,12 +205,23 @@ fn context(view: &View<'_>, symbol: &Entry) -> Result<Value, ToolError> {
         "project_state": reported["project_state"],
         "artifacts": reported["artifacts"],
         "verification_evidence": reported["verification_evidence"],
-        // The store has no measured drift and no approved rules.
-        "drift_history": [],
+        "drift_history": drift_history(view, symbol)?,
         "unresolved": reported["unresolved"],
+        // The store has no approved rules.
         "policy": [],
         "store_coverage": reports::coverage(view.store)?,
     }))
+}
+
+/// How the meaning of a symbol changed, from the vectors of its texts. Empty
+/// also when the store has no vectors.
+fn drift_history(view: &View<'_>, symbol: &Entry) -> Result<Vec<Value>, ToolError> {
+    let Some(id) = records::id_of(view.store, &id_of(symbol))? else {
+        return Ok(Vec::new());
+    };
+    let found = records::drifts(view.store, DRIFT_THRESHOLD, Some(&[id]))?;
+    let found = found.unwrap_or_default();
+    Ok(drift_rows(&[found.records, found.targets].concat()))
 }
 
 /// What people and agents report about a symbol and its file, by the rules of

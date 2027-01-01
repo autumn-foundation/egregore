@@ -351,7 +351,7 @@ fn schema() -> Value {
         Kind::Text => "text",
         Kind::Integer => "integer",
         Kind::Flag => "flag",
-        Kind::Bytes => "packed",
+        Kind::Bytes | Kind::Vector => "packed",
     };
     let mut nodes = Map::new();
     for label in NodeLabel::ALL {

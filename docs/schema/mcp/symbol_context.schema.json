@@ -380,7 +380,25 @@
             "type": "string"
           },
           "embedding_model": {
-            "type": "string"
+            "description": "The model that made the two vectors. Scores of different models do not compare.",
+            "properties": {
+              "content_hash": {
+                "type": "string"
+              },
+              "dim": {
+                "type": "integer"
+              },
+              "name": {
+                "type": "string"
+              },
+              "provider": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "type": "object"
           },
           "record_id": {
             "type": "string"

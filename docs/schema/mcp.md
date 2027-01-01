@@ -343,8 +343,8 @@ has no observation at — nothing was persisted, and a retry gets the same answe
 
 ### 4.7 `search_code`
 
-Search by meaning (issue #182). It ranks functions and types with the small code
-model of `eg query semantic`, and gives the same per-match fields and order.
+Search by meaning (issue #182). It ranks functions and types with the model that made the
+vectors of the store, as `eg query semantic` does, and gives the same per-match fields and order.
 [tools.md](tools.md) says how the vectors follow the store.
 
 **Inputs**
@@ -371,13 +371,13 @@ model of `eg query semantic`, and gives the same per-match fields and order.
 | `matches[].repo_relative_path` | string | stable | Absent when the node has none |
 | `matches[].span` | object | stable | Source span handle; absent when the node has none |
 | `matches[].repository_id` / `matches[].repository` | string | stable | Owning-repository handles; absent for unattributed records |
-| `matches[].confidence_band` | string | stable | `strong` (clears the calibrated floor) or `weak`; as the CLI has it |
-| `matches[].selection_threshold` | number | stable | The calibrated confident threshold the band was classified against |
-| `matches[].selection_basis` | string | stable | How the threshold was derived (`corpus_calibrated_confidence_floor`) |
+| `matches[].confidence_band` | string | stable | `strong` (clears the calibrated floor), `weak`, or `uncalibrated` for a model without a floor; as the CLI has it |
+| `matches[].selection_threshold` | number \| null | stable | The calibrated confident threshold the band was classified against; `null` for a model without one |
+| `matches[].selection_basis` | string | stable | How the threshold was derived (`corpus_calibrated_confidence_floor`, or `no_floor_for_this_model`) |
 | `embedding_provenance` | object \| null | stable | The issue #243 envelope forwarded verbatim: query/index model identity, metric, index fingerprint, model-match verdict |
 | `confidence` | object \| null | stable | The issue #221 verdict forwarded verbatim (verdict, best score, thresholds, selection basis) |
 | `compatibility_note` | string | provisional | Says that the vectors and the question come from one model |
-| `coverage` | object | provisional | `{state, symbols, waiting, ranked}`. `state` is `building`, `ready` or `unavailable`; an answer while `building` can miss code |
+| `coverage` | object | provisional | `{state, symbols, ranked}`. `state` is `building`, `ready` or `unavailable`; an answer while `building` can miss code |
 | `message` | string | stable | Present only on the explicit empty answer; names the stable `no_semantic_matches` marker |
 | `freshness` | object | stable | §6 |
 
@@ -795,8 +795,8 @@ names; the section itself is provisional), `summary`, `git_commit`,
 ### 5.5 Drift-history row
 
 `record_id`, `trust` (stable), `score` (number, stable),
-`before_commit`/`after_commit`/`before_valid_time`/`after_valid_time`/
-`embedding_model` (strings, stable), `repo_relative_path` (string,
+`before_commit`/`after_commit`/`before_valid_time`/`after_valid_time` (strings, stable),
+`embedding_model` (object with `provider`, `name`, `version`, `dim` and `content_hash`, stable), `repo_relative_path` (string,
 provisional), `span` (object, provisional) — the same citable handle the
 CLI renders.
 

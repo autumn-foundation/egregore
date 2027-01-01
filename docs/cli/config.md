@@ -78,8 +78,9 @@ against, so a change cannot edit the rules that judge it.
 An `eg` older than the `[risk]` table refuses a file that has one, as it does
 any unknown key. Update installed copies before you add rules.
 
-A table `[embeddings]` with a `model`, from an older `eg`, is accepted and has no effect: the
-search by meaning has one model.
+A table `[embeddings]` with a `model`, from an older `eg`, is accepted and has no effect. A
+repository that you scan must not choose where its code goes, so only a flag names the model
+([`eg embed`](embed.md)).
 
 Every key is optional; an empty file means "all built-in defaults". Unknown
 keys or tables, wrong value types, an unknown `redaction.policy`, and an

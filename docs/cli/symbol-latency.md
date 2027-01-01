@@ -56,7 +56,7 @@ plus a minimal `Cargo.toml`), scanned with a pinned transaction time
   fixture; each later commit appends one comment line to `churn.rs`, with
   pinned author/committer identity and timestamps so SHAs are stable
   across machines).
-- No `eg` command writes `SemanticDrift` nodes (issue #675), so the
+- A scan writes no `SemanticDrift` nodes, so the
   benchmark appends deterministic synthetic drift nodes (25, strictly
   descending scores) to give `query drift` a stable answer to time. They
   are fixture-only and clearly labeled as synthetic.

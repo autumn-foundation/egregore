@@ -66,6 +66,7 @@ mod drift;
 mod drift_reach;
 mod dropped_errors;
 mod effects;
+mod embed;
 #[cfg(feature = "embedded-aletheiadb")]
 mod engine_forget;
 #[cfg(feature = "embedded-aletheiadb")]
@@ -1760,6 +1761,29 @@ pub(crate) enum Commands {
         #[arg(long)]
         repo_path: Option<PathBuf>,
     },
+    /// Make the vectors of a store, or change the model that makes them.
+    ///
+    /// Each function, type and claim gets a vector for each text that it ever
+    /// had. `eg query semantic` and `eg query similar` rank by them, and `eg query
+    /// drift` finds what changed its meaning. `eg init` and `eg refresh` then keep
+    /// them up to date. A run that stops half way goes on with the next one.
+    ///
+    /// Another `--embed-model` replaces the vectors of the store. A model of
+    /// `openai:<name>` needs `OPENAI_API_KEY`, and the text of the code goes to
+    /// that server. Documented in `docs/cli/embed.md`.
+    #[cfg(feature = "embeddings")]
+    Embed {
+        /// `AletheiaDB` data directory.
+        ///
+        /// Defaults to the `data_dir` pinned in `egregore.toml`, else `.egregore`.
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[command(flatten)]
+        model: embed::ModelArgs,
+        /// Output format.
+        #[arg(long, default_value = "json")]
+        format: OutputFormat,
+    },
     /// Serve the MCP tools over streamable HTTP for a fleet of agents
     /// (ADR 0008).
     ///
@@ -1775,11 +1799,14 @@ pub(crate) enum Commands {
         /// pass it.
         #[arg(long, hide = true)]
         engine: bool,
-        /// Make a vector for each function and type, so that `search_code`
-        /// answers.
+        /// Keep a vector for each function, type and claim in the store, so that
+        /// `search_code` answers.
         #[cfg(feature = "embeddings")]
         #[arg(long)]
         embed: bool,
+        #[cfg(feature = "embeddings")]
+        #[command(flatten)]
+        embed_model: embed::ModelArgs,
         /// `AletheiaDB` data directory (default: `.egregore`).
         #[arg(long, default_value = ".egregore")]
         data_dir: PathBuf,
@@ -2428,8 +2455,9 @@ pub(crate) enum QuerySubcommand {
     /// prioritization LEADS, never proof of breakage. Read-only and
     /// byte-identical across runs. Documented in `docs/cli/drift-reach.md`.
     ///
-    /// No `eg` command writes `SemanticDrift` records: the lane answers only
-    /// over records an external producer supplied (issue #675).
+    /// A store works its drifts out from the vectors of each commit, which
+    /// `eg embed` makes, through the temporal vector index of `AletheiaDB`. A
+    /// graph file answers only with the `SemanticDrift` records that it has.
     ///
     /// Exit codes: 0 answer; 1 out-of-range option or conflicting corpus
     /// flags; 2 no `SemanticDrift` record in scope.
@@ -2459,6 +2487,11 @@ pub(crate) enum QuerySubcommand {
         /// Walk callers over the union of every commit snapshot.
         #[arg(long)]
         all_history: bool,
+        /// How far a change must move the vector of a symbol, as a cosine
+        /// distance (0.0–1.0). A store works its drifts out with it, 0.20 when
+        /// it is not given. For a graph file, it drops the records below it.
+        #[arg(long, value_parser = parse_threshold)]
+        threshold: Option<f64>,
         /// Output format.
         #[arg(long, default_value = "json")]
         format: OutputFormat,
@@ -3015,8 +3048,9 @@ pub(crate) enum QuerySubcommand {
     },
     /// Find semantic drift nodes ranked by score descending.
     ///
-    /// No `eg` command writes `SemanticDrift` records: the lane answers only
-    /// over records an external producer supplied (issue #675).
+    /// A store works its drifts out from the vectors of each commit, which
+    /// `eg embed` makes, through the temporal vector index of `AletheiaDB`. A
+    /// graph file answers only with the `SemanticDrift` records that it has.
     Drift {
         /// Graph JSONL path (mutually exclusive with --data-dir).
         #[arg(long)]
@@ -3030,6 +3064,11 @@ pub(crate) enum QuerySubcommand {
         /// Maximum number of results (default 10).
         #[arg(long, default_value_t = 10)]
         limit: usize,
+        /// How far a change must move the vector of a symbol, as a cosine
+        /// distance (0.0–1.0). A store works its drifts out with it, 0.20 when
+        /// it is not given. For a graph file, it drops the records below it.
+        #[arg(long, value_parser = parse_threshold)]
+        threshold: Option<f64>,
         /// Output format.
         #[arg(long, default_value = "json")]
         format: OutputFormat,
@@ -3097,12 +3136,10 @@ pub(crate) enum QuerySubcommand {
         /// Output format.
         #[arg(long, default_value = "json")]
         format: OutputFormat,
-        /// Embedding model used to vectorize the query text: a local model
-        /// directory, or a Hugging Face model id resolved from the local HF
-        /// cache only (never downloaded; issue #167).
+        /// Refuse to answer unless this model made the vectors of the store.
         ///
-        /// Defaults to the built-in model. The command makes the vectors of
-        /// the code and of the query with this model.
+        /// A store without vectors gets them for this answer from the default
+        /// model. `eg embed` gives a store vectors, and changes their model.
         #[cfg(feature = "embeddings")]
         #[arg(long)]
         embed_model: Option<String>,
@@ -8445,6 +8482,8 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             engine: _,
             #[cfg(feature = "embeddings")]
             embed,
+            #[cfg(feature = "embeddings")]
+            embed_model,
             data_dir,
             listen,
             repo_path,
@@ -8459,7 +8498,9 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             feed_max_steps,
         } => crate::serve::run_serve(&crate::serve::ServeConfig {
             #[cfg(feature = "embeddings")]
-            embed,
+            embed: embed || embed_model.is_given(),
+            #[cfg(feature = "embeddings")]
+            embed_model: embed_model.choice()?,
             feeds_dir: feeds_dir.unwrap_or_else(|| crate::serve::default_feeds_dir(&data_dir)),
             data_dir,
             repo_path: repo_path.unwrap_or_else(crate::serve::default_repo_path),
@@ -8475,6 +8516,12 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
                 max_steps: feed_max_steps,
             },
         }),
+        #[cfg(feature = "embeddings")]
+        Commands::Embed {
+            data_dir,
+            model,
+            format,
+        } => embed::embed_cmd(&resolve_data_dir(data_dir.as_deref()), &model, format),
         Commands::Protected { subcommand } => protected_cmd(subcommand),
         Commands::Bundle { subcommand } => bundle_cmd(subcommand),
         Commands::Audit { subcommand } => audit_cmd(subcommand),
@@ -8913,7 +8960,7 @@ pub(crate) struct SemanticResult<'a> {
     /// row on its own.
     confidence_band: &'static str,
     /// The calibrated threshold this row was judged against (issue #263).
-    selection_threshold: f32,
+    selection_threshold: Option<f32>,
     /// How the threshold was set (issue #263); mirrors drift's `selection_basis`.
     selection_basis: &'static str,
     /// Answer completeness signal (issue #121): whether the printed row set
@@ -8940,17 +8987,20 @@ impl<'a> SemanticResult<'a> {
             repository_id,
             repository: repository_id.and_then(|id| index.display_of(id)),
             confidence_band: crate::semantic_confidence::ConfidenceBand::of_score(m.score).as_str(),
-            selection_threshold: crate::semantic_confidence::SEMANTIC_CONFIDENT_THRESHOLD,
+            selection_threshold: Some(crate::semantic_confidence::SEMANTIC_CONFIDENT_THRESHOLD),
             selection_basis: crate::semantic_confidence::SEMANTIC_SELECTION_BASIS,
             completeness,
         }
     }
 
     /// The same row, judged by the floors of the model that made the vectors.
-    pub(crate) const fn judged(mut self, floors: meaning::Floors) -> Self {
-        let is_strong = self.score >= floors.confident;
-        self.confidence_band = if is_strong { "strong" } else { "weak" };
-        self.selection_threshold = floors.confident;
+    pub(crate) fn judged(mut self, floors: Option<crate::code_search::Floors>) -> Self {
+        let band = crate::semantic_confidence::ConfidenceBand::of_floors(self.score, floors);
+        self.confidence_band = band.as_str();
+        self.selection_threshold = floors.map(|floors| floors.confident);
+        if floors.is_none() {
+            self.selection_basis = crate::semantic_confidence::UNCALIBRATED_SELECTION_BASIS;
+        }
         self
     }
 }
@@ -10796,6 +10846,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             callers_per_row,
             at_head,
             all_history,
+            threshold,
             format,
         } => {
             let data_dir = resolve_query_data_dir(graph.as_deref(), data_dir);
@@ -10809,6 +10860,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 }
                 (None, None) => anyhow::bail!("provide --graph <path> or --data-dir <path>"),
             };
+            let records = drifts_from(records, threshold);
             let index = query::RepositoryIndex::build(&records);
             let selected = resolve_repo_scope(&index, repo.as_deref());
             let options = query::DriftReachOptions {
@@ -11161,6 +11213,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
             data_dir,
             repo,
             limit,
+            threshold,
             format,
         } => {
             // Unscoped `--graph` reads take the sidecar-index fast path (issue
@@ -11171,6 +11224,7 @@ pub(crate) fn query_cmd(subcommand: QuerySubcommand) -> Result<()> {
                 (Some(path), None, None) => load_drift_records(path, limit)?,
                 _ => load_query_records(graph.as_deref(), data_dir.as_deref())?,
             };
+            let records = drifts_from(records, threshold);
             let index = query::RepositoryIndex::build(&records);
             let selected = resolve_repo_scope(&index, repo.as_deref());
             query_drift(&records, limit, format, &index, selected.as_deref())

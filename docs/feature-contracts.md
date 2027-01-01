@@ -23,13 +23,14 @@ malformed/empty prefix exits 1 with a machine-readable `malformed_under_prefix`
 diagnostic on stdout; a valid prefix with no file or symbol under it exits 2 with a
 "scoped, no matches" stderr message. See `docs/cli/query.md`.
 
-### One code model for search by meaning (#104)
+### One model in each answer by meaning (#104)
 
-A store holds no vectors. `eg query semantic`, `semantic-memory`, `semantic-context` and
-`similar` make the vectors themselves, with `minishlab/blink-code-16M-int8` (256 dimensions,
-18 MB). So no answer can compare the vectors of two models, which issue #104 is about.
-The first call downloads the model, and later calls use no network. Another name for
-`--embed-model` ends with `embedding_model_not_supported` and exit 1.
+`eg embed` keeps the vectors of a store in it, all from one model, and can change that model
+(`docs/cli/embed.md`). `eg query semantic`, `semantic-memory`, `semantic-context` and `similar`
+make the vector of the question with the same model. Without vectors in the store they make them
+all, with `minishlab/blink-code-16M-int8` (256 dimensions, 18 MB). So no answer can compare the
+vectors of two models, which issue #104 is about. Another name for `--embed-model` ends with
+`embedding_model_not_supported` and exit 1.
 
 The envelope of each answer names the model of the query and the one of the code
 (`embedding_provenance`), with the hash of its files. The empty outcomes have exit 2 and
@@ -3392,9 +3393,10 @@ is HEAD-anchored by default over a `scan-history` store (`--all-history` /
 `--at-head`, issue #427). A drift whose target is not live in the walk corpus is
 listed under `absent_targets`, never ranked with a fabricated zero; non-finite
 or negative scores are skipped and listed; every caller is tallied under the
-weakest call resolution on its path. Exit 0 answer, 1 bad option, 2 `no_drift`.
-No `eg` command writes `SemanticDrift` records (issue #675): this lane and `eg query
-drift` answer only over an external producer's records, and both exit-2 messages say so.
+weakest call resolution on its path. Exit 0 answer, 1 bad option, 2 `no_drift` or
+`no_vectors`. A store works the drifts out from its vectors with the temporal vector index of
+AletheiaDB (`docs/cli/embed.md`, issue #675), for this lane and for `eg query drift`. A graph
+file has them only from an external producer.
 Rows are re-test prioritization leads, never proof of breakage. Read-only,
 byte-identical across runs and across `--graph`/`--data-dir`. See
 `docs/cli/drift-reach.md`.

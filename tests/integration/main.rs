@@ -212,6 +212,7 @@ mod risk;
 mod scan_scope;
 mod stability;
 mod stale_mentions;
+mod stored_vectors;
 mod unsafe_reach;
 mod url_user_info_redaction;
 // Appended (issue #227); kept at the end to minimize cross-lane merge conflicts.

@@ -283,9 +283,18 @@ pub fn semantic_drift_records(
             if f64::from(score) < threshold {
                 continue;
             }
-            records.extend(drift_pair_records(
-                before, after, model_name, threshold, score,
-            ));
+            let (Some(before), Some(after)) = (DriftSide::of(before), DriftSide::of(after)) else {
+                continue;
+            };
+            let model = EmbeddingModel {
+                provider: DEFAULT_EMBEDDING_MODEL_PROVIDER.to_owned(),
+                name: model_name.to_owned(),
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+                dim: DEFAULT_EMBEDDING_MODEL_DIMENSIONS,
+                content_hash: DEFAULT_EMBEDDING_MODEL_CONTENT_HASH.to_owned(),
+            };
+            let score = f64::from(score);
+            records.extend(drift_pair_records(&before, &after, model, threshold, score));
         }
     }
 
@@ -304,30 +313,37 @@ fn candidate_text(summary: &str, repo_relative_path: Option<&str>, name: Option<
     parts.join("\n")
 }
 
-fn drift_pair_records(
-    before: &CandidateVector,
-    after: &CandidateVector,
-    model_name: &str,
-    threshold: f64,
-    score: f32,
-) -> Vec<GraphRecord> {
-    let Some(before_temporal) = before.candidate.temporal.as_ref() else {
-        return Vec::new();
-    };
-    let Some(after_temporal) = after.candidate.temporal.as_ref() else {
-        return Vec::new();
-    };
+/// One side of a drift: a symbol, and the commit that gave it a text.
+pub(crate) struct DriftSide<'a> {
+    pub(crate) record_id: &'a str,
+    pub(crate) path: Option<&'a str>,
+    pub(crate) name: Option<&'a str>,
+    pub(crate) temporal: &'a TemporalMetadata,
+}
 
-    let embedding_model = EmbeddingModel {
-        provider: DEFAULT_EMBEDDING_MODEL_PROVIDER.to_owned(),
-        name: model_name.to_owned(),
-        version: env!("CARGO_PKG_VERSION").to_owned(),
-        dim: DEFAULT_EMBEDDING_MODEL_DIMENSIONS,
-        content_hash: DEFAULT_EMBEDDING_MODEL_CONTENT_HASH.to_owned(),
-    };
+impl<'a> DriftSide<'a> {
+    fn of(vector: &'a CandidateVector) -> Option<Self> {
+        let candidate = &vector.candidate;
+        Some(Self {
+            record_id: &candidate.record_id,
+            path: candidate.repo_relative_path.as_deref(),
+            name: candidate.name.as_deref(),
+            temporal: candidate.temporal.as_deref()?,
+        })
+    }
+}
+
+/// The record of a drift, and its links to what changed.
+pub(crate) fn drift_pair_records(
+    before: &DriftSide<'_>,
+    after: &DriftSide<'_>,
+    embedding_model: EmbeddingModel,
+    threshold: f64,
+    score: f64,
+) -> Vec<GraphRecord> {
+    let (before_temporal, after_temporal) = (before.temporal, after.temporal);
     let metric_kind = MetricKind::CosineDistance;
     let selection_basis = SelectionBasis::ThresholdOnly;
-    let score = f64::from(score);
     let selection_threshold = threshold;
     let selection_threshold_id = selection_threshold.to_string();
     let drift_id = semantic_stable_id(&[
@@ -339,15 +355,15 @@ fn drift_pair_records(
         &embedding_model.content_hash,
         metric_kind.as_str(),
         &selection_threshold_id,
-        &before.candidate.record_id,
-        &after.candidate.record_id,
+        before.record_id,
+        after.record_id,
         &before_temporal.git_commit,
         &after_temporal.git_commit,
     ]);
     let drift = SemanticDriftMetadata {
         embedding_model,
-        target_record_id: after.candidate.record_id.clone(),
-        prior_record_id: before.candidate.record_id.clone(),
+        target_record_id: after.record_id.to_owned(),
+        prior_record_id: before.record_id.to_owned(),
         before_git_commit: before_temporal.git_commit.clone(),
         after_git_commit: after_temporal.git_commit.clone(),
         before_valid_time: before_temporal.valid_time.clone(),
@@ -360,16 +376,12 @@ fn drift_pair_records(
     let node = GraphRecord::node(
         drift_id.clone(),
         NodeKind::SemanticDrift,
-        after.candidate.repo_relative_path.clone(),
+        after.path.map(str::to_owned),
         None,
-        after
-            .candidate
-            .name
-            .clone()
-            .or_else(|| after.candidate.repo_relative_path.clone()),
+        after.name.or(after.path).map(str::to_owned),
         format!(
             "Semantic drift for {} from {} to {} scored {score}",
-            after.candidate.record_id, before_temporal.git_commit, after_temporal.git_commit
+            after.record_id, before_temporal.git_commit, after_temporal.git_commit
         ),
     )
     .with_temporal(after_temporal.clone())
@@ -383,7 +395,7 @@ fn drift_pair_records(
     let target_edge = semantic_edge(
         EdgeLabel::DriftsFrom,
         drift_id.clone(),
-        after.candidate.record_id.clone(),
+        after.record_id.to_owned(),
         Some("1.0".to_owned()),
         "Semantic drift measurement target".to_owned(),
     )
@@ -392,7 +404,7 @@ fn drift_pair_records(
     let prior_edge = semantic_edge(
         EdgeLabel::DriftsPrior,
         drift_id,
-        before.candidate.record_id.clone(),
+        before.record_id.to_owned(),
         Some("1.0".to_owned()),
         "Semantic drift prior measurement target".to_owned(),
     )

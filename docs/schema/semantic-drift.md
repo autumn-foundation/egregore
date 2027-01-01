@@ -30,8 +30,8 @@ Semantic node kinds:
 
 | Kind | Status | Notes |
 |------|--------|-------|
-| `SemanticDrift` | active | Drift measurement between a prior code graph observation and a later target. No `eg` command writes these records (issue #675): `eg` validates, stores and queries them, but an external producer must supply them. |
-| `EmbeddingModel` | reserved | The identity of an embedding model, as the target of `MEASURED_BY`. No `eg` command writes it: a store holds no vectors, so it has no model to name (issue #104). |
+| `SemanticDrift` | active | Drift measurement between a prior code graph observation and a later target. A store works them out from its vectors when a lane asks, and holds none ([embed.md](../cli/embed.md)). An external producer can also supply them in a graph file, which `eg` validates and queries. |
+| `EmbeddingModel` | reserved | The identity of an embedding model, as the target of `MEASURED_BY`. No `eg` command writes this record. The store has a node with this label, which is not a record of a graph. |
 | `EmbeddingVector` | reserved | Optional persisted vector record if vectors become first-class records. |
 
 ## 2 - Trust Class

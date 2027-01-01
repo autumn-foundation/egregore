@@ -3,7 +3,7 @@
 //!
 //! `--data-dir` can name the old store or the new one. The new one gives a lane
 //! only the records of its answer: [`crate::engine::records`] finds them
-//! through the indexes and the links. A lane that is not in [`plan`] refuses
+//! through the indexes and the links. A lane that is not in [`plan_code`] refuses
 //! the new store. `docs/schema/lanes.md` has the list.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -22,10 +22,10 @@ use crate::engine::store::{Store, ValidTime};
 use crate::graph_index::Selector;
 use crate::ir::{EdgeLabel, GraphRecord, NodeKind};
 use crate::log_resolve::resolve_frames;
-use crate::query::Held;
+use crate::query::{DRIFT_THRESHOLD, Held};
 
 /// What a lane reads.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) enum EngineRead {
     /// Every record: the answer is about the whole code.
     Whole,
@@ -49,10 +49,15 @@ pub(super) enum EngineRead {
     /// These records when the handle names a node in them. Every record when
     /// not, as for [`EngineRead::Symbol`].
     Resolved(String, Vec<Selector>),
+    /// The changes of meaning that moved a vector so far or more, and what
+    /// changed.
+    Drifts(f64),
+    /// What another read gives, and the changes of meaning in it.
+    WithDrifts(f64, Box<Self>),
 }
 
 /// The code that an answer about reports needs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) enum Beside {
     /// What the reports name.
     Named,
@@ -85,6 +90,16 @@ static HELD: Mutex<Option<Held>> = Mutex::new(None);
 
 /// Whether the store of this command has the commit of its code, set by the load.
 static HAS_COMMIT: AtomicBool = AtomicBool::new(false);
+
+/// Whether the store of this command has no vectors, or not all of them yet.
+/// Set by a load that asks for drifts.
+static NO_VECTORS: AtomicBool = AtomicBool::new(false);
+
+/// Whether this command asked a store for drifts that has no vectors to
+/// compare. An answer without drifts then says nothing about the code.
+pub(super) fn has_no_vectors() -> bool {
+    NO_VECTORS.load(Ordering::Relaxed)
+}
 
 /// Whether this command reads a store that has the commit of its code. The
 /// records do not say it when they all come from files with edits.
@@ -137,10 +152,33 @@ pub(super) fn selected(data_dir: &Path) -> Option<EngineRead> {
     SELECTED.lock().ok()?.clone()
 }
 
+/// The changes of meaning in a store. None when it has no vectors, and then
+/// [`has_no_vectors`] says so.
+fn drifts(store: &Store, least: f64, only: Option<&[String]>) -> Result<records::Drifts> {
+    let found = records::drifts(store, least, only)?;
+    NO_VECTORS.store(found.is_none(), Ordering::Relaxed);
+    Ok(found.unwrap_or_default())
+}
+
+/// What a lane reads, with the changes of meaning for a lane that has a place
+/// for them.
+fn plan(subcommand: &QuerySubcommand) -> Option<EngineRead> {
+    use QuerySubcommand as Q;
+    let read = plan_code(subcommand)?;
+    Some(match subcommand {
+        Q::Context { .. }
+        | Q::Subsystem { .. }
+        | Q::Deltas { .. }
+        | Q::Changes { .. }
+        | Q::Lifeline { .. } => EngineRead::WithDrifts(DRIFT_THRESHOLD, Box::new(read)),
+        _ => read,
+    })
+}
+
 /// What a lane reads. `None` for a lane, or a use of it, that cannot read the
 /// new store yet: it needs records that [`records`] does not give, such as what
 /// agents wrote.
-fn plan(subcommand: &QuerySubcommand) -> Option<EngineRead> {
+fn plan_code(subcommand: &QuerySubcommand) -> Option<EngineRead> {
     use QuerySubcommand as Q;
     match subcommand {
         Q::Churn { .. } | Q::Coupling { .. } | Q::HiddenCoupling { .. } => {
@@ -156,6 +194,13 @@ fn plan(subcommand: &QuerySubcommand) -> Option<EngineRead> {
             return Some(EngineRead::Past(Past::Symbol(symbol.clone())));
         }
         Q::ProducerDrift { .. } => return Some(EngineRead::Produced),
+        Q::Drift { threshold, .. } => {
+            return Some(EngineRead::Drifts(threshold.unwrap_or(DRIFT_THRESHOLD)));
+        }
+        Q::DriftReach { threshold, .. } => {
+            let least = threshold.unwrap_or(DRIFT_THRESHOLD);
+            return Some(EngineRead::WithDrifts(least, Box::new(EngineRead::Whole)));
+        }
         Q::Symbol {
             name,
             tx_as_of: Some(_),
@@ -533,8 +578,49 @@ impl EngineRead {
                 keep_held(held);
                 Ok(records)
             }
+            Self::Drifts(least) => {
+                let found = drifts(store, *least, None)?;
+                Ok([found.owners, found.records, found.targets].concat())
+            }
+            Self::WithDrifts(least, read) => {
+                let mut records = read.read_in(store, window)?;
+                let only = read.symbols_of(&records);
+                let found = drifts(store, *least, only.as_deref())?;
+                // A deleted symbol has no owner in the code of now.
+                if matches!(**read, Self::Whole) {
+                    let edges = found.owners.into_iter();
+                    records.extend(edges.filter(|one| matches!(one, GraphRecord::Edge { .. })));
+                }
+                records.extend(found.records);
+                Ok(records)
+            }
             _ => self.from(&|selectors| Ok(records::read(store, selectors)?)),
         }
+    }
+
+    /// The record IDs of the symbols that an answer about one symbol is about.
+    /// `None` for another answer.
+    fn symbols_of(&self, records: &[GraphRecord]) -> Option<Vec<String>> {
+        let handle = match self {
+            Self::Reports(Beside::Each(read)) => match &**read {
+                Self::Symbol(handle) => handle,
+                _ => return None,
+            },
+            Self::Past(Past::Symbol(handle)) => handle,
+            _ => return None,
+        };
+        let own = records.iter().filter_map(|record| match record {
+            GraphRecord::Node {
+                id,
+                kind: NodeKind::Symbol,
+                name,
+                ..
+            } if id == handle || name.as_ref() == Some(handle) => Some(id.clone()),
+            _ => None,
+        });
+        // Each commit has the symbol again.
+        let own: BTreeSet<String> = own.collect();
+        Some(own.into_iter().collect())
     }
 
     /// Reads code with `get`, which gives the records that selectors name.
@@ -545,9 +631,13 @@ impl EngineRead {
         let whole = || get(&[Selector::Whole]);
         match self {
             // The others have no code of one moment.
-            Self::Whole | Self::Produced | Self::Changes(_) | Self::Past(_) | Self::Reports(_) => {
-                whole()
-            }
+            Self::Whole
+            | Self::Produced
+            | Self::Changes(_)
+            | Self::Past(_)
+            | Self::Reports(_)
+            | Self::Drifts(_)
+            | Self::WithDrifts(..) => whole(),
             Self::At(_, read) | Self::AtEach(read) => read.from(get),
             Self::Only(selectors) => get(selectors),
             Self::Symbol(handle) => {
@@ -577,6 +667,7 @@ impl EngineRead {
             // The code of a commit has what was deleted later.
             Self::At(..) | Self::AtEach(_) => return Ok(records::Deleted::default()),
             Self::Symbol(handle) => symbol_handle_selector(handle),
+            Self::WithDrifts(_, read) => return read.deleted(store),
             _ => Selector::Whole,
         };
         Ok(records::deleted(store, &[named])?)

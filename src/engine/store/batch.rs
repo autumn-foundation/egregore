@@ -231,6 +231,7 @@ fn check(
             Value::Integer(_) => declared.kind == Kind::Integer,
             Value::Flag(_) => declared.kind == Kind::Flag,
             Value::Bytes(_) => declared.kind == Kind::Bytes,
+            Value::Vector(_) => declared.kind == Kind::Vector,
         };
         if !fits {
             return Err(StoreError::WrongType { label, property });

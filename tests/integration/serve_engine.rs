@@ -545,3 +545,60 @@ fn a_command_that_an_agent_ran_is_no_check_of_its_claim() {
     let context = index.call("symbol_context", &greet);
     assert_eq!(context["observations"][0]["trust"], "agent_verified");
 }
+
+/// The server makes the vectors with the model that it was started with, and a
+/// restart with another model makes them again.
+#[cfg(feature = "embeddings")]
+#[test]
+fn the_server_searches_with_the_model_that_it_is_given() {
+    let model = crate::stored_vectors::Server::new();
+    let with = |name: &'static str| ["--embed-model", name, "--embed-url", &model.url];
+    let mut index = start(&with("openai:words"));
+    commit(&index.repo, "pub fn greet() -> u32 {\n    1\n}\n");
+    assert_eq!(index.feed_code()["state"], "done");
+    // Each commit of a history has a time of its own.
+    thread::sleep(Duration::from_secs(1));
+    commit(
+        &index.repo,
+        "pub fn greet() -> u32 {\n    let warehouse = connect_to_database(CREDENTIALS);\n    \
+         warehouse.delete_every_row(RETRIES, TIMEOUT);\n    warehouse.commit();\n    0\n}\n",
+    );
+    assert_eq!(index.feed_code()["state"], "done");
+
+    let ready = |index: &Index, name: &str| {
+        let end = Instant::now() + Duration::from_mins(1);
+        loop {
+            let asked = json!({ "query": "database warehouse delete" });
+            let answer = index.call("search_code", &asked);
+            let made = &answer["embedding_provenance"]["index_model"]["name"];
+            if answer["coverage"]["state"] == "ready" && made == name {
+                return answer;
+            }
+            assert!(Instant::now() < end, "{answer}");
+            thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let found = ready(&index, "words");
+    assert_eq!(found["matches"][0]["name"], "greet", "{found}");
+    assert_eq!(found["matches"][0]["confidence_band"], "uncalibrated");
+    let history = |index: &Index| {
+        let asked = json!({ "symbol_name": "greet" });
+        index.call("symbol_context", &asked)["drift_history"].clone()
+    };
+    let drift = history(&index);
+    assert_eq!(drift.as_array().unwrap().len(), 1, "{drift}");
+    assert_eq!(drift[0]["embedding_model"]["name"], "words");
+    assert_eq!(drift[0]["repo_relative_path"], "src/lib.rs");
+
+    // The same model has nothing to do after a restart.
+    model.take_texts();
+    index.restart_with(&with("openai:words"));
+    ready(&index, "words");
+    let sent = model.take_texts();
+    assert!(!sent.iter().any(|text| text.contains("greet")), "{sent:?}");
+
+    index.restart_with(&with("openai:other"));
+    let found = ready(&index, "other");
+    assert_eq!(found["matches"][0]["name"], "greet", "{found}");
+    assert_eq!(history(&index)[0]["embedding_model"]["name"], "other");
+}

@@ -1176,6 +1176,28 @@ impl<'s> Code<'s> {
         Ok(self.store.known(node, at)?)
     }
 
+    /// The commit that the repository of a node had at just this time.
+    pub fn committed(&self, entry: &Entry, time: ValidTime) -> Outcome<Option<Entry>> {
+        let Some(repo) = self.view.owner(entry)? else {
+            return Ok(None);
+        };
+        self.view.committed(repo, time)
+    }
+
+    /// The SHA of the commit whose code the repository of a node had from a time
+    /// on.
+    pub fn commit_at(&self, entry: &Entry, time: ValidTime) -> Outcome<Option<String>> {
+        let Some(repo) = self.view.owner(entry)? else {
+            return Ok(None);
+        };
+        self.view.commit_at(repo, time)
+    }
+
+    /// The place of a symbol at a time.
+    pub fn span_at(&self, symbol: &Entry, at: ValidTime) -> Outcome<Option<Span>> {
+        self.view.span_at(symbol, at, None)
+    }
+
     /// Each version of a node, the oldest first.
     pub fn versions(&self, id: EntryId) -> Outcome<Vec<Entry>> {
         Ok(self.store.past(id)?)

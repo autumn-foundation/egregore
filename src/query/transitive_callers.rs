@@ -141,229 +141,261 @@ pub fn transitive_callers<'a>(
     anchor_id: &str,
     max_depth: usize,
 ) -> Option<TransitiveCallersContext<'a>> {
-    // ── latest-write-wins tombstone / temporal liveness (issue #421) ──────────
-    // Over an append-only `--graph`, a node re-ingested AFTER its own tombstone
-    // is live again; the shared gate reports a tombstone active only when it is
-    // the id's most recent write, matching the embedded current-state read so
-    // `--graph` and `--data-dir` agree. See `super::liveness`.
-    let liveness = Liveness::new(records);
-    let deleted = |id: &str| liveness.deleted(id);
-    let by_id: BTreeMap<&str, &GraphRecord> = records
-        .iter()
-        .filter_map(|r| {
-            let id = r.id();
-            if deleted(id) { None } else { Some((id, r)) }
-        })
-        .collect();
+    InboundCalls::new(records).walk(anchor_id, max_depth)
+}
 
-    let anchor = by_id.get(anchor_id).copied()?;
-    let anchor_id: &str = anchor.id();
+/// Who calls whom in some records. Make it once for many walks.
+pub(super) struct InboundCalls<'a> {
+    liveness: Liveness<'a>,
+    by_id: BTreeMap<&'a str, &'a GraphRecord>,
+    /// Target to its `(source, edge, label, resolution)`.
+    inbound: BTreeMap<&'a str, Vec<TransitiveEdgeRef<'a>>>,
+}
 
-    // ── inbound edge index: target -> [(source, edge, label, resolution)] ─────
-    let mut inbound: BTreeMap<&str, Vec<TransitiveEdgeRef<'a>>> = BTreeMap::new();
-    for (index, r) in records.iter().enumerate() {
-        if let GraphRecord::Edge {
-            id,
-            label,
-            source,
-            target,
-            resolution,
-            ..
-        } = r
-        {
-            // Latest-write-wins for edge metadata (issue #421): over an
-            // append-only `--graph` a stable edge ID may be re-ingested with a
-            // changed label/resolution. Only the latest EDGE write for the id is
-            // live, mirroring embedded `latest_edge_versions`; keying off the
-            // edge-only map means a later Node write sharing the edge's ID
-            // (issue #391) cannot suppress it. Without this a stale earlier
-            // version (e.g. `unresolved` before a `resolved` re-ingest) could be
-            // admitted, diverging from the coalesced `--data-dir` read.
-            if !liveness.is_latest_edge_version(id.as_str(), index) {
-                continue;
-            }
-            if deleted(id.as_str()) || !TRANSITIVE_CALLER_LABELS.contains(label) {
-                continue;
-            }
-            inbound.entry(target.as_str()).or_default().push((
-                source.as_str(),
-                id.as_str(),
-                label.as_str(),
-                *resolution,
-            ));
-        }
-    }
-    // Deterministic edge visit order; drop exact duplicates from history views
-    // where the same stable edge ID recurs across commit snapshots.
-    for edges in inbound.values_mut() {
-        edges.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
-        edges.dedup_by_key(|e| (e.0, e.1));
-    }
+impl<'a> InboundCalls<'a> {
+    pub(super) fn new(records: &'a [GraphRecord]) -> Self {
+        // ── latest-write-wins tombstone / temporal liveness (issue #421) ──────────
+        // Over an append-only `--graph`, a node re-ingested AFTER its own tombstone
+        // is live again; the shared gate reports a tombstone active only when it is
+        // the id's most recent write, matching the embedded current-state read so
+        // `--graph` and `--data-dir` agree. See `super::liveness`.
+        let liveness = Liveness::new(records);
+        let deleted = |id: &str| liveness.deleted(id);
+        let by_id: BTreeMap<&str, &GraphRecord> = records
+            .iter()
+            .filter_map(|r| {
+                let id = r.id();
+                if deleted(id) { None } else { Some((id, r)) }
+            })
+            .collect();
 
-    // ── level-synchronized BFS from the anchor ────────────────────────────────
-    // parent[node] = (edge_id, parent_id, edge_label, resolution): the
-    // deterministic shortest-path discovery pointer toward the anchor.
-    let mut parent: BTreeMap<&str, TransitiveEdgeRef<'a>> = BTreeMap::new();
-    let mut hop_of: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut visited: BTreeSet<&str> = BTreeSet::new();
-    visited.insert(anchor_id);
-    let mut frontier: Vec<&str> = vec![anchor_id];
-    let mut diagnostics: Vec<MemoryAuditDiagnostic> = Vec::new();
-
-    // Discovers the next BFS level from `frontier`. For every newly reachable
-    // node the minimum `(parent_id, edge_id)` discovery is kept so the
-    // reported path is deterministic. Dangling edge sources produce a
-    // diagnostic instead of a row when `report` is set (inside the bound).
-    let discover_level = |frontier: &[&'a str],
-                          visited: &BTreeSet<&str>,
-                          diagnostics: &mut Vec<MemoryAuditDiagnostic>,
-                          report: bool|
-     -> BTreeMap<&'a str, TransitiveEdgeRef<'a>> {
-        let mut discoveries: BTreeMap<&str, TransitiveEdgeRef<'_>> = BTreeMap::new();
-        for &node in frontier {
-            #[allow(clippy::map_unwrap_or)]
-            for &(source_id, edge_id, label, resolution) in
-                inbound.get(node).map(Vec::as_slice).unwrap_or(&[])
+        // ── inbound edge index: target -> [(source, edge, label, resolution)] ─────
+        let mut inbound: BTreeMap<&str, Vec<TransitiveEdgeRef<'a>>> = BTreeMap::new();
+        for (index, r) in records.iter().enumerate() {
+            if let GraphRecord::Edge {
+                id,
+                label,
+                source,
+                target,
+                resolution,
+                ..
+            } = r
             {
-                if visited.contains(source_id) {
+                // Latest-write-wins for edge metadata (issue #421): over an
+                // append-only `--graph` a stable edge ID may be re-ingested with a
+                // changed label/resolution. Only the latest EDGE write for the id is
+                // live, mirroring embedded `latest_edge_versions`; keying off the
+                // edge-only map means a later Node write sharing the edge's ID
+                // (issue #391) cannot suppress it. Without this a stale earlier
+                // version (e.g. `unresolved` before a `resolved` re-ingest) could be
+                // admitted, diverging from the coalesced `--data-dir` read.
+                if !liveness.is_latest_edge_version(id.as_str(), index) {
                     continue;
                 }
-                let Some(&source_record) = by_id.get(source_id) else {
-                    if report && !deleted(source_id) {
-                        diagnostics.push(MemoryAuditDiagnostic {
-                            code: "unresolved_edge_source".to_owned(),
-                            source_record_id: edge_id.to_owned(),
-                            target_handle: source_id.to_owned(),
-                            relation: label.to_owned(),
-                            target_domain: "codegraph".to_owned(),
-                        });
-                    }
+                if deleted(id.as_str()) || !TRANSITIVE_CALLER_LABELS.contains(label) {
                     continue;
-                };
-                let candidate = (source_record.id(), (edge_id, node, label, resolution));
-                match discoveries.entry(candidate.0) {
-                    std::collections::btree_map::Entry::Vacant(e) => {
-                        e.insert(candidate.1);
+                }
+                inbound.entry(target.as_str()).or_default().push((
+                    source.as_str(),
+                    id.as_str(),
+                    label.as_str(),
+                    *resolution,
+                ));
+            }
+        }
+        // Deterministic edge visit order; drop exact duplicates from history views
+        // where the same stable edge ID recurs across commit snapshots.
+        for edges in inbound.values_mut() {
+            edges.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+            edges.dedup_by_key(|e| (e.0, e.1));
+        }
+        Self {
+            liveness,
+            by_id,
+            inbound,
+        }
+    }
+
+    /// The walk of [`transitive_callers`].
+    pub(super) fn walk(
+        &self,
+        anchor_id: &str,
+        max_depth: usize,
+    ) -> Option<TransitiveCallersContext<'a>> {
+        let Self {
+            liveness,
+            by_id,
+            inbound,
+        } = self;
+        let deleted = |id: &str| liveness.deleted(id);
+        let anchor = by_id.get(anchor_id).copied()?;
+        let anchor_id: &str = anchor.id();
+
+        // ── level-synchronized BFS from the anchor ────────────────────────────────
+        // parent[node] = (edge_id, parent_id, edge_label, resolution): the
+        // deterministic shortest-path discovery pointer toward the anchor.
+        let mut parent: BTreeMap<&str, TransitiveEdgeRef<'a>> = BTreeMap::new();
+        let mut hop_of: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut visited: BTreeSet<&str> = BTreeSet::new();
+        visited.insert(anchor_id);
+        let mut frontier: Vec<&str> = vec![anchor_id];
+        let mut diagnostics: Vec<MemoryAuditDiagnostic> = Vec::new();
+
+        // Discovers the next BFS level from `frontier`. For every newly reachable
+        // node the minimum `(parent_id, edge_id)` discovery is kept so the
+        // reported path is deterministic. Dangling edge sources produce a
+        // diagnostic instead of a row when `report` is set (inside the bound).
+        let discover_level = |frontier: &[&'a str],
+                              visited: &BTreeSet<&str>,
+                              diagnostics: &mut Vec<MemoryAuditDiagnostic>,
+                              report: bool|
+         -> BTreeMap<&'a str, TransitiveEdgeRef<'a>> {
+            let mut discoveries: BTreeMap<&str, TransitiveEdgeRef<'_>> = BTreeMap::new();
+            for &node in frontier {
+                #[allow(clippy::map_unwrap_or)]
+                for &(source_id, edge_id, label, resolution) in
+                    inbound.get(node).map(Vec::as_slice).unwrap_or(&[])
+                {
+                    if visited.contains(source_id) {
+                        continue;
                     }
-                    std::collections::btree_map::Entry::Occupied(mut e) => {
-                        // Keep the minimum (parent_id, edge_id) discovery.
-                        let (prev_edge, prev_parent, ..) = *e.get();
-                        if (candidate.1.1, candidate.1.0) < (prev_parent, prev_edge) {
+                    let Some(&source_record) = by_id.get(source_id) else {
+                        if report && !deleted(source_id) {
+                            diagnostics.push(MemoryAuditDiagnostic {
+                                code: "unresolved_edge_source".to_owned(),
+                                source_record_id: edge_id.to_owned(),
+                                target_handle: source_id.to_owned(),
+                                relation: label.to_owned(),
+                                target_domain: "codegraph".to_owned(),
+                            });
+                        }
+                        continue;
+                    };
+                    let candidate = (source_record.id(), (edge_id, node, label, resolution));
+                    match discoveries.entry(candidate.0) {
+                        std::collections::btree_map::Entry::Vacant(e) => {
                             e.insert(candidate.1);
+                        }
+                        std::collections::btree_map::Entry::Occupied(mut e) => {
+                            // Keep the minimum (parent_id, edge_id) discovery.
+                            let (prev_edge, prev_parent, ..) = *e.get();
+                            if (candidate.1.1, candidate.1.0) < (prev_parent, prev_edge) {
+                                e.insert(candidate.1);
+                            }
                         }
                     }
                 }
             }
-        }
-        discoveries
-    };
+            discoveries
+        };
 
-    let mut depth = 0usize;
-    while depth < max_depth {
-        if frontier.is_empty() {
-            break;
-        }
-        depth += 1;
-        let discoveries = discover_level(&frontier, &visited, &mut diagnostics, true);
-        frontier = discoveries.keys().copied().collect();
-        for (node, discovery) in discoveries {
-            visited.insert(node);
-            hop_of.insert(node, depth);
-            parent.insert(node, discovery);
-        }
-    }
-
-    // ── dropped-frontier counting beyond the bound (AC4) ─────────────────────
-    let mut truncation: Option<TransitiveTruncation> = None;
-    if !frontier.is_empty() {
-        let mut dropped_frontier: Vec<TransitiveDroppedDepth> = Vec::new();
-        let mut dropped_total = 0usize;
-        let mut count_depth = depth;
-        loop {
-            let discoveries = discover_level(&frontier, &visited, &mut diagnostics, false);
-            if discoveries.is_empty() {
+        let mut depth = 0usize;
+        while depth < max_depth {
+            if frontier.is_empty() {
                 break;
             }
-            count_depth += 1;
-            dropped_frontier.push(TransitiveDroppedDepth {
-                depth: count_depth,
-                count: discoveries.len(),
-            });
-            dropped_total += discoveries.len();
+            depth += 1;
+            let discoveries = discover_level(&frontier, &visited, &mut diagnostics, true);
             frontier = discoveries.keys().copied().collect();
-            for node in frontier.iter().copied() {
+            for (node, discovery) in discoveries {
                 visited.insert(node);
+                hop_of.insert(node, depth);
+                parent.insert(node, discovery);
             }
         }
-        if dropped_total > 0 {
-            truncation = Some(TransitiveTruncation {
-                max_depth,
-                dropped_frontier,
-                dropped_total,
-            });
-        }
-    }
 
-    // ── path materialization: shortest chain from each row to the anchor ─────
-    let mut rows: Vec<TransitiveCallerRow<'a>> = Vec::with_capacity(hop_of.len());
-    for (&node, &hop) in &hop_of {
-        let record = by_id
-            .get(node)
-            .copied()
-            .expect("discovered nodes are live records");
-        let mut path: Vec<TransitivePathStep<'a>> = Vec::with_capacity(hop);
-        let mut cursor = node;
-        while cursor != anchor_id {
-            let &(edge_id, parent_id, label, resolution) = parent
-                .get(cursor)
-                .expect("every discovered node has a parent pointer");
-            path.push(TransitivePathStep {
-                source_record_id: cursor,
-                edge_record_id: edge_id,
-                edge_label: label,
-                resolution,
-                target_record_id: parent_id,
-            });
-            cursor = parent_id;
+        // ── dropped-frontier counting beyond the bound (AC4) ─────────────────────
+        let mut truncation: Option<TransitiveTruncation> = None;
+        if !frontier.is_empty() {
+            let mut dropped_frontier: Vec<TransitiveDroppedDepth> = Vec::new();
+            let mut dropped_total = 0usize;
+            let mut count_depth = depth;
+            loop {
+                let discoveries = discover_level(&frontier, &visited, &mut diagnostics, false);
+                if discoveries.is_empty() {
+                    break;
+                }
+                count_depth += 1;
+                dropped_frontier.push(TransitiveDroppedDepth {
+                    depth: count_depth,
+                    count: discoveries.len(),
+                });
+                dropped_total += discoveries.len();
+                frontier = discoveries.keys().copied().collect();
+                for node in frontier.iter().copied() {
+                    visited.insert(node);
+                }
+            }
+            if dropped_total > 0 {
+                truncation = Some(TransitiveTruncation {
+                    max_depth,
+                    dropped_frontier,
+                    dropped_total,
+                });
+            }
         }
-        // Weakest resolution wins: CallResolution orders resolved < ambiguous
-        // < unresolved < unresolved_dispatch, so the maximum present status
-        // is the weakest link.
-        let path_resolution = path.iter().filter_map(|s| s.resolution).max();
-        rows.push(TransitiveCallerRow {
-            record,
-            hop,
-            path,
-            path_resolution,
+
+        // ── path materialization: shortest chain from each row to the anchor ─────
+        let mut rows: Vec<TransitiveCallerRow<'a>> = Vec::with_capacity(hop_of.len());
+        for (&node, &hop) in &hop_of {
+            let record = by_id
+                .get(node)
+                .copied()
+                .expect("discovered nodes are live records");
+            let mut path: Vec<TransitivePathStep<'a>> = Vec::with_capacity(hop);
+            let mut cursor = node;
+            while cursor != anchor_id {
+                let &(edge_id, parent_id, label, resolution) = parent
+                    .get(cursor)
+                    .expect("every discovered node has a parent pointer");
+                path.push(TransitivePathStep {
+                    source_record_id: cursor,
+                    edge_record_id: edge_id,
+                    edge_label: label,
+                    resolution,
+                    target_record_id: parent_id,
+                });
+                cursor = parent_id;
+            }
+            // Weakest resolution wins: CallResolution orders resolved < ambiguous
+            // < unresolved < unresolved_dispatch, so the maximum present status
+            // is the weakest link.
+            let path_resolution = path.iter().filter_map(|s| s.resolution).max();
+            rows.push(TransitiveCallerRow {
+                record,
+                hop,
+                path,
+                path_resolution,
+            });
+        }
+        rows.sort_by(|a, b| {
+            a.hop
+                .cmp(&b.hop)
+                .then_with(|| a.record.id().cmp(b.record.id()))
         });
+
+        diagnostics.sort_by(|a, b| {
+            a.code
+                .cmp(&b.code)
+                .then_with(|| a.source_record_id.cmp(&b.source_record_id))
+                .then_with(|| a.target_handle.cmp(&b.target_handle))
+                .then_with(|| a.relation.cmp(&b.relation))
+        });
+        diagnostics.dedup_by(|a, b| {
+            a.code == b.code
+                && a.source_record_id == b.source_record_id
+                && a.target_handle == b.target_handle
+                && a.relation == b.relation
+        });
+
+        Some(TransitiveCallersContext {
+            anchor,
+            rows,
+            truncation,
+            diagnostics,
+            max_depth,
+        })
     }
-    rows.sort_by(|a, b| {
-        a.hop
-            .cmp(&b.hop)
-            .then_with(|| a.record.id().cmp(b.record.id()))
-    });
-
-    diagnostics.sort_by(|a, b| {
-        a.code
-            .cmp(&b.code)
-            .then_with(|| a.source_record_id.cmp(&b.source_record_id))
-            .then_with(|| a.target_handle.cmp(&b.target_handle))
-            .then_with(|| a.relation.cmp(&b.relation))
-    });
-    diagnostics.dedup_by(|a, b| {
-        a.code == b.code
-            && a.source_record_id == b.source_record_id
-            && a.target_handle == b.target_handle
-            && a.relation == b.relation
-    });
-
-    Some(TransitiveCallersContext {
-        anchor,
-        rows,
-        truncation,
-        diagnostics,
-        max_depth,
-    })
 }
 
 #[cfg(test)]

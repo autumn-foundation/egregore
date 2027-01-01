@@ -6,10 +6,11 @@ Use semantic search when you need to find code by **meaning** rather than by exa
 
 ## What the command does
 
-`eg query semantic "<query>" --data-dir .egregore` makes the vectors of the code and of the query
-with one small code model, `minishlab/blink-code-16M-int8`. The first call downloads it (18 MB).
-Later calls use no network. The store holds no vectors, so there is nothing to build or to
-bring up to date ([lanes.md](../schema/lanes.md#search-by-meaning)).
+`eg query semantic "<query>" --data-dir .egregore` ranks the vectors of the code by how near they
+are to that of the query. Without more, it makes them for the answer with one small code model,
+`minishlab/blink-code-16M-int8`. The first call downloads it (18 MB). Later calls use no network.
+[`eg embed`](embed.md) keeps the vectors in the store, and there you can choose another model
+([lanes.md](../schema/lanes.md#search-by-meaning)).
 
 The rows are **retrieval leads, not proof**. Each one carries a `record_id`, `score`,
 `repo_relative_path` and `span`, and the fields of its confidence (`confidence_band`,
@@ -18,10 +19,11 @@ The rows are **retrieval leads, not proof**. Each one carries a `record_id`, `sc
 Every non-empty answer has a top-level **confidence verdict** (`confident` | `weak` | `abstain`),
 from the score of the best row: `confident` at `>= 0.50`, `weak` in `[0.37, 0.50)`, `abstain` below
 `0.37`. `weak` means that the rows are unverified leads, and `abstain` that there is no signal to
-trust. The rows are still returned, and never silently dropped. See the "Confidence
+trust. These bars are those of the default model; for another one the verdict is `uncalibrated`.
+The rows are still returned, and never silently dropped. See the "Confidence
 verdicts" section of [`query.md`](query.md).
 
-For many agents at the same time, [`eg serve --embed`](serve.md) keeps the vectors in memory and
+For many agents at the same time, [`eg serve --embed`](serve.md) keeps the vectors in the store and
 answers with the tool `search_code`.
 
 The checked-in corpus and the `eg eval-semantic` top-3 recall gate measure the quality of the

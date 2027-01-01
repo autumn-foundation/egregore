@@ -75,8 +75,10 @@ So the server does not keep the store of [`eg init`](init.md) open:
 - **A write** opens the store itself for as long as the write takes. It waits up to ten seconds
   for another process that has it open, and then answers `store_contended`. An `eg serve` has
   its store open all the time, so there an agent writes through its `/mcp`.
-- **`search_code`** makes the vectors of the code at its first call for a copy, and that call
-  waits for them. The first one of all downloads the model.
+- **`search_code`** uses the vectors of the store ([`eg embed`](embed.md)). Without any, the first
+  call for a copy makes them and waits for them, and the first one of all downloads the model. For
+  vectors of a model behind an API, set the same variables as for `eg embed`. Only the question
+  goes there, so new code has no vector until `eg embed` or `eg refresh` ran.
 - **`query`** takes a question in Cypher or AQL. The pages of an answer come from the copy that
   gave the first one. They end when a later call read a changed store, or after two minutes.
 
@@ -281,8 +283,8 @@ below.
 
 ### `search_code`
 
-Search by meaning (issue #182). It ranks functions and types with the small code model of
-[`eg query semantic`](query.md), and gives the same rows: per match `record_id`, `score`,
+Search by meaning (issue #182). It ranks functions and types as
+[`eg query semantic`](query.md) does, and gives the same rows: per match `record_id`, `score`,
 `name`, `repo_relative_path`, `span` and the confidence (`confidence_band`,
 `selection_threshold`, `selection_basis`), then the `embedding_provenance` and the
 `confidence` verdict of the answer. Tests and constants are not ranked.

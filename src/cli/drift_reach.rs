@@ -56,6 +56,14 @@ pub(crate) fn query_drift_reach_cmd(
             Ok(())
         }
         Err(err) => {
+            let err = match err {
+                query::DriftReachError::NoDrift { .. } if drift::store_has_no_vectors() => {
+                    query::DriftReachError::NoVectors {
+                        message: query::NO_VECTORS_MESSAGE.to_owned(),
+                    }
+                }
+                other => other,
+            };
             let envelope = serde_json::json!({ "ok": false, "error": err });
             println!("{}", history_window::to_json(&envelope)?);
             std::process::exit(err.exit_code());

@@ -343,8 +343,10 @@ pub fn searched_texts(records: &[GraphRecord], store: &Store) -> Outcome<Vec<Str
         })
         .collect();
     let texts = Texts::default();
-    CodeVectors::default().follow(store, &texts, || true)?;
+    CodeVectors::default().follow(store, &texts, |_| true)?;
     let mut new = texts.0.into_inner()?;
+    // The first text only asks whether the model works.
+    new.retain(|text| text != "probe");
     old.sort_unstable();
     new.sort_unstable();
     if old == new {

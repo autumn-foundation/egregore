@@ -639,9 +639,7 @@ fn store_failed(error: &StoreError) -> String {
 #[allow(clippy::unnecessary_wraps)]
 fn code_model() -> Option<Loader> {
     #[cfg(feature = "embeddings")]
-    return Some(Box::new(|| {
-        Ok(Arc::new(crate::code_search::CodeModel::load()?))
-    }));
+    return Some(Box::new(crate::code_search::choice::load_for));
     #[cfg(not(feature = "embeddings"))]
     None
 }

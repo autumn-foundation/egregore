@@ -18,7 +18,12 @@ struct Agent {
 
 impl Agent {
     fn new(store: &Path) -> Self {
+        Self::with(store, &[])
+    }
+
+    fn with(store: &Path, environment: &[(&str, &str)]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_eg"))
+            .envs(environment.iter().copied())
             .arg("mcp")
             .arg("--data-dir")
             .arg(store)
@@ -172,4 +177,96 @@ fn the_pages_of_a_query_outlive_a_write() {
     scan(dir.path(), root.path(), "pub fn three() {}\n");
     let next = ann.call("query", &json!({ "cursor": first["cursor"], "limit": 1 }));
     assert_eq!(next["ok"], true, "{next}");
+}
+
+/// `eg mcp` answers from a copy of a store that something else fills. A model
+/// behind an API then gets the question, and never the code: who fills the store
+/// sends that once.
+#[cfg(feature = "embeddings")]
+#[test]
+fn a_question_sends_no_code_to_a_model_behind_an_api() {
+    use aletheia_egregore::code_search::Embed;
+    use aletheia_egregore::engine::tools::CodeVectors;
+    use aletheia_egregore::ir::EmbeddingModel;
+    use std::io::Read;
+    use std::sync::{Arc, Mutex};
+
+    /// What the API gives for each text.
+    struct Flat;
+    impl Embed for Flat {
+        fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, String> {
+            Ok(vec![vec![1.0; 8]; texts.len()])
+        }
+        fn identity(&self) -> EmbeddingModel {
+            EmbeddingModel {
+                provider: "openai_compatible".to_owned(),
+                name: "flat".to_owned(),
+                version: "1".to_owned(),
+                dim: 8,
+                content_hash: "unknown".to_owned(),
+            }
+        }
+    }
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let keep = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = BufReader::new(stream.unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                stream.read_line(&mut line).unwrap();
+                if let Some(given) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = given.trim().parse().unwrap();
+                }
+                if line.trim().is_empty() {
+                    break;
+                }
+            }
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            let texts = body["input"].as_array().unwrap();
+            let one = |at| json!({ "index": at, "embedding": vec![1.0; 8] });
+            let data: Vec<Value> = (0..texts.len()).map(one).collect();
+            let texts = texts.iter().map(|text| text.as_str().unwrap().to_owned());
+            keep.lock().unwrap().extend(texts);
+            let answer = json!({ "data": data }).to_string();
+            let length = answer.len();
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n");
+            write!(stream.get_mut(), "{head}Connection: close\r\n\r\n{answer}").unwrap();
+        }
+    });
+
+    let (store, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    scan(store.path(), root.path(), "pub fn first() {}\n");
+    {
+        let store = Store::open(store.path()).unwrap();
+        let vectors = CodeVectors::default();
+        vectors.follow(&store, &Flat, |_| true).unwrap();
+        store.save().unwrap();
+    }
+    // Nobody has made a vector for this one.
+    scan(
+        store.path(),
+        root.path(),
+        "pub fn first() {}\npub fn second() {}\n",
+    );
+    let mut agent = Agent::with(store.path(), &[("EGREGORE_EMBED_URL", &url)]);
+    let end = std::time::Instant::now() + std::time::Duration::from_mins(1);
+    let answer = loop {
+        let answer = agent.call("search_code", &json!({ "query": "the question" }));
+        if answer["ok"] == true {
+            break answer;
+        }
+        assert!(std::time::Instant::now() < end, "{answer}");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    assert_eq!(answer["matches"][0]["name"], "first", "{answer}");
+    let seen = seen.lock().unwrap().clone();
+    assert!(seen.contains(&"the question".to_owned()), "{seen:?}");
+    assert!(!seen.iter().any(|text| text.contains("pub fn")), "{seen:?}");
 }

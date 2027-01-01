@@ -139,6 +139,10 @@ The semantic index finds code by **meaning**, not by name. Querying `"write node
 The command makes the vectors itself, with a small code model that it downloads at the first
 question. [lanes.md](docs/schema/lanes.md#search-by-meaning) has the details.
 
+`eg embed --data-dir .egregore` keeps the vectors in the store, with the history of each symbol.
+Then `eg query drift` says which functions changed their meaning, and when. The same command
+changes the model ([embed.md](docs/cli/embed.md)).
+
 See [docs/cli/query.md](docs/cli/query.md) for the full JSON output contract, no-result exit codes, and operator actions.
 
 ### 5. The graph as a file
@@ -328,8 +332,8 @@ Implemented surfaces:
 - `query symbol / file / semantic` — structural and semantic agent queries
 - `serve` — the tools and the feeds over HTTP; see [docs/cli/serve.md](docs/cli/serve.md)
 - `mcp` — stdio MCP server exposing agent tools (`symbol_context`, `search_code`, `blast_radius`, … ; `tools/list` names them all); see [docs/cli/mcp.md](docs/cli/mcp.md)
-- Query helpers for symbol-at-commit workflows, and a semantic drift record schema with ranking lanes (`query drift`, `query drift-reach`). No `eg` command writes drift records yet; an external producer must supply them
-- Search by meaning through the `embeddings` feature (enabled by default)
+- Query helpers for symbol-at-commit workflows, and lanes that find the symbols that changed their meaning (`query drift`, `query drift-reach`), from the temporal vector index of the store
+- Search by meaning through the `embeddings` feature (enabled by default). `embed` keeps the vectors in the store, with the model that you choose; see [docs/cli/embed.md](docs/cli/embed.md)
 - `bundle` — export, verify, and inspect redaction-safe evidence bundles (Issue #68)
 
 `embedded-aletheiadb` (the store) and `embeddings` (search by meaning) are enabled by default and use the published `aletheiadb` crate.

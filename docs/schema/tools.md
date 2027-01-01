@@ -67,7 +67,9 @@ not read the index that it names.
 - Spans come with the busiest first. Their window ends with the last hour in the
   store. Spans also count when the code of their repository is not in the store.
 - `edge_record_id` of an error is its link to the place in the backtrace.
-- `drift_history` and `policy` are empty. `eg query context` gives the policy of a symbol.
+- `drift_history` has the changes of the symbol that moved its vector by 0.20 or more. It is
+  empty when the store has no vectors ([embed.md](../cli/embed.md)).
+- `policy` is empty. `eg query context` gives the policy of a symbol.
 
 **Code that nobody has committed** (`symbol_context`, and the code of other answers)
 
@@ -126,9 +128,12 @@ by key. Deleted code has `status: "deleted"`, also code that only a plain scan
 wrote. Its links are those that it had at its end. A live node shows its live
 links only: a call that was removed while both ends stayed is not there.
 
-**`search_code`**: the same texts get a vector, so the ranking is the same. The
-vectors follow the store by the time of each symbol: only what changed is made
-again. The store decides whether a match is live.
+**`search_code`** asks the vector index of the store for the nearest symbols, and compares
+their vectors again for the exact order. The vectors follow the store by the time of each
+symbol: only what changed is made again, and the same text goes to the model once. The store
+decides whether a match is live. The model is the one that made the vectors
+([embed.md](../cli/embed.md)). `eg mcp` has a copy of the store. It makes the missing vectors
+there with a model that runs on this machine, and never sends code to an API.
 
 ## The order of the possible callers
 

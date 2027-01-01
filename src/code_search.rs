@@ -1,18 +1,23 @@
-//! Search for code by meaning, over vectors that live only in memory.
+//! Search for code by meaning.
 //!
-//! The server keeps one small vector for each symbol that is worth a search
-//! (ADR `vectors-beside-the-store`). A static model makes them: a table of
-//! token vectors with a mean over the tokens, so a symbol takes a fraction of
-//! a millisecond and no network layer runs. The vectors are a cache of the
-//! store. They are worked out again at each start, so there is no file that can
-//! be damaged, stale or from another model.
+//! The vectors are in the store (ADR `vectors-in-the-store`), and somebody can
+//! [choose](choice) the model that makes them. The default is a static model: a
+//! table of token vectors with a mean over the tokens, so a symbol takes a
+//! fraction of a millisecond and no code leaves the machine.
 //!
 //! This module holds the parts that need no store: which code gets a vector,
-//! the ranking, and the model.
+//! the ranking, and the models.
 
 use std::{collections::HashMap, sync::Arc};
 
 use crate::ir::EmbeddingModel;
+
+#[cfg(feature = "embeddings")]
+mod api;
+#[cfg(feature = "embeddings")]
+pub mod choice;
+#[cfg(feature = "embeddings")]
+mod local;
 
 /// The model of the code vectors: 256 dimensions, 16 MB, trained on code and
 /// questions about it.
@@ -70,6 +75,32 @@ pub trait Embed: Send + Sync {
 
     /// Which model it is, for the provenance of an answer.
     fn identity(&self) -> EmbeddingModel;
+
+    /// Whether each text goes to a server. It can cost money then.
+    fn is_remote(&self) -> bool {
+        false
+    }
+}
+
+/// The scores from which a match is confident, or weak. They hold for one
+/// model: the scores of two models do not compare.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Floors {
+    /// From here on, a match is confident.
+    pub confident: f32,
+    /// Below this, an answer abstains.
+    pub weak: f32,
+}
+
+impl Floors {
+    /// The floors of a model, or `None` when nobody measured them.
+    #[must_use]
+    pub fn of(model: &EmbeddingModel) -> Option<Self> {
+        (model.name == MODEL_NAME).then_some(Self {
+            confident: CONFIDENT_THRESHOLD,
+            weak: WEAK_THRESHOLD,
+        })
+    }
 }
 
 /// One ranked record.
@@ -246,48 +277,13 @@ impl CodeModel {
                 name: MODEL_NAME.to_owned(),
                 version: env!("CARGO_PKG_VERSION").to_owned(),
                 dim: 0,
-                content_hash: weights_hash(),
+                content_hash: local::weights_hash(MODEL_NAME),
             },
         };
         let width = loaded.embed(&["probe"])?.first().map_or(0, Vec::len);
         loaded.identity.dim = u32::try_from(width).map_err(|error| error.to_string())?;
         Ok(loaded)
     }
-}
-
-/// The BLAKE3 hash of the cached weights, or `unknown`.
-#[cfg(feature = "embeddings")]
-fn weights_hash() -> String {
-    let repository = format!("models--{}", MODEL_NAME.replace('/', "--"));
-    let snapshots = crate::model_cache::hf_hub_cache_dir()
-        .join(repository)
-        .join("snapshots");
-    weights_in(
-        &snapshots,
-        crate::model_cache::cached_hub_revision(MODEL_NAME),
-    )
-    .and_then(|weights| std::fs::read(weights).ok())
-    .map_or_else(
-        || "unknown".to_owned(),
-        |bytes| blake3::hash(&bytes).to_hex().to_string(),
-    )
-}
-
-/// The weights of `revision`, or those of the only snapshot.
-///
-/// The Hub client empties `refs/main` and writes it again after each file
-/// that it downloads. Another process that reads the reference at that moment
-/// sees no revision, but the snapshot is there.
-#[cfg(feature = "embeddings")]
-fn weights_in(snapshots: &std::path::Path, revision: Option<String>) -> Option<std::path::PathBuf> {
-    let snapshot = if let Some(revision) = revision {
-        snapshots.join(revision)
-    } else {
-        let mut all = std::fs::read_dir(snapshots).ok()?.flatten();
-        let only = all.next()?.path();
-        all.next().is_none().then_some(only)?
-    };
-    Some(snapshot.join("model.safetensors"))
 }
 
 #[cfg(feature = "embeddings")]

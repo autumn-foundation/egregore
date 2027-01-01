@@ -52,7 +52,7 @@ a pinned transaction time (`2026-01-01T00:00:00Z`).
   The ratio shows how lookup cost grows with store size, not answer size.
 - Setup also builds the sidecar index (`eg index`) for each store, untimed.
   Without an index a lookup is a linear scan of the whole store.
-- No `eg` command writes `SemanticDrift` nodes (issue #675), so the benchmark
+- A scan writes no `SemanticDrift` nodes, so the benchmark
   appends deterministic synthetic drift nodes per copy (25 per repo; strictly
   descending scores, so the ranked answer is byte-stable) to give `query drift`
   a stable answer to time. They are fixture-only and clearly labeled as synthetic.

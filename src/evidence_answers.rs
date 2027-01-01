@@ -829,6 +829,17 @@ fn record_to_topology_edge(record: &GraphRecord, trust: &query::TrustIndex<'_>) 
     }))
 }
 
+/// The `drift_history` rows of every drift in `records`, the largest first.
+#[cfg(feature = "embedded-aletheiadb")]
+pub(crate) fn drift_rows(records: &[GraphRecord]) -> Vec<Value> {
+    let drifts = query::largest_semantic_drifts(records, usize::MAX);
+    let targets = query::resolve_drift_targets(records, &drifts);
+    let trust = query::TrustIndex::build(records);
+    let rows = drifts.into_iter().zip(targets);
+    rows.filter_map(|(drift, target)| record_to_drift(drift, target, &trust))
+        .collect()
+}
+
 /// Builds one `drift_history` row from a `SemanticDrift` record (issue #108),
 /// matching the field set the CLI's `ContextDrift` and the write path's
 /// `context_drift_to_json` both emit, given its already-resolved target

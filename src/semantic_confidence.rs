@@ -31,6 +31,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::code_search::Floors;
+
 /// Best-score bar for a `confident` verdict.
 ///
 /// Calibrated on the issue #221 measurement set: 27 answerable + 20
@@ -53,6 +55,9 @@ pub const SEMANTIC_WEAK_THRESHOLD: f32 = 0.34;
 /// `corpus/semantic_confidence_fixture.json`.
 pub const SEMANTIC_SELECTION_BASIS: &str = "corpus_calibrated_confidence_floor";
 
+/// The label of an answer from a model whose scores nobody measured.
+pub const UNCALIBRATED_SELECTION_BASIS: &str = "no_floor_for_this_model";
+
 /// Answer-level confidence verdict stamped on every semantic answer (issue #221).
 ///
 /// Rendered in JSON as `confident` / `weak` / `abstain`.
@@ -67,6 +72,9 @@ pub enum SemanticConfidence {
     /// Best score `<` [`SEMANTIC_WEAK_THRESHOLD`]: no trustworthy signal; the
     /// returned rows are low-confidence leads only.
     Abstain,
+    /// Nobody measured what a score of this model means. The rows are in the
+    /// order of their scores, and no score says that a row is good or bad.
+    Uncalibrated,
 }
 
 impl SemanticConfidence {
@@ -77,6 +85,7 @@ impl SemanticConfidence {
             Self::Confident => "confident",
             Self::Weak => "weak",
             Self::Abstain => "abstain",
+            Self::Uncalibrated => "uncalibrated",
         }
     }
 }
@@ -94,10 +103,12 @@ pub struct SemanticConfidenceVerdict {
     pub best_score: f32,
     /// Candidate count the verdict was computed over (pre-`--limit` truncation).
     pub total_candidates: usize,
-    /// Bar for `confident` ([`SEMANTIC_CONFIDENT_THRESHOLD`]).
-    pub confident_threshold: f32,
+    /// Bar for `confident` ([`SEMANTIC_CONFIDENT_THRESHOLD`]). `null` when the
+    /// model has none.
+    pub confident_threshold: Option<f32>,
     /// Floor for `weak` ([`SEMANTIC_WEAK_THRESHOLD`]); below is `abstain`.
-    pub weak_threshold: f32,
+    /// `null` when the model has none.
+    pub weak_threshold: Option<f32>,
     /// How the thresholds were set ([`SEMANTIC_SELECTION_BASIS`]).
     pub selection_basis: String,
 }
@@ -112,8 +123,8 @@ impl SemanticConfidenceVerdict {
             verdict,
             best_score,
             total_candidates,
-            confident_threshold: SEMANTIC_CONFIDENT_THRESHOLD,
-            weak_threshold: SEMANTIC_WEAK_THRESHOLD,
+            confident_threshold: Some(SEMANTIC_CONFIDENT_THRESHOLD),
+            weak_threshold: Some(SEMANTIC_WEAK_THRESHOLD),
             selection_basis: SEMANTIC_SELECTION_BASIS.to_owned(),
         }
     }
@@ -129,10 +140,29 @@ impl SemanticConfidenceVerdict {
             SemanticConfidence::Abstain
         };
         Self {
-            confident_threshold: confident,
-            weak_threshold: weak,
+            confident_threshold: Some(confident),
+            weak_threshold: Some(weak),
             ..Self::new(verdict, best_score, total_candidates)
         }
+    }
+
+    /// [`Self::judged`] by the floors of the model, or
+    /// [`SemanticConfidence::Uncalibrated`] when it has none.
+    #[must_use]
+    pub fn of_floors(best_score: f32, total_candidates: usize, floors: Option<Floors>) -> Self {
+        floors.map_or_else(
+            || Self {
+                confident_threshold: None,
+                weak_threshold: None,
+                selection_basis: UNCALIBRATED_SELECTION_BASIS.to_owned(),
+                ..Self::new(
+                    SemanticConfidence::Uncalibrated,
+                    best_score,
+                    total_candidates,
+                )
+            },
+            |floors| Self::judged(best_score, total_candidates, floors.confident, floors.weak),
+        )
     }
 
     /// One-line text rendering: `confidence: <verdict> (...)`.
@@ -141,12 +171,13 @@ impl SemanticConfidenceVerdict {
     /// stability contract; text mirrors it for human readers).
     #[must_use]
     pub fn as_text(&self) -> String {
+        let bar = |bar: Option<f32>| bar.map_or_else(|| "none".to_owned(), |bar| bar.to_string());
         format!(
             "confidence: {} (best score {:.4}; confident threshold {}; weak threshold {}; {} candidates; basis {})",
             self.verdict.as_str(),
             self.best_score,
-            self.confident_threshold,
-            self.weak_threshold,
+            bar(self.confident_threshold),
+            bar(self.weak_threshold),
             self.total_candidates,
             self.selection_basis,
         )
@@ -164,6 +195,8 @@ pub enum ConfidenceBand {
     /// `score < SEMANTIC_CONFIDENT_THRESHOLD`: nearest-neighbor noise risk;
     /// the row is a lead to verify, not a result to cite.
     Weak,
+    /// The model has no bar, so the score says only which row is nearer.
+    Uncalibrated,
 }
 
 impl ConfidenceBand {
@@ -173,6 +206,17 @@ impl ConfidenceBand {
         match self {
             Self::Strong => "strong",
             Self::Weak => "weak",
+            Self::Uncalibrated => "uncalibrated",
+        }
+    }
+
+    /// Classifies `score` by the floors of the model that made the vectors.
+    #[must_use]
+    pub fn of_floors(score: f32, floors: Option<Floors>) -> Self {
+        match floors {
+            Some(floors) if score >= floors.confident => Self::Strong,
+            Some(_) => Self::Weak,
+            None => Self::Uncalibrated,
         }
     }
 
@@ -212,6 +256,38 @@ mod tests {
         assert_eq!(of(0.499), SemanticConfidence::Weak);
         assert_eq!(of(0.25), SemanticConfidence::Weak);
         assert_eq!(of(0.249), SemanticConfidence::Abstain);
+    }
+
+    #[test]
+    fn a_model_without_floors_gets_no_verdict_of_another_one() {
+        let verdict = SemanticConfidenceVerdict::of_floors(0.9, 3, None);
+        let json = serde_json::to_value(&verdict).expect("serialize verdict");
+        assert_eq!(json["verdict"], "uncalibrated");
+        assert!(json["confident_threshold"].is_null() && json["weak_threshold"].is_null());
+        assert_eq!(json["selection_basis"], UNCALIBRATED_SELECTION_BASIS);
+        assert!(verdict.as_text().contains("confident threshold none"));
+        assert_eq!(
+            ConfidenceBand::of_floors(0.9, None),
+            ConfidenceBand::Uncalibrated
+        );
+
+        let floors = Floors {
+            confident: 0.5,
+            weak: 0.25,
+        };
+        let verdict = SemanticConfidenceVerdict::of_floors(0.3, 3, Some(floors));
+        assert_eq!(
+            verdict,
+            SemanticConfidenceVerdict::judged(0.3, 3, 0.5, 0.25)
+        );
+        assert_eq!(
+            ConfidenceBand::of_floors(0.5, Some(floors)),
+            ConfidenceBand::Strong
+        );
+        assert_eq!(
+            ConfidenceBand::of_floors(0.49, Some(floors)),
+            ConfidenceBand::Weak
+        );
     }
 
     #[test]

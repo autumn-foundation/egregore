@@ -8,11 +8,13 @@
 //! `docs/schema/lanes.md` lists the differences from a scan.
 
 mod code;
+mod drift;
 mod history;
 mod make;
 mod past;
 mod reports;
 
+pub use drift::Drifts;
 pub use history::Trees;
 pub use past::{Cited, Past};
 
@@ -97,6 +99,22 @@ pub fn changes(
 /// repository and its SHA. `None` for all: a window makes the history begin
 /// later.
 pub type Window<'w> = Option<&'w HashSet<(String, String)>>;
+
+/// Each change that moved the vector of a symbol by `least` or more.
+///
+/// They come from the temporal vector index of the store. `only` names symbols by their
+/// record IDs. `None` when the store has no vectors, or not all of them yet.
+///
+/// # Errors
+///
+/// As [`read`].
+pub fn drifts(
+    store: &Store,
+    least: f64,
+    only: Option<&[String]>,
+) -> Result<Option<Drifts>, ToolError> {
+    drift::drifts(store, least, only)
+}
 
 /// Every commit, also those that a merge brought in, for the choice of a
 /// [`Window`]. Each one has the mark of a commit whose code can be left out.

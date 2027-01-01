@@ -4,6 +4,21 @@ use super::*;
 // query drift
 // ---------------------------------------------------------------------------
 
+/// Without the drifts of a graph file that a given threshold leaves out. A
+/// store has these out already.
+pub(crate) fn drifts_from(
+    mut records: Vec<GraphRecord>,
+    threshold: Option<f64>,
+) -> Vec<GraphRecord> {
+    if let Some(least) = threshold {
+        records.retain(|record| {
+            !matches!(record, GraphRecord::Node { semantic_drift: Some(drift), .. }
+                if drift.score < least)
+        });
+    }
+    records
+}
+
 pub(crate) fn query_drift(
     records: &[GraphRecord],
     limit: usize,
@@ -24,10 +39,14 @@ pub(crate) fn query_drift(
     let completeness = RowCompleteness::capped(total_matches, limit);
 
     if drifts.is_empty() {
-        eprintln!(
-            "error: no match found — {}",
-            query::NO_DRIFT_RECORDS_MESSAGE
-        );
+        if store_has_no_vectors() {
+            eprintln!("error: no_vectors: {}", query::NO_VECTORS_MESSAGE);
+        } else {
+            eprintln!(
+                "error: no match found — {}",
+                query::NO_DRIFT_RECORDS_MESSAGE
+            );
+        }
         std::process::exit(2);
     }
 
@@ -93,4 +112,16 @@ impl PrintText for DriftResult<'_> {
             self.score, self.before_commit, self.after_commit
         )
     }
+}
+
+/// If the records came from a store that has no vectors to work drifts out from.
+#[cfg(feature = "embedded-aletheiadb")]
+pub(super) fn store_has_no_vectors() -> bool {
+    engine_read::has_no_vectors()
+}
+
+/// This build opens no store, so the records came from a graph file.
+#[cfg(not(feature = "embedded-aletheiadb"))]
+pub(super) const fn store_has_no_vectors() -> bool {
+    false
 }

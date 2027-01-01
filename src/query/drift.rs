@@ -1,15 +1,19 @@
 use super::{drift_score, semantic_drift};
 use crate::ir::{EdgeLabel, GraphRecord, SemanticDriftMetadata};
 
+/// How far a change must move a vector for a drift, when nobody says. It is
+/// the threshold of `eg eval-drift`, measured with the default model only.
+pub const DRIFT_THRESHOLD: f64 = 0.20;
+
 /// Why a drift lane has nothing to rank, shared by every "no drift" outcome.
-///
-/// No `eg` command writes `SemanticDrift` records (issue #675), so the text
-/// must not name an `eg` step as the remedy. Update it, and the docs that say
-/// the same, if a producer ships.
-pub const NO_DRIFT_RECORDS_MESSAGE: &str = "no SemanticDrift records in scope; \
-no eg command writes them, so only records from an external producer can fill this lane \
-(docs/schema/semantic-drift.md). For structural changes between two commits, use \
-`eg query deltas`";
+pub const NO_DRIFT_RECORDS_MESSAGE: &str = "no SemanticDrift records in scope: no change of a \
+symbol moved its vector this far, or a graph file has none (a store works them out from its \
+vectors, a scan does not). Try a lower --threshold on a store, or `eg query deltas` for \
+structural changes between two commits";
+
+/// Why a drift lane cannot answer from a store.
+pub const NO_VECTORS_MESSAGE: &str = "the store has no vectors, or not all of them yet, so nothing \
+says what changed its meaning: run `eg embed --data-dir <dir>`";
 
 /// Returns semantic drift nodes ranked by score descending.
 ///

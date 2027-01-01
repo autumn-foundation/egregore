@@ -226,7 +226,7 @@ Evidence-backed audit subcommands have their own pages:
   count** over a window of hourly span rollups, or compare two releases
   symbol by symbol to see what got slower; percentiles come from merged
   histograms ([hot-paths.md](hot-paths.md), ADR spans-in-the-index).
-- `eg query drift-reach` (needs drift records from an external producer) — **rank drifted symbols by how many callers their
+- `eg query drift-reach` (needs the vectors of [`eg embed`](embed.md)) — **rank drifted symbols by how many callers their
   drift reaches**: `max_drift_score × transitive_caller_count` over a
   HEAD-anchored caller walk, with the nearest callers to re-test first; rows
   are re-test prioritization leads, never proof of breakage
@@ -450,7 +450,7 @@ It is never answered as `no_match` or as an empty result.
 | a folder with a store in its `.egregore`, such as the repository root | `error: <path> is not an embedded store (...) - the store is inside it: pass ...` |
 | any other folder | `error: <path> is not an embedded store (...) - run ...` |
 
-`eg query semantic`, `eg query semantic-context`, `eg query semantic-memory`, and `eg query similar` accept **only** `--data-dir`. The command makes the vectors itself, with one small code model that the first call downloads (18 MB; [vectors-beside-the-store](../adr/vectors-beside-the-store.md)). `eg query semantic-memory --collapse` can also group by equal text, without a model (issue #163). `eg query semantic` returns only deterministic **code** hits; `eg query semantic-memory` returns only **agent-authored** memory hits — the two are never blended (issue #91). `eg query similar` returns only **code** hits (symbol/file nodes) ranked against the vector of the anchor (issue #154). `eg query semantic-context` follows the `eg query context` no-match convention: on no semantic hit clearing `--min-score` it prints `{"ok":false,"error":{"code":"no_match",...}}` to **stdout** and exits `2`.
+`eg query semantic`, `eg query semantic-context`, `eg query semantic-memory`, and `eg query similar` accept **only** `--data-dir`. The command uses the vectors of the store ([embed.md](embed.md)), and makes them itself when there are none, with one small code model that the first call downloads (18 MB). `eg query semantic-memory --collapse` can also group by equal text, without a model (issue #163). `eg query semantic` returns only deterministic **code** hits; `eg query semantic-memory` returns only **agent-authored** memory hits — the two are never blended (issue #91). `eg query similar` returns only **code** hits (symbol/file nodes) ranked against the vector of the anchor (issue #154). `eg query semantic-context` follows the `eg query context` no-match convention: on no semantic hit clearing `--min-score` it prints `{"ok":false,"error":{"code":"no_match",...}}` to **stdout** and exits `2`.
 
 ### Subsystem scoping — `eg query semantic --under <PREFIX>` (issue #198)
 
@@ -2123,17 +2123,15 @@ eg query who scan_repository --graph history.graph.jsonl --as-of 2026-01-02T00:0
 
 Find `SemanticDrift` nodes ranked by cosine-distance score descending.
 
-> **No `eg` command writes `SemanticDrift` records** (issue #675). `eg
-> scan-history` and `eg init` do not compute drift, and
-> `eg eval-drift` scores its calibration corpus without storing records. This
-> lane answers only over records an external producer wrote in the
-> [semantic drift schema](../schema/semantic-drift.md). On any other graph
-> it exits 2 and says so. It reads a file only (`--graph`). For structural changes between two commits, use
-> [`eg query deltas`](deltas.md).
+Which symbols changed their meaning, and in which commit. A store answers from the vectors of
+each version of its symbols: [`eg embed`](embed.md) makes them, and the temporal vector index of
+AletheiaDB finds the ones that moved ([vectors-in-the-store](../adr/vectors-in-the-store.md)). A
+graph file answers with the `SemanticDrift` records that it has, from an external producer. For
+structural changes between two commits, use [`eg query deltas`](deltas.md).
 
 ```text
-eg query drift --graph <PATH> [--limit N] [--format json|text]
-eg query drift --data-dir <DIR> [--limit N] [--format json|text]
+eg query drift --data-dir <DIR> [--threshold D] [--limit N] [--format json|text]
+eg query drift --graph <PATH> [--threshold D] [--limit N] [--format json|text]
 ```
 
 ### Arguments
@@ -2141,7 +2139,8 @@ eg query drift --data-dir <DIR> [--limit N] [--format json|text]
 | Argument | Required | Description |
 |----------|----------|-------------|
 | `--graph <PATH>` | one of | Graph JSONL that holds `SemanticDrift` records from an external producer. |
-| `--data-dir <DIR>` | one of | Embedded store into which such a graph was ingested. |
+| `--data-dir <DIR>` | one of | A store with vectors. |
+| `--threshold D` | no | How far a change must move the vector, as a cosine distance from `0.0` to `1.0`. `0.20` for a store when it is not given. For a graph file it leaves out the records below it. The default is measured with one model ([drift-calibration.md](drift-calibration.md)); others move less or more. |
 | `--limit N` | no | Maximum results (default `10`). Bounds the scoped result set when `--repo` is supplied. |
 | `--repo <SELECTOR>` | no | Restrict results to drift records whose target belongs to one repository. |
 | `--format` | no | `json` (default) or `text`. |
@@ -2152,7 +2151,7 @@ eg query drift --data-dir <DIR> [--limit N] [--format json|text]
 |-------|------|----------------|-------------|
 | `record_id` | string | yes | Stable record ID for the `SemanticDrift` node. |
 | `schema_version` | number | yes | Record schema version for the returned `SemanticDrift`; see [`docs/schema/schema-versioning.md`](../schema/schema-versioning.md). |
-| `before_commit` | string | yes | Commit SHA for the earlier embedding. |
+| `before_commit` | string | yes | Commit SHA for the earlier embedding. From a store, the commit that wrote that text. |
 | `after_commit` | string | yes | Commit SHA for the later embedding. |
 | `before_valid_time` | string | yes | Valid time for the earlier embedding. |
 | `after_valid_time` | string | yes | Valid time for the later embedding. |
@@ -2178,6 +2177,10 @@ eg query drift --data-dir <DIR> [--limit N] [--format json|text]
 Ties in `score` are broken by `record_id` ascending. Drift records from
 different repositories are never merged: each row carries its own repository
 identity.
+
+Exit codes: `0`; `1` for a wrong argument; `2` when there is nothing to rank. Stderr then says
+`no_vectors` for a store that has no vectors or not all of them yet, and `no match found` when no
+change moved a vector that far.
 
 ---
 
@@ -2249,17 +2252,19 @@ Find code nodes by natural-language similarity using dense vector embeddings.
 eg query semantic <QUERY> --data-dir <DIR> [--limit N] [--format json|text]
 ```
 
-The command makes a vector for each function and type of the store, and one for the
-question, with one model, and ranks by cosine similarity
-([vectors-beside-the-store](../adr/vectors-beside-the-store.md)). Tests and modules are not
+Each function and type of the store has a vector, and the question gets one from the same
+model. The answer ranks by cosine similarity. [`eg embed`](embed.md) keeps the vectors in the
+store, and without them the command makes them for this answer. Tests and modules are not
 ranked. Results are returned in the canonical total order — score descending, then
 `record_id` ascending — applied to the full candidate pool before the `--limit` cut, so tied
 rows never swap positions across runs. See
 [Result ordering contract (issue #199)](#result-ordering-contract-issue-199).
 
-The model is `minishlab/blink-code-16M-int8` (256 dimensions, 18 MB). The first call downloads
-it into the Hugging Face cache; later calls use no network. [`eg doctor`](doctor.md) says if it
-is there. The store holds no vectors, so no answer can compare vectors of two models.
+The model is the one that made the vectors of the store, or `minishlab/blink-code-16M-int8` (256
+dimensions, 18 MB). The first call downloads that one into the Hugging Face cache; later calls use
+no network. [`eg doctor`](doctor.md) says if it is there. For vectors of a model behind an API,
+the question goes to that API. The store has vectors of one model at a time, so no answer compares
+two.
 
 ### Arguments
 
@@ -2269,7 +2274,7 @@ is there. The store holds no vectors, so no answer can compare vectors of two mo
 | `--data-dir <DIR>` | yes | A store. `--graph` is not accepted by this subcommand. |
 | `--limit N` | no | Maximum number of results (default `10`). Bounds the scoped result set when `--repo` is supplied. |
 | `--repo <SELECTOR>` | no | Restrict retrieval leads to one repository. |
-| `--embed-model <MODEL>` | no | `minishlab/blink-code-16M-int8`, which is also the default. Any other name ends with `embedding_model_not_supported` and exit `1`. |
+| `--embed-model <MODEL>` | no | The model that made the vectors, which is also the default. Any other name ends with `embedding_model_not_supported` and exit `1`: [`eg embed`](embed.md) changes the model. |
 | `--tx-as-of <INSTANT>` | no | Answer as the store knew it at an RFC 3339 instant on its own commit clock (see [feature-contracts.md](../feature-contracts.md)). |
 | `--format` | no | `json` (default) or `text`. |
 
@@ -2286,9 +2291,9 @@ One JSON object per line (JSONL). The default output format is `json`. Field nam
 | `span` | object | when available | Source span: `start_byte`, `end_byte`, `start_line`, `end_line` (all integers). Absent when the record has no span. |
 | `repository_id` | string | when attributable | Stable `Repository` record ID owning the row. |
 | `repository` | string | when attributable | Human-usable repository identity handle. |
-| `confidence_band` | string | yes | Per-row confidence band (issue #263): `\"strong\"` when `score >= 0.50`, else `\"weak\"`. A pure deterministic function of `score`. |
-| `selection_threshold` | number | yes | The calibrated confident threshold (`0.50`) this row was judged against. |
-| `selection_basis` | string | yes | How the threshold was set: `\"corpus_calibrated_confidence_floor\"`; mirrors drift's `selection_basis`. |
+| `confidence_band` | string | yes | Per-row confidence band (issue #263): `\"strong\"` when `score >= 0.50`, else `\"weak\"`. These are the bars of the default model. For another one it is `\"uncalibrated\"`. |
+| `selection_threshold` | number | yes | The calibrated confident threshold (`0.50`) this row was judged against. `null` for a model without one. |
+| `selection_basis` | string | yes | How the threshold was set: `\"corpus_calibrated_confidence_floor\"`, or `\"no_floor_for_this_model\"`; mirrors drift's `selection_basis`. |
 | `result_complete` | boolean | yes | Completeness signal (issue #121): `false` when the `--limit` top-k cut narrowed the candidate pool. |
 | `total_matches` | number | only when narrowed | Candidate count before the `--limit` cut (after repository scoping). |
 | `applied_limit` | number | only when narrowed | The effective `--limit` that narrowed the answer. |
@@ -2340,8 +2345,8 @@ No new CLI verb is needed to detect model drift; compare the envelope fields
 across runs:
 
 1. Capture the envelope line: `eg query semantic "…" --data-dir <DIR> | head -n 1`.
-2. Compare `index_fingerprint` between runs. A changed fingerprint means that a newer `eg`
-   uses another model, so the scores of the two runs do not compare. It names a model and
+2. Compare `index_fingerprint` between runs. A changed fingerprint means that
+   another model made the vectors, so the scores of the two runs do not compare. It names a model and
    not the content of a store, and holds no filesystem path.
 
 ### No-result and missing-embedding behavior
@@ -2433,8 +2438,11 @@ Every JSON row also carries three per-row confidence fields:
 | `selection_threshold` | The calibrated threshold (`0.50`) this row was judged against. |
 | `selection_basis` | `"corpus_calibrated_confidence_floor"` — how the threshold was set; mirrors drift's `selection_basis`. |
 
+**Another model.** Nobody has measured what its scores mean, so the verdict and the bands are
+`uncalibrated`, both thresholds are `null`, and the command never abstains.
+
 **Derivation.** The bars are those of the small code model
-(`src/code_search.rs`, [vectors-beside-the-store](../adr/vectors-beside-the-store.md)):
+(`src/code_search.rs`, [vectors-in-the-store](../adr/vectors-in-the-store.md)):
 below `0.37` there is not even a candidate signal, and between the two bars is a candidate
 that the answer refuses to trust. `calibration/README.md` has the method, and the
 unanswerable questions are in `corpus/semantic_confidence_unanswerable.json`.

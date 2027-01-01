@@ -19,9 +19,9 @@ memory and recalls it by meaning, with provenance.
 
 ## How memory is found
 
-The command makes the vectors of the memory itself, from the text of each `Observation`,
-`Decision` and `Failure`, with the small code model that code search uses
-([lanes.md](../schema/lanes.md#search-by-meaning)). The store holds no vectors. Trust separation is by the kind of the
+The text of each `Observation`, `Decision` and `Failure` has a vector from the model that code
+search uses. [`eg embed`](embed.md) keeps them in the store, and without them the command makes
+them itself ([lanes.md](../schema/lanes.md#search-by-meaning)). Trust separation is by the kind of the
 record:
 
 - `eg query semantic` returns only deterministic **code** hits (`File`/`Symbol`).

@@ -54,7 +54,10 @@ store open all the time, so its code feed does this work there.
   gone.
 - `ingest_attempted` is the count of versions that the run wrote. A run without a change writes
   none.
-- `embed_status` is always `not_requested`: a search by meaning makes its own vectors.
+- `embed_status` is `not_requested` for a store without vectors. With some ([embed.md](embed.md)),
+  the run also gives new code its vectors and says `current`. When the model does not work it says
+  `failed`, with a warning: the code is right, and the vectors are behind. A model behind an API
+  gets the new code.
 
 Two runs on the same store and tree give the same lists.
 

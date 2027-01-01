@@ -75,6 +75,12 @@ pub enum NodeLabel {
     SpanHour,
     /// A report of another kind, such as an artifact or a retraction.
     Note,
+    /// A model that made vectors. Only the last one is live.
+    EmbeddingModel,
+    /// What a model makes of the text of a node, for the whole life of the
+    /// node. It is derived, so it has a node of its own: a new model changes
+    /// no symbol.
+    Vector,
 }
 
 /// The label of an edge.
@@ -125,6 +131,8 @@ pub enum Kind {
     Flag,
     /// [`Value::Bytes`](crate::engine::store::Value::Bytes).
     Bytes,
+    /// [`Value::Vector`](crate::engine::store::Value::Vector).
+    Vector,
 }
 
 /// The index of a property.
@@ -430,6 +438,48 @@ const RUN: &[Property] = &[
     KEPT,
 ];
 
+const EMBEDDING_MODEL: &[Property] = &[
+    fixed("provider", Kind::Text, Index::None),
+    fixed("name", Kind::Text, Index::None),
+    fixed("dimensions", Kind::Integer, Index::None),
+    // Which property of its `Vector` nodes has the vectors.
+    fixed("property", Kind::Text, Index::None),
+    // How the text of a node is made. Another text has another vector.
+    fixed("recipe", Kind::Integer, Index::None),
+    // The hash of the weights, or `unknown`.
+    fixed("content_hash", Kind::Text, Index::None),
+    plain("version", Kind::Text),
+    // Whether each node has had its vector once.
+    plain("complete", Kind::Flag),
+];
+
+/// The properties for vectors.
+///
+/// An index of the database holds the vectors of one property, and all of them
+/// have one width. So each width has its own property. The database never drops
+/// such an index and allows ten, so a later model of a width that was there
+/// before takes the property of that width.
+pub const VECTORS: [&str; 8] = [
+    "vector_0", "vector_1", "vector_2", "vector_3", "vector_4", "vector_5", "vector_6", "vector_7",
+];
+
+const VECTOR: &[Property] = &[
+    // The key of the `EmbeddingModel`.
+    fixed("model", Kind::Text, Index::None),
+    // The node that the text is of, as `<Label>:<key>`.
+    fixed("of", Kind::Text, Index::None),
+    // The same text needs the model only once.
+    indexed("text_hash", Kind::Text, Index::Equal),
+    plain(VECTORS[0], Kind::Vector),
+    plain(VECTORS[1], Kind::Vector),
+    plain(VECTORS[2], Kind::Vector),
+    plain(VECTORS[3], Kind::Vector),
+    plain(VECTORS[4], Kind::Vector),
+    plain(VECTORS[5], Kind::Vector),
+    plain(VECTORS[6], Kind::Vector),
+    plain(VECTORS[7], Kind::Vector),
+];
+
 // A decision, a failure and an observation are claims of their author.
 const DECISION: &[Property] = &[
     fixed("time", Kind::Integer, Index::Ordered),
@@ -584,7 +634,7 @@ const CONSTRUCTS: &[Property] = &[
 
 impl NodeLabel {
     /// Every label.
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 26] = [
         Self::Repo,
         Self::File,
         Self::Symbol,
@@ -609,6 +659,8 @@ impl NodeLabel {
         Self::SpanSignature,
         Self::SpanHour,
         Self::Note,
+        Self::EmbeddingModel,
+        Self::Vector,
     ];
 
     /// The name of the label in a query.
@@ -639,6 +691,8 @@ impl NodeLabel {
             Self::SpanSignature => "SpanSignature",
             Self::SpanHour => "SpanHour",
             Self::Note => "Note",
+            Self::EmbeddingModel => "EmbeddingModel",
+            Self::Vector => "Vector",
         }
     }
 
@@ -676,6 +730,8 @@ impl NodeLabel {
             Self::SpanSignature => SPAN_SIGNATURE,
             Self::SpanHour => SPAN_HOUR,
             Self::Note => NOTE,
+            Self::EmbeddingModel => EMBEDDING_MODEL,
+            Self::Vector => VECTOR,
         }
     }
 }
@@ -841,7 +897,8 @@ mod tests {
     fn packed_data_has_no_index() {
         for property in NodeLabel::ALL.iter().flat_map(|l| l.properties()) {
             assert!(
-                property.kind != Kind::Bytes || property.index == Index::None,
+                !matches!(property.kind, Kind::Bytes | Kind::Vector)
+                    || property.index == Index::None,
                 "{property:?}"
             );
         }
