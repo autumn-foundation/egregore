@@ -128,14 +128,16 @@ pub fn crate_paths(
         roots.push(("src/main.rs", &usual));
     }
     let own = default_crate(inside, package);
-    let declared = targets.iter().any(|target| target.root == inside);
-    let mut found: Vec<String> = if declared || matches!(inside, "src/lib.rs" | "src/main.rs") {
-        let here = roots.iter().filter(|(root, _)| *root == inside);
-        here.map(|(_, name)| (*name).to_owned()).collect()
-    } else {
+    let here = roots.iter().filter(|(root, _)| *root == inside);
+    let mut found: Vec<String> = here.map(|(_, name)| (*name).to_owned()).collect();
+    let is_root = !found.is_empty();
+    // The first file of a target can be a module of another one too, but not
+    // by one of these names.
+    let only_root = is_root && matches!(inside.rsplit('/').next(), Some("lib.rs" | "main.rs"));
+    if !only_root {
         let near = roots
             .iter()
-            .filter(|(root, _)| area(root) == area(inside))
+            .filter(|(root, _)| *root != inside && area(root) == area(inside))
             .filter_map(|(root, name)| {
                 let directory = root.rfind('/').map_or("", |end| &root[..=end]);
                 let parts: Vec<&str> = inside.strip_prefix(directory)?.split('/').collect();
@@ -143,7 +145,7 @@ pub fn crate_paths(
             });
         // `tests/a/b.rs` is of the target `a` too, unless the manifest gives
         // the first file of `a` to another one.
-        let has_own = !area(inside).is_empty() && {
+        let has_own = !is_root && !area(inside).is_empty() && {
             let parts = inside.split('/');
             let depth = area(inside).split('/').count() + 1;
             let base = parts.take(depth).collect::<Vec<_>>().join("/");
@@ -151,8 +153,8 @@ pub fn crate_paths(
             !targets.iter().any(|target| first.contains(&target.root))
         };
         let own = has_own.then(|| joined(&own, &file_module_path(path)));
-        near.chain(own).collect()
-    };
+        found.extend(near.chain(own));
+    }
     found.retain(|path| is_crate_path(path));
     found.sort();
     found.dedup();
@@ -275,7 +277,7 @@ mod tests {
             (LIB, "src/lib.rs", &["short"]),
             (LIB, "src/main.rs", &[]),
             (LIB, "src/store.rs", &["my_app::store", "short::store"]),
-            (TWO, "src/x.rs", &["a_b", "c"]),
+            (TWO, "src/x.rs", &["a_b", "c", "my_app::x"]),
             (TEST, "tests/it.rs", &["all"]),
             (TEST, "tests/other.rs", &["all::other", "other"]),
             (TEST, "tests/common/mod.rs", &["all::common", "common"]),

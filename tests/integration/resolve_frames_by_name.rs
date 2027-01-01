@@ -236,7 +236,10 @@ fn a_target_with_another_name_than_its_package_resolves() {
     check(
         &[
             ("Cargo.toml", &manifest),
-            ("src/lib.rs", "pub mod store;\npub fn load() {}\n"),
+            (
+                "src/lib.rs",
+                "pub mod store;\npub mod dump;\npub fn load() {}\n",
+            ),
             ("src/store.rs", store),
             ("src/dump.rs", "fn load() {}\nfn main() { load(); }\n"),
             (
@@ -255,7 +258,9 @@ fn a_target_with_another_name_than_its_package_resolves() {
             ),
             ("rg_dump::main", "resolved src/dump.rs:2"),
             ("rg_dump::load", "resolved src/dump.rs:1"),
-            ("engine::load", "resolved src/lib.rs:2"),
+            // The library has that file as a module too.
+            ("engine::dump::load", "resolved src/dump.rs:1"),
+            ("engine::load", "resolved src/lib.rs:3"),
             ("engine::store::load", "resolved src/store.rs:4"),
             (
                 "<engine::store::Pool as engine::store::Job>::go",
