@@ -130,6 +130,11 @@ pub fn crate_paths(
     let own = default_crate(inside, package);
     let here = roots.iter().filter(|(root, _)| *root == inside);
     let mut found: Vec<String> = here.map(|(_, name)| (*name).to_owned()).collect();
+    // Not in `roots`: the modules of a build script are next to it, and that is
+    // where the whole package is.
+    if inside == "build.rs" && found.is_empty() {
+        found.push(own.clone());
+    }
     let is_root = !found.is_empty();
     // The first file of a target can be a module of another one too, but not
     // by one of these names.
@@ -257,6 +262,7 @@ mod tests {
         const RG: &str = "[[bin]]\nname = \"rg\"\npath = \"src/main.rs\"\n";
         const CORE: &str = "[[bin]]\nname = \"rg\"\npath = \"crates/core/main.rs\"\n";
         const LIB: &str = "[lib]\nname = \"short\"\n";
+        const FLAT: &str = "[lib]\nname = \"short\"\npath = \"lib.rs\"\n";
         const TWO: &str = "[[bin]]\nname = \"a-b\"\npath = \"src/x.rs\"\n[[bin]]\nname = \"c\"\npath = \"src/x.rs\"\n";
         const TEST: &str = "[[test]]\nname = \"all\"\npath = \"tests/it.rs\"\n";
         const DIR: &str = "[[test]]\nname = \"all\"\npath = \"tests/it/main.rs\"\n";
@@ -284,6 +290,11 @@ mod tests {
             (DIR, "tests/it/x.rs", &["all::x"]),
             (DIR, "tests/other.rs", &[]),
             ("build = \"b/gen.rs\"\n", "b/gen.rs", &["build_script_gen"]),
+            (RG, "build.rs", &[]),
+            (FLAT, "build.rs", &["build_script_build", "short::build"]),
+            (FLAT, "src/main.rs", &[]),
+            (FLAT, "store.rs", &["short::store"]),
+            (FLAT, "tests/it.rs", &[]),
         ] {
             assert_eq!(paths(targets, file), expected, "{targets}{file}");
         }
