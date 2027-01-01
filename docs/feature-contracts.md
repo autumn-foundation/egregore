@@ -367,11 +367,11 @@ so `diff.external` and `diff.<driver>.textconv` programs never run and `eg
 brief` hunk ranges count the file's real lines. A unit test in
 `src/git_command.rs` fails if production code spawns `Command::new("git")`
 directly; `tests/integration/git_config_command_exec.rs` drives `eg scan`,
-`scan-history`, `doctor`, `brief` and `risk` over hostile fixtures.
+`scan-history`, `doctor`, `brief`, `risk` and `mutants` over hostile fixtures.
 
 Honest limit: a `filter.<driver>.clean` program that a tracked
 `.gitattributes` assigns and `.git/config` defines can still run when `eg brief`,
-`eg risk` without `--range`, or `eg freshness` makes Git hash a modified working-tree file, because Git
+`eg risk` or `eg mutants` without `--range`, or `eg freshness` makes Git hash a modified working-tree file, because Git
 offers no switch that disables clean filters by key. Do not run those
 commands on a working tree whose `.git/config` you have not read.
 
@@ -3083,6 +3083,22 @@ are `malformed_range` (1) and `not_a_git_repo`, `unborn_head`, `missing_commit`,
 `no_merge_base` (2). The base is scanned from Git objects in a private directory;
 nothing in the repository is written. Rule matches cite places, never line text.
 See `docs/cli/risk.md`.
+
+## Mutants of a change (ADR one-build-for-every-mutant)
+
+`eg mutants [repo] [--range BASE..HEAD | --under PATH] [--patch FILE] [--skip N]`
+lists small breaks of the Rust lines that a change adds, by function, with the
+tests within three resolved calls. The kinds are closed: `boundary`,
+`equality_flipped`, `always_true`, `always_false`, `condition_ignored`,
+`call_removed`, `offset_dropped`. Each type-checks by its form, because `--patch`
+writes all of them into one change that is built once; `EG_MUTANT=<id>` switches
+one on, and `EG_MUTANT_REACHED=<file>` records that it ran. The patch adds no line
+break, and with no switch on the code is unchanged. Rows cite places, never source
+text; only the patch holds code. Test code, constants, macro arguments and calls
+that may not return are never broken. IDs are 1, 2, … by place, and `--skip` does
+not renumber. Exit 0 also for no mutant; refusals are `malformed_range`,
+`unknown_mutant` (1) and `not_a_git_repo`, `unborn_head`, `missing_commit`,
+`no_merge_base`, `no_rust_files` (2). See `docs/cli/mutants.md`.
 
 ## Served index and its lanes (ADR 0008)
 

@@ -54,7 +54,7 @@ fn load_base_graph(path: &Path) -> Result<Vec<GraphRecord>> {
 }
 
 /// Prints the refusal envelope and exits.
-fn refuse(exit: i32, code: &str, message: &str) -> ! {
+pub(crate) fn refuse(exit: i32, code: &str, message: &str) -> ! {
     let envelope = serde_json::json!({
         "ok": false,
         "error": { "code": code, "message": message },

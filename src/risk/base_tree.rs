@@ -16,7 +16,7 @@ use crate::scan_scope::ScanScope;
 use crate::{Graph, identity::RepositoryIdentity};
 
 /// A fixed scan time: nothing `eg risk` prints depends on when it ran.
-const SCAN_TIME: &str = "1970-01-01T00:00:00Z";
+pub const SCAN_TIME: &str = "1970-01-01T00:00:00Z";
 
 /// Scans `commit` as `identity`, reading only paths `scope` admits.
 pub fn scan_commit(
@@ -50,7 +50,7 @@ pub fn scan_commit(
 /// of its name, so these edges grow with the square of the repository: they
 /// were most of the memory of a run on a large one. `eg risk` counts a call
 /// only when its target is certain.
-const fn is_read(record: &GraphRecord) -> bool {
+pub const fn is_read(record: &GraphRecord) -> bool {
     match record {
         GraphRecord::Node { kind, .. } => matches!(
             kind,

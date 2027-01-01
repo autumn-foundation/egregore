@@ -11,7 +11,7 @@
 
 #![allow(clippy::redundant_pub_crate)]
 
-mod base_tree;
+pub(crate) mod base_tree;
 pub(crate) mod level;
 mod library_root;
 mod members;
@@ -111,7 +111,7 @@ pub(crate) struct Listed<T> {
 }
 
 impl<T> Listed<T> {
-    fn new(mut rows: Vec<T>, limit: usize) -> Self {
+    pub(crate) fn new(mut rows: Vec<T>, limit: usize) -> Self {
         let total = rows.len();
         rows.truncate(limit);
         Self { total, rows }
@@ -370,7 +370,7 @@ pub(crate) fn assess(
 }
 
 /// The commit to compare with, and what to compare it to.
-fn resolve(repo: &Path, request: Request<'_>) -> Result<(String, Target), RiskError> {
+pub(crate) fn resolve(repo: &Path, request: Request<'_>) -> Result<(String, Target), RiskError> {
     let commit = |rev: &str| {
         patch::resolve_commit(repo, rev).ok_or_else(|| RiskError::MissingCommit(rev.to_owned()))
     };

@@ -29,4 +29,5 @@ Use filenames like `0001-standalone-repo.md`.
 - [0026: Reads Take From the Versions Only What They Show](0026-reads-from-history-versions.md)
 - [Vectors Beside the Store](vectors-beside-the-store.md)
 - [The Database Is the Engine](the-database-is-the-engine.md)
+- [One Build for Every Mutant](one-build-for-every-mutant.md)
 - [Low-Risk Pull Requests Merge Themselves](low-risk-prs-merge-themselves.md)
