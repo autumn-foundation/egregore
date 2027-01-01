@@ -2401,7 +2401,8 @@ with the other's parameter than with its own. `strength` is `exact`, `partial` o
 single letters match). Types are compared as written, without lifetimes. A call is bound to a function
 by its `resolved` `CALLS` edge: when `call_site_spans` has as many places for a name as the body has
 calls, they pair up in source order and the row has a `call_span`; otherwise the written path must
-name the function, or the call is counted in `unproven_call_count`. Swaps that the code explains
+name the function, or the call is counted in `unproven_call_count`. A call whose callee, or one of its
+candidates, has no readable stored signature is never judged (#897). Swaps that the code explains
 (`both_orders`, `reversing_closure`, `named_reversal`) are counted in `explained_swap_count` unless
 `--include-explained`. `--callee <FUNCTION>` lists every bound call of one function as `swapped`,
 `unclear` or `in_order`. `--include-ambiguous` reads calls whose candidates all take the same
