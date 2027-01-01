@@ -138,6 +138,16 @@ pub fn at_each(
     past::at_each(&Code::new(store)?, store, selectors, budget, window)
 }
 
+/// The record ID that the file, symbol or dependency of `entry` has at `path` in
+/// the repository with the ID `repository`.
+pub(in crate::engine) fn id_in(repository: &str, path: &str, entry: &Entry) -> String {
+    match entry.label {
+        NodeLabel::File => stable_id(&["node", "file", repository, path]),
+        NodeLabel::Dependency => make::dependency_id(repository, path, entry),
+        _ => make::symbol_id(repository, path, entry),
+    }
+}
+
 /// The records of the reports.
 #[derive(Debug, Default)]
 pub struct Reports {
@@ -179,16 +189,6 @@ pub fn repository(store: &Store, id: &str) -> Result<Option<GraphRecord>, ToolEr
     let mut repos = questions::REPOS.ask(store, &[])?;
     repos.retain(|repo| record_key(id) == Some(repo.key()));
     Ok(repos.first().map(|repo| make::repository(repo, id)))
-}
-
-/// The record ID that the file, symbol or dependency of `entry` has at `path` in
-/// the repository with the ID `repository`.
-pub(in crate::engine) fn id_in(repository: &str, path: &str, entry: &Entry) -> String {
-    match entry.label {
-        NodeLabel::File => stable_id(&["node", "file", repository, path]),
-        NodeLabel::Dependency => make::dependency_id(repository, path, entry),
-        _ => make::symbol_id(repository, path, entry),
-    }
 }
 
 /// The deleted code that `selectors` name by ID, name or path, or all of it.
