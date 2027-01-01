@@ -377,7 +377,7 @@ impl IncrementalCallResolver {
         facts_by_file: &BTreeMap<String, FileFacts>,
     ) -> Vec<GraphRecord> {
         let resolved_facts = self.remapped.as_ref().unwrap_or(facts_by_file);
-        call_records_from_maps(repository_id, self.merged.clone(), resolved_facts).collect()
+        call_records_from_maps(repository_id, self.merged.clone(), resolved_facts).into_records()
     }
 
     /// Same-file resolution labeling (issue #134) for the tree last passed to

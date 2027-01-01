@@ -3,7 +3,9 @@
 //! The scan used to keep every serialized line, one text joined from them and
 //! a second copy of that text, all beside the records they came from, and to
 //! copy the record list each time it outgrew its allocation. A scan of this
-//! repository peaked at 3.4 GB for a 490 MB graph.
+//! repository peaked at 3.4 GB for a 490 MB graph. After that it still built
+//! the record of every call edge before it wrote the first one, and a scan of
+//! the glam crate ran out of memory on a machine with 15 GB.
 //!
 //! Unix-only: `ulimit -v` turns a peak over the limit into an abort.
 
@@ -20,9 +22,9 @@ use std::{
 /// unknown type. Every such call links to every method.
 const SIDE: usize = 400;
 
-/// The address space the scan may use, in KiB. It took over 1,900,000 before,
-/// and takes under 1,200,000 now.
-const LIMIT_KIB: usize = 1_600_000;
+/// The address space the scan may use, in KiB. It takes under 400,000. With
+/// each call edge held as a record it took over 1,100,000.
+const LIMIT_KIB: usize = 800_000;
 
 /// `side` types with a method `f`, and `side` functions that call an `f`.
 fn types_and_callers(side: usize) -> (String, String) {

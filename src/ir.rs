@@ -368,12 +368,83 @@ impl Graph {
     ///
     /// Returns an error if any record cannot be serialized.
     pub fn into_jsonl_lines(self) -> Result<Vec<String>> {
-        let mut lines = Vec::with_capacity(self.records.len());
-        for record in self.records {
-            lines.push(serde_json::to_string(&record)?);
+        let mut lines = JsonLines::with_capacity(self.records.len());
+        lines.write_all(self.records)?;
+        Ok(lines.into_sorted())
+    }
+}
+
+/// The JSON of records, one line each.
+///
+/// A line takes an allocation of its own length. A string that grows while the
+/// record is written ends with up to half of it unused, for as long as the
+/// line is kept.
+#[derive(Debug)]
+pub(crate) struct JsonLines {
+    lines: Vec<String>,
+    /// The line that is written, kept for its room.
+    text: Vec<u8>,
+}
+
+impl JsonLines {
+    /// No lines, with room for `capacity` of them.
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            lines: Vec::with_capacity(capacity),
+            text: Vec::new(),
         }
+    }
+
+    /// Adds the line of each record. A record is taken when its line is made,
+    /// so an iterator that builds records has one of them in memory at a time.
+    pub(crate) fn write_all(
+        &mut self,
+        records: impl IntoIterator<Item = GraphRecord>,
+    ) -> Result<()> {
+        for record in records {
+            self.text.clear();
+            serde_json::to_writer(&mut self.text, &record)?;
+            self.keep()?;
+        }
+        Ok(())
+    }
+
+    /// Adds the line that each record has with `producer` as its producer.
+    /// The records have none yet.
+    ///
+    /// The JSON of the producer is made once: it is the last field of a
+    /// record, and a record without one leaves it out.
+    pub(crate) fn write_all_with_producer(
+        &mut self,
+        records: impl IntoIterator<Item = GraphRecord>,
+        producer: &Producer,
+    ) -> Result<()> {
+        let mut end = b",\"producer\":".to_vec();
+        serde_json::to_writer(&mut end, producer)?;
+        end.push(b'}');
+        for record in records {
+            self.text.clear();
+            serde_json::to_writer(&mut self.text, &record)?;
+            debug_assert_eq!(self.text.last(), Some(&b'}'), "a record is an object");
+            self.text.pop();
+            self.text.extend_from_slice(&end);
+            self.keep()?;
+        }
+        Ok(())
+    }
+
+    fn keep(&mut self) -> Result<()> {
+        let line = std::str::from_utf8(&self.text)
+            .map_err(<serde_json::Error as serde::ser::Error>::custom)?;
+        self.lines.push(line.to_owned());
+        Ok(())
+    }
+
+    /// The lines in canonical order.
+    pub(crate) fn into_sorted(self) -> Vec<String> {
+        let mut lines = self.lines;
         lines.sort_unstable();
-        Ok(lines)
+        lines
     }
 }
 

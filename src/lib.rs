@@ -431,6 +431,80 @@ fn scan_repository_at_with_override_inner(
     )
 }
 
+/// A scan whose `CALLS` edges between files are still to be built.
+///
+/// These edges can be nearly the whole graph: a call on a receiver of unknown
+/// type has an edge to every method of its name. A [`GraphRecord`] is as wide
+/// as the widest node, so a list of the edges as records takes several times
+/// the memory of their text.
+#[derive(Debug)]
+pub(crate) struct ScanToWrite {
+    /// Every other record, stamped as in a scanned [`Graph`].
+    pub(crate) graph: Graph,
+    /// The edges, without a producer.
+    call_edges: languages::cross_file::CallEdges,
+    /// The producer of every record.
+    producer: Producer,
+}
+
+impl ScanToWrite {
+    /// The lines of [`Graph::into_jsonl_lines`] for the whole scan.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any record cannot be serialized.
+    pub(crate) fn into_jsonl_lines(self) -> Result<Vec<String>> {
+        let Self {
+            graph,
+            call_edges,
+            producer,
+        } = self;
+        let records = graph.into_records();
+        let mut lines = ir::JsonLines::with_capacity(records.len() + call_edges.len());
+        lines.write_all(records)?;
+        lines.write_all_with_producer(call_edges, &producer)?;
+        Ok(lines.into_sorted())
+    }
+}
+
+/// The scan of [`scan_repository_at_with_exclusions`] at `pinned_time`, or of
+/// [`scan_repository_with_exclusions`] without one, for a caller that writes
+/// it.
+///
+/// # Errors
+///
+/// Returns an error when the repository path is missing, is not a directory, or
+/// source discovery cannot read the filesystem.
+pub(crate) fn scan_repository_to_write(
+    repo_root: &Path,
+    pinned_time: Option<&str>,
+    repo_id_override: Option<&str>,
+    snapshot_exclusions: &[String],
+) -> Result<ScanToWrite> {
+    let instant = chrono::Utc::now();
+    LazyLock::force(&PROCESS_STARTED_AT);
+    validate_repository(repo_root)?;
+    let now = instant.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let generation = instant.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+
+    let mut call_edges = None;
+    let (graph, producer) = scan_tree_with(
+        repo_root,
+        &identity::compute_repository_identity(repo_root, repo_id_override),
+        identity::working_tree_snapshot_excluding(repo_root, snapshot_exclusions),
+        pinned_time.unwrap_or(&now),
+        pinned_time.is_none().then_some(generation.as_str()),
+        pinned_time,
+        |_| true,
+        |_, edges| call_edges = Some(edges),
+    )?;
+    Ok(ScanToWrite {
+        graph,
+        call_edges: call_edges.unwrap_or_default(),
+        producer,
+    })
+}
+
 /// Scans the source files under `repo_root` as the repository `repo_identity`
 /// at the source snapshot `(head, dirty)`.
 ///
@@ -453,6 +527,35 @@ pub(crate) fn scan_tree(
     producer_started_at: Option<&str>,
     keep: fn(&GraphRecord) -> bool,
 ) -> Result<Graph> {
+    scan_tree_with(
+        repo_root,
+        repo_identity,
+        (head, dirty),
+        transaction_time,
+        coverage_generation,
+        producer_started_at,
+        keep,
+        |graph, edges| graph.extend(edges.filter(keep)),
+    )
+    .map(|(graph, _)| graph)
+}
+
+/// [`scan_tree`] with the `CALLS` edges between files given to
+/// `place_call_edges`, and the producer that every record of the graph has.
+///
+/// No pass over the finished graph reads or changes these edges, so a caller
+/// may keep them out of it. They have no producer yet.
+#[allow(clippy::too_many_arguments)]
+fn scan_tree_with(
+    repo_root: &Path,
+    repo_identity: &identity::RepositoryIdentity,
+    (head, dirty): (ir::SnapshotHead, bool),
+    transaction_time: &str,
+    coverage_generation: Option<&str>,
+    producer_started_at: Option<&str>,
+    keep: fn(&GraphRecord) -> bool,
+    place_call_edges: impl FnOnce(&mut Graph, languages::cross_file::CallEdges),
+) -> Result<(Graph, Producer)> {
     LazyLock::force(&PROCESS_STARTED_AT);
     let mut graph = Graph::new();
     let (repository_id, repo_record) = repository_record_from_identity(repo_identity);
@@ -506,8 +609,11 @@ pub(crate) fn scan_tree(
     // The same walk yields the same-file statuses stamped further down.
     let (call_records, same_file_resolutions) =
         languages::cross_file::lazy_call_records_with_same_file(&repository_id, &facts_by_file);
+    place_call_edges(&mut graph, call_records.edges);
     graph.extend(
         call_records
+            .others
+            .into_iter()
             .filter(keep)
             .map(|record| record.with_valid_time_inferred(transaction_time)),
     );
@@ -618,7 +724,7 @@ pub(crate) fn scan_tree(
     if let Some(pinned) = producer_started_at {
         pinned.clone_into(&mut producer.producer_started_at);
     }
-    Ok(graph.stamp_producer(&producer))
+    Ok((graph.stamp_producer(&producer), producer))
 }
 
 /// Wall-clock time captured at the start of the first scan in this process.
@@ -1331,5 +1437,55 @@ mod tests {
                 panic!("an unparseable path must be Skipped, not Extracted")
             }
         }
+    }
+
+    /// `eg scan` writes the lines of the graph that the library returns, in
+    /// the same order, although it never holds the call edges as records.
+    #[test]
+    fn a_scan_to_write_has_the_lines_of_the_scanned_graph() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let src = temp.path().join("src");
+        std::fs::create_dir_all(&src).expect("dir");
+        for (name, text) in [
+            ("lib.rs", "mod a;\nmod b;\nmod c;\n"),
+            (
+                "a.rs",
+                "pub trait Run { fn run(&self); }\npub struct A;\nimpl Run for A { fn run(&self) {} }\npub fn only() {}\n",
+            ),
+            (
+                "b.rs",
+                "pub struct B;\nimpl crate::a::Run for B { fn run(&self) {} }\nmacro_rules! m { () => {} }\n",
+            ),
+            (
+                "c.rs",
+                "use crate::a::{Run, only};\npub fn open() { made().run(); gone::away(); m!(); }\npub fn sure() { only(); only(); let _ = crate::b::B; }\npub fn held(r: &dyn Run) { r.run(); }\n",
+            ),
+        ] {
+            std::fs::write(src.join(name), text).expect("source");
+        }
+        let time = "2026-01-01T00:00:00Z";
+        let graph = super::scan_repository_at_with_exclusions(temp.path(), time, None, &[])
+            .expect("a graph");
+        let statuses: std::collections::BTreeSet<_> = graph
+            .records()
+            .iter()
+            .filter_map(|record| match record {
+                GraphRecord::Edge { resolution, .. } => {
+                    resolution.map(super::ir::CallResolution::as_str)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(statuses.contains("ambiguous") && statuses.contains("resolved"));
+
+        let scan =
+            super::scan_repository_to_write(temp.path(), Some(time), None, &[]).expect("a scan");
+        assert!(scan.call_edges.len() >= 3, "the edges are kept apart");
+        assert_eq!(
+            scan.graph.records().len() + scan.call_edges.len(),
+            graph.records().len()
+        );
+        let lines = scan.into_jsonl_lines().expect("lines");
+        assert_eq!(lines.join("\n") + "\n", graph.to_jsonl().expect("text"));
     }
 }

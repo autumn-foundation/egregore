@@ -41,7 +41,10 @@
 //! strongest status.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::collections::{
+    BTreeMap, BTreeSet,
+    btree_map::{self, Entry},
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -2412,29 +2415,69 @@ fn dispatch_suppressed_names(facts: &FileFacts) -> BTreeMap<&str, BTreeSet<&str>
 /// Emits the deduplicated cross-file `CALLS` edge records, attaching
 /// resolved call-site spans only to provably single-target pairs
 /// (issue #462; the #233 fabrication-guard discipline).
-fn call_edge_records(
-    edges: BTreeMap<(String, String), EdgeEntry>,
-) -> impl Iterator<Item = GraphRecord> {
-    edges
-        .into_iter()
-        .map(|((source, target), (resolution, summary, spans))| {
-            let confidence = match resolution {
-                CallResolution::Resolved => Some("1.0".to_owned()),
-                CallResolution::Ambiguous
-                | CallResolution::Unresolved
-                | CallResolution::UnresolvedDispatch => None,
-            };
-            let record = GraphRecord::edge(EdgeLabel::Calls, source, target, confidence, summary)
-                .with_resolution(resolution);
-            // Only a provably single-target pair keeps its call-site spans; an
-            // ambiguous pair drops them even when a resolved site contributed
-            // (issue #462, the #233 fabrication-guard discipline).
+fn call_edge_records(edges: BTreeMap<(String, String), EdgeEntry>) -> CallEdges {
+    CallEdges {
+        pairs: edges.into_iter(),
+    }
+}
+
+/// The `CALLS` edges between the files of a tree, in `(caller, callee)` order.
+///
+/// Each record is built when it is taken. In a tree where many types have
+/// methods of the same names nearly every record is one of these edges, and a
+/// record is several times as large as the pair it is built from.
+#[derive(Debug, Default)]
+pub(crate) struct CallEdges {
+    pairs: btree_map::IntoIter<(String, String), EdgeEntry>,
+}
+
+impl Iterator for CallEdges {
+    type Item = GraphRecord;
+
+    fn next(&mut self) -> Option<GraphRecord> {
+        let ((source, target), (resolution, summary, spans)) = self.pairs.next()?;
+        let confidence = match resolution {
+            CallResolution::Resolved => Some("1.0".to_owned()),
+            CallResolution::Ambiguous
+            | CallResolution::Unresolved
+            | CallResolution::UnresolvedDispatch => None,
+        };
+        let record = GraphRecord::edge(EdgeLabel::Calls, source, target, confidence, summary)
+            .with_resolution(resolution);
+        // Only a provably single-target pair keeps its call-site spans; an
+        // ambiguous pair drops them even when a resolved site contributed
+        // (issue #462, the #233 fabrication-guard discipline).
+        Some(
             if resolution == CallResolution::Resolved && !spans.is_empty() {
                 record.with_call_site_spans(spans)
             } else {
                 record
-            }
-        })
+            },
+        )
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.pairs.size_hint()
+    }
+}
+
+impl ExactSizeIterator for CallEdges {}
+
+/// The cross-file call records of a tree.
+#[derive(Debug)]
+pub(crate) struct TreeCallRecords {
+    /// The edges to functions of the tree.
+    pub(crate) edges: CallEdges,
+    /// The markers of unresolved calls with their edges, then the `CONSTRUCTS`
+    /// and route records.
+    pub(crate) others: Vec<GraphRecord>,
+}
+
+impl TreeCallRecords {
+    /// Every record: the edges, then the others.
+    fn into_records(self) -> Vec<GraphRecord> {
+        self.edges.chain(self.others).collect()
+    }
 }
 
 /// Emits the unresolved-call and unresolved-dispatch `Diagnostic` marker nodes
@@ -2757,19 +2800,17 @@ pub fn cross_file_call_records_with_same_file(
     facts_by_file: &BTreeMap<String, FileFacts>,
 ) -> (Vec<GraphRecord>, SameFileCallResolutions) {
     let (records, same_file) = lazy_call_records_with_same_file(repository_id, facts_by_file);
-    (records.collect(), same_file)
+    (records.into_records(), same_file)
 }
 
 /// [`cross_file_call_records_with_same_file`] with each edge record built as
 /// the caller takes it. A tree has far more call edges than other records, so
-/// a caller that moves them into a graph never holds them twice.
+/// a caller that moves them into a graph never holds them twice, and one that
+/// writes them never holds them at all.
 pub(crate) fn lazy_call_records_with_same_file(
     repository_id: &str,
     facts_by_file: &BTreeMap<String, FileFacts>,
-) -> (
-    impl Iterator<Item = GraphRecord> + use<>,
-    SameFileCallResolutions,
-) {
+) -> (TreeCallRecords, SameFileCallResolutions) {
     // Reassign auxiliary-target helper modules (`tests/common/mod.rs`) to the
     // entry crate that `mod`-includes them, exactly as
     // [`cross_file_construct_records`] does (issue #475): a `crate::…` call in
@@ -2816,7 +2857,7 @@ fn call_records_from_maps(
     repository_id: &str,
     merged: FileCallMaps,
     facts_by_file: &BTreeMap<String, FileFacts>,
-) -> impl Iterator<Item = GraphRecord> + use<> {
+) -> TreeCallRecords {
     let FileCallMaps {
         edges,
         diagnostics,
@@ -2837,7 +2878,10 @@ fn call_records_from_maps(
     );
     records.extend(cross_file_construct_records(repository_id, facts_by_file));
     records.extend(cross_file_route_records(repository_id, facts_by_file));
-    call_edge_records(edges).chain(records)
+    TreeCallRecords {
+        edges: call_edge_records(edges),
+        others: records,
+    }
 }
 
 /// Repo-wide macro-invocation resolution (issue #148).

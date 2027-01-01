@@ -860,3 +860,28 @@ On `glam_a`, `Graph::into_jsonl_lines` is 29.2% of the instructions. Each line
 grows by doubling while it is written (`__rust_realloc`: 9.9% of the scan), and
 each writes the same producer again (8.5%). Moving the edges into the graph is
 another 12.7%.
+
+## `eg scan`: after: a call edge is built when its line is written
+
+Same harness, machine and session. `eg scan` now keeps the edges between files
+as the pairs that the resolution made (`ScanToWrite`) and builds each record
+when it writes its line. No later pass reads or changes these edges. A line
+gets an allocation of its own length, and the JSON of the producer is made once
+for all of them.
+
+| Workload | Ir after | Δ Ir | Peak before | Peak after | Δ peak | graph_sha256 |
+|---|---:|---:|---:|---:|---:|---|
+| serde_json | 2,472,286,436 | −1.49% | 76 MB | 78 MB | +2.4% | unchanged |
+| ripgrep | 6,566,595,927 | −3.65% | 180 MB | 124 MB | −31.2% | unchanged |
+| bevy_ecs | 17,126,454,180 | **−6.02%** | 550 MB | 263 MB | **−52.1%** | unchanged |
+| tokio | 23,485,998,215 | **−6.53%** | 991 MB | 423 MB | **−57.3%** | unchanged |
+| glam_a | 15,620,794,677 | **−15.89%** | 1,089 MB | 403 MB | **−63.0%** | unchanged |
+| glam_b | 21,425,634,158 | **−17.06%** | 1,857 MB | 568 MB | **−69.4%** | unchanged |
+| glam_c | 30,420,894,813 | **−17.03%** | 2,346 MB | 838 MB | **−64.3%** | unchanged |
+| glam (4,504,626 records, 3.1 GB) | | | killed at 15 GB | 3,691 MB | | no graph before |
+
+The whole glam crate with its sidecar index (the default) peaks at 6,065 MB.
+The library functions that return a `Graph` still hold every edge as a record.
+Tests: `a_scan_to_write_has_the_lines_of_the_scanned_graph` compares the lines
+with those of the library's graph, and `scan_memory_peak` holds 160,000 such
+edges to a limit that the old code went over.
