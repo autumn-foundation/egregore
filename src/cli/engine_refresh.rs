@@ -83,7 +83,8 @@ impl Formers {
         };
         // Nothing adds older commits to a history that is there. A first write
         // that stopped half way begins again.
-        let now_has = look(&Repository::from(now.clone()))?
+        let own = Repository::from(now.clone());
+        let now_has = look(&own)?
             .filter(|own| own.commits.is_some() || own.is_whole)
             .map(|own| own.commits.unwrap_or_default());
         for identity in former_identities(root, now) {
@@ -112,6 +113,20 @@ impl Formers {
                      changed, with {has} commits of its history. The identity of now has \
                      {now_has}, so {name} stays. To drop the older history, remove it with \
                      `eg forget-repo {name}`"
+                );
+                continue;
+            }
+            let mut lost = 0_usize;
+            for sha in &former.elsewhere {
+                lost += usize::from(store.get(&own.commit(sha))?.is_none());
+            }
+            if lost > 0 {
+                let name = repository.name();
+                eprintln!(
+                    "note: the store also has {name}, this repository from before its identity \
+                     changed. {lost} of its commits are not in the history of HEAD, as after an \
+                     amend or on another branch, and only {name} has them, so it stays. To drop \
+                     them, remove it with `eg forget-repo {name}`"
                 );
                 continue;
             }

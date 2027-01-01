@@ -413,6 +413,35 @@ fn a_copy_with_more_history_stays() {
     }
 }
 
+/// The new copy gets the history of `HEAD`. Code that only another commit had
+/// would go with the old copy.
+#[test]
+fn a_copy_with_commits_of_another_branch_stays() {
+    for more in [&[][..], &["--no-history"]] {
+        let work = Work::new();
+        work.save(100);
+        work.git(&["checkout", "-q", "-b", "other"]);
+        work.put("pub fn keep() {}\npub fn only() {}\n");
+        work.save(200);
+        work.refresh(more);
+        work.git(&["checkout", "-q", "main"]);
+        work.git(&["remote", "add", "origin", REMOTE]);
+        let output = work.run(&["refresh", work.path(), "--format", "json"]);
+        assert!(output.status.success(), "{output:?}");
+        let said = String::from_utf8(output.stderr).unwrap();
+        assert!(said.contains("1 of its commits are not"), "{said}");
+        assert_eq!(work.repositories().len(), 2);
+        assert_eq!(work.symbols("only").len(), 1);
+
+        // Back on that branch, the new copy gets its commit.
+        work.git(&["checkout", "-q", "other"]);
+        let done = work.refresh(&[]);
+        assert!(done["moved_from"].is_array(), "{done}");
+        assert_eq!(work.repositories(), ["acme/demo"]);
+        assert_eq!(work.symbols("only"), rows(&[("acme/demo", "live")]));
+    }
+}
+
 /// Another repository can have the first commit of this one, as two that began
 /// from one template do. Its code is not in this clone.
 #[test]

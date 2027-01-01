@@ -99,6 +99,8 @@ refresh. A store that has both copies from an earlier `eg` gets one again in the
   `eg forget-repo` removes it.
 - When the store has both, and the new one began later in the history, both stay, because nothing
   adds older commits to a history that is there. The note says how many commits each one has.
+- When the old one has commits that `HEAD` does not come from, as after an amend or on another
+  branch, it stays, because the new one gets only the history of `HEAD`. A note says how many.
 - A changed or removed remote moves nothing.
 
 ## Uncommitted edits
