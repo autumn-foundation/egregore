@@ -40,3 +40,17 @@ Read commands open a private copy, so they change nothing in the store itself.
 At the first save, old versions move to the files of the cold tier
 ([store.md](../schema/store.md#old-versions-are-on-disk)). A copy of a store needs the whole
 directory.
+
+## A smaller log
+
+A store that this version makes has a smaller log, so each query copies less
+([store.md](../schema/store.md#the-log)). An older store works as before and keeps its log. To get
+the small one, make a new store:
+
+```powershell
+eg export --data-dir .egregore --out old.graph.jsonl
+eg init . --data-dir .egregore-new
+```
+
+Then bring the reports over with steps 2 and 3 of
+[A store of an older layout](#a-store-of-an-older-layout).

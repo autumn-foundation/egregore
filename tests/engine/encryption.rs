@@ -4,7 +4,9 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use aletheia_egregore::encrypted_store::EncryptedStoreError;
-use aletheia_egregore::engine::store::{Store, StoreError};
+use aletheia_egregore::engine::store::{
+    Batch, NodeLabel, NodeRef, Properties, Store, StoreError, ValidTime, Value as Stored,
+};
 use serde_json::Value;
 
 const SECRET: &str = "a_name_that_no_file_shows";
@@ -108,6 +110,38 @@ fn an_encrypted_store_answers_about_the_past_and_shows_none_of_it() {
     assert!(!holds(&store, SECRET));
     assert!(!holds(&store, "It was not here before"));
     assert!(fixture.finds("store").status.success());
+}
+
+/// The store deletes the old files of its log, and opens with every version.
+#[test]
+fn an_encrypted_store_keeps_a_small_log() {
+    let fixture = Fixture::new();
+    assert!(fixture.encrypted("store").status.success());
+    let dir = fixture.at("store");
+    let node = NodeRef::new(NodeLabel::Symbol, "repo:a");
+    let store = Store::open(&dir).unwrap();
+    for turn in 0..24 {
+        let mut batch = Batch::new(ValidTime::from_seconds(1_700_000_000 + turn));
+        let doc = format!("{turn:08}").repeat(128 * 1024);
+        let properties = Properties::from([
+            ("name", Stored::from("a")),
+            ("short_name", Stored::from("a")),
+            ("path", Stored::from("repo/lib.rs")),
+            ("doc", Stored::from(doc.as_str())),
+        ]);
+        batch.put(node.clone(), properties).unwrap();
+        store.apply(&batch).unwrap();
+        store.save().unwrap();
+    }
+    drop(store);
+    let store = Store::open(&dir).unwrap();
+    assert_eq!(store.history(&node).unwrap().len(), 24);
+    drop(store);
+    let log: u64 = std::fs::read_dir(dir.join("wal"))
+        .unwrap()
+        .map(|file| file.unwrap().metadata().unwrap().len())
+        .sum();
+    assert!(log < 16 << 20, "{log}");
 }
 
 #[test]
