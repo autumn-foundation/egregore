@@ -452,11 +452,11 @@ fn each_function_names_the_tests_that_reach_it() {
 
 #[test]
 fn tests_are_listed_by_distance_then_place_and_five_are_shown() {
-    let mut source = "pub fn f(a: u8) -> bool { a == 1 }\n#[cfg(test)]\nmod t {\n".to_owned();
-    for name in ["g", "c", "a", "f", "b", "e", "d"] {
-        source += &format!("    #[test]\n    fn {name}() {{ super::f(1); }}\n");
-    }
-    source += "}\n";
+    let tests: String = ["g", "c", "a", "f", "b", "e", "d"]
+        .map(|name| format!("    #[test]\n    fn {name}() {{ super::f(1); }}\n"))
+        .concat();
+    let source =
+        format!("pub fn f(a: u8) -> bool {{ a == 1 }}\n#[cfg(test)]\nmod t {{\n{tests}}}\n");
     let fixture = Fixture::new(&[("src/lib.rs", source.as_str())]);
     let plan = fixture.plan(&["--under", "src"]);
     let tests = &plan["functions"][0]["tests"];
@@ -577,11 +577,14 @@ fn only_what_the_change_touches_and_the_scope_admits_is_counted() {
         "pub fn f(v: Vec<u8>, w: Vec<u8>) -> bool {\n    drop(v);\n    w.len()\n        < 2\n}\n";
     let fixture = Fixture::new(&[
         ("src/lib.rs", source),
+        ("old.py", "print(1)\nprint(2)\n"),
         ("egregore.toml", "[scan]\nexclude = [\"gen/**\"]\n"),
     ]);
     fixture.write("src/lib.rs", &source.replace("< 2", "< 3"));
     fixture.write("gen/a.rs", "pub fn g(a: u8) -> bool { a == 1 }\n");
     fixture.write("gen/b.py", "print(1)\n");
+    // A change that only removes lines leaves nothing to break.
+    fixture.write("old.py", "print(1)\n");
     let plan = fixture.plan(&[]);
     assert_eq!(plan["total"], 0);
     assert_eq!(

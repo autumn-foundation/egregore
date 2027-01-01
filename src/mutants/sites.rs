@@ -334,8 +334,7 @@ fn children(node: Node<'_>) -> Vec<Node<'_>> {
 /// Nodes with nothing inside that can be broken: tokens of a macro, types,
 /// attributes, and a function that did not parse as a whole.
 fn is_opaque(node: Node<'_>) -> bool {
-    node.is_error()
-        || (node.kind() == "function_item" && node.has_error())
+    (node.kind() == "function_item" && node.has_error())
         || matches!(
             node.kind(),
             "attribute_item"

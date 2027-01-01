@@ -63,6 +63,22 @@ git apply -R /tmp/mutants.patch
 If a mutant does not compile, rustc points at its `eg_mutant!("NUMBER")`. Make the
 patch again with `--skip NUMBER`. The other mutants keep their numbers.
 
+### Example
+
+```rust
+pub fn free_shipping(total: u32, member: bool, code: bool) -> bool {
+    if total < 50 {
+        return false;
+    }
+    member || code
+}
+```
+
+One test checks that a member ships for free with 80 and not with 20. It runs every
+line. Of the five mutants the loop reports two: `<` as `<=` in the second line (`no
+test noticed`, nobody tries 50), and `code` without a say (`no test came to it`,
+nobody tries a code).
+
 ## The mutants
 
 | `kind` | The break | Where |

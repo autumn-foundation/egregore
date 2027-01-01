@@ -98,6 +98,8 @@ These hold across every surface; the per-command docs say how each lane honors t
 
 Before you open a pull request, run `cargo run --release -- risk .` for uncommitted work or `cargo run --release -- risk . --range trunk..HEAD` for a branch. It ranks the size of the change against past changes, names the rules in `egregore.toml` that it matched, and lists tests to run. See `docs/cli/risk.md`.
 
+To see what the tests of your change do not check, use `eg mutants`: it writes a patch with small breaks of the lines you added, and one build tries them all. `docs/cli/mutants.md` has the loop.
+
 ## Orient with eg first
 
 Use Egregore on itself before grepping (dogfooding, follow-up to #532). One command builds the release `eg`, scans this repository (about 30 s; `egregore.toml` keeps `tests/fixtures/` and `corpus/` out) and prints a two-level map with the most-referenced symbols:
