@@ -84,7 +84,9 @@ and no `at file:line` (issue #839). The name is matched as a whole:
   next to `src/lib.rs` and `src/main.rs` can be in both, so it matches the names
   of both. A file that `#[path]` puts elsewhere is not found.
 - The frames of a renamed target are `unresolved` in a graph or a store from
-  before issue #872. Scan again, or run `eg refresh`. They are too when a package
+  before issue #872. Scan the graph again. A store is right after the next
+  `eg refresh` that finds a change; one that finds none writes nothing. They are
+  `unresolved` too when a package
   of edition 2015 leaves out the `path` of its `[[bin]]`.
 - A crate is not checked for a symbol without a package, as in a graph from
   before issue #117.
