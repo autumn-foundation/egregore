@@ -356,6 +356,19 @@ impl<'s> View<'s> {
         Ok(false)
     }
 
+    /// A file or a dependency as the commit of `HEAD` has it. `None` when it is
+    /// not there, or the store does not have the commit.
+    pub fn in_head(&self, entry: &Entry) -> Result<Option<Entry>, ToolError> {
+        let Some(repo) = self.owner(entry)? else {
+            return Ok(None);
+        };
+        let Some(committed) = self.head_time(repo)? else {
+            return Ok(None);
+        };
+        let then = self.store.entry_at(&entry.node(), committed, None)?;
+        Ok(then.filter(|then| then.live))
+    }
+
     /// Whether a file or a dependency says something else than at a commit.
     fn differs(&self, entry: &Entry, committed: ValidTime) -> Result<bool, ToolError> {
         if entry.since <= committed {

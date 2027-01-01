@@ -454,6 +454,24 @@ fn code_that_nobody_committed_names_no_commit() {
     let file = &code["containing_context"][0];
     assert_eq!(file["edge_git_commit"], json!(head), "{near}");
 
+    // The files of the commit are as the commit has them.
+    let export = tempfile::tempdir().unwrap();
+    let file = export.path().join("all.jsonl");
+    let done = work.run(&["export", "--out", file.to_str().unwrap()]);
+    assert!(done.status.success(), "{done:?}");
+    let lines = |path: &str| -> Vec<Value> {
+        let said = std::fs::read_to_string(&file).unwrap();
+        let records = said
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap());
+        let own = records.filter(|r| r["kind"] == "File" && r["repo_relative_path"] == path);
+        let committed = own.filter(|r| r["temporal"]["git_commit"] == head.as_str());
+        committed.map(|r| r["span"]["end_line"].clone()).collect()
+    };
+    assert_eq!(lines("one.rs"), [json!(1)]);
+    assert_eq!(lines("src/far.rs"), [json!(1)]);
+    assert!(lines("src/new.rs").is_empty());
+
     // The records of each kind agree, and the tools say the same.
     let store = Store::open(work.store.path()).unwrap();
     let records = read(&store, &[Selector::Whole]).unwrap();

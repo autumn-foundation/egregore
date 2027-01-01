@@ -73,7 +73,9 @@ pub fn changes(
     trees: &Trees,
     window: Window<'_>,
 ) -> Result<Vec<GraphRecord>, ToolError> {
-    history::changes(&Code::new(store)?, trees, window)
+    let code = Code::new(store)?;
+    let records = history::changes(&code, trees, window)?;
+    code.without_edits(records)
 }
 
 /// The commits that an answer is about, each with the record ID of its

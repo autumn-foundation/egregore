@@ -66,6 +66,8 @@ code of the commit, also after a refresh of a tree with edits. The code of now s
 - The other files of the tree keep the commit of `HEAD`. A file whose edit was taken back does
   too.
 - A dependency is compared on its own, because the store has no hash of a manifest.
+- `eg export` and `ownership` have the files of `HEAD` as the commit has them, and no file that
+  is not in it.
 - A link (`edge_git_commit`) names the commit when the code at both of its ends does.
 - Lanes about the code of now keep a row without a commit: it is what the working tree has.
 - Git can change the ends of lines at a checkout (`core.autocrlf`). Then the bytes of each file

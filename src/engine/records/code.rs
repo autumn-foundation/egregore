@@ -144,6 +144,41 @@ impl<'s> Code<'s> {
         Ok(code)
     }
 
+    /// `records`, with each file that is stamped with the commit of `HEAD` as
+    /// that commit has it. An edit can have changed the file since, or made it.
+    pub fn without_edits(&self, records: Vec<GraphRecord>) -> Outcome<Vec<GraphRecord>> {
+        let mut edited = HashMap::new();
+        for file in self.live(questions::every(NodeLabel::File), &[])? {
+            if !self.view.is_edited(&file)? {
+                continue;
+            }
+            let head = self.view.owner(&file)?.and_then(|r| r.stored.text("head"));
+            let then = match self.view.in_head(&file)? {
+                Some(then) => Some(self.record(&then, self.view.span(&then)?)?),
+                None => None,
+            };
+            let head = head.unwrap_or_default().to_owned();
+            edited.insert(self.id(&file)?, (head, then));
+        }
+        let committed = |record: GraphRecord| {
+            let GraphRecord::Node {
+                id,
+                temporal: Some(temporal),
+                ..
+            } = &record
+            else {
+                return Some(record);
+            };
+            match edited.get(id.as_str()) {
+                Some((head, then)) if temporal.git_commit == *head => {
+                    Some(then.clone()?.with_temporal(temporal.clone()))
+                }
+                _ => Some(record),
+            }
+        };
+        Ok(records.into_iter().filter_map(committed).collect())
+    }
+
     /// Whether the store has the commit of the code of some repository.
     pub fn has_stamps(&self) -> bool {
         !self.stamps.is_empty()
