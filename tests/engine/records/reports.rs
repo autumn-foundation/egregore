@@ -312,6 +312,10 @@ fn questions(made: &Made, open: &str) -> Vec<Vec<String>> {
         "context open",
         "failures open",
         "belief-timeline open",
+        // No report names this code, and the lanes still have to find it.
+        "belief-timeline spare/lib.rs",
+        "conflicts spare/lib.rs",
+        "blind-spots",
         "blast-radius open",
         "locate src/lib.rs:4",
     ]
@@ -468,6 +472,9 @@ fn a_lane_about_reports_answers_from_the_store_as_from_a_file() {
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(root.path().join("src")).unwrap();
     std::fs::write(root.path().join("src/lib.rs"), CODE).unwrap();
+    let spare = "pub fn spare() {}\n";
+    std::fs::create_dir_all(root.path().join("spare")).unwrap();
+    std::fs::write(root.path().join("spare/lib.rs"), spare).unwrap();
     let mut pair = Pair::of(&[(root.path(), "demo")]);
     let mut made = Made {
         dir: tempfile::tempdir().unwrap(),
