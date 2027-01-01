@@ -98,6 +98,11 @@ pub fn index_path_for(graph: &Path) -> PathBuf {
 pub enum Selector {
     /// Every record (cold scan).
     Whole,
+    /// Every node, and the edges that say where a node is: `CONTAINS`,
+    /// `DEFINES` and `IMPORTS`. It is for a lane whose answer does not depend
+    /// on who calls or uses what. A graph file is read whole for it: the
+    /// sidecar index has no shorter way to every node.
+    Nodes,
     /// One record id's neighbourhood closure.
     ById(String),
     /// Every node named `name`, each expanded like [`Selector::ById`].
@@ -1232,7 +1237,8 @@ impl LazyGraphIndex {
     /// Hydrates the closure for a selector by decoding each line it needs
     /// once, reproducing the records the cold path would produce.
     ///
-    /// Returns `None` for [`Selector::Whole`] (the caller cold-scans).
+    /// Returns `None` for [`Selector::Whole`] and [`Selector::Nodes`] (the
+    /// caller cold-scans).
     ///
     /// # Errors
     ///
@@ -1243,7 +1249,8 @@ impl LazyGraphIndex {
     }
 
     /// Hydrates the union of several selectors' closures, each record once, in
-    /// file order. Returns `None` when any selector is [`Selector::Whole`].
+    /// file order. Returns `None` when any selector is [`Selector::Whole`] or
+    /// [`Selector::Nodes`].
     ///
     /// # Errors
     ///
@@ -1292,7 +1299,7 @@ pub(crate) fn closure_offsets_in<V: IndexView>(view: &V, selector: &Selector) ->
         climbed: BTreeSet::new(),
     };
     match selector {
-        Selector::Whole => return None,
+        Selector::Whole | Selector::Nodes => return None,
         Selector::ById(id) => walk.expand_by_id(id),
         Selector::ByName(name) => {
             for id in walk.ids_at(Table::Name, name) {

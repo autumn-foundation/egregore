@@ -28,6 +28,9 @@ use crate::query::Held;
 pub(super) enum EngineRead {
     /// Every record: the answer is about the whole code.
     Whole,
+    /// Every record but the edges that say who calls or uses what
+    /// ([`Selector::Nodes`]): the answer lists nodes.
+    Nodes,
     /// These records.
     Only(Vec<Selector>),
     /// The commits, and the files that each one changed.
@@ -256,9 +259,26 @@ fn plan_now(subcommand: &QuerySubcommand) -> Option<EngineRead> {
             Ok((path, _)) => EngineRead::Only(vec![Selector::ByPath(path.to_owned())]),
             Err(_) => return None,
         },
-        Q::Symbol { .. }
-        | Q::Symbols { .. }
+        // A row is about a node, and none of these looks at who calls or uses it.
+        // `who-imports --repo` is one: the owner of an import is found from its
+        // file up, which a kind alone does not give.
+        Q::Symbols { .. }
         | Q::WhoImports { .. }
+        | Q::PublicApi { .. }
+        | Q::Undocumented { .. }
+        | Q::Complexity { .. }
+        | Q::Diagnostics { .. }
+        | Q::RiskMarkers { .. }
+        | Q::Suppressions { .. }
+        | Q::UnsafeSites { .. }
+        | Q::UnwrapExpect { .. }
+        | Q::DebtMarkers { .. }
+        | Q::ManifestDeps { .. }
+        | Q::Clones { .. }
+        | Q::NearClones { .. }
+        | Q::RenameSlips { .. }
+        | Q::StaleMentions { .. } => EngineRead::Nodes,
+        Q::Symbol { .. }
         | Q::Implementors { .. }
         | Q::Uses { .. }
         | Q::Path { .. }
@@ -268,16 +288,9 @@ fn plan_now(subcommand: &QuerySubcommand) -> Option<EngineRead> {
         | Q::LoadBearing { .. }
         | Q::Stability { .. }
         | Q::Orient { .. }
-        | Q::PublicApi { .. }
-        | Q::Undocumented { .. }
         | Q::Unreferenced { .. }
         | Q::DeadCode { .. }
         | Q::DeprecatedSymbols { .. }
-        | Q::Complexity { .. }
-        | Q::Diagnostics { .. }
-        | Q::RiskMarkers { .. }
-        | Q::Suppressions { .. }
-        | Q::UnsafeSites { .. }
         | Q::UnsafeReach { .. }
         | Q::PanicReach { .. }
         | Q::Effects { .. }
@@ -289,15 +302,8 @@ fn plan_now(subcommand: &QuerySubcommand) -> Option<EngineRead> {
         | Q::TestHazards { .. }
         | Q::HashOrder { .. }
         | Q::CallHabits { .. }
-        | Q::UnwrapExpect { .. }
-        | Q::DebtMarkers { .. }
-        | Q::ManifestDeps { .. }
         | Q::Advisories { .. }
-        | Q::AdvisoryPaths { .. }
-        | Q::Clones { .. }
-        | Q::NearClones { .. }
-        | Q::RenameSlips { .. }
-        | Q::StaleMentions { .. } => EngineRead::Whole,
+        | Q::AdvisoryPaths { .. } => EngineRead::Whole,
         _ => return None,
     };
     Some(read)
@@ -543,6 +549,7 @@ impl EngineRead {
     ) -> Result<Vec<GraphRecord>> {
         let whole = || get(&[Selector::Whole]);
         match self {
+            Self::Nodes => get(&[Selector::Nodes]),
             // The others have no code of one moment.
             Self::Whole | Self::Produced | Self::Changes(_) | Self::Past(_) | Self::Reports(_) => {
                 whole()
