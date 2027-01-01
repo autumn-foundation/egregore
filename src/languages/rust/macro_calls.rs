@@ -580,6 +580,10 @@ impl RustExtractor<'_, '_> {
             end_column: last.end_column,
             ..first
         };
+        if tokens.before(arguments).starts_with('>') {
+            let call = (body.caller_id.to_owned(), tokens.text(name).to_owned());
+            self.typed_calls.insert(call);
+        }
         if let Some(fact) = callee.into_fact(body.caller_id, body.caller_name, call_span) {
             self.record_call_site(fact, receiver_scope);
         }

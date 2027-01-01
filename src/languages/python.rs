@@ -348,6 +348,8 @@ impl<'graph, 'source> PythonExtractor<'graph, 'source> {
             self.graph,
             &self.definitions,
             &self.symbol_bodies,
+            // Python has no type arguments at a call.
+            &BTreeSet::new(),
             &BTreeSet::new(),
             &BTreeMap::new(),
         );
