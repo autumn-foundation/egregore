@@ -141,18 +141,25 @@ struct Names {
     nodes: Vec<(NodeRef, NodeRef)>,
 }
 
-/// The name that a tool gives a node in a link: its key, twice
-/// (`engine::tools::records::record_id`).
-fn tool_id(id: &str) -> String {
+/// The names that a link of a tool can have for a node: its key twice
+/// (`engine::tools::records::record_id`), and its label with its key
+/// (`extract::reports::find`).
+fn tool_ids(id: &str, node: &NodeRef) -> [String; 2] {
     let domain = id.split(':').next().unwrap_or_default();
-    let key = key::of_record(id);
-    format!("{domain}:v1:{key}{key}")
+    let NodeRef { label, key } = node;
+    [
+        format!("{domain}:v1:{key}{key}"),
+        format!("{}:{key}", label.name()),
+    ]
 }
 
 impl Names {
-    fn add(&mut self, old: String, new: String) {
-        self.ids.insert(tool_id(&old), tool_id(&new));
+    /// A node, with its record ID. The key of a commit does not come from it.
+    fn add(&mut self, (old, from): (String, NodeRef), (new, to): (String, NodeRef)) {
+        let tools = tool_ids(&old, &from).into_iter().zip(tool_ids(&new, &to));
+        self.ids.extend(tools);
         self.ids.insert(old, new);
+        self.nodes.push((from, to));
     }
 
     /// The code and the commits that the store has under both names.
@@ -185,8 +192,7 @@ impl Names {
         for (label, old, new) in pairs {
             let (from, to) = (key::node(label, &old), key::node(label, &new));
             if store.get(&to)?.is_some() {
-                names.nodes.push((from, to));
-                names.add(old, new);
+                names.add((old, from), (new, to));
             }
         }
         let own = Value::from(from.node().key);
@@ -196,9 +202,13 @@ impl Names {
             let Some(Value::Text(sha)) = sha else {
                 continue;
             };
-            if store.get(&to.commit(&sha))?.is_some() {
-                let id = |of: &Repository| stable_id(&["node", "commit", of.record_id(), &sha]);
-                names.add(id(from), id(to));
+            let both = |of: &Repository| {
+                let id = stable_id(&["node", "commit", of.record_id(), &sha]);
+                (id, of.commit(&sha))
+            };
+            let new = both(to);
+            if store.get(&new.1)?.is_some() {
+                names.add(both(from), new);
             }
         }
         Ok(names)
@@ -289,9 +299,13 @@ impl Names {
                     LogPayload::SpanSignature(_) => Some(NodeLabel::SpanSignature),
                     _ => None,
                 };
-                let node = |id: &str| label.map(|label| key::node(label, id));
-                self.nodes.extend(node(old).zip(node(&new)));
-                self.add(old.to_owned(), new);
+                let old = old.to_owned();
+                if let Some(label) = label {
+                    let (from, to) = (key::node(label, &old), key::node(label, &new));
+                    self.add((old, from), (new, to));
+                } else {
+                    self.ids.insert(old, new);
+                }
             }
         }
     }

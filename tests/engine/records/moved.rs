@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use aletheia_egregore::engine::extract::{Extractor, Repository};
-use aletheia_egregore::engine::store::{Store, ValidTime};
+use aletheia_egregore::engine::store::{EdgeLabel, EdgeRef, NodeLabel, NodeRef, Store, ValidTime};
 use serde_json::{Value, json};
 
 use super::lanes::commit_as;
@@ -102,6 +102,10 @@ impl Work {
     /// What an agent says about the symbol `name`.
     #[track_caller]
     fn claim(&self, name: &str) {
+        self.claim_about(name, &self.id(name));
+    }
+
+    fn claim_about(&self, name: &str, id: &str) {
         let out = self.store.path().with_extension("jsonl");
         let file = out.to_str().unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_eg"))
@@ -110,7 +114,7 @@ impl Work {
             .args(["--observed-at", "2026-12-31T00:00:00Z"])
             .args(["--source-handle", name, "--confidence", "0.9"])
             .args(["--text", &format!("{name} is slow")])
-            .args(["--evidence-target", &self.id(name)])
+            .args(["--evidence-target", id])
             .args(["--evidence-domain", "codegraph", "--out", file])
             .output()
             .unwrap();
@@ -331,6 +335,82 @@ fn the_history_moves_as_far_back_as_it_was() {
     work.refresh(&["--no-history"]);
     assert_eq!(work.repositories(), ["acme/demo"]);
     assert_eq!(work.exported("Commit").len(), 3);
+}
+
+/// A claim can name a commit by its record ID, or by its label and the key of
+/// its node. Only the second one makes a link.
+#[test]
+fn a_claim_about_a_commit_comes_with_it() {
+    let work = Work::new();
+    work.save(100);
+    work.refresh(&[]);
+    let commit = || {
+        let found = work.exported("Commit");
+        assert_eq!(found.len(), 1, "{found:?}");
+        found[0]["id"].as_str().unwrap().to_owned()
+    };
+    let sha = Command::new("git")
+        .args(["-C", work.path(), "rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    let sha = String::from_utf8(sha.stdout).unwrap();
+    let node = || Repository::of(work.root.path(), None).commit(sha.trim());
+    let in_tool = |node: &NodeRef| format!("Commit:{}", node.key);
+    let (old, old_node) = (commit(), node());
+    work.claim_about("one", &old);
+    work.claim_about("two", &in_tool(&old_node));
+    let linked = |to: &NodeRef| {
+        let claims = work.exported("Observation");
+        assert_eq!(claims.len(), 2);
+        let store = Store::open(work.store.path()).unwrap();
+        let is_linked = |claim: &&Value| {
+            let hash = claim["id"].as_str().unwrap().rsplit(':').next().unwrap();
+            let claim = NodeRef::new(NodeLabel::Observation, &hash[..32]);
+            let link = EdgeRef::new(claim, EdgeLabel::About, to.clone());
+            store.edge(&link).unwrap().is_some()
+        };
+        claims.iter().filter(is_linked).count()
+    };
+    assert_eq!(linked(&old_node), 1);
+
+    work.git(&["remote", "add", "origin", REMOTE]);
+    work.refresh(&[]);
+    let (new, new_node) = (commit(), node());
+    assert_ne!(old, new);
+    assert_eq!((linked(&old_node), linked(&new_node)), (0, 1));
+    let claims = work.exported("Observation");
+    for (text, id) in [("one is slow", new), ("two is slow", in_tool(&new_node))] {
+        let claim = claims.iter().find(|claim| claim["text"] == text).unwrap();
+        assert_eq!(claim["evidence_links"][0]["target_record_id"], *id);
+    }
+}
+
+/// Nothing can add older commits to the new copy, so the old one is the only one
+/// that has them.
+#[test]
+fn a_copy_with_more_history_stays() {
+    let work = Work::new();
+    work.save(100);
+    work.put("pub fn keep() {}\n");
+    work.save(200);
+    work.refresh(&[]);
+    work.git(&["remote", "add", "origin", REMOTE]);
+    for commits in [Some(1), None] {
+        let store = Store::open(work.store.path()).unwrap();
+        let now = Repository::of(work.root.path(), None);
+        Extractor::new(&store, now)
+            .replay(work.root.path(), commits, |_| true)
+            .unwrap();
+        store.save().unwrap();
+        drop(store);
+        let output = work.run(&["refresh", work.path(), "--format", "json"]);
+        assert!(output.status.success(), "{output:?}");
+        let said = String::from_utf8(output.stderr).unwrap();
+        assert!(said.contains("with 2 commits of its history"), "{said}");
+        assert_eq!(work.repositories().len(), 2);
+        let gone = work.symbols("gone");
+        assert!(gone[0].0.starts_with("commit-"), "{gone:?}");
+    }
 }
 
 /// Another repository can have the first commit of this one, as two that began

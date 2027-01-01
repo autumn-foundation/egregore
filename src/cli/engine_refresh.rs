@@ -77,15 +77,22 @@ struct Formers(Vec<(Repository, Former)>);
 impl Formers {
     fn find(store: &Store, root: &Path, now: &RepositoryIdentity) -> Result<Self> {
         let mut found = Vec::new();
+        let look = |repository: &Repository| {
+            former(store, repository, root)
+                .context("failed to look for an earlier identity of the repository")
+        };
+        // Nothing adds older commits to a history that is there. A first write
+        // that stopped half way begins again.
+        let now_has = look(&Repository::from(now.clone()))?
+            .filter(|own| own.commits.is_some() || own.is_whole)
+            .map(|own| own.commits.unwrap_or_default());
         for identity in former_identities(root, now) {
             // A clone whose remotes are all local paths has the first commit of
             // the repository that it came from, and that one can still be in use.
             let is_shared = now.payload.identity_source == IdentitySource::LocalPath
                 && identity.payload.identity_source == IdentitySource::LocalRootCommit;
             let repository = Repository::from(identity);
-            let Some(former) = former(store, &repository, root)
-                .context("failed to look for an earlier identity of the repository")?
-            else {
+            let Some(former) = look(&repository)? else {
                 continue;
             };
             if is_shared || !former.is_here {
@@ -93,6 +100,17 @@ impl Formers {
                 eprintln!(
                     "note: the store also has {name}, which can be this repository from before \
                      its identity changed. When no other checkout uses it, remove it with \
+                     `eg forget-repo {name}`"
+                );
+                continue;
+            }
+            let has = former.commits.unwrap_or_default();
+            if let Some(now_has) = now_has.filter(|now_has| *now_has < has) {
+                let name = repository.name();
+                eprintln!(
+                    "note: the store also has {name}, this repository from before its identity \
+                     changed, with {has} commits of its history. The identity of now has \
+                     {now_has}, so {name} stays. To drop the older history, remove it with \
                      `eg forget-repo {name}`"
                 );
                 continue;

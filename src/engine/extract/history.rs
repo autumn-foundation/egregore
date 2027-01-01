@@ -56,7 +56,7 @@ impl Repository {
     }
 }
 
-/// What a store has of a repository under an identity that it had before.
+/// What a store has of a repository under one of its identities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Former {
     /// Whether the commit of its code is in the clone. When not, the code is
@@ -67,6 +67,8 @@ pub struct Former {
     pub commits: Option<usize>,
     /// Whether its code is that of a commit.
     pub has_head: bool,
+    /// Whether its last write came to its end.
+    pub is_whole: bool,
 }
 
 /// Looks for `repository` in the store, next to the clone in `root`. `None` when
@@ -88,12 +90,14 @@ pub fn former(
             is_here: true,
             commits: None,
             has_head: false,
+            is_whole: last.whole,
         }));
     };
     let mut former = Former {
         is_here: git::has(root, &head),
         commits: None,
         has_head: true,
+        is_whole: last.whole,
     };
     if former.is_here {
         let line = git::commits(root, None)?;

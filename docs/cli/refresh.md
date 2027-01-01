@@ -97,6 +97,8 @@ refresh. A store that has both copies from an earlier `eg` gets one again in the
 - When the store has the earlier identity and its commit is not in this clone, it can be another
   repository with the same first commit. Then nothing moves, and a note on stderr names it.
   `eg forget-repo` removes it.
+- When the store has both, and the new one began later in the history, both stay, because nothing
+  adds older commits to a history that is there. The note says how many commits each one has.
 - A changed or removed remote moves nothing.
 
 ## Uncommitted edits
