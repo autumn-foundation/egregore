@@ -84,6 +84,8 @@ graph. An edge that the file has already is not made twice.
   `conflicting_evidence_links`.
 - A link that names only a path, a span and a commit gets no edge. The lanes that read it find
   its target later.
+- A link can name its target as the MCP tools do, such as `Symbol:<key>`: see
+  [the IDs of the tools](../schema/lanes.md#the-ids-of-the-tools).
 
 ## Sidecar index auto-build (issue #447)
 

@@ -28,7 +28,8 @@ not read the index that it names.
 
 - A record ID is `<Label>:<key>`, such as `Symbol:1ff6e52c...`. The old form
   `codegraph:v12:<hash>` still finds code, because the key is the start of the
-  hash.
+  hash. The commands of `eg` take the new form too: see
+  [the IDs of the tools](lanes.md#the-ids-of-the-tools).
 - A module is a `Symbol` with `symbol_kind: "module"`. A name finds a module only
   when no other symbol has the name.
 - `CONTAINS` takes the place of `DEFINES`.

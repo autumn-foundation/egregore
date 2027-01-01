@@ -4,9 +4,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, SecondsFormat};
 
+use crate::engine::extract::find;
 use crate::engine::store::pack::{PackError, unpack_records, unpack_spans};
 use crate::engine::store::read::Entry;
-use crate::engine::store::{NodeLabel, Store, ValidTime};
+use crate::engine::store::{NodeLabel, NodeRef, Store, ValidTime};
 use crate::engine::tools::{ToolError, questions};
 use crate::feed_formats::span_bucket_records;
 use crate::forget::retraction_tombstone_id;
@@ -124,14 +125,16 @@ pub fn reports(store: &Store) -> Result<Reports, ToolError> {
 ///
 /// A claim that a tool wrote names its target by the key of the node, twice
 /// (`engine::tools::records::record_id`). No record has that ID, and the lanes
-/// compare whole IDs. A target that the store does not have keeps its name, so
-/// an audit still finds it.
+/// compare whole IDs. A claim of `eg write` can name its target as the tools
+/// show it, `<Label>:<key>`. A target that the store does not have keeps its
+/// name, so an audit still finds it.
 fn name_targets(store: &Store, records: &mut [GraphRecord]) -> Result<(), ToolError> {
     let targets = |record: &GraphRecord| match record {
         GraphRecord::Node { evidence_links, .. } => {
             let links = evidence_links.iter().flatten();
             let ids = links.filter_map(|link| link.target_record_id.clone());
-            ids.filter(|id| tool_key(id).is_some()).collect()
+            ids.filter(|id| tool_key(id).is_some() || NodeRef::from_tool(id).is_some())
+                .collect()
         }
         _ => Vec::new(),
     };
@@ -152,7 +155,16 @@ fn name_targets(store: &Store, records: &mut [GraphRecord]) -> Result<(), ToolEr
             Some(report) => {
                 reports.insert(report);
             }
-            None => {}
+            None => {
+                if let Some(node) = NodeRef::from_tool(id)
+                    && let Some(name) = code.id_of_node(&node)?
+                    // An export that comes back must link to the node again. The
+                    // record ID of a commit does not lead to its node.
+                    && find(store, &name)? == Some(node)
+                {
+                    names.insert(id.clone(), name);
+                }
+            }
         }
     }
     for record in &*records {

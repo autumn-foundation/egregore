@@ -314,11 +314,7 @@ fn was_so(
 ///
 /// When the store cannot be read.
 pub fn find(store: &Store, id: &str) -> Result<Option<NodeRef>, ExtractError> {
-    let named = id
-        .split_once(':')
-        .and_then(|(label, key)| Some((NodeLabel::from_name(label)?, key)));
-    if let Some((label, key)) = named {
-        let node = NodeRef::new(label, key);
+    if let Some(node) = NodeRef::from_tool(id) {
         return Ok(store.get(&node)?.is_some().then_some(node));
     }
     let code = [NodeLabel::Symbol, NodeLabel::File, NodeLabel::Repo];
