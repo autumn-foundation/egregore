@@ -4545,7 +4545,8 @@ impl<'facts> DefinitionIndex<'facts> {
         index
     }
 
-    /// Notes each trait implemented for a type alias on the type behind it too:
+    /// Notes each trait implemented for a type alias that holds no reference on
+    /// the type behind it too:
     /// `impl Show for Plain {}` with `type Plain = Buffer;` is an impl for
     /// `Buffer`, and a receiver behind an alias is looked up as `Buffer`.
     fn implement_behind_aliases(&mut self, implemented: Vec<(&ImplTargetFact, String)>) {
@@ -4981,7 +4982,20 @@ impl<'facts> DefinitionIndex<'facts> {
                 // type, or of any type when that is not in the graph (#885).
                 match self.aliased_receiver(call, caller_crate_root) {
                     Some(AliasedReceiver::Type { owner, .. }) => {
-                        return self.methods_of_type(&owner, methods, simple_name);
+                        let found = self.methods_of_type(&owner, methods.clone(), simple_name);
+                        let Some(alias) = call.receiver_type_name().filter(|_| found.is_empty())
+                        else {
+                            return found;
+                        };
+                        // `impl Show for Held {}` with `type Held<'a> = &'a Buffer;`
+                        // is no impl for `Buffer`, and is noted under `Held`.
+                        let defaults = methods.into_iter().filter(|it| it.is_trait_method);
+                        return self.narrow_methods_to_owner(
+                            qualified_leaf(alias),
+                            defaults.collect(),
+                            simple_name,
+                            caller_crate_root,
+                        );
                     }
                     Some(AliasedReceiver::Undecided) => return methods,
                     None => {}

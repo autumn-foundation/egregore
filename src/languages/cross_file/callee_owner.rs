@@ -446,7 +446,8 @@ impl<'facts> DefinitionIndex<'facts> {
     }
 
     /// The simple name of the type that `alias` stands for, when it is one type
-    /// of the alias's own crate and the only one of its name there.
+    /// of the alias's own crate, held by value, and the only one of its name
+    /// there.
     pub(super) fn type_behind_alias(&self, alias: &super::ImplTargetFact) -> Option<String> {
         let written = TypeIdentity::Local {
             crate_root: alias.crate_root.clone(),
@@ -460,8 +461,8 @@ impl<'facts> DefinitionIndex<'facts> {
                     qualified_name,
                     ..
                 },
-            ..
-        } = self.follow_alias(written, None)
+            held: Some(SelfForm::Value),
+        } = self.follow_alias(written, Some(SelfForm::Value))
         else {
             return None;
         };

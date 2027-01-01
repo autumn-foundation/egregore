@@ -2389,6 +2389,19 @@ fn trait_default_implemented_for_an_alias_is_found() {
     }
 }
 
+/// `impl B for Held` with `type Held<'a> = &'a Buffer;` is an impl for the
+/// reference, so it is no second candidate on a `Buffer`.
+#[test]
+fn trait_implemented_for_a_reference_alias_is_not_the_pointees() {
+    let scan = scan(&[(
+        "src/lib.rs",
+        "pub trait A {\n    fn go(&self) {}\n}\npub mod b {\n    pub trait B {\n        fn go(&self) {}\n        fn only(&self) {}\n    }\n}\npub struct Buffer;\npub type Held<'a> = &'a Buffer;\nimpl A for Buffer {}\nimpl b::B for Held<'_> {}\npub fn value(x: Buffer) {\n    x.go();\n}\npub fn held(x: Held) {\n    use b::B;\n    x.only();\n}\n",
+    )]);
+    assert_eq!(scan.call("value", "go"), Some("resolved"));
+    assert_eq!(scan.call("value", "b::go"), None);
+    assert_eq!(scan.call("held", "b::only"), Some("resolved"));
+}
+
 /// A method call never dereferences a raw pointer: `x.is_null()` is the
 /// pointer's own method, also behind a type alias.
 #[test]
