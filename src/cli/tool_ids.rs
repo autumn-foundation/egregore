@@ -13,11 +13,13 @@ use anyhow::{Context, Result};
 use clap::{ArgMatches, CommandFactory};
 
 use super::Cli;
+use super::config::config_data_dir;
 use super::engine_read::open_to_read;
 use crate::engine::records;
 use crate::engine::store::{NodeRef, Store};
 
-/// The store of a command that has neither `--data-dir` nor `--graph`.
+/// The store of `eg retire` and `eg reinstate` without `--data-dir` and
+/// `--graph`. They do not read the `data_dir` of `egregore.toml`.
 const DEFAULT_DATA_DIR: &str = ".egregore";
 
 /// What a person writes in their own words stays as it is.
@@ -39,7 +41,7 @@ pub(super) fn name(words: Vec<OsString>) -> Result<Vec<OsString>> {
     let Ok(matches) = Cli::command().try_get_matches_from(&words) else {
         return Ok(words);
     };
-    let Some(data_dir) = data_dir(&matches).filter(|dir| Store::is_in(dir)) else {
+    let Some(data_dir) = data_dir(&matches, config_data_dir).filter(|dir| Store::is_in(dir)) else {
         return Ok(words);
     };
     let store = open_to_read(&data_dir)?;
@@ -81,8 +83,9 @@ fn places(words: &[OsString]) -> Vec<(usize, String, String)> {
     found
 }
 
-/// The store that the command reads, if it reads one.
-fn data_dir(matches: &ArgMatches) -> Option<PathBuf> {
+/// The store that the command reads, if it reads one. The lanes of `eg query`
+/// fall back to the one that `egregore.toml` pins.
+fn data_dir(matches: &ArgMatches, pinned: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
     let mut command = matches;
     while let Some((_, inner)) = command.subcommand() {
         command = inner;
@@ -91,10 +94,14 @@ fn data_dir(matches: &ArgMatches) -> Option<PathBuf> {
     // `None` inside is a flag that the command has and that is not given.
     let has_store = command.try_get_raw("data_dir").is_ok();
     let given = value("data_dir").map(PathBuf::from);
-    given.or_else(|| {
-        let is_default = has_store && value("graph").is_none();
-        is_default.then(|| Path::new(DEFAULT_DATA_DIR).to_owned())
-    })
+    if given.is_some() || !has_store || value("graph").is_some() {
+        return given;
+    }
+    if matches.subcommand_name() == Some("query") {
+        pinned()
+    } else {
+        Some(Path::new(DEFAULT_DATA_DIR).to_owned())
+    }
 }
 
 #[cfg(test)]
@@ -145,10 +152,12 @@ mod tests {
     fn the_store_is_the_one_that_the_command_reads() {
         with_stack(|| {
             let of = |words: &[&str]| {
-                data_dir(&Cli::command().try_get_matches_from(words).unwrap())
-                    .map(|dir| dir.to_str().unwrap().to_owned())
+                let matches = Cli::command().try_get_matches_from(words).unwrap();
+                let found = data_dir(&matches, || Some("pinned".into()));
+                found.map(|dir| dir.to_str().unwrap().to_owned())
             };
             let deps = ["eg", "query", "deps", "x"];
+            assert_eq!(of(&deps).as_deref(), Some("pinned"));
             let given = [&deps[..], &["--data-dir", "s"]].concat();
             assert_eq!(of(&given).as_deref(), Some("s"));
             let graph = [&deps[..], &["--graph", "g.jsonl"]].concat();

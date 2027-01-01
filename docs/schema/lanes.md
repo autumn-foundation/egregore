@@ -94,7 +94,8 @@ reads the claim, so it joins as a claim of `eg ingest` does.
 
 The MCP tools name a record `<Label>:<key>`, such as `Observation:971a9620...`. Every command
 with a `--data-dir` takes this form wherever it takes a record ID, so an ID from an agent works
-in `eg forget`, `eg retire` or `eg query memory` as it is. `src/cli/tool_ids.rs` asks the store
+in `eg forget`, `eg retire` or `eg query memory` as it is. A lane that gets its store from
+`data_dir` of `egregore.toml` takes it too. `src/cli/tool_ids.rs` asks the store
 for the record ID before the command runs, and the answer shows the record ID.
 
 - An ID that the store does not have stays as it is, and the command says that nothing matches.

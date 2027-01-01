@@ -732,6 +732,14 @@ fn a_command_takes_the_id_of_a_tool() {
         assert_eq!(asked.0, Some(0), "{lane:?}: {}", asked.1);
         assert_eq!(asked, stores.run(&[lane, &[id.as_str()]].concat()));
     }
+    // A lane also finds the store that `egregore.toml` pins.
+    let pinned = tempfile::tempdir().unwrap();
+    let config = format!("data_dir = {:?}\n", stores.new.store.to_str().unwrap());
+    std::fs::write(pinned.path().join("egregore.toml"), config).unwrap();
+    let mut lane = Command::new(env!("CARGO_BIN_EXE_eg"));
+    lane.args(["query", "deps", &code_shown]);
+    let output = lane.current_dir(pinned.path()).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
     // One that the store does not have is not taken for another.
     let (status, said) = stores.run(&["memory", "Observation:none"]);
     assert_eq!(status, Some(2), "{said}");
