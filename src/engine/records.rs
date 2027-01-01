@@ -49,7 +49,10 @@ pub fn has_commit(store: &Store) -> Result<bool, ToolError> {
 }
 
 /// The records of `code` that `selectors` name, and its repositories.
-fn named(code: Code<'_>, selectors: &[Selector]) -> Result<Vec<GraphRecord>, ToolError> {
+fn named(mut code: Code<'_>, selectors: &[Selector]) -> Result<Vec<GraphRecord>, ToolError> {
+    if selectors == [Selector::Nodes] {
+        code.leave_uses();
+    }
     let mut offsets: BTreeSet<u64> = code
         .postings(Table::Kind, NodeKind::Repository.as_str())
         .into_iter()
@@ -231,7 +234,7 @@ pub fn deleted(store: &Store, selectors: &[Selector]) -> Result<Deleted, ToolErr
             }
             Selector::ByName(name) => code.named(name)?,
             Selector::ByPath(path) => code.at_path(path)?,
-            Selector::Whole => code.deleted()?,
+            Selector::Whole | Selector::Nodes => code.deleted()?,
             _ => Vec::new(),
         };
         for entry in entries.iter().filter(|entry| !entry.live) {

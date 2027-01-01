@@ -55,6 +55,9 @@ const LINKS: [EdgeLabel; 7] = [
     EdgeLabel::RegistersRoute,
 ];
 
+/// Those of [`LINKS`] that say where a node is.
+const PLACES: [EdgeLabel; 2] = [EdgeLabel::Contains, EdgeLabel::Imports];
+
 /// The labels of the nodes that a scan has too.
 const NODES: [NodeLabel; 4] = [
     NodeLabel::Symbol,
@@ -87,6 +90,8 @@ pub struct Code<'s> {
     /// The commit at a time, by the time and the key of the repository.
     commits: RefCell<HashMap<(ValidTime, String), Option<String>>>,
     has_all: Cell<bool>,
+    /// Whether the records say who calls and uses what.
+    has_uses: bool,
     /// The commit that the records of a repository name, by its key.
     stamps: HashMap<String, Shared<TemporalMetadata>>,
     /// The first error. The walk cannot return one, so [`Code::take`] does.
@@ -206,9 +211,18 @@ impl<'s> Code<'s> {
             sets: RefCell::default(),
             commits: RefCell::default(),
             has_all: Cell::default(),
+            has_uses: true,
             stamps: HashMap::new(),
             failed: RefCell::default(),
         }
+    }
+
+    /// Makes no edge that says who calls or uses what. They are most of the
+    /// records, and [`Selector::Nodes`] does not name them.
+    ///
+    /// [`Selector::Nodes`]: crate::graph_index::Selector::Nodes
+    pub const fn leave_uses(&mut self) {
+        self.has_uses = false;
     }
 
     /// The records with these numbers.
@@ -576,7 +590,8 @@ impl<'s> Code<'s> {
         let own = self.view.entry(id)?;
         let mut found = Vec::new();
         let mut proven = HashSet::new();
-        for label in LINKS {
+        let labels = if self.has_uses { &LINKS[..] } else { &PLACES };
+        for &label in labels {
             for Arrow { other, stored } in self.view.arrows(id, way, label)? {
                 let far = self.view.entry(other)?;
                 if !NODES.contains(&far.label) || self.view.owner(&far)?.is_none() {
@@ -590,6 +605,9 @@ impl<'s> Code<'s> {
                     Way::In => self.link(label, &far, &own, &stored)?,
                 });
             }
+        }
+        if !self.has_uses {
+            return Ok(found);
         }
         let mut guessed = BTreeSet::new();
         match way {
@@ -777,6 +795,9 @@ impl<'s> Code<'s> {
             let marker = make::unknown(&home, kind, &name, place, 0);
             let (id, offset) = self.part_node(marker, file)?;
             found.push(offset);
+            if !self.has_uses {
+                continue;
+            }
             let resolution = match kind {
                 Unknown::TraitMethod => CallResolution::UnresolvedDispatch,
                 _ => CallResolution::Unresolved,

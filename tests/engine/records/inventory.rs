@@ -4,8 +4,8 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use super::Pair;
 use super::lanes::{Both, commit_as, main_line, replayed};
+use super::{Pair, is_use};
 
 /// Code with one of each thing that a lane looks for.
 const CODE: &str = r#"//! A crate of many kinds.
@@ -198,6 +198,56 @@ fn a_lane_that_lists_code_answers_from_the_store_as_from_a_scan() {
     assert!(found.is_empty(), "{}", found.join("\n"));
     let empty = empty_answers(&own, &lanes);
     assert!(empty.is_empty(), "{}", empty.join("\n"));
+}
+
+/// Each lane that reads the store without the edges that say who calls or uses
+/// what (`EngineRead::Nodes`), and a question that it has an answer to.
+/// `stale-mentions` needs a history: the test of the past has it.
+const LISTS: [&[&str]; 16] = [
+    &["symbols", "*a*"],
+    &["who-imports", "std", "--repo", "kinds"],
+    &["public-api"],
+    &["undocumented", "--include-private"],
+    &["complexity"],
+    &["diagnostics"],
+    &["risk-markers"],
+    &["suppressions"],
+    &["unsafe-sites"],
+    &["unwrap-expect"],
+    &["debt-markers"],
+    &["manifest-deps"],
+    &["clones"],
+    &["near-clones", "--min-tokens", "10"],
+    &["near-clones", "--rename-insensitive", "--families"],
+    &["rename-slips", "--min-tokens", "10"],
+];
+
+#[test]
+fn a_lane_that_lists_nodes_does_not_look_at_who_uses_them() {
+    let root = tempfile::tempdir().unwrap();
+    many_kinds(root.path());
+    let both = Both::of(Pair::of(&[(root.path(), "kinds")]));
+    let bare = root.path().join("bare.jsonl");
+    let scan = std::fs::read_to_string(&both.graph).unwrap();
+    let kept: Vec<&str> = scan
+        .lines()
+        .filter(|line| !is_use(&serde_json::from_str(line).unwrap()))
+        .collect();
+    assert!(kept.len() + 50 < scan.lines().count());
+    std::fs::write(&bare, kept.join("\n") + "\n").unwrap();
+    for lane in LISTS {
+        let whole = Both::ask("--graph", &both.graph, lane);
+        assert!(
+            whole.0 == Some(0) && whole.1.len() > 11,
+            "{lane:?}: {whole:?}"
+        );
+        assert_eq!(Both::ask("--graph", &bare, lane), whole, "{lane:?}");
+        assert_eq!(
+            Both::ask("--data-dir", &both.store, lane),
+            whole,
+            "{lane:?}"
+        );
+    }
 }
 
 /// Where the answers from a scan and from the store differ.

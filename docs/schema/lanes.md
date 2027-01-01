@@ -18,8 +18,9 @@ IDs**. `src/cli/engine_read.rs` says what each lane needs:
 | The versions of one symbol | `lifeline`, `who` |
 | The code at two commits, and what differs between them | `deltas`, `public-api-deltas` |
 | Each version of every symbol | `recency`, `hotspots`, `clone-divergence` |
-| All the code | `symbols`, `diagram`, `path`, `who-constructs`, `implementors`, `uses`, `cycles`, `load-bearing`, `stability`, `orient`; and `symbol --package`, `who-imports --repo` |
-| All the code, to list something of it | `public-api`, `undocumented`, `unreferenced`, `dead-code`, `deprecated-symbols`, `complexity`, `diagnostics`, `risk-markers`, `suppressions`, `unsafe-sites`, `unsafe-reach`, `panic-reach`, `effects`, `async-blocking`, `dropped-errors`, `lock-order`, `who-matches`, `swapped-args`, `test-hazards`, `hash-order`, `call-habits`, `unwrap-expect`, `debt-markers`, `manifest-deps`, `advisories`, `advisory-paths`, `clones`, `near-clones`, `rename-slips`, `stale-mentions` |
+| All the code without who calls or uses what: the nodes, and the links that say where each one is | `symbols`, `public-api`, `undocumented`, `complexity`, `diagnostics`, `risk-markers`, `suppressions`, `unsafe-sites`, `unwrap-expect`, `debt-markers`, `manifest-deps`, `clones`, `near-clones`, `rename-slips`, `stale-mentions`; and `who-imports --repo` |
+| All the code | `diagram`, `path`, `who-constructs`, `implementors`, `uses`, `cycles`, `load-bearing`, `stability`, `orient`; and `symbol --package` |
+| All the code, to list something of it | `unreferenced`, `dead-code`, `deprecated-symbols`, `unsafe-reach`, `panic-reach`, `effects`, `async-blocking`, `dropped-errors`, `lock-order`, `who-matches`, `swapped-args`, `test-hazards`, `hash-order`, `call-habits`, `advisories`, `advisory-paths` |
 | Every report, and the code that reports name | `task-ready`, `task-overlap`, `task-evidence-gate`, `task-list`, `candidates`, `policy`, `audit`, `retirement`, `memory`, `sessions`, `session`, `track-record`, `cost` |
 | Every report, and all the code | `context`, `subsystem`, `locate`, `resolve`, `evidence-path`, `failures`, `failure-hotspots`, `blind-spots`, `belief-timeline`, `conflicts`, `task`, `verification-coverage`, `verification-freshness`, `trust-audit`, `redaction-audit` |
 | Every report, and the commits | `bench` |
@@ -27,6 +28,10 @@ IDs**. `src/cli/engine_read.rs` says what each lane needs:
 | Every report, all the code, and what the spans of an older build ran | `hot-paths`, `blast-radius`; with `--range` also what differs between the two commits |
 | Every report, all the code, and the commits with their files | `error-owners` |
 | Every report, the commits, and code of the past | `evidence-freshness` (each version, and each place of the code that claims cite), `origin` (one symbol), `changes` (the files of each commit in the range) |
+
+The calls and uses are most of the records of a repository. So a lane that lists nodes does
+not make them (`Selector::Nodes`). Move it to the row of all the code when its answer starts
+to need one: `tests/engine/records/inventory.rs` fails until then.
 
 A handle that names nothing makes a lane of the first group read all the code,
 because its answer then suggests names.
