@@ -18,7 +18,8 @@ pub use past::{Cited, Past};
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use crate::engine::store::{Store, ValidTime};
+use crate::engine::store::read::Entry;
+use crate::engine::store::{NodeLabel, Store, ValidTime};
 use crate::engine::tools::view::record_key;
 use crate::engine::tools::{ToolError, questions, time};
 use crate::graph_index::{IndexView, Selector, Table, closure_offsets_in};
@@ -146,6 +147,16 @@ pub fn at_each(
     window: Window<'_>,
 ) -> Result<Option<Vec<GraphRecord>>, ToolError> {
     past::at_each(&Code::new(store)?, store, selectors, budget, window)
+}
+
+/// The record ID that the file, symbol or dependency of `entry` has at `path` in
+/// the repository with the ID `repository`.
+pub(in crate::engine) fn id_in(repository: &str, path: &str, entry: &Entry) -> String {
+    match entry.label {
+        NodeLabel::File => stable_id(&["node", "file", repository, path]),
+        NodeLabel::Dependency => make::dependency_id(repository, path, entry),
+        _ => make::symbol_id(repository, path, entry),
+    }
 }
 
 /// The records of the reports.

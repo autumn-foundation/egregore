@@ -7,6 +7,7 @@ mod init;
 mod inventory;
 mod lanes;
 mod meaning;
+mod moved;
 mod refresh;
 mod reports;
 mod same;

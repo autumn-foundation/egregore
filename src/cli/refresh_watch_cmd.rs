@@ -106,7 +106,7 @@ fn run_cycle(
     cycle.history = options.history && head_moved;
     match refresh_once(&cycle) {
         Ok(mut report) => {
-            if options.history && !head_moved {
+            if options.history && !head_moved && report.moved_from.is_empty() {
                 report.history = engine_refresh::HistoryCatchUpReport::head_unchanged();
             }
             print_report_line(&report, format)?;
