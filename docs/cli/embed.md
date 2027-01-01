@@ -29,6 +29,9 @@ ever had. Then:
 > **A model behind an API gets your code.** `openai:` sends the source of each function and
 > type, its history, and the text of the claims of agents to that server. The command says so
 > on stderr. No model is chosen without a flag, and `egregore.toml` cannot name one.
+>
+> An `eg query` sends only your question. It leaves out a record without a vector, and `similar`
+> answers `anchor_not_embedded` for one.
 
 Without `--embed-model`, the command uses the model of the vectors that the store has.
 
@@ -54,6 +57,9 @@ models. Until that is done, the drift lanes say `no_vectors`.
 
 A store can have vectors of eight widths in its life. Two models with the same width count
 once. For a ninth, make a new store with [`eg init`](init.md).
+
+When the files of a local model change, a search stops and asks for another `eg embed`, because
+old and new vectors do not compare.
 
 ## Later
 

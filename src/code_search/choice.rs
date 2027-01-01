@@ -17,7 +17,7 @@ use crate::ir::EmbeddingModel;
 const API: &str = "openai:";
 
 /// The provider of a model that runs on this machine.
-pub(super) const LOCAL_PROVIDER: &str = "huggingface";
+pub const LOCAL_PROVIDER: &str = "huggingface";
 /// The provider of a model at `OpenAI`.
 pub(super) const OPENAI_PROVIDER: &str = "openai";
 /// The provider of a model at another server with the same API.

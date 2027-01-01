@@ -106,6 +106,19 @@ impl Generation {
         })
     }
 
+    /// One that `model` made, in no store.
+    #[cfg(test)]
+    #[must_use]
+    pub fn for_test(model: EmbeddingModel) -> Self {
+        Self {
+            key: "test".to_owned(),
+            model,
+            recipe: RECIPE,
+            property: VECTORS[0],
+            complete: true,
+        }
+    }
+
     /// Whether vectors of `model` compare with these.
     #[must_use]
     pub fn is_of(&self, model: &EmbeddingModel) -> bool {

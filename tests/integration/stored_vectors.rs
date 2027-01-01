@@ -422,3 +422,87 @@ fn a_hosted_model_needs_a_choice_and_a_key() {
     let none = repo.query("", &["drift"]);
     assert!(stderr(&none).contains("no_vectors"), "{none:?}");
 }
+
+#[test]
+fn a_question_sends_no_record_to_a_server() {
+    let (server, mut repo) = (Server::new(), Repo::new());
+    repo.put(
+        "tests/total.rs",
+        "#[test]\nfn adds_up() {\n    demo::total(&[1]);\n}\n",
+    );
+    repo.commit(1_700_002_000);
+    repo.init();
+    let store = repo.store();
+    let target = format!("codegraph:v12:{}", "0".repeat(64));
+    for (key, claim) in [
+        ("one", "The retry limit is three."),
+        ("two", "The retry limit is 3."),
+    ] {
+        let out = repo.data.path().join(key);
+        let wrote = repo.eg(&[
+            "write",
+            "observation",
+            "--agent-id",
+            "ada",
+            "--session-id",
+            "s-1",
+            "--observed-at",
+            "2026-06-20T10:00:00Z",
+            "--confidence",
+            "0.8",
+            "--source-handle",
+            "session:s-1",
+            "--evidence-target",
+            &target,
+            "--text",
+            claim,
+            "--out",
+            text(&out),
+        ]);
+        assert!(wrote.status.success(), "{wrote:?}");
+        let taken = repo.eg(&[
+            "ingest",
+            text(&out),
+            "--adapter",
+            "embedded",
+            "--data-dir",
+            text(&store),
+        ]);
+        assert!(taken.status.success(), "{taken:?}");
+    }
+    repo.embed(&server, "openai:words", &[]);
+
+    // The collapse of near claims uses the vectors that the store has.
+    server.take_texts();
+    let ask = "what is the retry limit";
+    let memory = [
+        "semantic-memory",
+        ask,
+        "--collapse",
+        "--collapse-mode",
+        "embedding-cosine",
+    ];
+    let rows = repo.query(&server.url, &memory);
+    assert!(rows.status.success(), "{rows:?}");
+    assert!(
+        String::from_utf8_lossy(&rows.stdout).contains("embedding-cosine"),
+        "{rows:?}"
+    );
+    assert_eq!(server.take_texts(), [ask]);
+
+    // A test has no vector, and neither has code that came after the last run.
+    repo.put("src/later.rs", "pub fn later() {}\n");
+    repo.commit(1_700_003_000);
+    let dir = repo.dir.path().to_owned();
+    let refresh = ["refresh", text(&dir), "--data-dir", text(&store)];
+    let report = repo.eg_at("http://127.0.0.1:9/v1", &refresh);
+    assert!(report.status.success(), "{report:?}");
+    for name in ["adds_up", "later::later"] {
+        let none = repo.query(&server.url, &["similar", name]);
+        assert_eq!(none.status.code(), Some(1), "{name}: {none:?}");
+        assert_eq!(lines(&none)[0]["error"]["code"], "anchor_not_embedded");
+    }
+    // The vector of the anchor is the question, so nothing goes out here either.
+    ok(&repo.query("", &["similar", "total"]));
+    assert!(server.take_texts().is_empty());
+}

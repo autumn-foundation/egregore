@@ -18,12 +18,12 @@ use chrono::{DateTime, Utc};
 
 use super::engine_read::{Beside, EngineRead, ReadStore, open_to_read};
 use super::validate_existing_embedded_store;
-use crate::code_search::choice::{Choice, load_for, url_from_environment};
+use crate::code_search::choice::{Choice, LOCAL_PROVIDER, load_for, url_from_environment};
 use crate::code_search::{Embed, Floors, MODEL_NAME, VectorIndex, embeddable_text};
 use crate::embeddings::embedding_candidates;
 use crate::engine::records;
-use crate::engine::store::ValidTime;
 use crate::engine::store::read::Entry;
+use crate::engine::store::{NodeLabel, ValidTime};
 use crate::engine::tools::{Generation, generation};
 use crate::ir::{EmbeddingModel, GraphRecord, NodeKind, SourceSpan, SymbolRole};
 
@@ -73,6 +73,8 @@ pub(crate) struct Vectors {
     made: Option<Generation>,
     model: OnceCell<Arc<dyn Embed>>,
     index: OnceCell<VectorIndex>,
+    /// The stored vectors of the claims of agents, by the hash of the text.
+    claims: OnceCell<HashMap<String, Vec<f32>>>,
 }
 
 impl Vectors {
@@ -93,6 +95,7 @@ impl Vectors {
             made: made.filter(|made| made.complete),
             model: OnceCell::new(),
             index: OnceCell::new(),
+            claims: OnceCell::new(),
         })
     }
 
@@ -151,10 +154,20 @@ impl Vectors {
         if self.model.get().is_none() {
             let loaded = load_for(self.made.as_ref().map(|made| &made.model))
                 .map_err(|problem| anyhow!("failed to load embedding model: {problem}"))?;
+            if let Some(made) = &self.made {
+                check_same(made, &loaded.identity())?;
+            }
             self.model.set(loaded).ok();
         }
         let model = self.model.get();
         Ok(model.context("failed to load embedding model")?.as_ref())
+    }
+
+    /// Whether a server makes the vectors. It then gets questions from here, and
+    /// never the text of a record: only `eg embed` sends that.
+    fn is_remote(&self) -> bool {
+        let provider = self.made.as_ref().map(|made| made.model.provider.as_str());
+        provider.is_some_and(|provider| provider != LOCAL_PROVIDER)
     }
 
     /// The vector of a question.
@@ -190,7 +203,8 @@ impl Vectors {
         Ok(found)
     }
 
-    /// The vector of one record, or `None` when it has no text.
+    /// The vector of one record, or `None` when it has no text, or when only a
+    /// server could make the vector.
     pub(super) fn vector_of(&self, record: &GraphRecord) -> Result<Option<Vec<f32>>> {
         let text = code_text(record, false).or_else(|| {
             let mut own = embedding_candidates(std::slice::from_ref(record));
@@ -199,8 +213,12 @@ impl Vectors {
         let Some(text) = text else {
             return Ok(None);
         };
-        if let Some(stored) = self.stored(record.id(), &text)? {
-            return Ok(Some(stored));
+        let stored = match self.stored(record.id(), &text)? {
+            Some(stored) => Some(stored),
+            None => self.stored_claim(&text)?,
+        };
+        if stored.is_some() || self.is_remote() {
+            return Ok(stored);
         }
         self.embed(&text).map(Some)
     }
@@ -212,6 +230,29 @@ impl Vectors {
             Some(made) => Ok(made.ever(&self.store, id, text)?),
             None => Ok(None),
         }
+    }
+
+    /// The vector that the store has for the text of a claim.
+    fn stored_claim(&self, text: &str) -> Result<Option<Vec<f32>>> {
+        let Some(made) = &self.made else {
+            return Ok(None);
+        };
+        if self.claims.get().is_none() {
+            let mut claims = HashMap::new();
+            made.visit(&self.store, |of, vector| {
+                let hash = vector.stored.text("text_hash");
+                let numbers = made.numbers(vector);
+                if let (Some(hash), Some(numbers)) = (hash, numbers)
+                    && of.label != NodeLabel::Symbol
+                {
+                    claims.insert(hash.to_owned(), numbers.to_vec());
+                }
+            })?;
+            self.claims.set(claims).ok();
+        }
+        let hash = blake3::hash(text.as_bytes()).to_hex();
+        let claims = self.claims.get();
+        Ok(claims.and_then(|claims| claims.get(hash.as_str()).cloned()))
     }
 
     /// The texts that a search ranks, each with the ID of its record.
@@ -260,18 +301,30 @@ impl Vectors {
         if missing.is_empty() {
             return Ok(index);
         }
-        let model = self.model()?;
-        if model.is_remote() {
+        if self.is_remote() {
             eprintln!(
                 "{} texts have no vector in the store yet, and this answer leaves them out: run \
                  `eg embed`",
                 missing.len()
             );
         } else {
-            put_made(model, &missing, &mut index)?;
+            put_made(self.model()?, &missing, &mut index)?;
         }
         Ok(index)
     }
+}
+
+/// Fails when the loaded model is not the one that made the vectors. The files
+/// behind the name of a local model can be others than they were.
+fn check_same(made: &Generation, loaded: &EmbeddingModel) -> Result<()> {
+    if made.is_of(loaded) {
+        return Ok(());
+    }
+    Err(anyhow!(
+        "the files of {} on this machine are not those that made the vectors of this store, and \
+         the two do not compare: run `eg embed` to make the vectors again",
+        made.model.name
+    ))
 }
 
 /// The text that stands for a symbol. With `searched`, `None` for one that
@@ -359,4 +412,31 @@ fn matched(record: &GraphRecord, score: f32) -> Option<SemanticMatch> {
         score,
         span: *span,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model(content_hash: &str, dim: u32) -> EmbeddingModel {
+        EmbeddingModel {
+            provider: LOCAL_PROVIDER.to_owned(),
+            name: "owner/name".to_owned(),
+            version: "0.1.0".to_owned(),
+            dim,
+            content_hash: content_hash.to_owned(),
+        }
+    }
+
+    #[test]
+    fn other_files_behind_the_name_of_a_model_are_another_model() {
+        let made = Generation::for_test(model("aa", 4));
+        assert!(check_same(&made, &model("aa", 4)).is_ok());
+        // Nobody knows the files of a model behind an API.
+        assert!(check_same(&made, &model("unknown", 4)).is_ok());
+        for other in [model("bb", 4), model("aa", 8)] {
+            let problem = check_same(&made, &other).unwrap_err().to_string();
+            assert!(problem.contains("eg embed"), "{problem}");
+        }
+    }
 }
