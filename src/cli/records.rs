@@ -1066,6 +1066,21 @@ pub(crate) struct RetiredCode {
     pub deletions: BTreeMap<String, crate::query::SymbolDeletion>,
 }
 
+impl RetiredCode {
+    /// Corrects what deleted each record. The records of a store do not have its
+    /// commits, so a lane that looks only at them sees a refresh in each deletion.
+    pub(crate) fn correct<'r>(
+        &self,
+        deleted: impl Iterator<Item = (&'r str, &'r mut crate::query::SymbolDeletion)>,
+    ) {
+        for (id, deletion) in deleted {
+            if let Some(known) = self.deletions.get(id) {
+                deletion.clone_from(known);
+            }
+        }
+    }
+}
+
 /// [`load_records_selected`] plus, when `want_retired`, the [`RetiredCode`]
 /// of the same store.
 ///

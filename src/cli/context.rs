@@ -334,7 +334,12 @@ fn tell_deleted_symbol(
     index: &query::RepositoryIndex,
 ) {
     let scope = query::HandleScope::Symbols;
-    let deleted = query::deleted_code_of_handle(stored, &retired.nodes, handle, scope, index);
+    let mut deleted = query::deleted_code_of_handle(stored, &retired.nodes, handle, scope, index);
+    retired.correct(
+        deleted
+            .iter_mut()
+            .map(|row| (row.record.id(), &mut row.deletion)),
+    );
     query::add_deleted_code(envelope, &deleted);
 }
 

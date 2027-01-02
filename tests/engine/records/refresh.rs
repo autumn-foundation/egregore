@@ -594,3 +594,49 @@ fn a_changed_scope_that_nobody_committed_counts() {
     work.refresh(&[]);
     assert!(work.has("three"));
 }
+
+/// Each lane that names deleted code says how it left as `query symbol` does.
+#[test]
+fn lanes_agree_on_what_deleted_code() {
+    let work = Work::new();
+    work.put("one.rs", "pub fn load_one() {}\n");
+    work.put("two.rs", "pub fn load_two() {}\n");
+    work.put("README.md", "Call `load_one` and `load_two` first.\n");
+    save(work.root.path(), 200);
+    work.refresh(&[]);
+    std::fs::remove_file(work.root.path().join("two.rs")).unwrap();
+    save(work.root.path(), 300);
+    let removal = work.head();
+    work.refresh(&[]);
+    // Nobody commits this one.
+    work.put("one.rs", "");
+    work.refresh(&[]);
+
+    let root = work.root.path().to_str().unwrap();
+    let ask = |lane: &[&str]| -> Value {
+        let output = work.run(&[&["query"], lane].concat());
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{lane:?}: {output:?}"))
+    };
+    let stale = ask(&["stale-mentions", "--repo-path", root]);
+    for (name, basis) in [("load_two", "commit"), ("load_one", "refresh")] {
+        let symbol = ask(&["symbol", name]);
+        let (record, left) = (&symbol["record_id"], &symbol["deletion"]);
+        assert_eq!(left["basis"], basis, "{symbol}");
+        if basis == "commit" {
+            assert_eq!(left["deleted_in_commit"], removal.as_str());
+        }
+        for lane in ["failures", "context"] {
+            let said = ask(&[lane, name]);
+            assert_eq!(
+                &said["error"]["deleted"][0]["deletion"], left,
+                "{lane}: {said}"
+            );
+        }
+        let rows = stale["result"]["rows"].as_array().unwrap();
+        let row = rows
+            .iter()
+            .find(|row| &row["deleted"]["record_id"] == record);
+        let row = row.unwrap_or_else(|| panic!("no row of {name}: {stale}"));
+        assert_eq!(&row["deleted"]["deletion"], left, "stale-mentions: {row}");
+    }
+}
