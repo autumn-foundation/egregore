@@ -31,7 +31,7 @@ pub(crate) fn query_stale_mentions_cmd(
     let prose = crate::prose_mentions::read_prose(repo_path)
         .with_context(|| format!("failed to read the working tree {}", repo_path.display()))?;
     let parents = retired_attribution_parents(records, &retired.parents);
-    let answer = query::stale_mentions(
+    let mut answer = query::stale_mentions(
         records,
         &retired.nodes,
         index,
@@ -39,6 +39,11 @@ pub(crate) fn query_stale_mentions_cmd(
         &prose,
         options,
     );
+    if let Ok(report) = &mut answer {
+        let deleted = report.rows.iter_mut().map(|row| &mut row.deleted);
+        retired
+            .correct(deleted.filter_map(|gone| Some((&*gone.record_id, gone.deletion.as_mut()?))));
+    }
     let report = match answer {
         Ok(report) => report,
         Err(err) => {

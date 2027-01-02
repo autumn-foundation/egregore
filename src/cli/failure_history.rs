@@ -83,6 +83,11 @@ pub(crate) fn query_failures_cmd(
                     owner_through_parents(index, deleted.record.id(), &parents) == repo_scope
                 });
             }
+            retired.correct(
+                deleted
+                    .iter_mut()
+                    .map(|row| (row.record.id(), &mut row.deletion)),
+            );
             query::add_deleted_code(&mut envelope, &deleted);
         }
         add_name_suggestions(&mut envelope, records, handle, index, repo_scope);
