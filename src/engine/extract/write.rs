@@ -8,6 +8,10 @@ use crate::engine::store::{
     Tally, ValidTime, Value,
 };
 
+use crate::engine::store::read::{Entry, Way};
+use crate::engine::tools::gone::before;
+use crate::engine::tools::questions;
+
 use crate::engine::extract::Repository;
 use crate::engine::extract::error::ExtractError;
 use crate::engine::extract::history::Point;
@@ -72,6 +76,8 @@ pub struct Time {
 pub enum Step {
     Put(NodeRef, Properties),
     Remove(NodeRef),
+    /// The node goes with its content. See [`Batch::erase`].
+    Erase(NodeRef),
     Link(EdgeRef, Properties),
     Unlink(EdgeRef),
 }
@@ -391,14 +397,14 @@ fn ingest_node(repository: &Repository, micros: i64) -> NodeRef {
     NodeRef::new(NodeLabel::Ingest, key::of_parts(NodeLabel::Ingest, &parts))
 }
 
-/// Removes the code, the commits and the logs of a repository, and the
+/// Erases the code, the commits and the logs of a repository, and the
 /// repository last.
-/// When it stops half way, the next call removes the rest.
+/// When it stops half way, the next call erases the rest.
 pub fn remove(store: &Store, repository: &NodeRef) -> Result<Receipt, ExtractError> {
     let mut steps = Vec::new();
     for link in store.links(repository)? {
         let inside = Stored::inside(store, link.target)?.nodes;
-        steps.extend(inside.into_iter().rev().map(Step::Remove));
+        steps.extend(inside.into_iter().rev().map(Step::Erase));
     }
     let own = Value::from(repository.key.as_str());
     for label in SHARED
@@ -406,28 +412,105 @@ pub fn remove(store: &Store, repository: &NodeRef) -> Result<Receipt, ExtractErr
         .chain([NodeLabel::Commit, NodeLabel::Ingest])
     {
         let nodes = store.with(label, "repo", &own)?;
-        steps.extend(nodes.into_iter().map(Step::Remove));
+        steps.extend(nodes.into_iter().map(Step::Erase));
     }
     for label in LOGS {
         for node in store.with(label, "repo", &own)? {
             let inside = Stored::inside(store, node)?.nodes;
-            steps.extend(inside.into_iter().rev().map(Step::Remove));
+            steps.extend(inside.into_iter().rev().map(Step::Erase));
         }
     }
     // A log can come after its repository is gone.
-    let repo = live(store, repository)?;
+    let repo = store.entry(repository)?.filter(|repo| !repo.is_erased());
+    steps.extend(deleted_of(store, repository, repo.as_ref())?);
     if repo.is_some() {
-        steps.push(Step::Remove(repository.clone()));
+        steps.push(Step::Erase(repository.clone()));
     }
-    let last = match repo.as_ref().and_then(|repo| repo.get("ingested")) {
-        Some(Value::Integer(micros)) => micros.saturating_add(1),
-        _ => 0,
-    };
+    let last = repo.and_then(|repo| repo.stored.integer("ingested"));
+    let last = last.map_or(0, |micros| micros.saturating_add(1));
     let time = Time {
         at: ValidTime::from_micros(ValidTime::now().micros().max(last)),
         corrects: false,
     };
     apply_all(store, &steps, time)
+}
+
+/// The nodes of a repository that are deleted and have their content still. No
+/// live link leads to them, so this reads the labels.
+fn deleted_of(
+    store: &Store,
+    repository: &NodeRef,
+    repo: Option<&Entry>,
+) -> Result<Vec<Step>, ExtractError> {
+    let mut steps = Vec::new();
+    let mut each = |label: NodeLabel, is_own: &mut dyn FnMut(&Entry) -> bool| {
+        store.visit(questions::every(label).text, &[], |entry| {
+            if !entry.live && !entry.is_erased() && is_own(&entry) {
+                steps.push(Step::Erase(entry.node()));
+            }
+        })
+    };
+    let shared = SHARED.into_iter().chain(LOGS);
+    for label in shared.chain([NodeLabel::Commit, NodeLabel::Ingest]) {
+        each(label, &mut |entry| {
+            entry.stored.text("repo") == Some(&repository.key)
+        })?;
+    }
+    let Some(name) = repo.and_then(|repo| repo.stored.text("name")) else {
+        return Ok(steps);
+    };
+    // One repository can have a name that starts with that of another. Then
+    // the containment decides.
+    let others = questions::REPOS.ask(store, &[])?;
+    let others: Vec<&str> = others
+        .iter()
+        .filter(|other| other.key() != repository.key)
+        .filter_map(|other| other.stored.text("name"))
+        .collect();
+    let is_in = |path: &str, name: &str| {
+        let rest = path.strip_prefix(name);
+        rest.is_some_and(|rest| rest.starts_with('/'))
+    };
+    let mut failed = None;
+    for label in [NodeLabel::Symbol, NodeLabel::Dependency, NodeLabel::File] {
+        each(label, &mut |entry| {
+            let path = entry.stored.text("path").unwrap_or_default();
+            if !is_in(path, name) {
+                return false;
+            }
+            if !others.iter().any(|other| is_in(path, other)) {
+                return true;
+            }
+            match held_by(store, entry) {
+                Ok(holder) => holder.as_ref() == Some(repository),
+                Err(error) => {
+                    failed = Some(error);
+                    false
+                }
+            }
+        })?;
+    }
+    failed.map_or(Ok(steps), |error| Err(error.into()))
+}
+
+/// The repository that had a deleted node just before it ended.
+fn held_by(store: &Store, entry: &Entry) -> Result<Option<NodeRef>, StoreError> {
+    let at = before(entry);
+    let mut id = entry.id();
+    // A symbol is a few levels deep in its file. The bound ends a loop that
+    // only a damaged store can have.
+    for _ in 0..64 {
+        let above = store.arrows_at(id, Way::In, EdgeLabel::Contains, at)?;
+        let Some(above) = above.into_iter().map(|arrow| arrow.other).min() else {
+            return Ok(None);
+        };
+        let holder = store.read_entry(above)?;
+        if holder.label == NodeLabel::Repo {
+            return Ok(Some(holder.node()));
+        }
+        id = above;
+    }
+    Ok(None)
 }
 
 /// What the last write of a repository left behind.
@@ -518,6 +601,7 @@ fn batch(steps: &[Step], time: Time) -> Result<Batch, StoreError> {
         match step {
             Step::Put(node, properties) => batch.put(node, properties)?,
             Step::Remove(node) => batch.remove(node)?,
+            Step::Erase(node) => batch.erase(node)?,
             Step::Link(edge, properties) => batch.link(edge, properties)?,
             Step::Unlink(edge) => batch.unlink(edge)?,
         };

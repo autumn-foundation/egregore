@@ -20,7 +20,7 @@ use crate::adapters::{
     AdapterError, AdapterResult, DanglingCitationPolicy, IngestFailure, IngestReport,
     STORE_CONTENDED_CODE,
 };
-use crate::engine::extract::{Dangling, Reported, write_reports};
+use crate::engine::extract::{Dangling, Reported, erase_leftovers, write_reports};
 use crate::engine::local::Local;
 use crate::engine::records::{self, Past};
 use crate::engine::store::{Store, StoreError};
@@ -117,6 +117,13 @@ impl WriteStore {
         self.write_all(&new, dangling)
             .with_context(|| format!("failed to write {what} to store"))?;
         Ok(())
+    }
+
+    /// Finishes a command that forgets: erases what is left of the content that
+    /// went, and saves the indexes.
+    pub(super) fn finish_forgetting(&self) -> Result<()> {
+        erase_leftovers(&self.store).context("failed to erase what was forgotten")?;
+        self.store.save().context("failed to save the indexes")
     }
 
     /// Writes reports and saves the indexes.

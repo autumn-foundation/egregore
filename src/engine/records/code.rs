@@ -858,6 +858,8 @@ impl<'s> Code<'s> {
                 None => Ok(None),
             };
         }
+        // `eg forget` runs on the same report again.
+        let entry = super::before_erased(self.store, entry)?;
         let Some(packed) = entry.stored.bytes("record") else {
             return Ok(None);
         };

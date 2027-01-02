@@ -23,6 +23,9 @@ pub enum Wanted {
     Present,
     /// The key is not there.
     Gone,
+    /// The key is not there, and the current state keeps nothing of what it
+    /// said.
+    Erased,
 }
 
 /// What the store does.
@@ -40,7 +43,7 @@ pub enum Action {
 }
 
 /// Chooses the action for one key. `same` says that the stored content equals
-/// the content of the write.
+/// the content of the write. That of [`Wanted::Erased`] is empty.
 #[must_use]
 pub const fn choose(stored: Stored, wanted: Wanted, same: bool) -> Action {
     // mirror-begin choose
@@ -54,8 +57,17 @@ pub const fn choose(stored: Stored, wanted: Wanted, same: bool) -> Action {
             }
         }
         (Stored::Deleted, Wanted::Present) => Action::Update,
-        (Stored::Live, Wanted::Gone) => Action::Delete,
-        (Stored::Absent | Stored::Deleted, Wanted::Gone) => Action::Nothing,
+        (Stored::Live, Wanted::Gone | Wanted::Erased) => Action::Delete,
+        (Stored::Deleted, Wanted::Erased) => {
+            if same {
+                Action::Nothing
+            } else {
+                Action::Delete
+            }
+        }
+        (Stored::Absent, Wanted::Gone | Wanted::Erased) | (Stored::Deleted, Wanted::Gone) => {
+            Action::Nothing
+        }
     }
     // mirror-end choose
 }
@@ -134,6 +146,13 @@ mod tests {
         assert_eq!(time(false, Stored::Live, Wanted::Present), 9);
         assert_eq!(time(true, Stored::Live, Wanted::Gone), 9);
         assert_eq!(time(true, Stored::Deleted, Wanted::Present), 9);
+    }
+
+    #[test]
+    fn a_deleted_key_is_erased_once() {
+        let choose = |same| choose(Stored::Deleted, Wanted::Erased, same);
+        assert_eq!(choose(false), Action::Delete);
+        assert_eq!(choose(true), Action::Nothing);
     }
 
     #[test]

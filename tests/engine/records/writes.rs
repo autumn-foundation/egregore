@@ -5,9 +5,11 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use aletheia_egregore::engine::extract::{
-    Dangling, Extractor, Repository, feeds, find, write_reports,
+    Dangling, Extractor, Repository, feeds, find, remove_repository, write_reports,
 };
-use aletheia_egregore::engine::store::{Store, ValidTime};
+use aletheia_egregore::engine::store::read::{Entry, Way};
+use aletheia_egregore::engine::store::{self, Batch, NodeLabel, Store, ValidTime};
+use aletheia_egregore::engine::tools::questions::every;
 use aletheia_egregore::engine::tools::{
     Author, Evidence, Failure, Observation, record_failure, record_observation,
 };
@@ -161,6 +163,89 @@ fn a_forgotten_report_that_comes_back_stays_out_of_the_export() {
 }
 
 /// A session has no node of its own: each of its reports keeps it.
+/// The nodes that are deleted and still say something, and the places of errors
+/// that no error names.
+fn content_left(stores: &Stores) -> Vec<String> {
+    let store = Store::open(&stores.new.store).unwrap();
+    let mut left = Vec::new();
+    for label in NodeLabel::ALL {
+        let look = |entry: Entry| {
+            let is_lone = label == NodeLabel::Frame
+                && store.degree(entry.id(), Way::In, store::EdgeLabel::Mentions) == 0;
+            if !entry.is_erased() && (!entry.live || is_lone) {
+                left.push(entry.node().to_string());
+            }
+        };
+        store.visit(every(label).text, &[], look).unwrap();
+    }
+    left
+}
+
+/// An `eg` before this one kept the content of what it removed. The same command
+/// again takes it away.
+#[test]
+fn forgetting_again_erases_what_an_older_eg_kept() {
+    let stores = Stores::new();
+    let failure = stores.records(NodeKind::Failure);
+    let forget = ["eg", "forget", &failure, "--reason", "a secret"];
+    let forget = [&forget[..], &["--transaction-time", AT]].concat();
+    assert!(stores.run(&forget).1.contains("\"retracted\""));
+    assert_eq!(content_left(&stores), Vec::<String>::new());
+
+    let store = Store::open(&stores.new.store).unwrap();
+    let node = find(&store, &failure).unwrap().unwrap();
+    let past = store.history(&node).unwrap();
+    let said = past[0].clone().live().unwrap().properties;
+    let mut batch = Batch::new(ValidTime::now());
+    batch.put(node.clone(), said).unwrap();
+    store.apply(&batch).unwrap();
+    let mut batch = Batch::new(ValidTime::now());
+    batch.remove(node).unwrap();
+    store.apply(&batch).unwrap();
+    store.save().unwrap();
+    drop(store);
+    assert_eq!(content_left(&stores).len(), 1);
+    assert!(stores.run(&forget).1.contains("already_retracted"));
+    assert_eq!(content_left(&stores), Vec::<String>::new());
+}
+
+/// The name of one repository can be the start of a path in another.
+#[test]
+fn a_repository_goes_without_the_deleted_code_of_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("store")).unwrap();
+    let mut repositories = Vec::new();
+    // Both files are at `demo/src/lib.rs` in the store.
+    for (name, file) in [("demo", "src/lib.rs"), ("demo/src", "lib.rs")] {
+        let root = dir.path().join(name.replace('/', "-"));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let mark = name.replace('/', "_");
+        let repository = Repository::of(&root, Some(name));
+        let mut extractor = Extractor::new(&store, repository.clone());
+        for text in [format!("pub fn {mark}_old() {{}}\n"), String::new()] {
+            std::fs::write(root.join(file), text).unwrap();
+            extractor.scan(&root, ValidTime::now()).unwrap();
+        }
+        repositories.push(repository);
+    }
+    let deleted = || {
+        let mut deleted = Vec::new();
+        let look = |entry: Entry| {
+            deleted.extend(entry.stored.text("name").map(str::to_owned));
+        };
+        store
+            .visit(every(NodeLabel::Symbol).text, &[], look)
+            .unwrap();
+        deleted.sort();
+        deleted
+    };
+    assert_eq!(deleted(), ["demo_old", "demo_src_old"]);
+    let gone = store.entry(&repositories[0].node()).unwrap().unwrap();
+    let id = gone.stored.text("record").unwrap().to_owned();
+    remove_repository(&store, &id).unwrap();
+    assert_eq!(deleted(), ["demo_src_old"]);
+}
+
 #[test]
 fn a_forgotten_part_of_a_report_is_gone() {
     let stores = Stores::new();
@@ -424,6 +509,7 @@ fn a_forgotten_repository_is_gone_with_its_reports() {
         assert!(!said.contains(&failure), "{lane:?}: {said}");
         assert!(!said.contains("src/lib.rs"), "{lane:?}: {said}");
     }
+    assert_eq!(content_left(&stores), Vec::<String>::new());
     // No code and no log of it stays.
     let left = eg(&["inspect"], &stores.new.store);
     let left: Value = serde_json::from_slice(&left.stdout).unwrap();

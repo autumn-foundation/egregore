@@ -205,7 +205,8 @@ pub struct Deleted {
     pub deletions: BTreeMap<String, crate::query::SymbolDeletion>,
 }
 
-/// The repository with this record ID, also when somebody removed it.
+/// The repository with this record ID, also when somebody removed it. It is then
+/// as it was last: `eg forget-repo` must know it again.
 ///
 /// # Errors
 ///
@@ -213,7 +214,22 @@ pub struct Deleted {
 pub fn repository(store: &Store, id: &str) -> Result<Option<GraphRecord>, ToolError> {
     let mut repos = questions::REPOS.ask(store, &[])?;
     repos.retain(|repo| record_key(id) == Some(repo.key()));
-    Ok(repos.first().map(|repo| make::repository(repo, id)))
+    let Some(repo) = repos.pop() else {
+        return Ok(None);
+    };
+    Ok(Some(make::repository(&before_erased(store, repo)?, id)))
+}
+
+/// The last content of an entry that somebody forgot, and another one as it is.
+///
+/// This is only for finding the record ID again, so that the same command can
+/// run twice. An answer never shows the content.
+fn before_erased(store: &Store, entry: Entry) -> Result<Entry, ToolError> {
+    if !entry.is_erased() {
+        return Ok(entry);
+    }
+    let last = store.past(entry.id())?.into_iter().rfind(|then| then.live);
+    Ok(last.unwrap_or(entry))
 }
 
 /// Says that the record with this ID is gone since a time.

@@ -86,7 +86,8 @@ pub struct Entry {
     pub label: NodeLabel,
     /// The time from which this version is true.
     pub since: ValidTime,
-    /// `false` when it is deleted. The content is then what it had before.
+    /// `false` when it is deleted. The content is then what it had before,
+    /// unless it was [erased](Entry::is_erased).
     pub live: bool,
     /// Its content.
     pub stored: Stored,
@@ -97,6 +98,13 @@ impl Entry {
     #[must_use]
     pub fn key(&self) -> &str {
         self.stored.text(KEY).unwrap_or_default()
+    }
+
+    /// Whether somebody took it back or forgot it: then only its key is left.
+    /// See [`Batch::erase`](crate::engine::store::Batch::erase).
+    #[must_use]
+    pub fn is_erased(&self) -> bool {
+        !self.live && self.stored.0.len() == super::plan::OWN
     }
 
     /// Its label and key.

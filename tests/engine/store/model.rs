@@ -18,6 +18,8 @@ struct Step {
     seconds: i64,
     micros: i64,
     corrects: bool,
+    /// Whether a node that it deletes loses its content.
+    erases: bool,
     nodes: BTreeMap<u8, Option<u8>>,
     edges: BTreeMap<(u8, u8), Option<u8>>,
 }
@@ -31,18 +33,20 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
         seconds,
         micros: 0,
         corrects: false,
+        erases: false,
         nodes,
         edges,
     });
     proptest::collection::vec(step, 1..12)
 }
 
-/// Like [`steps`], and some of them are corrections.
+/// Like [`steps`], and some of them are corrections or erase what they delete.
 fn steps_and_corrections() -> impl Strategy<Value = Vec<Step>> {
-    let corrects = proptest::collection::vec(any::<bool>(), 12);
-    (steps(), corrects).prop_map(|(mut steps, corrects)| {
-        for (step, corrects) in steps.iter_mut().zip(corrects) {
+    let flags = proptest::collection::vec(any::<(bool, bool)>(), 12);
+    (steps(), flags).prop_map(|(mut steps, flags)| {
+        for (step, (corrects, erases)) in steps.iter_mut().zip(flags) {
             step.corrects = corrects;
+            step.erases = erases;
         }
         steps
     })
@@ -74,16 +78,28 @@ fn edge_content(content: u8) -> Properties {
     Properties::from([("sites", Value::from(vec![content]))])
 }
 
+/// What one version of a node says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Said {
+    There(u8),
+    Gone,
+    /// Gone, and its content too.
+    Erased,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Model {
-    /// Each version: its content, or `None` for a delete.
-    nodes: BTreeMap<u8, Vec<Option<u8>>>,
+    /// Each version.
+    nodes: BTreeMap<u8, Vec<Said>>,
     edges: BTreeMap<(u8, u8), u8>,
 }
 
 impl Model {
     fn live(&self, name: u8) -> bool {
-        matches!(self.nodes.get(&name).and_then(|v| v.last()), Some(Some(_)))
+        matches!(
+            self.nodes.get(&name).and_then(|v| v.last()),
+            Some(Said::There(_))
+        )
     }
 
     /// Drops the links that have no live end after the step. The store refuses
@@ -108,7 +124,9 @@ impl Model {
             let live = self.live(name);
             let versions = self.nodes.entry(name).or_default();
             let changes = match wanted {
-                Some(_) => versions.last() != Some(&wanted),
+                Some(content) => versions.last() != Some(&Said::There(content)),
+                // What is deleted can still lose its content.
+                None if step.erases => !matches!(versions.last(), None | Some(Said::Erased)),
                 None => live,
             };
             if changes {
@@ -116,7 +134,11 @@ impl Model {
                 if step.corrects && live && wanted.is_some() {
                     versions.pop();
                 }
-                versions.push(wanted);
+                versions.push(match wanted {
+                    Some(content) => Said::There(content),
+                    None if step.erases => Said::Erased,
+                    None => Said::Gone,
+                });
                 nodes += 1;
             }
             if wanted.is_none() {
@@ -150,6 +172,7 @@ fn batch(step: &Step) -> Batch {
     for (&name, wanted) in &step.nodes {
         match wanted {
             Some(content) => batch.put(node(name), node_content(name, *content)).unwrap(),
+            None if step.erases => batch.erase(node(name)).unwrap(),
             None => batch.remove(node(name)).unwrap(),
         };
     }
@@ -175,15 +198,20 @@ fn check(store: &Store, model: &Model) -> Result<(), TestCaseError> {
         let mut last_time = None;
         for (found, wanted) in history.iter().zip(versions) {
             let version = match (found, wanted) {
-                (Found::Live(version), Some(content)) => {
+                (Found::Live(version), Said::There(content)) => {
                     last_content = Some(*content);
                     version
                 }
-                (Found::Deleted(version), None) => version,
+                (Found::Deleted(version), Said::Gone) => version,
+                (Found::Deleted(version), Said::Erased) => {
+                    last_content = None;
+                    version
+                }
                 _ => return Err(TestCaseError::fail(format!("{found:?} for {wanted:?}"))),
             };
-            // A deleted node keeps the content that it had.
-            let content = node_content(name, last_content.unwrap());
+            // A deleted node keeps the content that it had, and an erased one none.
+            let content =
+                last_content.map_or_else(Properties::new, |last| node_content(name, last));
             prop_assert_eq!(&version.properties, &content);
             prop_assert!(last_time < Some(version.since));
             last_time = Some(version.since);

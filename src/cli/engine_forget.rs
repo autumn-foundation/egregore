@@ -29,9 +29,13 @@ pub(super) fn forget_repo(req: &EvictionRequest, data_dir: &Path, confirm: bool)
             (_, true) => "repaired",
             _ => "evicted",
         };
-        if !plan.already_evicted {
+        if plan.already_evicted {
+            // An older `eg` kept the content of the code.
+            remove_repository(&store.store, &plan.repository_id)?;
+        } else {
             evict(&store, &plan)?;
         }
+        store.finish_forgetting()?;
         plan.to_envelope(action)
     } else {
         let plan = plan(&*open_to_read(data_dir)?, req)?;

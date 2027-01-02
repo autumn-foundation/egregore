@@ -20,6 +20,7 @@ pub enum Stored {
 pub enum Wanted {
     Present,
     Gone,
+    Erased,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -36,8 +37,12 @@ pub open spec fn rule(stored: Stored, wanted: Wanted, same: bool) -> Action {
         (Stored::Absent, Wanted::Present) => Action::Create,
         (Stored::Live, Wanted::Present) => if same { Action::Nothing } else { Action::Update },
         (Stored::Deleted, Wanted::Present) => Action::Update,
-        (Stored::Live, Wanted::Gone) => Action::Delete,
-        (Stored::Absent, Wanted::Gone) | (Stored::Deleted, Wanted::Gone) => Action::Nothing,
+        (Stored::Live, Wanted::Gone) | (Stored::Live, Wanted::Erased) => Action::Delete,
+        (Stored::Deleted, Wanted::Erased) => if same { Action::Nothing } else { Action::Delete },
+        (Stored::Absent, Wanted::Gone) | (Stored::Absent, Wanted::Erased) | (
+            Stored::Deleted,
+            Wanted::Gone,
+        ) => Action::Nothing,
     }
 }
 
@@ -57,8 +62,17 @@ pub const fn choose(stored: Stored, wanted: Wanted, same: bool) -> (r: Action)
             }
         }
         (Stored::Deleted, Wanted::Present) => Action::Update,
-        (Stored::Live, Wanted::Gone) => Action::Delete,
-        (Stored::Absent | Stored::Deleted, Wanted::Gone) => Action::Nothing,
+        (Stored::Live, Wanted::Gone | Wanted::Erased) => Action::Delete,
+        (Stored::Deleted, Wanted::Erased) => {
+            if same {
+                Action::Nothing
+            } else {
+                Action::Delete
+            }
+        }
+        (Stored::Absent, Wanted::Gone | Wanted::Erased) | (Stored::Deleted, Wanted::Gone) => {
+            Action::Nothing
+        }
     }
     // mirror-end choose
 }
@@ -119,19 +133,25 @@ pub const fn version_time(
     // mirror-end version_time
 }
 
-/// One node of the model. Its place in the store is its node id.
+/// One node of the model. Its place in the store is its node id. An erased node
+/// has no content.
 pub struct Cell {
     pub key: int,
-    pub content: int,
+    pub content: Option<int>,
     pub live: bool,
     pub versions: nat,
 }
 
 /// One write: the key, and the content that it must have, or none for a
-/// delete.
+/// delete. A delete with `erases` takes the last content away too.
 pub struct Write {
     pub key: int,
     pub content: Option<int>,
+    pub erases: bool,
+}
+
+pub open spec fn erases(w: Write) -> bool {
+    w.content.is_none() && w.erases
 }
 
 pub open spec fn one_node_per_key(s: Seq<Cell>) -> bool {
@@ -174,17 +194,32 @@ pub open spec fn versions(s: Seq<Cell>, key: int) -> nat {
 /// The store after one write, by the rule.
 pub open spec fn step(s: Seq<Cell>, w: Write) -> Seq<Cell> {
     let i = find(s, w.key);
-    let wanted = if w.content.is_some() { Wanted::Present } else { Wanted::Gone };
-    let same = known(s, w.key) && w.content == Some(s[i].content);
+    let wanted = if w.content.is_some() {
+        Wanted::Present
+    } else if w.erases {
+        Wanted::Erased
+    } else {
+        Wanted::Gone
+    };
+    // An erased node has no content, and neither has a write that erases.
+    let same = known(s, w.key) && w.content == s[i].content;
     match rule(stored(s, w.key), wanted, same) {
         Action::Create => s.push(
-            Cell { key: w.key, content: w.content.unwrap(), live: true, versions: 1 },
+            Cell { key: w.key, content: w.content, live: true, versions: 1 },
         ),
         Action::Update => s.update(
             i,
-            Cell { key: w.key, content: w.content.unwrap(), live: true, versions: s[i].versions + 1 },
+            Cell { key: w.key, content: w.content, live: true, versions: s[i].versions + 1 },
         ),
-        Action::Delete => s.update(i, Cell { live: false, versions: s[i].versions + 1, ..s[i] }),
+        Action::Delete => s.update(
+            i,
+            Cell {
+                content: if w.erases { None } else { s[i].content },
+                live: false,
+                versions: s[i].versions + 1,
+                ..s[i]
+            },
+        ),
         Action::Nothing => s,
     }
 }
@@ -208,6 +243,19 @@ pub open spec fn last_asked(ws: Seq<Write>, key: int) -> Option<int>
     }
 }
 
+/// Whether the last write of a key erased it.
+pub open spec fn last_erased(ws: Seq<Write>, key: int) -> bool
+    decreases ws.len(),
+{
+    if ws.len() == 0 {
+        false
+    } else if ws.last().key == key {
+        erases(ws.last())
+    } else {
+        last_erased(ws.drop_last(), key)
+    }
+}
+
 proof fn lemma_find(s: Seq<Cell>, key: int, i: int)
     requires
         one_node_per_key(s),
@@ -223,14 +271,18 @@ proof fn lemma_find(s: Seq<Cell>, key: int, i: int)
 
 /// Invariant 1: a write keeps one node per key.
 /// Invariant 3: after it, the key is live exactly when the write asked for
-/// content, and it has that content. No other key changes.
+/// content, and it has that content. No other key changes. An erased key has no
+/// content.
 pub proof fn lemma_step(s: Seq<Cell>, w: Write)
     requires
         one_node_per_key(s),
     ensures
         one_node_per_key(step(s, w)),
         answered_live(step(s, w), w.key) <==> w.content.is_some(),
-        w.content.is_some() ==> step(s, w)[find(step(s, w), w.key)].content == w.content.unwrap(),
+        w.content.is_some() ==> step(s, w)[find(step(s, w), w.key)].content == w.content,
+        // Whatever the state was, the current state keeps nothing of what a
+        // write erases.
+        erases(w) && known(s, w.key) ==> step(s, w)[find(step(s, w), w.key)].content is None,
         forall|k: int| k != w.key ==> {
             &&& #[trigger] known(step(s, w), k) == known(s, k)
             &&& known(s, k) ==> step(s, w)[find(step(s, w), k)] == s[find(s, k)]
@@ -277,8 +329,9 @@ pub proof fn lemma_an_equal_write_adds_nothing(s: Seq<Cell>, w: Write)
     requires
         one_node_per_key(s),
         w.content.is_some() ==> answered_live(s, w.key)
-            && s[find(s, w.key)].content == w.content.unwrap(),
+            && s[find(s, w.key)].content == w.content,
         w.content.is_none() ==> !answered_live(s, w.key),
+        erases(w) && known(s, w.key) ==> s[find(s, w.key)].content is None,
     ensures
         step(s, w) == s,
         versions(step(s, w), w.key) == versions(s, w.key),
@@ -294,7 +347,13 @@ pub proof fn theorem_any_run(ws: Seq<Write>)
             answered_live(run(ws), k) <==> last_asked(ws, k).is_some(),
         forall|k: int|
             answered_live(run(ws), k) ==> (#[trigger] run(ws)[find(run(ws), k)]).content
-                == last_asked(ws, k).unwrap(),
+                == last_asked(ws, k),
+        // What the last write of a key erased is not in the current state.
+        forall|k: int|
+            last_erased(ws, k) && known(run(ws), k) ==> (#[trigger] run(ws)[find(
+                run(ws),
+                k,
+            )]).content is None,
     decreases ws.len(),
 {
     if ws.len() == 0 {
@@ -315,11 +374,22 @@ pub proof fn theorem_any_run(ws: Seq<Write>)
         assert forall|k: int| answered_live(run(ws), k) implies (#[trigger] run(ws)[find(
             run(ws),
             k,
-        )]).content == last_asked(ws, k).unwrap() by {
+        )]).content == last_asked(ws, k) by {
             if k != w.key {
                 assert(known(run(ws), k) == known(before, k));
                 assert(answered_live(before, k));
-                assert(before[find(before, k)].content == last_asked(ws.drop_last(), k).unwrap());
+                assert(before[find(before, k)].content == last_asked(ws.drop_last(), k));
+            }
+        }
+        assert forall|k: int| last_erased(ws, k) && known(run(ws), k) implies (#[trigger] run(
+            ws,
+        )[find(run(ws), k)]).content is None by {
+            if k != w.key {
+                assert(known(before, k));
+                assert(last_erased(ws.drop_last(), k));
+                assert(before[find(before, k)].content is None);
+            } else {
+                assert(erases(w));
             }
         }
     }

@@ -375,7 +375,7 @@ fn a_new_extractor_plans_no_step_for_a_file_that_the_store_has() {
 
     let about_a_file = |steps: &[Step]| -> Vec<String> {
         let of = |step: &Step| match step {
-            Step::Put(node, _) | Step::Remove(node) => node.clone(),
+            Step::Put(node, _) | Step::Remove(node) | Step::Erase(node) => node.clone(),
             Step::Link(edge, _) | Step::Unlink(edge) => edge.source.clone(),
         };
         let is_code = |node: &NodeRef| matches!(node.label, NodeLabel::File | NodeLabel::Symbol);

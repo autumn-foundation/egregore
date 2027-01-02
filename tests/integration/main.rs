@@ -81,6 +81,8 @@ mod failure_write;
 mod feed_import;
 mod five_domain_context_join;
 mod forget;
+#[cfg(feature = "embedded-aletheiadb")]
+mod forget_mcp_reads;
 mod forget_repo;
 mod forget_repo_agent_links;
 #[cfg(feature = "embedded-aletheiadb")]

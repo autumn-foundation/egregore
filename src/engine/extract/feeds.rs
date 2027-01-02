@@ -149,7 +149,7 @@ pub fn logs_at(
     if !known.wrong.is_empty() {
         let mut batch = Batch::new(now);
         for hour in known.wrong {
-            batch.remove(hour).map_err(ExtractError::from)?;
+            batch.erase(hour).map_err(ExtractError::from)?;
         }
         let gone = store.apply(&batch).map_err(ExtractError::from)?;
         done.receipt.nodes.add(gone.nodes);
