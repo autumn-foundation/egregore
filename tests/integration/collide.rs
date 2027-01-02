@@ -1102,6 +1102,87 @@ fn of_two_arrays_with_one_name_the_one_that_breaks_is_cited() {
 }
 
 #[test]
+fn of_two_uses_that_look_alike_the_one_that_breaks_is_cited() {
+    let items = "\
+pub mod a {
+    pub fn f() {}
+}
+pub mod b {
+    pub fn f() {}
+}
+pub mod c {}
+pub struct One;
+pub trait Able<T> {
+    fn work(&self, _t: T) {}
+    fn rest(&self) {}
+}
+";
+    let lib = format!("{LIB}pub mod items;\npub mod uses;\n");
+    let fixture = Fixture::new(&[
+        ("src/lib.rs", &lib),
+        ("src/items.rs", items),
+        ("src/uses.rs", "pub mod twin {}\n// One.\n// Two.\n"),
+    ]);
+    fixture.branch(
+        "left",
+        &[
+            ("src/items.rs", "    pub fn f() {}\n", ""),
+            (
+                "src/items.rs",
+                "pub mod c {}",
+                "pub mod c {\n    pub fn f() {}\n}",
+            ),
+            ("src/items.rs", "    fn rest(&self) {}\n", ""),
+            (
+                "src/uses.rs",
+                "pub mod twin {}\n",
+                "pub fn twin() {}\npub mod twin {}\n",
+            ),
+        ],
+    );
+    let uses = "\
+use crate::items::{One, Able};
+pub fn first() {
+    use crate::items::b::f as good;
+    use crate::items::a::f as bad;
+    good();
+    bad();
+}
+impl Able<u8> for One {
+    fn work(&self, _t: u8) {}
+}
+impl Able<u16> for One {
+    fn rest(&self) {}
+}
+pub fn twin() {}
+";
+    fixture.branch("right", &[("src/uses.rs", "", uses)]);
+    assert!(fixture.builds("left"));
+    assert!(fixture.builds("right"));
+    let found: Vec<(String, u64, u64)> = fixture
+        .breaks()
+        .iter()
+        .map(|row| {
+            let line = |place: &Value| place["line"].as_u64().unwrap_or(0);
+            (
+                row["code"].as_str().unwrap_or("?").to_owned(),
+                line(&row["changed"]),
+                line(&row["places"]["rows"][0]),
+            )
+        })
+        .collect();
+    let row = |code: &str, changed, place| (code.to_owned(), changed, place);
+    assert_eq!(
+        found,
+        [
+            row("declared_twice", 1, 17),
+            row("path_gone", 2, 7),
+            row("trait_items_changed", 10, 14),
+        ]
+    );
+}
+
+#[test]
 fn a_number_that_both_sides_take_is_told_although_it_builds() {
     let fixture = Fixture::new(&[
         ("docs/adr/0001-start.md", "# Start\n"),

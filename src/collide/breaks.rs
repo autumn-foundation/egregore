@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde::Serialize;
 
 use super::facts::{Body, Declaration, Facts, Form, Item, Mention, Shape};
-use super::judge::{Found, Index, Problem};
+use super::judge::{Found, Index, Problem, from_root, space};
 use super::{Listed, Tree};
 
 /// Places printed for each break.
@@ -360,15 +360,16 @@ impl<'a> Explainer<'a> {
     /// The `nth` place on a side that has what was found, or the last one.
     fn on_side(&self, found: &Found, side: usize, nth: usize) -> Option<Cited> {
         let rust = &self.sides.trees[side].rust;
+        let index = &self.indexes[side];
         let (path, lines) = if let Some(facts) = rust.get(&found.path) {
-            (&found.path, lines(facts, &found.problem, &found.within))
+            (&found.path, lines(index, &found.path, facts, found))
         } else {
             // The other side renamed the file. Here it has a path that the
             // merge has not, and most of the same items.
             let merged = self.merged.rust.get(&found.path)?;
             rust.iter()
                 .filter(|(path, _)| !self.merged.files.contains_key(*path))
-                .map(|(path, facts)| (path, facts, lines(facts, &found.problem, &found.within)))
+                .map(|(path, facts)| (path, facts, lines(index, path, facts, found)))
                 .filter(|(.., lines)| !lines.is_empty())
                 .max_by_key(|(path, facts, _)| (shared(facts, merged), std::cmp::Reverse(*path)))
                 .map(|(path, _, lines)| (path, lines))?
@@ -397,8 +398,11 @@ fn is_at(index: &Index<'_>, path: &str, segments: &[String]) -> bool {
 }
 
 /// The lines of a file that have what `problem` is about.
-fn lines(facts: &Facts, problem: &Problem, within: &str) -> Vec<usize> {
-    match problem {
+///
+/// Only what has the problem counts, and not what merely has the same name.
+fn lines(index: &Index<'_>, path: &str, facts: &Facts, found: &Found) -> Vec<usize> {
+    let within = &found.within;
+    match &found.problem {
         Problem::Name(name) => facts
             .uses
             .iter()
@@ -407,39 +411,66 @@ fn lines(facts: &Facts, problem: &Problem, within: &str) -> Vec<usize> {
                 // The owner was left out of a name that no type here owns.
                 (used.form, &used.name, &used.shape) == (asked.form, &asked.name, &asked.shape)
                     && (asked.owner.is_none() || used.owner == asked.owner)
-                    && one.within == within
+                    && one.within == *within
             })
             .map(|one| one.line)
             .collect(),
-        Problem::Path { segments, .. } => facts
-            .root_paths
-            .iter()
-            .filter(|one| one.segments.last() == segments.last() && one.within == within)
-            .map(|one| one.line)
-            .collect(),
-        Problem::Match { owner, .. } => facts
+        Problem::Path { segments, .. } => {
+            let (_, module) = index.module_of(path);
+            facts
+                .root_paths
+                .iter()
+                .filter(|one| {
+                    one.within == *within && from_root(one, &module).as_ref() == Some(segments)
+                })
+                .map(|one| one.line)
+                .collect()
+        }
+        Problem::Match { owner, missing, .. } => facts
             .matches
             .iter()
-            .filter(|one| one.owner == *owner && one.within == within)
+            .filter(|one| {
+                one.owner == *owner
+                    && one.within == *within
+                    && !missing.iter().any(|variant| one.variants.contains(variant))
+            })
             .map(|one| one.line)
             .collect(),
-        Problem::Impl { of, on, .. } => facts
+        Problem::Impl {
+            of,
+            on,
+            missing,
+            extra,
+            ..
+        } => facts
             .impls
             .iter()
-            .filter(|one| one.of == *of && one.on == *on && one.within == within)
+            .filter(|one| {
+                (&one.of, &one.on, &one.within) == (of, on, within)
+                    && !missing.iter().any(|item| one.items.contains(item))
+                    && extra.iter().all(|item| one.items.contains(item))
+            })
             .map(|one| one.line)
             .collect(),
-        Problem::Twice { owner, name, .. } => facts
+        Problem::Twice {
+            owner,
+            name,
+            space: taken,
+            ..
+        } => facts
             .declarations
             .iter()
-            .filter(|one| one.name == *name && one.owner == *owner && one.scope == within)
+            .filter(|one| {
+                (&one.name, &one.owner, &one.scope) == (name, owner, within)
+                    && space(&one.item) == Some(*taken)
+            })
             .map(|one| one.line)
             .collect(),
         Problem::Length { name, .. } => facts
             .declarations
             .iter()
             .filter(|one| {
-                one.name == *name && one.scope == within && matches!(one.item, Item::Constant(_))
+                one.name == *name && one.scope == *within && matches!(one.item, Item::Constant(_))
             })
             .map(|one| one.line)
             .collect(),

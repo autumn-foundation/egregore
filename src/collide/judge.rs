@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use super::facts::{Body, Declaration, Facts, Form, Item, Mention, Shape};
+use super::facts::{Body, Declaration, Facts, Form, Item, Mention, RootPath, Shape};
 
 /// The Rust files of a tree, by path.
 pub type Code<'a> = BTreeMap<&'a str, &'a Facts>;
@@ -286,6 +286,34 @@ const fn is_type(item: &Item) -> bool {
     }
 }
 
+/// The space of names that an item is in. Macros can be declared again.
+pub const fn space(item: &Item) -> Option<Space> {
+    match item {
+        Item::Function { .. } | Item::Constant(_) => Some(Space::Values),
+        Item::Macro => None,
+        Item::Struct(_)
+        | Item::Variant(_)
+        | Item::Enum { .. }
+        | Item::Trait { .. }
+        | Item::OtherType
+        | Item::Module => Some(Space::Types),
+    }
+}
+
+/// The segments of a path from the root of its crate, for a file that is
+/// `module`. `None` when the path has more `super` than there are modules.
+pub fn from_root(path: &RootPath, module: &[String]) -> Option<Vec<String>> {
+    let segments = &path.segments;
+    let up = segments.iter().take_while(|one| *one == "super").count();
+    let (kept, skipped) = match segments.first().map(String::as_str) {
+        Some("crate") => (0, 1),
+        Some("self") => (module.len(), 1),
+        _ => (module.len().checked_sub(up)?, up),
+    };
+    let all = module[..kept].iter().chain(&segments[skipped..]);
+    Some(all.cloned().collect())
+}
+
 /// Whether a use of this form can mean such an item.
 const fn can_be(form: Form, item: &Item) -> bool {
     match form {
@@ -402,23 +430,9 @@ impl<'a> Judge<'_, 'a> {
     fn paths(&mut self, path: &str, facts: &Facts) {
         let (root, module) = self.index.module_of(path);
         for one in &facts.root_paths {
-            let up = one
-                .segments
-                .iter()
-                .take_while(|segment| *segment == "super")
-                .count();
-            let (kept, skipped) = match one.segments.first().map(String::as_str) {
-                Some("crate") => (0, 1),
-                Some("self") => (module.len(), 1),
-                // More levels up than there are: not a crate this can read.
-                _ if up > module.len() => continue,
-                _ => (module.len() - up, up),
+            let Some(segments) = from_root(one, &module) else {
+                continue;
             };
-            let segments: Vec<String> = module[..kept]
-                .iter()
-                .chain(&one.segments[skipped..])
-                .cloned()
-                .collect();
             if !self.index.leads(&root, &segments) {
                 let problem = Problem::Path {
                     root: root.clone(),
@@ -487,15 +501,8 @@ impl<'a> Judge<'_, 'a> {
     fn doubles(&mut self, path: &str, facts: &Facts) {
         let mut seen = HashSet::new();
         for one in &facts.declarations {
-            let space = match one.item {
-                Item::Function { .. } | Item::Constant(_) => Space::Values,
-                Item::Macro => continue,
-                Item::Struct(_)
-                | Item::Variant(_)
-                | Item::Enum { .. }
-                | Item::Trait { .. }
-                | Item::OtherType
-                | Item::Module => Space::Types,
+            let Some(space) = space(&one.item) else {
+                continue;
             };
             if one.conditional {
                 continue;
