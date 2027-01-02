@@ -199,13 +199,14 @@ fn plain_type(node: Node<'_>, source: &str) -> String {
 
 /// `source` with each `vec![a, b]` written as `vec (a, b)`, and the macros that
 /// [`with_macros_as_calls`] knows, of the same length: the syntax tree then
-/// holds the calls inside.
-fn with_lists_as_calls(source: &str, parse: &dyn Fn(&str) -> Option<Tree>) -> String {
-    let mut best = with_macros_as_calls(source, parse);
+/// holds the calls inside. `None` when `source` does not parse.
+fn with_lists_as_calls(
+    source: &str,
+    parse: &dyn Fn(&str) -> Option<Tree>,
+) -> Option<(String, Tree)> {
+    let (mut best, mut tree) = with_macros_as_calls(source, parse)?;
     // Each round uncovers the lists inside those of the round before.
-    while best.contains("vec![")
-        && let Some(tree) = parse(&best)
-    {
+    while best.contains("vec![") {
         let mut next = best.clone().into_bytes();
         let mut pending = vec![tree.root_node()];
         while let Some(node) = pending.pop() {
@@ -221,14 +222,18 @@ fn with_lists_as_calls(source: &str, parse: &dyn Fn(&str) -> Option<Tree>) -> St
             let mut cursor = node.walk();
             pending.extend(node.children(&mut cursor));
         }
-        match String::from_utf8(next) {
-            Ok(next) if next != best && parse(&next).is_some() => {
-                best = with_macros_as_calls(&next, parse);
-            }
-            _ => break,
+        let Ok(next) = String::from_utf8(next) else {
+            break;
+        };
+        if next == best {
+            break;
         }
+        let Some(uncovered) = with_macros_as_calls(&next, parse) else {
+            break;
+        };
+        (best, tree) = uncovered;
     }
-    best
+    Some((best, tree))
 }
 
 fn has_child(node: Node<'_>, kind: &str) -> bool {
@@ -261,8 +266,7 @@ impl BodyCalls {
     /// Reads a stored body, or `None` when it does not parse. A function
     /// declared inside another is a function of its own.
     pub(super) fn read(body: &str, parse: &dyn Fn(&str) -> Option<Tree>) -> Option<Self> {
-        let source = with_lists_as_calls(&readable(body), parse);
-        let tree = parse(&source)?;
+        let (source, tree) = with_lists_as_calls(&readable(body), parse)?;
         let function = function_node(&tree)?;
         let mut found: Vec<((usize, usize), WrittenCall)> = Vec::new();
         let mut spellings = Spellings::default();
@@ -441,6 +445,30 @@ mod tests {
             let body = format!("fn f() {{ {body} }}");
             let calls = BodyCalls::read(&body, &parse).unwrap().calls;
             assert_eq!(calls.len(), count, "{body}");
+        }
+    }
+
+    #[test]
+    fn no_text_of_a_body_is_parsed_twice() {
+        for (body, texts) in [
+            ("g(a, b)", 1),
+            ("assert!(g(a, b))", 2),
+            ("vec![g(a, b)]", 2),
+            ("vec![assert!(g(a, b))]", 3),
+            ("assert!(vec![vec![g(a, b)]])", 4),
+            ("vec![g(a, b); 3]", 1),
+        ] {
+            let parsed: std::cell::RefCell<Vec<String>> = std::cell::RefCell::default();
+            BodyCalls::read(&format!("fn f() {{ {body} }}"), &|source| {
+                parsed.borrow_mut().push(source.to_owned());
+                parse(source)
+            })
+            .expect("the body parses");
+            let mut parsed = parsed.into_inner();
+            assert_eq!(parsed.len(), texts, "{body}");
+            parsed.sort();
+            parsed.dedup();
+            assert_eq!(parsed.len(), texts, "{body}");
         }
     }
 

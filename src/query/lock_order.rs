@@ -433,6 +433,22 @@ fn declarations<'a>(
     found
 }
 
+/// A function that the graph links a caller to.
+struct Candidate<'a, 'w> {
+    edge: OutEdge<'a>,
+    function: &'w Function<'a>,
+    is_method: bool,
+}
+
+impl Candidate<'_, '_> {
+    fn is_resolved(&self) -> bool {
+        self.edge.2 == CallResolution::Resolved
+    }
+}
+
+/// The candidates of one caller by their last name, in the order of its edges.
+type Called<'a, 'w> = BTreeMap<&'a str, Vec<Candidate<'a, 'w>>>;
+
 /// Everything about the repository that reading one body needs.
 struct World<'a, 'g> {
     index: &'a RepositoryIndex,
@@ -452,33 +468,44 @@ impl<'a> World<'a, '_> {
         (self.index.owner_of(id), function.path)
     }
 
-    /// The functions that a call in `caller` may be of: `path` as written, or
-    /// for a method the type of its `receiver`, when the source states it.
+    /// Every function that an edge of `caller` names, by its last name.
+    fn called<'w>(&'w self, caller: &str) -> Called<'a, 'w> {
+        let mut by_name: Called<'a, 'w> = BTreeMap::new();
+        for edge in self.outbound.get(caller).into_iter().flatten() {
+            if let Some(function) = self.functions.get(edge.0) {
+                by_name
+                    .entry(last_name(function.name))
+                    .or_default()
+                    .push(Candidate {
+                        edge: *edge,
+                        function,
+                        is_method: self.methods.contains(edge.0),
+                    });
+            }
+        }
+        by_name
+    }
+
+    /// The functions that a call in `from` may be of, out of the ones `called`
+    /// there: `path` as written, or for a method the type of its `receiver`,
+    /// when the source states it.
     ///
     /// The graph links a call whose receiver it cannot type to every function
     /// of that name. Often the source does say which one it is.
     fn callees(
         &self,
-        caller: &str,
+        from: &Function<'a>,
+        called: &Called<'a, '_>,
         name: &str,
         path: Option<&str>,
         receiver: Option<&str>,
     ) -> Vec<(&'a str, Basis)> {
-        let Some(from) = self.functions.get(caller) else {
-            return Vec::new();
-        };
         let own_type = owner_name(from.name);
-        let named: Vec<(OutEdge<'a>, &Function<'a>)> = self
-            .outbound
-            .get(caller)
+        let named: Vec<&Candidate<'a, '_>> = called
+            .get(name)
             .into_iter()
             .flatten()
-            .filter_map(|edge| Some((*edge, self.functions.get(edge.0)?)))
-            .filter(|(edge, function)| {
-                let is_method = self.methods.contains(edge.0);
-                last_name(function.name) == name
-                    && path.map_or(is_method, |path| !is_method || path.contains("::"))
-            })
+            .filter(|it| path.map_or(it.is_method, |path| !it.is_method || path.contains("::")))
             .collect();
         let is_stated = |target: &Function<'_>| match (path, receiver) {
             (Some(path), _) if path.contains("::") => is_path_of(path, target.name, &own_type),
@@ -493,28 +520,28 @@ impl<'a> World<'a, '_> {
             (None, Some(receiver)) => owner_name(target.name) == receiver,
             (None, None) => false,
         };
-        let resolved = |(edge, _): &&(OutEdge<'a>, _)| edge.2 == CallResolution::Resolved;
         let stated: Vec<_> = named
             .iter()
-            .filter(|(_, target)| is_stated(target))
+            .copied()
+            .filter(|it| is_stated(it.function))
             .collect();
         let with = |basis: Basis| {
-            move |(edge, _): &(OutEdge<'a>, _)| {
-                let is_resolved = edge.2 == CallResolution::Resolved;
-                (edge.0, if is_resolved { Basis::Resolved } else { basis })
+            move |it: &Candidate<'a, '_>| {
+                let basis = if it.is_resolved() {
+                    Basis::Resolved
+                } else {
+                    basis
+                };
+                (it.edge.0, basis)
             }
         };
         if let [only] = stated.as_slice() {
             return vec![with(Basis::Stated)(only)];
         }
-        let several = if stated.is_empty() {
-            named.iter().collect()
-        } else {
-            stated
-        };
+        let several = if stated.is_empty() { named } else { stated };
         several
             .into_iter()
-            .filter(|edge| self.follows_guesses || resolved(edge))
+            .filter(|it| self.follows_guesses || it.is_resolved())
             .map(with(Basis::Ambiguous))
             .collect()
     }
@@ -556,8 +583,21 @@ fn gives_guard(body: &str) -> bool {
 /// The names one body can use.
 struct BodyNames<'w, 'a, 'g> {
     world: &'w World<'a, 'g>,
-    id: &'a str,
+    function: &'w Function<'a>,
+    called: &'w Called<'a, 'w>,
     file: FileKey<'a>,
+}
+
+impl<'a> BodyNames<'_, 'a, '_> {
+    fn callees(
+        &self,
+        name: &str,
+        path: Option<&str>,
+        receiver: Option<&str>,
+    ) -> Vec<(&'a str, Basis)> {
+        self.world
+            .callees(self.function, self.called, name, path, receiver)
+    }
 }
 
 impl<'a> Names<'a> for BodyNames<'_, 'a, '_> {
@@ -620,7 +660,7 @@ impl<'a> Names<'a> for BodyNames<'_, 'a, '_> {
 
     fn returned(&self, name: &str) -> Option<Declared> {
         let world = self.world;
-        let callees = world.callees(self.id, name, Some(name), None);
+        let callees = self.callees(name, Some(name), None);
         let [(id, _)] = callees.as_slice() else {
             return None;
         };
@@ -645,7 +685,7 @@ impl<'a> Names<'a> for BodyNames<'_, 'a, '_> {
     }
 
     fn callee(&self, name: &str, path: Option<&str>, receiver: Option<&str>) -> Option<bool> {
-        let callees = self.world.callees(self.id, name, path, receiver);
+        let callees = self.callees(name, path, receiver);
         let body = |id: &str| self.world.functions.get(id).and_then(|f| f.body);
         (!callees.is_empty()).then(|| {
             callees
@@ -698,8 +738,7 @@ impl<'a> World<'a, '_> {
     fn read(&self, id: &'a str, if_let_ends_before_else: bool) -> Option<Read<'a>> {
         let function = self.functions.get(id)?;
         let stored = function.body?;
-        let source = with_macros_as_calls(&spaced(stored), |body| self.types.parse(body));
-        let tree = self.types.parse(&source)?;
+        let (source, tree) = with_macros_as_calls(&spaced(stored), |body| self.types.parse(body))?;
         let edges = self.outbound.get(id).map_or(&[][..], Vec::as_slice);
         let returned = |callee: &str| {
             returned_by_callee(callee, edges, &self.functions, self.index, &self.types)
@@ -707,9 +746,11 @@ impl<'a> World<'a, '_> {
         let file = self.file_of(id, function);
         let mut body = Body::new(&tree, &source, file, function.name, &self.types, &returned)?;
         body.guarded = Some(lock_behind);
+        let called = self.called(id);
         let names = BodyNames {
             world: self,
-            id,
+            function,
+            called: &called,
             file,
         };
         let locking = Walker::read(&body, &names, if_let_ends_before_else);
@@ -736,7 +777,7 @@ impl<'a> World<'a, '_> {
             unproven: Vec::new(),
         };
         for call in &read.locking.calls {
-            let (targets, unproven) = self.targets(id, call, &read.locking.calls);
+            let (targets, unproven) = self.targets(function, &called, call, &read.locking.calls);
             read.targets.push(targets);
             read.unproven.push(unproven);
         }
@@ -747,10 +788,16 @@ impl<'a> World<'a, '_> {
     /// graph keeps one edge per callee, not per call, so calls of one name that
     /// are written differently need a path or a receiver type that tells them
     /// apart.
-    fn targets(&self, caller: &str, call: &Call, calls: &[Call]) -> (Vec<(&'a str, Basis)>, bool) {
+    fn targets(
+        &self,
+        from: &Function<'a>,
+        called: &Called<'a, '_>,
+        call: &Call,
+        calls: &[Call],
+    ) -> (Vec<(&'a str, Basis)>, bool) {
         let path = call.path.as_deref();
         let receiver = call.receiver_type.as_deref();
-        let targets = self.callees(caller, &call.name, path, receiver);
+        let targets = self.callees(from, called, &call.name, path, receiver);
         let is_stated = path.map_or_else(
             || {
                 targets.iter().all(|(id, _)| {

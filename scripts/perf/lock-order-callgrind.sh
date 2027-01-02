@@ -8,7 +8,7 @@
 #        lane      inclusive Ir under `query::lock_order::lock_order`;
 #        callees   inclusive Ir under `World::callees` and, after the change,
 #                  `World::called` (which functions a call may be of);
-#        rewrite   inclusive Ir under `with_macros_as_calls`;
+#        rewrite   inclusive Ir under `with_macros_as_calls`, 0 when inlined;
 #        parses    calls into `ts_parser_parse`;
 #   3. prints one sha256 over the answers of `lock-order`, `swapped-args` and
 #      `who-matches` (the lanes that share the rewrite of macros) for a set of

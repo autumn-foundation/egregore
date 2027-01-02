@@ -272,18 +272,19 @@ fn is_borrowing_macro(node: Node<'_>, name: &str) -> bool {
 
 /// `source` with the macros of [`EXPRESSION_MACROS`] written as calls, of the
 /// same length: `assert!(a.lock())` becomes `assert (a.lock())`. The syntax
-/// tree then holds what they run. `parse` reads a body, if it can.
+/// tree then holds what they run. `parse` reads a body, if it can. Gives the
+/// tree with the text, or `None` when `source` does not parse.
 pub(in crate::query) fn with_macros_as_calls(
     source: &str,
     parse: impl Fn(&str) -> Option<Tree>,
-) -> String {
+) -> Option<(String, Tree)> {
     let mut best = source.to_owned();
+    let mut tree = parse(source)?;
     if !source.contains("!(") {
-        return best;
+        return Some((best, tree));
     }
     // Each round uncovers the macros inside those of the round before.
     for _ in 0..MAX_STEPS {
-        let Some(tree) = parse(&best) else { break };
         let mut next = best.clone().into_bytes();
         let mut pending = vec![tree.root_node()];
         while let Some(node) = pending.pop() {
@@ -299,12 +300,16 @@ pub(in crate::query) fn with_macros_as_calls(
         let Ok(next) = String::from_utf8(next) else {
             break;
         };
-        if next == best || parse(&next).is_none() {
+        if next == best {
             break;
         }
+        let Some(uncovered) = parse(&next) else {
+            break;
+        };
         best = next;
+        tree = uncovered;
     }
-    best
+    Some((best, tree))
 }
 
 /// The call of a lock method that `node` is: receiver and method.
@@ -1341,4 +1346,49 @@ fn children(node: Node<'_>) -> Vec<Node<'_>> {
 
 fn last_child(node: Node<'_>) -> Option<Node<'_>> {
     children(node).pop()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+    use crate::query::near_clones::rust_parser;
+
+    fn parse(source: &str) -> Option<Tree> {
+        let tree = rust_parser()?.parse(source, None)?;
+        (!tree.root_node().has_error()).then_some(tree)
+    }
+
+    #[test]
+    fn macros_are_written_as_calls_and_the_tree_is_that_of_the_text() {
+        for (body, written) in [
+            ("f(a)", "f(a)"),
+            ("assert!(a.lock())", "assert (a.lock())"),
+            ("assert!(matches!(a, B))", "assert (matches!(a, B))"),
+            ("dbg!(assert!(dbg!(a)))", "dbg (assert (dbg (a)))"),
+            ("other!(assert!(a))", "other!(assert!(a))"),
+            ("assert![a]", "assert![a]"),
+            // As a call this would not parse, so the macro stays.
+            ("assert!(a => b)", "assert!(a => b)"),
+        ] {
+            let source = format!("fn f() {{ {body}; }}");
+            let parsed: RefCell<Vec<String>> = RefCell::default();
+            let (text, tree) = with_macros_as_calls(&source, |text| {
+                parsed.borrow_mut().push(text.to_owned());
+                parse(text)
+            })
+            .expect("the body parses");
+            assert_eq!(text, format!("fn f() {{ {written}; }}"));
+            let again = parse(&text).expect("the text parses");
+            assert_eq!(tree.root_node().to_sexp(), again.root_node().to_sexp());
+            // Most of the cost is the parser: it reads no text twice.
+            let mut parsed = parsed.into_inner();
+            let count = parsed.len();
+            parsed.sort();
+            parsed.dedup();
+            assert_eq!(parsed.len(), count, "{body}");
+        }
+        assert!(with_macros_as_calls("fn f() { assert!(a; }", parse).is_none());
+    }
 }

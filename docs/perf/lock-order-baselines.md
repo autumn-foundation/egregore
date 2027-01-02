@@ -42,3 +42,29 @@ rewrite.
 Answers: 28 (`lock-order` with three flag sets, `swapped-args` with three,
 `who-matches` with one, over the four graphs), 5,678,909 bytes, sha256
 `5fe3f1c995353f8224f55cd87148d9d824ddbd9f61290d59b64e9524d6c95fc6`.
+
+## After: candidates by name, and one parse per text
+
+`World::called` looks up the functions that a caller has edges to once, when its
+body is read, and keeps them by their last name. `with_macros_as_calls` returns
+the tree of the text that it returns, and starts each round from the tree of the
+round before.
+
+| graph | Ir | Δ Ir | `lane` | Δ | `callees` | Δ | parses |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| ripgrep | 1,866,596,311 | −16.1% | 812,419,722 | −30.7% | 39,193,931 | −86.5% | 612 |
+| bevy_ecs | 10,986,846,999 | −39.8% | 7,390,193,889 | −49.6% | 575,113,420 | −90.6% | 4,491 |
+| tokio | 16,634,910,586 | −36.0% | 11,073,557,755 | −45.9% | 516,548,220 | −93.0% | 11,023 |
+
+The harness reports `rewrite=0` here: the compiler inlines the rewrite, so it
+has no symbol of its own. The calls into the parser show its effect.
+
+Answers sha256: `5fe3f1c995353f8224f55cd87148d9d824ddbd9f61290d59b64e9524d6c95fc6`
+(identical to the baseline, over the same graphs).
+
+`swapped-args` shares the rewrite. With default flags, under callgrind:
+
+| graph | before | after | Δ Ir |
+|---|---:|---:|---:|
+| ripgrep | 2,266,696,387 | 2,070,973,813 | −8.6% |
+| bevy_ecs | 9,734,668,912 | 8,351,670,332 | −14.2% |

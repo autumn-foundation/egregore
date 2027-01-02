@@ -363,8 +363,7 @@ fn sites_of(
 ) -> Option<BodySites> {
     // A masked secret may be part of a name, which then no longer parses.
     let body = body.replace(REDACTION_MARKER, "_masked");
-    let source = with_macros_as_calls(&spaced(&body), parse);
-    let tree = parse(&source)?;
+    let (source, tree) = with_macros_as_calls(&spaced(&body), parse)?;
     let mut reader = SiteReader {
         names,
         constructors,
