@@ -13,7 +13,8 @@ use aletheia_egregore::feed_formats::{
     import_board_posts, import_littleguy_runs, import_span_rollups,
 };
 use aletheia_egregore::ir::{
-    EvidenceLink, GraphRecord, NodeKind, SourceSpan, USER_CONTEXT_SCHEMA_VERSION, UserContextScope,
+    EdgeLabel, EvidenceLink, GraphRecord, NodeKind, SourceSpan, USER_CONTEXT_SCHEMA_VERSION,
+    UserContextScope,
 };
 use aletheia_egregore::local_project::{self, import_local_tasks};
 use aletheia_egregore::log_graph::scan_log_records;
@@ -371,6 +372,36 @@ fn questions(made: &Made, open: &str) -> Vec<Vec<String>> {
     lanes
 }
 
+/// Gives a file the edge of each evidence link, as the store does.
+fn add_links(scan: &mut Vec<GraphRecord>) {
+    let mut known: BTreeSet<String> = scan.iter().map(|r| r.id().to_owned()).collect();
+    let mut made = Vec::new();
+    for record in &*scan {
+        let GraphRecord::Node {
+            id,
+            evidence_links: Some(links),
+            ..
+        } = record
+        else {
+            continue;
+        };
+        for link in links {
+            let Some(target) = link.target_record_id.clone() else {
+                continue;
+            };
+            let label = EdgeLabel::from_relation(&link.relation).unwrap();
+            let sure = Some(link.confidence.clone());
+            let summary = format!("{id} {} (from evidence link)", label.as_str());
+            let edge = GraphRecord::agent_memory_edge(label, id.clone(), target, sure, summary);
+            if known.insert(edge.id().to_owned()) {
+                made.push(edge);
+            }
+        }
+    }
+    assert!(!made.is_empty());
+    scan.extend(made);
+}
+
 /// The audits and the other commands that read a whole store.
 fn commands(both: &Both, made: &Made) {
     let year = [
@@ -494,6 +525,7 @@ fn a_lane_about_reports_answers_from_the_store_as_from_a_file() {
         pair.scan.extend_from_slice(batch);
     }
     comes_back(&made, &pair.store);
+    add_links(&mut pair.scan);
     // The new store has no summary of what a scan read.
     let coverage = id_of(&pair.scan, NodeKind::ScanCoverage);
     let is_coverage = |record: &GraphRecord| matches!(record, GraphRecord::Edge { target, .. } if *target == coverage);
@@ -644,6 +676,7 @@ fn a_lane_about_reports_and_old_code_answers_from_the_store_as_from_a_file() {
         write_reports(&pair.store, batch, None, Dangling::LeaveOut).unwrap();
         pair.scan.extend_from_slice(batch);
     }
+    add_links(&mut pair.scan);
     let both = Both::of(pair);
     let (base, head) = (line[1].as_str(), line[7].as_str());
     let range = format!("{base}..{head}");
@@ -759,7 +792,12 @@ fn a_claim_cites_the_place_that_it_saw() {
     };
     let scan = ask("--graph", &both.graph);
     let store = ask("--data-dir", &both.store);
+    // One for each claim, also where the store gives the edge of its link.
     assert_eq!(scan.len(), 41);
+    // A claim about an old commit is about the symbol of now too.
+    let pinned = id_of(&made.batches[1], NodeKind::Observation);
+    let path = ["evidence-path", &pinned, helper];
+    assert_eq!(Both::ask("--data-dir", &both.store, &path).0, Some(0));
     for (scan, store) in scan.iter().zip(&store) {
         assert_eq!(scan, store);
     }

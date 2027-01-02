@@ -4,7 +4,7 @@
 //! reads them: what a merge brought in is one step. A commit is a node, and
 //! what it changed is true from its time.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::engine::store::pack::{MergedCommit, pack_merged};
@@ -56,77 +56,121 @@ impl Repository {
     }
 }
 
-/// What a store has of a repository under one of its identities.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What a store has of a repository under an identity that it had before.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Former {
     /// Whether the commit of its code is in the clone. When not, the code is
     /// that of another repository, or of a line that Git no longer has.
     pub is_here: bool,
-    /// How many of the newest commits of `HEAD` the store has of it. `None`
-    /// when it has none.
-    pub commits: Option<usize>,
-    /// Whether its code is that of a commit.
-    pub has_head: bool,
-    /// The commits that the store has of it and that `HEAD` does not come from,
-    /// such as those of another branch. Only the store can have their code.
-    pub elsewhere: Vec<String>,
-    /// Whether its last write came to its end.
-    pub is_whole: bool,
+    /// How many of the newest commits of `HEAD` go back to the oldest one that
+    /// it read. Zero when it read none.
+    pub window: usize,
+    /// Whether the store has commits of it, and not only code.
+    pub has_commits: bool,
+    /// How many of the commits that it read the repository of now does not have
+    /// and a replay of the window does not write. Only the store can have their
+    /// code.
+    pub lost: usize,
 }
 
-/// Looks for `repository` in the store, next to the clone in `root`. `None` when
-/// the store does not have it.
+/// The commits that a store knows of a repository.
+struct Known {
+    last: LastWrite,
+    /// Those with a node.
+    commits: BTreeSet<String>,
+    /// Those whose tree a refresh read. Without the history they have no node.
+    heads: BTreeSet<String>,
+}
+
+impl Known {
+    fn of(store: &Store, repository: &Repository) -> Result<Option<Self>, ExtractError> {
+        let Some(last) = write::last_write(store, repository)? else {
+            return Ok(None);
+        };
+        let mut commits = BTreeSet::new();
+        let own = Value::from(repository.key.as_str());
+        for commit in store.with(NodeLabel::Commit, "repo", &own)? {
+            let commit = store.get(&commit)?.and_then(Found::live);
+            let sha = commit.and_then(|mut commit| commit.properties.remove("sha"));
+            if let Some(Value::Text(sha)) = sha {
+                commits.insert(sha);
+            }
+        }
+        let mut heads = BTreeSet::new();
+        for version in store.history(&repository.node())? {
+            let Some(mut version) = version.live() else {
+                // `eg forget-repo` took what was there before.
+                heads.clear();
+                continue;
+            };
+            if let Some(Value::Text(sha)) = version.properties.remove("head") {
+                heads.insert(sha);
+            }
+        }
+        Ok(Some(Self {
+            last,
+            commits,
+            heads,
+        }))
+    }
+}
+
+/// Looks for `old` in the store, an earlier identity of the repository in
+/// `root` that is `now`. `None` when the store does not have it.
 ///
 /// # Errors
 ///
 /// When Git or the store refuses.
 pub fn former(
     store: &Store,
-    repository: &Repository,
+    old: &Repository,
+    now: &Repository,
     root: &Path,
 ) -> Result<Option<Former>, ExtractError> {
-    let Some(last) = write::last_write(store, repository)? else {
+    let Some(old) = Known::of(store, old)? else {
         return Ok(None);
     };
-    let Some(head) = last.head else {
-        return Ok(Some(Former {
-            is_here: true,
-            commits: None,
-            has_head: false,
-            elsewhere: Vec::new(),
-            is_whole: last.whole,
-        }));
-    };
     let mut former = Former {
-        is_here: git::has(root, &head),
-        commits: None,
-        has_head: true,
-        elsewhere: Vec::new(),
-        is_whole: last.whole,
+        is_here: old
+            .last
+            .head
+            .as_ref()
+            .is_none_or(|head| git::has(root, head)),
+        has_commits: !old.commits.is_empty(),
+        ..Former::default()
     };
-    if former.is_here {
-        let line = git::commits(root, None)?;
-        for (position, commit) in line.iter().enumerate() {
-            let node = repository.commit(&commit.sha);
-            if store.get(&node)?.and_then(Found::live).is_some() {
-                former.commits = Some(line.len() - position);
-                break;
-            }
+    let read: BTreeSet<&String> = old.commits.union(&old.heads).collect();
+    if !former.is_here || read.is_empty() {
+        return Ok(Some(former));
+    }
+    let line = git::commits(root, None)?;
+    let places: BTreeMap<&str, usize> = line
+        .iter()
+        .enumerate()
+        .map(|(place, commit)| (commit.sha.as_str(), place))
+        .collect();
+    let place = |sha: &String| places.get(sha.as_str()).copied();
+    // A first write that stopped half way begins again.
+    let now = Known::of(store, now)?.filter(|now| !now.commits.is_empty() || now.last.whole);
+    // Where the next replay starts. Nothing adds older commits to a history
+    // that is there, and code without a history gets the newest one only.
+    let start = now.as_ref().map_or(0, |now| {
+        let newest = now.commits.iter().filter_map(place).max();
+        newest.map_or_else(|| line.len().saturating_sub(1), |newest| newest + 1)
+    });
+    let has = |sha: &String| {
+        now.as_ref().is_some_and(|now| {
+            now.commits.contains(sha) || now.heads.contains(sha) && !old.commits.contains(sha)
+        })
+    };
+    for sha in read {
+        let place = place(sha);
+        if let Some(place) = place {
+            former.window = former.window.max(line.len() - place);
         }
-        // A store without the history has the code of one commit, and no node.
-        let mut stored = BTreeSet::from([head]);
-        let own = Value::from(repository.key.as_str());
-        for commit in store.with(NodeLabel::Commit, "repo", &own)? {
-            let commit = store.get(&commit)?.and_then(Found::live);
-            let sha = commit.and_then(|mut commit| commit.properties.remove("sha"));
-            if let Some(Value::Text(sha)) = sha {
-                stored.insert(sha);
-            }
+        if !has(sha) && place.is_none_or(|place| place < start) {
+            former.lost += 1;
         }
-        for commit in &line {
-            stored.remove(&commit.sha);
-        }
-        former.elsewhere.extend(stored);
     }
     Ok(Some(former))
 }

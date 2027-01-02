@@ -15,7 +15,7 @@ use crate::languages::cross_file::meanings::{
     Breadth, CandidateSet, FileMeanings, OutsideKind, OutsideName, TreeMeanings, tree_meanings,
 };
 use crate::languages::cross_file::{
-    FileFacts, cross_file_implements_records, cross_file_import_target_edges_for, merged_cfg_gates,
+    FileFacts, ImportNode, cross_file_implements_records, import_target_edges_of, merged_cfg_gates,
     out_of_line_cfg_gates, out_of_line_test_files,
 };
 use crate::query::{import_match_name, import_names};
@@ -138,18 +138,14 @@ impl Tree {
                 implements.entry(source).or_default().push(target);
             }
         }
-        let records: Vec<GraphRecord> = parsed
-            .values()
-            .flat_map(|file| file.import_records.iter().cloned())
+        let nodes: Vec<ImportNode<'_>> = parsed
+            .iter()
+            .flat_map(|(path, file)| file.import_nodes(path))
             .collect();
         let mut imports: HashMap<String, Vec<(String, Option<ImportScope>)>> = HashMap::new();
-        for record in cross_file_import_target_edges_for(
-            &repository.id,
-            &records,
-            facts,
-            attribution,
-            &test_files,
-        ) {
+        for record in
+            import_target_edges_of(&repository.id, &nodes, facts, attribution, &test_files)
+        {
             let scope = record.import_scope();
             if let GraphRecord::Edge { source, target, .. } = record {
                 imports.entry(source).or_default().push((target, scope));
@@ -304,6 +300,8 @@ impl Tree {
         );
         for symbol in &parsed.symbols {
             let mut properties = symbol.properties.clone();
+            let source = parsed.source(symbol);
+            properties.extend(source.map(|source| ("source", Value::from(source))));
             properties.insert("path", Value::from(full_path.as_str()));
             properties.extend(role(symbol.role));
             properties.extend(cfg(&symbol.cfg));
@@ -377,18 +375,21 @@ impl Tree {
             );
         }
 
-        for (link, from, to) in &parsed.links {
-            let label = match link {
+        for inside in &parsed.links {
+            let (from, to) = parsed.ends(*inside);
+            let label = match inside.link {
                 Link::Contains => EdgeLabel::Contains,
                 Link::References => EdgeLabel::References,
                 Link::Implements => EdgeLabel::Implements,
                 Link::CallText => {
                     // The resolver saw this call and could not decide it.
-                    let is_guess = guessed.get(from.as_str()).is_some_and(|sets| {
-                        sets.iter()
-                            .any(|set| self.meanings.sets[*set].targets.binary_search(to).is_ok())
-                    });
-                    if is_guess || meanings.calls.contains_key(&(from.clone(), to.clone())) {
+                    let has = |set: &usize| self.meanings.sets[*set].has_target(to);
+                    let is_guess = guessed.get(from).is_some_and(|sets| sets.iter().any(has));
+                    if is_guess
+                        || meanings
+                            .calls
+                            .contains_key(&(from.to_owned(), to.to_owned()))
+                    {
                         continue;
                     }
                     EdgeLabel::Calls
@@ -495,6 +496,10 @@ pub fn package(attribution: &CrateAttributionIndex, path: &str) -> Properties {
     );
     let manifest = found.manifest_repo_relative_path;
     properties.extend(manifest.map(|path| ("manifest", Value::from(path))));
+    if !found.crate_paths.is_empty() {
+        let paths = found.crate_paths.join("\n");
+        properties.insert("crate_paths", Value::from(paths));
+    }
     let reason = found.unattributed_reason;
     properties.extend(reason.map(|reason| ("no_package", Value::from(reason.as_str()))));
     properties

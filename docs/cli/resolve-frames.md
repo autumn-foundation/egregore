@@ -69,6 +69,7 @@ and no `at file:line` (issue #839). The name is matched as a whole:
 | --- | --- |
 | `app::store::load` | The function `load` in the module `store` of the crate `app`. Never a `load` somewhere else. |
 | The crate | The package name, with `_` for `-`. A file in `src/bin`, `tests`, `examples` or `benches` is a crate of its own. |
+| `rg::main`, `rg::flags::load` | The name and the first file that `[lib]`, `[[bin]]`, `[[test]]`, `[[example]]`, `[[bench]]` or `package.build` gives to a target (issue #872). With `path = "crates/core/main.rs"`, `rg::flags` is `crates/core/flags/mod.rs`. |
 | `<app::Pool as app::Job>::run`, `app::a::<impl app::Job for app::Pool>::run` | The method in the `impl` block for that type and trait. Generic arguments tell `From<A>` from `From<B>`. |
 | `<fn(app::a::P) -> u8 as app::Job>::go`, `<dyn core::ops::function::Fn<(app::a::P,), Output = u8> as app::Job>::go` | The method in the block for `fn(a::P) -> u8`, or for `dyn Fn(a::P) -> u8`. Each input, the output, `unsafe`, the ABI, each trait and each associated type must fit. |
 | `app::Job::stop`, `<app::Pool as app::Job>::stop` | The default method of the trait, when no block of the type has the method. |
@@ -79,15 +80,21 @@ and no `at file:line` (issue #839). The name is matched as a whole:
 
 - **An unknown crate is `unresolved`, not `external`.** The code graph does not
   say that a crate is a dependency, only that no package here has the name.
-- **A library or a program that `[lib]` or `[[bin]]` names differently from its
-  package is an unknown crate.** The graph has the names of packages only. Its
-  frames are `unresolved` unless they have a line.
+- **The crate of a module comes from where its file is, not from `mod`.** A file
+  next to `src/lib.rs` and `src/main.rs` can be in both, so it matches the names
+  of both. A file that `#[path]` puts elsewhere is not found.
+- The frames of a renamed target are `unresolved` in a graph or a store from
+  before issue #872. Scan the graph again. A store is right after the next
+  `eg refresh` that finds a change; one that finds none writes nothing. They are
+  `unresolved` too when a package
+  of edition 2015 leaves out the `path` of its `[[bin]]`.
 - A crate is not checked for a symbol without a package, as in a graph from
   before issue #117.
 - **What cannot be told apart is not guessed.** When an `impl` block writes a
   type by an imported name, and the crate has several types with that name, the
   frame is `unresolved`. So is a function that a macro or a `derive` makes, a
-  function in a submodule of a test target, and a name that is cut off at 200
+  function in a submodule of a test target that the manifest does not rename or
+  move, and a name that is cut off at 200
   characters.
 - A trait that the source writes without a path (`impl Write for Pool`) is taken
   for the one in the frame. The scan does not follow the import to its crate.

@@ -19,7 +19,7 @@ pub use past::{Cited, Past};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::engine::store::read::Entry;
-use crate::engine::store::{NodeLabel, Store, ValidTime};
+use crate::engine::store::{NodeLabel, NodeRef, Store, ValidTime};
 use crate::engine::tools::view::record_key;
 use crate::engine::tools::{ToolError, questions, time};
 use crate::graph_index::{IndexView, Selector, Table, closure_offsets_in};
@@ -46,6 +46,20 @@ pub fn read(store: &Store, selectors: &[Selector]) -> Result<Vec<GraphRecord>, T
 /// When the store cannot be read.
 pub fn has_commit(store: &Store) -> Result<bool, ToolError> {
     Ok(Code::of_head(store)?.has_stamps())
+}
+
+/// The record ID of the node that a tool names `<Label>:<key>`, deleted or
+/// not. `None` for a text of another form, for a node that the store does not
+/// have, and for a node that stands for no record.
+///
+/// # Errors
+///
+/// As [`read`].
+pub fn id_of(store: &Store, node: &str) -> Result<Option<String>, ToolError> {
+    match NodeRef::from_tool(node) {
+        Some(node) => Code::new(store)?.id_of_node(&node),
+        None => Ok(None),
+    }
 }
 
 /// The records of `code` that `selectors` name, and its repositories.
@@ -200,15 +214,22 @@ pub struct Deleted {
 pub fn repository(store: &Store, id: &str) -> Result<Option<GraphRecord>, ToolError> {
     let mut repos = questions::REPOS.ask(store, &[])?;
     repos.retain(|repo| record_key(id) == Some(repo.key()));
-    let Some(mut repo) = repos.pop() else {
+    let Some(repo) = repos.pop() else {
         return Ok(None);
     };
-    if repo.is_erased()
-        && let Some(last) = store.past(repo.id())?.into_iter().rfind(|then| then.live)
-    {
-        repo = last;
+    Ok(Some(make::repository(&before_erased(store, repo)?, id)))
+}
+
+/// The last content of an entry that somebody forgot, and another one as it is.
+///
+/// This is only for finding the record ID again, so that the same command can
+/// run twice. An answer never shows the content.
+fn before_erased(store: &Store, entry: Entry) -> Result<Entry, ToolError> {
+    if !entry.is_erased() {
+        return Ok(entry);
     }
-    Ok(Some(make::repository(&repo, id)))
+    let last = store.past(entry.id())?.into_iter().rfind(|then| then.live);
+    Ok(last.unwrap_or(entry))
 }
 
 /// Says that the record with this ID is gone since a time.

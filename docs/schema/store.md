@@ -104,6 +104,23 @@ The file `egregore-store` in the directory names the layout (`layout 1`). The
 store opens a new or empty directory, or one with this file. It refuses a store
 of an older layout.
 
+### The log
+
+AletheiaDB writes each change to the log in `wal/` first. It deletes a file of the log only when
+a save has everything in it and no unique constraint is recorded in it. So the first file stays.
+
+A new store gets the empty file `egregore-small-log`. Its log has files of 4 MB, and one full
+file stays beside the open one. A write is never split, so a large first commit makes one larger
+file. Each `eg query --data-dir` copies and reads the log, so a small one makes each query
+cheaper.
+
+A store without that file is from before. It keeps files of 64 MB, and two full ones. To get a
+small log, build the store again with `eg init`
+([how to keep the reports](../cli/store-upgrade.md#a-smaller-log)).
+
+The deleted log is of no use to recovery. It would be needed only to restore a moment of the past
+from the log, or for a replica that was away. Egregore does neither.
+
 ## The budget
 
 `cargo xtask store` [scans](extractor.md) this repository

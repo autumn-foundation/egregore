@@ -246,9 +246,10 @@ A served host has a fixed amount of memory and often no swap. So a run is bounde
 | `--feed-timeout-secs N` | 1800 | A run reads no new commit after this long. |
 | `--feed-step-commits N` | 100 | The commits of one clone step. |
 
-After the commit that passes the memory limit, or that leaves the host less than
-512 MiB, the run fails with `feed_memory_exceeded` and keeps what it wrote. The resident memory
-comes from `/proc`, so this limit applies on Linux only. Any other failure, such as a failed
+After the commit that passes the memory limit, or that leaves the host less than 512 MiB, the run
+fails with `feed_memory_exceeded` and keeps what it wrote. Before that it waits up to 15 seconds
+while the memory falls, because jemalloc gives freed memory back over some seconds. The resident
+memory comes from `/proc`, so this limit applies on Linux only. Any other failure, such as a failed
 clone, is `feed_failed`. A run that reaches its time ends as `done`, and says how far it got.
 
 `GET /feed/status` answers the last run of each repository:

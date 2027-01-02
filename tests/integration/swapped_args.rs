@@ -455,6 +455,71 @@ fn a_candidate_that_cannot_take_the_call_is_no_candidate() {
     }
 }
 
+/// Scans `source` and stores `signature` as the signature of `name`.
+fn scan_with_signature(source: &str, name: &str, signature: Option<&str>) -> Vec<GraphRecord> {
+    let mut records = scan_files(&[("src/lib.rs", source)]);
+    let mut changed = 0;
+    for record in &mut records {
+        if let GraphRecord::Node {
+            name: Some(found),
+            signature: stored @ Some(_),
+            ..
+        } = record
+            && found == name
+        {
+            *stored = signature.map(str::to_owned);
+            changed += 1;
+        }
+    }
+    assert_eq!(changed, 1, "one function is named {name}");
+    records
+}
+
+/// Signatures that the lane cannot read: none, and one that does not parse.
+const UNREADABLE: [Option<&str>; 2] = [None, Some("pub fn (src: u8,")];
+
+#[test]
+fn a_function_without_a_readable_signature_hides_no_other_of_its_name() {
+    let source = "pub mod a { pub fn copy(src: u8, dst: u8) {} }\n\
+         pub mod b { pub fn copy(src: u8, dst: u8) {} }\n\
+         pub fn f(src: u8, dst: u8) { a::copy(dst, src); b::copy(src, dst); }\n";
+    for signature in UNREADABLE {
+        let records = scan_with_signature(source, "b::copy", signature);
+        let index = RepositoryIndex::build(&records);
+        let report = swapped_args(&records, &index, &EVERY).unwrap();
+        let rows: Vec<String> = report.rows.iter().map(line).collect();
+        assert_eq!(rows, ["f:3 swapped/exact dst>src src>dst"]);
+        assert_eq!(report.rows[0].callee.symbol_name, "a::copy");
+        assert_eq!(report.coverage.judged_call_count, 1);
+        assert_eq!(report.coverage.unproven_call_count, 1);
+        // The other call is not one of the function asked about.
+        let report = swapped_args(&records, &index, &calls_of("a::copy")).unwrap();
+        assert_eq!(report.rows.len(), 1);
+        assert_eq!(report.coverage.unproven_call_count, 0);
+    }
+}
+
+#[test]
+fn a_candidate_without_a_readable_signature_may_take_the_call() {
+    let source = "pub struct A; pub struct B;\n\
+         impl A { pub fn link(&self, from: u8, to: u8) {} }\n\
+         impl B { pub fn link(&self, to: u8, from: u8) {} }\n\
+         pub fn f(it: &impl Any, from: u8, to: u8) { it.link(to, from) }\n";
+    let options = SwappedArgsOptions {
+        include_ambiguous: true,
+        ..EVERY
+    };
+    for signature in UNREADABLE {
+        let records = scan_with_signature(source, "B::link", signature);
+        let index = RepositoryIndex::build(&records);
+        let error = swapped_args(&records, &index, &options).unwrap_err();
+        let SwappedArgsError::NoSwappedArguments { coverage } = error else {
+            panic!("{error}");
+        };
+        assert_eq!(coverage.unproven_call_count, 1);
+    }
+}
+
 #[test]
 fn a_function_that_cannot_take_the_call_has_no_row_for_it() {
     let source = "pub struct A; pub struct B;\n\

@@ -135,9 +135,12 @@ The `observation_writer` example over MCP:
 }
 ```
 
-The `transport` component distinguishes how an observation entered the store:
-`eg write observation` (CLI) stamps empty components; the MCP
-`record_observation` tool stamps `transport: "mcp"`. Both stamp the same
+The `transport` component distinguishes how a claim entered the store:
+`eg write observation`, `eg write decision` and `eg write failure` (CLI) stamp
+empty components; the MCP tools `record_observation`, `record_decision` and
+`record_failure` stamp `transport: "mcp"` on each record of the claim. Claims
+that these tools wrote to the new store before issue #908 was fixed have empty
+components too, so an empty map does not prove a CLI write. Both stamp the same
 `producer_kind` (`observation_writer`), so origin-aware readers can
 distinguish transport while transport-agnostic readers keep working. The key
 is additive: it never participates in stable ID composition (§5).

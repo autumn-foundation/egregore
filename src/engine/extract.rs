@@ -55,7 +55,7 @@ use crate::identity::{
     RepositoryIdentity, compute_repository_identity, working_tree_has_edits, working_tree_snapshot,
 };
 use crate::ir::{GraphRecord, NodeKind, RepositoryIdentityPayload, SnapshotHead};
-use crate::languages::cross_file::FileFacts;
+use crate::languages::cross_file::{FileFacts, settle_crate_roots};
 use crate::manifest_deps::{scan_dependency_records, scan_manifest_package_facts};
 use crate::redaction::RedactionTally;
 
@@ -274,10 +274,11 @@ impl<'s> Extractor<'s> {
         }
         self.forget(path);
         match read_source(&self.repository.id, path, bytes)? {
-            ReadSource::Read { records, facts } => {
+            ReadSource::Read { records, mut facts } => {
                 let bytes = bytes.unwrap_or_default();
                 let parsed = Parsed::new(path, bytes, records)?;
                 if !facts.is_empty() {
+                    facts.pack();
                     self.facts.insert(path.to_owned(), *facts);
                 }
                 self.parsed.insert(path.to_owned(), parsed);
@@ -423,6 +424,7 @@ impl<'s> Extractor<'s> {
                 write.same_file(&self.repository.file(path));
             }
         } else {
+            settle_crate_roots(&mut self.facts);
             self.code(&mut write, &attribution)?;
         }
         let mut problems: Vec<String> = self

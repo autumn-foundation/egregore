@@ -405,6 +405,7 @@ mod tests {
                 package_name: Some(package_name.to_owned()),
                 manifest_repo_relative_path: Some(manifest.to_owned()),
                 unattributed_reason: None,
+                crate_paths: Vec::new(),
             }),
         );
         id

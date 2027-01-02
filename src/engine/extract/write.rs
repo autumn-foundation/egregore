@@ -140,12 +140,18 @@ impl<'a> Write<'a> {
 
     /// The tree has this file, with these nodes and links.
     pub fn file(&mut self, file: NodeRef, wants: Wants) -> Result<(), ExtractError> {
-        self.unnamed.remove(&file);
+        let is_linked = self.unnamed.remove(&file);
         let digest = wants.digest();
         if self.written.files.get(&file) == Some(&digest) {
             return Ok(());
         }
         let stored = Stored::inside(self.store, file.clone())?;
+        // The first write of an extractor knows no digests. Without this it
+        // would hold a step for each node of the repository, for nothing.
+        if is_linked && self.holds(&stored, &wants)? {
+            self.written.files.insert(file, digest);
+            return Ok(());
+        }
         self.settle(stored, &wants);
 
         let Wants { mut nodes, links } = wants;
@@ -215,6 +221,34 @@ impl<'a> Write<'a> {
         let links = wants.links.into_iter().map(|(e, p)| Step::Link(e, p));
         self.edges.extend(links);
         Ok(())
+    }
+
+    /// Whether the store says of a file exactly what `wants` says.
+    fn holds(&self, stored: &Stored, wants: &Wants) -> Result<bool, ExtractError> {
+        let same_nodes = stored.nodes.len() == wants.nodes.len()
+            && stored
+                .nodes
+                .iter()
+                .all(|node| wants.nodes.contains_key(node));
+        // The caller knows of the link from the repository.
+        let inside = wants
+            .links
+            .iter()
+            .filter(|(link, _)| link.source.label != NodeLabel::Repo);
+        let same_links = stored.links.len() == inside.clone().count()
+            && stored
+                .links
+                .iter()
+                .all(|link| wants.links.contains_key(link));
+        if !same_nodes || !same_links {
+            return Ok(false);
+        }
+        for (node, properties) in &wants.nodes {
+            if live(self.store, node)?.as_ref() != Some(properties) {
+                return Ok(false);
+            }
+        }
+        Ok(self.store.has_links(inside)?)
     }
 
     /// Drops what the store has of a file and `wants` does not.

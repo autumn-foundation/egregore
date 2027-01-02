@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 
 use crate::crate_attribution::{ManifestPackageFact, ManifestParseOutcome};
-use crate::engine::store::{EdgeLabel, Found, NodeLabel, Properties, Receipt, Store, ValidTime};
+use crate::engine::store::{
+    Batch, EdgeLabel, Found, NodeLabel, NodeRef, Properties, Receipt, Store, ValidTime, Value,
+};
 use crate::git_command::git;
 
 use crate::engine::extract::git::{Commit, commits};
@@ -276,6 +278,7 @@ fn package(name: &str) -> Vec<ManifestPackageFact> {
         manifest_repo_relative_path: "Cargo.toml".to_owned(),
         outcome: ManifestParseOutcome::Package {
             name: name.to_owned(),
+            targets: Vec::new(),
         },
     }]
 }
@@ -344,4 +347,73 @@ fn a_write_of_the_same_code_leaves_what_a_new_extractor_would() {
         let found = new.write(&snapshot, at).unwrap();
         assert_eq!(found.at, None, "write {number}: {found:?}");
     }
+}
+
+/// A new extractor reads the whole tree again at each feed. It must plan writes
+/// only for what changed: a plan for all files of a large repository takes
+/// hundreds of megabytes.
+#[test]
+fn a_new_extractor_plans_no_step_for_a_file_that_the_store_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let read = |more: &str| {
+        let mut extractor = Extractor::new(&store, repository(&dir));
+        for file in 0..5 {
+            let code = if file == 3 {
+                format!("{CODE}{more}")
+            } else {
+                CODE.to_owned()
+            };
+            let path = format!("src/file_{file}.rs");
+            extractor.read(&path, Some(code.as_bytes())).unwrap();
+        }
+        extractor
+    };
+    let scan = Snapshot::default();
+    let first = read("").write(&scan, ValidTime::from_seconds(1)).unwrap();
+    assert!(first.receipt.nodes.created > 50, "{first:?}");
+
+    let about_a_file = |steps: &[Step]| -> Vec<String> {
+        let of = |step: &Step| match step {
+            Step::Put(node, _) | Step::Remove(node) | Step::Erase(node) => node.clone(),
+            Step::Link(edge, _) | Step::Unlink(edge) => edge.source.clone(),
+        };
+        let is_code = |node: &NodeRef| matches!(node.label, NodeLabel::File | NodeLabel::Symbol);
+        let nodes = steps.iter().map(of).filter(is_code);
+        let found = nodes.filter_map(|node| store.get(&node).unwrap().and_then(Found::live));
+        let mut paths: Vec<String> = found
+            .filter_map(|version| match version.properties.get("path") {
+                Some(Value::Text(path)) => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        paths.sort();
+        paths.dedup();
+        paths
+    };
+    let time = ValidTime::from_seconds(2);
+    let (same, _) = read("").plan(&scan, time, None).unwrap();
+    assert_eq!(about_a_file(&same.steps), Vec::<String>::new());
+    let (one, _) = read("pub fn more() {}\n").plan(&scan, time, None).unwrap();
+    assert_eq!(about_a_file(&one.steps), ["demo/src/file_3.rs"]);
+
+    // Something that the store lost is no reason to trust the rest of a file.
+    let is_call = |step: &&Step| matches!(step, Step::Link(e, _) if e.label == EdgeLabel::Calls);
+    let (fresh, _) = {
+        let other = tempfile::tempdir().unwrap();
+        let empty = Store::open(other.path()).unwrap();
+        let mut extractor = Extractor::new(&empty, repository(&dir));
+        extractor
+            .read("src/file_1.rs", Some(CODE.as_bytes()))
+            .unwrap();
+        extractor.plan(&scan, time, None).unwrap()
+    };
+    let Some(Step::Link(call, _)) = fresh.steps.iter().find(is_call) else {
+        panic!("the code has a call");
+    };
+    let mut batch = Batch::new(time);
+    batch.unlink(call.clone()).unwrap();
+    store.apply(&batch).unwrap();
+    let (repair, _) = read("").plan(&scan, time, None).unwrap();
+    assert_eq!(about_a_file(&repair.steps), ["demo/src/file_1.rs"]);
 }

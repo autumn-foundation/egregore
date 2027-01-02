@@ -4,7 +4,9 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use aletheia_egregore::engine::extract::{Extractor, Repository, feeds, find, remove_repository};
+use aletheia_egregore::engine::extract::{
+    Dangling, Extractor, Repository, feeds, find, remove_repository, write_reports,
+};
 use aletheia_egregore::engine::store::read::{Entry, Way};
 use aletheia_egregore::engine::store::{self, Batch, NodeLabel, Store, ValidTime};
 use aletheia_egregore::engine::tools::questions::every;
@@ -713,6 +715,104 @@ fn a_claim_of_a_tool_joins_its_code_in_the_lanes() {
     }
 }
 
+/// The store keeps the evidence of a claim as a field. A lane that walks edges
+/// needs the edge, and so does a file that `eg export` writes (issue #907).
+#[test]
+fn a_cited_symbol_is_joined_to_its_claim_by_an_edge() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("lib.rs");
+    std::fs::write(&file, "pub fn seen() {}\npub fn spare() {}\n").unwrap();
+    let pair = Pair::of(&[(root.path(), "demo")]);
+    let mut made = Made {
+        dir: tempfile::tempdir().unwrap(),
+        batches: Vec::new(),
+    };
+    let seen = symbol(&pair.scan, "seen");
+    let about = format!("--confidence|0.9|--evidence-target|{seen}|--evidence-domain|codegraph");
+    let claims = [
+        ("observation", "OBSERVES", "--text|it is hot".to_owned()),
+        (
+            "decision",
+            "HAS_EVIDENCE",
+            "--decision|keep it|--rationale|it works|--scope|lib.rs".to_owned(),
+        ),
+        (
+            "failure",
+            "FAILED_ON",
+            format!("--failure-kind|assumption_rejected|--text|it broke|--failed-on|{seen}"),
+        ),
+    ]
+    .map(|(what, label, said)| {
+        let args = if what == "failure" {
+            said
+        } else {
+            format!("{said}|{about}")
+        };
+        let kind = match what {
+            "observation" => NodeKind::Observation,
+            "decision" => NodeKind::Decision,
+            _ => NodeKind::Failure,
+        };
+        (id_of(&made.write(what, AT, &args), kind), label)
+    });
+    for batch in &made.batches {
+        write_reports(&pair.store, batch, None, Dangling::Refuse).unwrap();
+    }
+    let both = Both::of(pair);
+    let ask = |lane: &[&str]| Both::ask("--data-dir", &both.store, lane);
+    for (claim, label) in &claims {
+        let (status, said) = ask(&["evidence-path", claim, &seen]);
+        assert_eq!(status, Some(0), "{label}: {said:?}");
+        assert!(said.concat().contains(label), "{label}: {said:?}");
+    }
+    let (_, blind) = ask(&["blind-spots", "--kind", "symbol"]);
+    let blind: Value = serde_json::from_str(&blind.concat()).unwrap();
+    let blind = blind["blind_spots"].as_array().unwrap();
+    assert_eq!(blind.len(), 1, "{blind:?}");
+    assert_ne!(blind[0]["record_id"], *seen, "{blind:?}");
+    let (status, health) = ask(&["eg", "audit", "memory-evidence-health"]);
+    assert_eq!(status, Some(0), "{health:?}");
+    assert!(
+        !health.concat().contains("array_without_edge"),
+        "{health:?}"
+    );
+
+    // Each link is one edge, and a new store takes the file.
+    let out = made.dir.path().join("export.jsonl");
+    let export = |out: &Path| -> Vec<(String, String)> {
+        let done = eg(&["export", "--out", out.to_str().unwrap()], &both.store);
+        assert!(done.status.success(), "{done:?}");
+        let text = std::fs::read_to_string(out).unwrap();
+        let records = text
+            .lines()
+            .map(|line| GraphRecord::from_json_str(line).unwrap());
+        let edges = records.filter_map(|record| match record {
+            GraphRecord::Edge {
+                id, label, target, ..
+            } if target == seen => Some((label.as_str().to_owned(), id)),
+            _ => None,
+        });
+        let labels = claims.iter().map(|(_, label)| *label).collect::<Vec<_>>();
+        edges
+            .filter(|(label, _)| labels.contains(&label.as_str()))
+            .collect()
+    };
+    let edges = export(&out);
+    assert_eq!(edges.len(), 3, "{edges:?}");
+
+    // An edge that somebody forgot does not come back.
+    let (_, forgotten) = edges
+        .iter()
+        .find(|(label, _)| label == "OBSERVES")
+        .unwrap()
+        .clone();
+    let done = eg(&["forget", &forgotten, "--reason", "wrong"], &both.store);
+    assert!(done.status.success(), "{done:?}");
+    assert!(!export(&out).iter().any(|(_, id)| *id == forgotten));
+    let (status, _) = ask(&["evidence-path", &claims[0].0, &seen]);
+    assert_eq!(status, Some(1));
+}
+
 /// A graph file with an index is read in part. The claims about code that is not
 /// there are still counted over all of it.
 #[test]
@@ -782,4 +882,159 @@ fn an_indexed_graph_counts_the_claims_without_code() {
     assert_eq!(ask(), whole);
     let answer: Value = serde_json::from_str(&whole.1.concat()).unwrap();
     assert_eq!(answer["unjoined_claims"]["count"], 2, "{answer}");
+}
+
+/// The ID that a tool shows for a record of the store.
+fn shown(store: &Store, id: &str) -> String {
+    let node = find(store, id).unwrap().unwrap();
+    format!("{}:{}", node.label.name(), node.key)
+}
+
+/// An agent gives the ID that a tool gave it, and every command knows it.
+#[test]
+fn a_command_takes_the_id_of_a_tool() {
+    let stores = Stores::new();
+    let code = symbol(&stores.new.scan, "open");
+    let repository = id_of(&stores.new.scan, NodeKind::Repository);
+    let seen = stores.records(NodeKind::Observation);
+    let store = Store::open(&stores.new.store).unwrap();
+    let [code_shown, seen_shown, repo_shown] =
+        [&code, &seen, &repository].map(|id| shown(&store, id));
+    drop(store);
+    assert!(code_shown.starts_with("Symbol:"), "{code_shown}");
+
+    for (lane, shown, id) in [
+        (&["memory"][..], &seen_shown, &seen),
+        (&["retirement"], &seen_shown, &seen),
+        (&["deps"], &code_shown, &code),
+        (&["resolve"], &code_shown, &code),
+        (&["failures"], &code_shown, &code),
+        (&["belief-timeline"], &code_shown, &code),
+        (&["transitive-callees"], &code_shown, &code),
+        (&["context", "open", "--candidate"], &code_shown, &code),
+        (&["sessions"], &repo_shown, &repository),
+    ] {
+        let asked = stores.run(&[lane, &[shown.as_str()]].concat());
+        assert_eq!(asked.0, Some(0), "{lane:?}: {}", asked.1);
+        assert_eq!(asked, stores.run(&[lane, &[id.as_str()]].concat()));
+    }
+    // A lane also finds the store that `egregore.toml` pins.
+    let pinned = tempfile::tempdir().unwrap();
+    let config = format!("data_dir = {:?}\n", stores.new.store.to_str().unwrap());
+    std::fs::write(pinned.path().join("egregore.toml"), config).unwrap();
+    let mut lane = Command::new(env!("CARGO_BIN_EXE_eg"));
+    lane.args(["query", "deps", &code_shown]);
+    let output = lane.current_dir(pinned.path()).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    // One that the store does not have is not taken for another.
+    let (status, said) = stores.run(&["memory", "Observation:none"]);
+    assert_eq!(status, Some(2), "{said}");
+    assert!(said.contains("Observation:none"), "{said}");
+
+    let retire = ["eg", "retire", &seen_shown, "--reason", "operator-decision"];
+    let (status, said) = stores.run(&retire);
+    assert_eq!(status, Some(0), "{said}");
+    assert!(said.contains(&seen), "{said}");
+    // A reason is free text, and stays.
+    let forget = ["eg", "forget", &seen_shown, "--reason", &seen_shown];
+    let (status, said) = stores.run(&forget);
+    assert_eq!(status, Some(0), "{said}");
+    assert!(
+        said.contains("\"retracted\"") && said.contains(&seen) && said.contains(&seen_shown),
+        "{said}"
+    );
+    // What is forgotten still has its ID.
+    assert!(stores.run(&forget).1.contains("already_retracted"));
+}
+
+/// `eg write` has no store, so the claim keeps the ID that it got. The lanes
+/// join it all the same.
+#[test]
+fn a_claim_about_the_id_of_a_tool_joins_its_target() {
+    let mut stores = Stores::new();
+    let store = Store::open(&stores.new.store).unwrap();
+    let code = symbol(&stores.new.scan, "open");
+    let check = stores.records(NodeKind::Verification);
+    let [code_shown, check_shown] = [&code, &check].map(|id| shown(&store, id));
+    drop(store);
+    let count = |stores: &Stores| {
+        let (status, said) = stores.run(&["context", "open"]);
+        assert_eq!(status, Some(0), "{said}");
+        let answer: Value = serde_json::from_str(&said).unwrap();
+        answer["observations"].as_array().unwrap().len()
+    };
+    let before = count(&stores);
+    let broken = |stores: &Stores| {
+        let (_, said) = stores.run(&["eg", "audit", "evidence-links"]);
+        let answer: Value = serde_json::from_str(&said).unwrap();
+        answer["broken_edge_count"].clone()
+    };
+    let broken_before = broken(&stores);
+
+    for (target, domain, text) in [
+        (&code_shown, "codegraph", "open is cold"),
+        (&check_shown, "verification", "the check is right"),
+    ] {
+        let args = format!(
+            "--text|{text}|--confidence|0.9|--evidence-target|{target}|--evidence-domain|{domain}"
+        );
+        let records = stores.made.write("observation", AT, &args);
+        let file = stores.file("claim.jsonl", &records);
+        let done = Stores::ingest(&file, &stores.new.store);
+        assert!(done.status.success(), "{done:?}");
+    }
+    assert_eq!(count(&stores), before + 1);
+    assert_eq!(broken(&stores), broken_before);
+
+    let store = Store::open(&stores.new.store).unwrap();
+    let reports = aletheia_egregore::engine::records::reports(&store).unwrap();
+    let targets: BTreeSet<&str> = reports
+        .records
+        .iter()
+        .filter_map(|record| match record {
+            GraphRecord::Node { evidence_links, .. } => evidence_links.as_ref(),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|link| link.target_record_id.as_deref())
+        .collect();
+    assert!(targets.contains(&*code) && targets.contains(&*check));
+    assert!(!targets.contains(&*code_shown) && !targets.contains(&*check_shown));
+}
+
+/// A record of each kind that a tool can show has its ID back.
+#[test]
+fn every_node_of_a_record_has_its_record_id() {
+    let stores = Stores::new();
+    let store = Store::open(&stores.new.store).unwrap();
+    let all = stores
+        .new
+        .scan
+        .iter()
+        .chain(stores.made.batches.iter().flatten());
+    let mut labels = BTreeSet::new();
+    for record in all {
+        let GraphRecord::Node { id, .. } = record else {
+            continue;
+        };
+        let Some(node) = find(&store, id).unwrap() else {
+            continue;
+        };
+        let shown = format!("{}:{}", node.label.name(), node.key);
+        let found = aletheia_egregore::engine::records::id_of(&store, &shown).unwrap();
+        assert_eq!(found.as_deref(), Some(id.as_str()), "{shown}");
+        labels.insert(node.label.name());
+    }
+    for label in [
+        "Symbol",
+        "File",
+        "Repo",
+        "Task",
+        "Observation",
+        "Check",
+        "Run",
+        "Post",
+    ] {
+        assert!(labels.contains(label), "{label}: {labels:?}");
+    }
 }

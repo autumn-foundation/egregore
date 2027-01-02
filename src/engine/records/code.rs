@@ -9,7 +9,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
-use crate::engine::store::pack::{Span, unpack_marks, unpack_sites};
+use crate::engine::store::pack::{Span, unpack_marks, unpack_records, unpack_sites};
 use crate::engine::store::read::{Arrow, Entry, EntryId, Stored, Way};
 use crate::engine::store::{EdgeLabel, NodeLabel, NodeRef, Store, ValidTime, Value};
 use crate::engine::tools::ToolError;
@@ -836,6 +836,36 @@ impl<'s> Code<'s> {
             }
         }
         Ok(None)
+    }
+
+    /// The record ID of a node, deleted or not. `None` when the store does not
+    /// have the node, and for a node that stands for no record.
+    pub fn id_of_node(&self, node: &NodeRef) -> Outcome<Option<String>> {
+        let Some(entry) = self.store.entry(node)? else {
+            return Ok(None);
+        };
+        if NODES.contains(&entry.label) {
+            return match self.view.owner(&entry)? {
+                Some(_) => Ok(Some(self.id(&entry)?.to_string())),
+                None => Ok(None),
+            };
+        }
+        if entry.label == NodeLabel::Commit {
+            let sha = entry.stored.text("sha").unwrap_or_default();
+            let of = |owner: String| crate::ir::stable_id(&["node", "commit", &owner, sha]);
+            return match self.view.owner(&entry)? {
+                Some(_) => Ok(Some(of(self.owner_id(&entry)?))),
+                None => Ok(None),
+            };
+        }
+        // `eg forget` runs on the same report again.
+        let entry = super::before_erased(self.store, entry)?;
+        let Some(packed) = entry.stored.bytes("record") else {
+            return Ok(None);
+        };
+        // The first record is the report itself.
+        let own = unpack_records(packed)?.into_iter().next();
+        Ok(own.map(|record| record.id().to_owned()))
     }
 
     /// The record ID of the node with this key, deleted or not.

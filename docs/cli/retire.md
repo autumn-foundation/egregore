@@ -63,7 +63,7 @@ eg retire agent_memory:v1:<hex> --reason operator-decision --graph graph.jsonl
 
 | Option | Meaning |
 |--------|---------|
-| `<handle>` | Stable record ID of the record to retire / reinstate. |
+| `<handle>` | Stable record ID of the record to retire / reinstate. With a store, also the ID that an [MCP tool](../schema/lanes.md#the-ids-of-the-tools) gives, such as `Observation:<key>`. |
 | `--graph` | Graph JSONL file to append the receipt to (offline mode; mutually exclusive with `--data-dir`). |
 | `--data-dir` | Embedded `AletheiaDB` data directory (default `.egregore`). |
 | `--reason` | Required for `retire`: `superseded`, `drifted`, `contradicted`, or `operator-decision` (the issue's `operator_decision` spelling is also accepted). |

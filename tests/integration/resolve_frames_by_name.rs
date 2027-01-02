@@ -198,6 +198,79 @@ fn a_frame_goes_to_the_function_with_its_whole_path() {
     );
 }
 
+/// The program of ripgrep, and a library with another name than its package
+/// (issue #872).
+#[test]
+fn a_target_with_another_name_than_its_package_resolves() {
+    let store = "pub struct Pool;\npub trait Job { fn go(&self); }\nimpl Job for Pool { fn go(&self) {} }\n\
+                 pub fn load() { panic!(\"boom\"); }\n";
+    let files = |targets: &str| {
+        format!("[package]\nname = \"ripgrep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{targets}")
+    };
+    let manifest = files("[[bin]]\nname = \"rg\"\npath = \"src/main.rs\"\n");
+    let main = "mod store;\nfn main() { store::load(); }\n";
+    check(
+        &[
+            ("Cargo.toml", &manifest),
+            ("src/main.rs", main),
+            ("src/store.rs", store),
+        ],
+        &[
+            ("rg::store::load", "resolved src/store.rs:4"),
+            (
+                "<rg::store::Pool as rg::store::Job>::go",
+                "resolved src/store.rs:3",
+            ),
+            ("rg::main", "resolved src/main.rs:2"),
+            ("rg::load", "unresolved"),
+            ("grep::store::load", "unresolved"),
+            ("ripgrep::main", "unresolved"),
+        ],
+    );
+
+    // The names of symbols do not have the modules below `crates/core`.
+    let manifest = files(
+        "[lib]\nname = \"engine\"\n[[bin]]\nname = \"rg\"\npath = \"crates/core/main.rs\"\n\
+         [[bin]]\nname = \"rg-dump\"\npath = \"src/dump.rs\"\n",
+    );
+    check(
+        &[
+            ("Cargo.toml", &manifest),
+            (
+                "src/lib.rs",
+                "pub mod store;\npub mod dump;\npub fn load() {}\n",
+            ),
+            ("src/store.rs", store),
+            ("src/dump.rs", "fn load() {}\nfn main() { load(); }\n"),
+            (
+                "crates/core/main.rs",
+                "mod flags;\nfn load() {}\nfn main() {}\n",
+            ),
+            ("crates/core/flags/mod.rs", store),
+        ],
+        &[
+            ("rg::main", "resolved crates/core/main.rs:3"),
+            ("rg::load", "resolved crates/core/main.rs:2"),
+            ("rg::flags::load", "resolved crates/core/flags/mod.rs:4"),
+            (
+                "<rg::flags::Pool as rg::flags::Job>::go",
+                "resolved crates/core/flags/mod.rs:3",
+            ),
+            ("rg_dump::main", "resolved src/dump.rs:2"),
+            ("rg_dump::load", "resolved src/dump.rs:1"),
+            // The library has that file as a module too.
+            ("engine::dump::load", "resolved src/dump.rs:1"),
+            ("engine::load", "resolved src/lib.rs:3"),
+            ("engine::store::load", "resolved src/store.rs:4"),
+            (
+                "<engine::store::Pool as engine::store::Job>::go",
+                "resolved src/store.rs:3",
+            ),
+            ("engine::flags::load", "unresolved"),
+        ],
+    );
+}
+
 #[test]
 fn a_backtrace_of_rustc_1_100_resolves() {
     check(

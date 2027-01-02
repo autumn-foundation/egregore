@@ -49,7 +49,7 @@ use crate::ir::{
 use crate::query::{RepositoryIndex, location_context};
 use crate::schema_version::domain_from_record_id;
 
-use definition::{Definition, Named, Place, Type};
+use definition::{Definition, Home, Named, Type};
 use frame_name::FrameName;
 
 pub(crate) mod definition;
@@ -579,7 +579,7 @@ struct PathView<'a> {
     /// The symbols of each file of a repository.
     files: BTreeMap<(&'a str, &'a str), Vec<(SourceSpan, Named<'a>)>>,
     /// The definitions that a frame has asked for.
-    definitions: RefCell<BTreeMap<&'a str, Option<Definition>>>,
+    definitions: RefCell<BTreeMap<&'a str, Vec<Definition>>>,
 }
 
 /// The parts of a Rust symbol that its path needs.
@@ -607,24 +607,13 @@ fn rust_symbol(record: &GraphRecord) -> Option<(Named<'_>, &str, Option<SourceSp
     rust.then_some((named, path.as_str(), *span))
 }
 
-/// The repository and the crate of a symbol.
-fn place_of(record: &GraphRecord, path: &str, repo: &str) -> Place {
-    let GraphRecord::Node {
-        crate_attribution, ..
-    } = record
-    else {
-        return Place {
-            repo: repo.to_owned(),
-            krate: None,
-        };
-    };
-    let package = crate_attribution
-        .as_ref()
-        .and_then(|owner| owner.owning_package_for(path));
-    Place {
-        repo: repo.to_owned(),
-        krate: package.map(|(package, manifest)| definition::crate_of(path, package, manifest)),
-    }
+/// The crates of the file `path` that has a symbol.
+fn home_of(record: &GraphRecord, path: &str) -> Home {
+    let attribution = record.crate_attribution();
+    let owner = attribution.and_then(|owner| Some((owner, owner.owning_package_for(path)?)));
+    owner.map_or_else(Home::default, |(owner, (package, manifest))| {
+        Home::new(path, package, manifest, &owner.crate_paths)
+    })
 }
 
 impl<'a> PathView<'a> {
@@ -637,10 +626,8 @@ impl<'a> PathView<'a> {
             let repo = index.owner_of(id).unwrap_or_default();
             let last = definition::last_name(named.name);
             if definition::is_type(named.kind) {
-                view.types.entry(last).or_default().push(Type {
-                    place: place_of(record, path, repo),
-                    path: definition::path_of(named.name),
-                });
+                let types = home_of(record, path).types(named.name, repo);
+                view.types.entry(last).or_default().extend(types);
             } else if definition::is_code(named.kind) {
                 view.functions.entry(last).or_default().push(id);
             }
@@ -654,15 +641,17 @@ impl<'a> PathView<'a> {
         view
     }
 
-    /// The path of the symbol `id`, with what is around it in its file.
-    fn definition(&self, id: &'a str, record: &'a GraphRecord, repo: &str) -> Option<Definition> {
+    /// The paths of the symbol `id`, with what is around it in its file.
+    fn definitions(&self, id: &'a str, record: &'a GraphRecord, repo: &str) -> Vec<Definition> {
         if let Some(known) = self.definitions.borrow().get(id) {
             return known.clone();
         }
-        let (named, path, span) = rust_symbol(record)?;
+        let Some((named, path, span)) = rust_symbol(record) else {
+            return Vec::new();
+        };
         let file = self.files.get(&(repo, path)).map_or(&[][..], Vec::as_slice);
         let around = span.map_or_else(Vec::new, |span| around(&span, file));
-        let found = Definition::of(named, &around, place_of(record, path, repo));
+        let found = home_of(record, path).definitions(named, &around, repo);
         self.definitions.borrow_mut().insert(id, found.clone());
         found
     }
@@ -684,9 +673,10 @@ impl<'a> PathView<'a> {
                 continue;
             }
             let record = symbols.get(id).copied();
-            let found =
-                record.and_then(|record| self.definition(id, record, owner.unwrap_or_default()));
-            if let Some(found) = found {
+            let found = record.map_or_else(Vec::new, |record| {
+                self.definitions(id, record, owner.unwrap_or_default())
+            });
+            if !found.is_empty() {
                 ids.push(id);
                 definitions.push(found);
             }

@@ -43,6 +43,17 @@ pub struct CandidateSet {
     pub targets: Vec<String>,
 }
 
+impl CandidateSet {
+    /// Whether the symbol with this record ID is one of the targets.
+    #[must_use]
+    pub fn has_target(&self, id: &str) -> bool {
+        let found = self
+            .targets
+            .binary_search_by(|target| target.as_str().cmp(id));
+        found.is_ok()
+    }
+}
+
 /// How code uses a name that the repository does not define.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum OutsideKind {
