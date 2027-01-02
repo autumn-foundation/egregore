@@ -112,8 +112,8 @@ struct Told {
     user: usize,
 }
 
-/// Explains what was found in the merge, one row for each cause.
-pub fn explain(sides: &Sides<'_>, found: Vec<Found>) -> Vec<Break> {
+/// Explains what was found in `merged`, one row for each cause.
+pub fn explain(sides: &Sides<'_>, merged: &Tree, found: Vec<Found>) -> Vec<Break> {
     if found.is_empty() {
         return Vec::new();
     }
@@ -126,6 +126,7 @@ pub fn explain(sides: &Sides<'_>, found: Vec<Found>) -> Vec<Break> {
     let codes = sides.trees.map(Tree::code);
     let explainer = Explainer {
         sides,
+        merged,
         indexes: [Index::new(&codes[0]), Index::new(&codes[1])],
     };
     let mut seen: HashMap<(Problem, String, String), usize> = HashMap::new();
@@ -159,6 +160,7 @@ pub fn explain(sides: &Sides<'_>, found: Vec<Found>) -> Vec<Break> {
 
 struct Explainer<'a> {
     sides: &'a Sides<'a>,
+    merged: &'a Tree,
     indexes: [Index<'a>; 2],
 }
 
@@ -217,11 +219,7 @@ impl<'a> Explainer<'a> {
             Problem::Twice { name, .. } => Told {
                 code: Code::DeclaredTwice,
                 detail: format!("both declare `{name}` in the same place"),
-                changed: self.sides.trees[0]
-                    .rust
-                    .get(&found.path)
-                    .and_then(|facts| lines(facts, &found.problem, &found.within).pop())
-                    .map(|line| Cited::new(self.sides.names[0], &found.path, line)),
+                changed: self.on_side(found, 0, usize::MAX),
                 user: 1,
             },
             Problem::Length {
@@ -229,11 +227,7 @@ impl<'a> Explainer<'a> {
             } => Told {
                 code: Code::LengthChanged,
                 detail: format!("`{name}` says {said} and lists {listed}"),
-                changed: self.sides.trees[0]
-                    .rust
-                    .get(&found.path)
-                    .and_then(|facts| lines(facts, &found.problem, "").pop())
-                    .map(|line| Cited::new(self.sides.names[0], &found.path, line)),
+                changed: self.on_side(found, 0, usize::MAX),
                 user: 1,
             },
         }
@@ -350,18 +344,48 @@ impl<'a> Explainer<'a> {
 
     /// Finds the place of the merge on the side it came from.
     fn place(&self, found: &Found, user: usize, nth: usize) -> Cited {
-        for side in [user, 1 - user] {
-            let Some(facts) = self.sides.trees[side].rust.get(&found.path) else {
-                continue;
-            };
-            let lines = lines(facts, &found.problem, &found.within);
-            if let Some(line) = lines.get(nth).or_else(|| lines.last()) {
-                return Cited::new(self.sides.names[side], &found.path, *line);
-            }
-        }
-        // The other side moved the file. This is the line in the merge.
-        Cited::new(self.sides.names[user], &found.path, found.line)
+        self.on_side(found, user, nth)
+            .or_else(|| self.on_side(found, 1 - user, nth))
+            .unwrap_or_else(|| {
+                // Neither side writes it like the merge. Cite the line there,
+                // on a side that has the file.
+                let side = [user, 1 - user]
+                    .into_iter()
+                    .find(|side| self.sides.trees[*side].files.contains_key(&found.path))
+                    .unwrap_or(user);
+                Cited::new(self.sides.names[side], &found.path, found.line)
+            })
     }
+
+    /// The `nth` place on a side that has what was found, or the last one.
+    fn on_side(&self, found: &Found, side: usize, nth: usize) -> Option<Cited> {
+        let rust = &self.sides.trees[side].rust;
+        let (path, lines) = if let Some(facts) = rust.get(&found.path) {
+            (&found.path, lines(facts, &found.problem, &found.within))
+        } else {
+            // The other side renamed the file. Here it has a path that the
+            // merge has not, and most of the same items.
+            let merged = self.merged.rust.get(&found.path)?;
+            rust.iter()
+                .filter(|(path, _)| !self.merged.files.contains_key(*path))
+                .map(|(path, facts)| (path, facts, lines(facts, &found.problem, &found.within)))
+                .filter(|(.., lines)| !lines.is_empty())
+                .max_by_key(|(path, facts, _)| (shared(facts, merged), std::cmp::Reverse(*path)))
+                .map(|(path, _, lines)| (path, lines))?
+        };
+        let line = lines.get(nth).or_else(|| lines.last())?;
+        Some(Cited::new(self.sides.names[side], path, *line))
+    }
+}
+
+/// How many items of one file the other has too.
+fn shared(one: &Facts, other: &Facts) -> usize {
+    let items = |facts: &Facts| -> BTreeSet<(String, String)> {
+        let all = facts.declarations.iter();
+        all.map(|item| (item.scope.clone(), item.name.clone()))
+            .collect()
+    };
+    items(one).intersection(&items(other)).count()
 }
 
 /// Whether the file is, or is above, the module that `segments` lead into.

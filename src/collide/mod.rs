@@ -226,7 +226,7 @@ impl Reader<'_> {
             names: [&left.name, &right.name],
             trees: [&sides[0].tree, &sides[1].tree],
         };
-        let mut rows = breaks::explain(&sides, found);
+        let mut rows = breaks::explain(&sides, &tree, found);
         rows.extend(numbers::taken_twice(&base, &sides, self.scope));
         rows.sort_by(Break::order);
         pair.breaks = Listed::new(rows, MAX_ROWS);

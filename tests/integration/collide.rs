@@ -1040,6 +1040,38 @@ fn a_place_is_the_one_that_breaks_and_not_one_like_it() {
 }
 
 #[test]
+fn a_place_in_a_file_that_the_other_side_renamed_is_cited_where_it_was() {
+    let fixture = Fixture::new(&[]);
+    // `left` changes the callee and renames the file that `right` adds calls to.
+    fixture.git(&["checkout", "-q", "-b", "left", "main"]);
+    fixture.git(&["mv", "src/till.rs", "src/desk.rs"]);
+    fixture.write("src/lib.rs", &LIB.replace("pub mod till;", "pub mod desk;"));
+    fixture.write(
+        "src/shop.rs",
+        &SHOP.replace(
+            "pub fn total(items: &[Item])",
+            "pub fn total(items: &[Item], _more: u32)",
+        ),
+    );
+    fixture.commit("left");
+    fixture.git(&["checkout", "-q", "main"]);
+    let calls = "\npub fn sum(items: &[Item]) -> u32 {\n    crate::shop::total(items)\n}\n";
+    fixture.branch("right", &[("src/till.rs", "", calls)]);
+
+    for revisions in [["left", "right"], ["right", "left"]] {
+        let answer = fixture.answer(&revisions);
+        let breaks = rows(&answer["pairs"][0]["breaks"]);
+        assert_eq!(breaks.len(), 1, "{breaks:#?}");
+        let place = &breaks[0]["places"]["rows"][0];
+        assert_eq!(place["revision"], "right");
+        assert_eq!(place["path"], "src/till.rs");
+        assert_eq!(place["line"], 8);
+        assert_eq!(place["name"], "till::sum");
+        fixture.scans_to("right", place);
+    }
+}
+
+#[test]
 fn a_number_that_both_sides_take_is_told_although_it_builds() {
     let fixture = Fixture::new(&[
         ("docs/adr/0001-start.md", "# Start\n"),
