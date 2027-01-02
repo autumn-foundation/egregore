@@ -40,6 +40,7 @@ mod changes;
 mod churn;
 mod clone_divergence;
 mod clones;
+mod collide;
 mod completeness;
 mod complexity;
 mod config;
@@ -221,6 +222,7 @@ pub(crate) use changes::*;
 pub(crate) use churn::*;
 pub(crate) use clone_divergence::*;
 pub(crate) use clones::*;
+pub(crate) use collide::*;
 pub(crate) use completeness::*;
 pub(crate) use complexity::*;
 pub(crate) use config::*;
@@ -1128,6 +1130,29 @@ pub(crate) enum Commands {
         /// Graph JSONL already scanned from the base commit, to skip that scan.
         #[arg(long)]
         graph: Option<PathBuf>,
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+    },
+    /// Say what breaks when branches that each work are merged.
+    ///
+    /// Git merges lines. When one branch adds a field to a struct and another
+    /// adds a literal of that struct in another file, Git reports no conflict,
+    /// both branches pass their tests, and the merge does not build. This
+    /// command merges every two of the revisions, reads the result as Rust, and
+    /// lists what fits on both branches and not in their merge. It also lists
+    /// numbers that both take, such as a version constant.
+    ///
+    /// Nothing is built, checked out or fetched, and the repository is not
+    /// written to. Answers are leads, never proof. See `docs/cli/collide.md`.
+    Collide {
+        /// The revisions to merge with each other: a target branch and the
+        /// branches that wait for it. At least two.
+        #[arg(required = true, num_args = 2.., value_name = "REVISION")]
+        revisions: Vec<String>,
+        /// Repository root (defaults to the current directory).
+        #[arg(long, default_value = ".", value_name = "DIR")]
+        repo_path: PathBuf,
         /// Output format.
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
@@ -8142,6 +8167,11 @@ pub(crate) fn run_cli(cli: Cli) -> Result<()> {
             graph,
             format,
         } => risk_cmd(&repo_path, range.as_deref(), graph.as_deref(), format),
+        Commands::Collide {
+            revisions,
+            repo_path,
+            format,
+        } => collide_cmd(&repo_path, &revisions, format),
         Commands::Mutants {
             repo_path,
             range,

@@ -47,6 +47,7 @@ mod cli;
 mod clones;
 mod co_change_coupling;
 mod codex;
+mod collide;
 mod context_pack;
 mod control_catalog;
 mod corpus_flip_456;

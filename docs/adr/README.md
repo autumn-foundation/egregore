@@ -30,4 +30,5 @@ Use filenames like `0001-standalone-repo.md`.
 - [Vectors Beside the Store](vectors-beside-the-store.md)
 - [The Database Is the Engine](the-database-is-the-engine.md)
 - [One Build for Every Mutant](one-build-for-every-mutant.md)
+- [Problems Only the Merge Has](problems-only-the-merge-has.md)
 - [Low-Risk Pull Requests Merge Themselves](low-risk-prs-merge-themselves.md)

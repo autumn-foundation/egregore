@@ -29,6 +29,8 @@ pub mod cli;
 pub mod code_search;
 /// Codex session/rollout JSONL importer (M3 agent-memory source).
 pub mod codex;
+/// What breaks when two branches that each work are merged.
+pub(crate) mod collide;
 /// Capture `cargo llvm-cov` runs as citable verification-domain
 /// `CoverageReport` records (issue #230).
 pub mod coverage_capture;
@@ -133,8 +135,8 @@ mod memory_rules;
 /// Where the Hugging Face cache keeps the model files.
 #[cfg(feature = "embeddings")]
 pub mod model_cache;
-/// Order-preserving data parallelism for the history replay.
 pub(crate) mod mutants;
+/// Order-preserving data parallelism for the history replay.
 pub(crate) mod parallel;
 /// Parser orchestration.
 pub mod parser;

@@ -130,7 +130,7 @@ fn wanted_blob(entry: &[u8], scope: &ScanScope) -> Option<Blob> {
 }
 
 /// Splits the next `<oid> blob <size>\n<bytes>\n` answer off `rest`.
-fn next_blob<'a>(rest: &mut &'a [u8], oid: &str) -> Result<&'a [u8]> {
+pub fn next_blob<'a>(rest: &mut &'a [u8], oid: &str) -> Result<&'a [u8]> {
     let answer = (|| {
         let end = rest.iter().position(|byte| *byte == b'\n')?;
         let header = std::str::from_utf8(&rest[..end]).ok()?;
