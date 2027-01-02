@@ -369,6 +369,8 @@ brief` hunk ranges count the file's real lines. A unit test in
 `src/git_command.rs` fails if production code spawns `Command::new("git")`
 directly; `tests/integration/git_config_command_exec.rs` drives `eg scan`,
 `scan-history`, `doctor`, `brief`, `risk` and `mutants` over hostile fixtures.
+`eg collide` merges in an empty repository of its own, so no `merge.<driver>.driver`
+runs either (`tests/integration/collide.rs`).
 
 Honest limit: a `filter.<driver>.clean` program that a tracked
 `.gitattributes` assigns and `.git/config` defines can still run when `eg brief`,
@@ -3159,6 +3161,22 @@ that may not return are never broken. IDs are 1, 2, … by place, and `--skip` d
 not renumber. Exit 0 also for no mutant; refusals are `malformed_range`,
 `unknown_mutant` (1) and `not_a_git_repo`, `unborn_head`, `missing_commit`,
 `no_merge_base`, `no_rust_files` (2). See `docs/cli/mutants.md`.
+
+## Breaks of a merge (ADR problems-only-the-merge-has)
+
+`eg collide REVISION REVISION... [--repo-path DIR]` merges every two revisions with
+`git merge-tree` in a private repository that borrows the objects, and lists the
+problems that the merge has and neither side has. The codes are closed:
+`arguments_changed`, `declared_twice`, `fields_changed`, `length_changed`, `name_gone`,
+`path_gone`, `trait_items_changed`, `variant_not_matched`, and two that build and are
+wrong, `number_taken` and `same_value`. Names are matched by spelling and shape, never by
+type, and a name that either side uses without declaring it is taken as another crate's.
+A row cites the changed item and the places that count on it, each with revision, `path:line`
+and the record ID that a scan of that revision gives. Files with a conflict are named and not
+judged; changed files that were not read are in `not_read`. Exit 0 for every answer;
+refusals are `not_a_git_repo`, `missing_commit`, `no_merge_base`, `git_too_old` (2).
+Nothing is built, fetched, checked out or written to the repository, and no merge driver
+runs. See `docs/cli/collide.md`.
 
 ## Served index and its lanes (ADR 0008)
 

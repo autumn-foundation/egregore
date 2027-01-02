@@ -322,6 +322,7 @@ Implemented surfaces:
 - `inspect` — graph summary over a JSONL file or a store (`--data-dir`)
 - `risk` — how closely to review a change: its size ranked against past changes, your own rules, reasons with `path:line`, and tests to run; see [docs/cli/risk.md](docs/cli/risk.md)
 - `mutants` — small breaks of the lines a change adds, in one patch and one build, to see which of them no test notices; see [docs/cli/mutants.md](docs/cli/mutants.md)
+- `collide` — what breaks when branches that each work are merged, although Git sees no conflict; see [docs/cli/collide.md](docs/cli/collide.md)
 - `init` / `refresh` — a store with the code and its history, kept up to date from Git
 - `ingest` — writes reports (memory, tasks, checks, logs) to a store, or checks them with `--adapter dry-run`
 - `import-codex` — Codex session/rollout JSONL → agent-memory graph records (M3)
