@@ -47,7 +47,7 @@ pub enum Problem {
     },
     /// An array with another length than it says.
     Length {
-        path: String,
+        place: Place,
         name: String,
         said: usize,
         listed: usize,
@@ -344,12 +344,15 @@ pub fn problems(code: &Code<'_>) -> Vec<Found> {
         judge.doubles(path, facts);
         for one in &facts.miscounted {
             let problem = Problem::Length {
-                path: (*path).to_owned(),
+                place: Place {
+                    path: (*path).to_owned(),
+                    within: one.within.clone(),
+                },
                 name: one.name.clone(),
                 said: one.said,
                 listed: one.listed,
             };
-            judge.add(problem, path, one.line, "");
+            judge.add(problem, path, one.line, &one.within);
         }
     }
     judge.found

@@ -143,7 +143,7 @@ impl Fixture {
     }
 
     fn git(&self, args: &[&str]) -> String {
-        let output = Command::new("git")
+        let output = aletheia_egregore::git_command::git()
             .arg("-C")
             .arg(&self.repo)
             .args(args)
@@ -1072,6 +1072,36 @@ fn a_place_in_a_file_that_the_other_side_renamed_is_cited_where_it_was() {
 }
 
 #[test]
+fn of_two_arrays_with_one_name_the_one_that_breaks_is_cited() {
+    let list = |name: &str, size: u8, entries: &str| {
+        format!("pub mod {name} {{\n    pub const ITEMS: [u8; {size}] = [\n{entries}    ];\n}}\n")
+    };
+    let other = list("b", 1, "        9,\n");
+    let text = |size, entries: &str| list("a", size, entries) + &other;
+    let old = text(4, "        1,\n        2,\n        3,\n        4,\n");
+    let fixture = Fixture::new(&[("src/lists.rs", &old)]);
+    for (branch, entries) in [
+        (
+            "left",
+            "        1,\n        2,\n        0,\n        3,\n        4,\n",
+        ),
+        (
+            "right",
+            "        1,\n        2,\n        3,\n        4,\n        5,\n",
+        ),
+    ] {
+        fixture.git(&["checkout", "-q", "-b", branch, "main"]);
+        fixture.write("src/lists.rs", &text(5, entries));
+        fixture.commit(branch);
+    }
+    let breaks = fixture.breaks();
+    assert_eq!(breaks.len(), 1, "{breaks:#?}");
+    assert_eq!(breaks[0]["detail"], "`ITEMS` says 5 and lists 6");
+    assert_eq!(breaks[0]["changed"]["line"], 2);
+    assert_eq!(breaks[0]["places"]["rows"][0]["line"], 2);
+}
+
+#[test]
 fn a_number_that_both_sides_take_is_told_although_it_builds() {
     let fixture = Fixture::new(&[
         ("docs/adr/0001-start.md", "# Start\n"),
@@ -1284,14 +1314,15 @@ fn a_shallow_clone_with_links_reads_like_the_whole() {
     std::os::unix::fs::symlink("till.rs", fixture.repo.join("src/link.rs")).expect("link");
     fixture.commit("link");
     let clone = fixture.temp.path().join("clone");
-    fixture.git(&[
-        "clone",
-        "-q",
-        "--depth=3",
-        "--no-single-branch",
-        &format!("file://{}", fixture.repo.display()),
-        clone.to_str().expect("utf-8"),
-    ]);
+    let output = aletheia_egregore::git_command::git()
+        .args(["clone", "-q", "--depth=3", "--no-single-branch"])
+        .arg(format!("file://{}", fixture.repo.display()))
+        .arg(&clone)
+        // The helper allows no transport. This one reads the folder above.
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .output()
+        .expect("git should run");
+    succeeded(&output, "git clone");
     let output = Command::new(env!("CARGO_BIN_EXE_eg"))
         .args(["collide", "origin/left", "origin/right", "--format", "json"])
         .current_dir(&clone)

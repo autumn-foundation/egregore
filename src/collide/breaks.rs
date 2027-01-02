@@ -438,7 +438,9 @@ fn lines(facts: &Facts, problem: &Problem, within: &str) -> Vec<usize> {
         Problem::Length { name, .. } => facts
             .declarations
             .iter()
-            .filter(|one| one.name == *name && matches!(one.item, Item::Constant(_)))
+            .filter(|one| {
+                one.name == *name && one.scope == within && matches!(one.item, Item::Constant(_))
+            })
             .map(|one| one.line)
             .collect(),
     }

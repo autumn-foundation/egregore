@@ -140,6 +140,7 @@ pub struct Miscounted {
     pub said: usize,
     pub listed: usize,
     pub line: usize,
+    pub within: String,
 }
 
 /// A path that starts at the root of its crate.
@@ -377,7 +378,7 @@ impl<'s> Reader<'s, '_> {
                     .filter(|value| value.kind() == "integer_literal")
                     .map(|value| self.text(value).to_owned());
                 self.declare(node, around, name, conditional, Item::Constant(number));
-                self.count(node, name);
+                self.count(node, around, name);
                 self.items(node, &around.inside(name));
             }
             ("macro_definition", Some(name)) => {
@@ -641,7 +642,7 @@ impl<'s> Reader<'s, '_> {
         Body::Named { always, sometimes }
     }
 
-    fn count(&mut self, node: Node<'_>, name: &str) {
+    fn count(&mut self, node: Node<'_>, around: &Around, name: &str) {
         let (Some(ty), Some(mut value)) = (
             node.child_by_field_name("type"),
             node.child_by_field_name("value"),
@@ -676,6 +677,7 @@ impl<'s> Reader<'s, '_> {
                 said,
                 listed,
                 line: self.line(node),
+                within: around.path.clone(),
             });
         }
     }
