@@ -509,7 +509,7 @@ const fn count(tally: &mut Tally, action: Action) {
 
 /// Whether the store holds exactly `wanted`, next to `extra` properties of its
 /// own.
-fn equal(wanted: &Properties, stored: &PropertyMap, extra: usize) -> bool {
+pub(super) fn equal(wanted: &Properties, stored: &PropertyMap, extra: usize) -> bool {
     stored.len() == wanted.len() + extra
         && wanted
             .iter()

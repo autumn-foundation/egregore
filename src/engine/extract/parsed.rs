@@ -1,12 +1,14 @@
 //! One file, as far as it can be understood alone.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use crate::engine::store::pack::{Mark, Span};
 use crate::engine::store::{Properties, Value};
-use crate::extract::SYNTAX_ERROR;
+use crate::extract::{SYNTAX_ERROR, language_of};
 use crate::ir::{EdgeLabel as Said, EntryPointKind, GraphRecord, NodeKind, SourceSpan, SymbolRole};
 use crate::languages::common::syntax_error_places;
+use crate::languages::cross_file::ImportNode;
 use crate::redaction::{RedactionTally, redact_code_graph_nodes};
 
 use crate::engine::extract::error::ExtractError;
@@ -27,14 +29,24 @@ pub struct Parsed {
     pub role: Option<SymbolRole>,
     pub cfg: Vec<String>,
     pub symbols: Vec<Symbol>,
-    /// Source and target of each edge inside the file, by record ID.
-    pub links: Vec<(Link, String, String)>,
+    /// The source texts of the symbols. The text of a method is inside that of
+    /// its `impl`, and that one inside its module, so most need no room.
+    sources: String,
+    /// The edges inside the file.
+    pub links: Vec<Inside>,
     pub imports: Vec<Import>,
     pub marks: Vec<(Span, Mark)>,
     /// The secrets that a marker replaced, in the texts of this file.
     pub redacted: RedactionTally,
-    /// The records that the pass over the imports reads.
-    pub import_records: Vec<GraphRecord>,
+}
+
+/// An edge inside a file.
+#[derive(Debug, Clone, Copy)]
+pub struct Inside {
+    pub link: Link,
+    /// The place of the source in [`Parsed::symbols`]. `None` is the file.
+    source: Option<u32>,
+    target: u32,
 }
 
 /// An edge between two symbols of one file, or from the file to one.
@@ -55,8 +67,10 @@ pub struct Symbol {
     pub span: Span,
     pub role: Option<SymbolRole>,
     pub cfg: Vec<String>,
-    /// Everything else.
+    /// Everything else, without the source text: see [`Parsed::source`].
     pub properties: Properties,
+    /// Where its source text is in [`Parsed::sources`].
+    source: Option<Range<usize>>,
 }
 
 /// One import declaration.
@@ -110,11 +124,11 @@ impl Parsed {
             role: None,
             cfg: Vec::new(),
             symbols: Vec::new(),
+            sources: String::new(),
             links: Vec::new(),
             imports: Vec::new(),
             marks: Vec::new(),
             redacted,
-            import_records: Vec::new(),
         };
         // The place of each import, so its edge can name the owner.
         let mut imports: HashMap<String, usize> = HashMap::new();
@@ -128,15 +142,19 @@ impl Parsed {
                     ..
                 } => edges.push((label, source, target)),
                 node @ GraphRecord::Node { .. } => {
-                    parsed.node(path, node, &mut imports)?;
+                    parsed.node(path, &node, &mut imports)?;
                 }
                 GraphRecord::Tombstone { .. } => {
                     return Err(no_place(path, "a tombstone"));
                 }
             }
         }
-        let symbols: std::collections::HashSet<&str> =
-            parsed.symbols.iter().map(|s| s.id.as_str()).collect();
+        let mut links = Vec::new();
+        let mut symbols: HashMap<&str, u32> = HashMap::new();
+        for (place, symbol) in parsed.symbols.iter().enumerate() {
+            let place = u32::try_from(place).map_err(|_| no_place(path, "so many symbols"))?;
+            symbols.insert(&symbol.id, place);
+        }
         for (label, source, target) in edges {
             let link = match label {
                 Said::Imports => {
@@ -147,25 +165,41 @@ impl Parsed {
                     return Err(no_place(path, "an import of something else"));
                 }
                 // The other targets are the file itself and its marks.
-                Said::Contains if !symbols.contains(target.as_str()) => continue,
+                Said::Contains if !symbols.contains_key(target.as_str()) => continue,
                 Said::Contains | Said::Defines => Link::Contains,
                 Said::Calls => Link::CallText,
                 Said::References => Link::References,
                 Said::Implements => Link::Implements,
                 other => return Err(no_place(path, other.as_str())),
             };
-            if !symbols.contains(target.as_str()) {
+            let Some(&target) = symbols.get(target.as_str()) else {
                 return Err(no_place(path, "an edge to something that is no symbol"));
-            }
-            parsed.links.push((link, source, target));
+            };
+            let source = match symbols.get(source.as_str()) {
+                Some(&source) => Some(source),
+                None if source == parsed.id => None,
+                None => return Err(no_place(path, "an edge from something that is no symbol")),
+            };
+            links.push(Inside {
+                link,
+                source,
+                target,
+            });
         }
+        parsed.links = links;
+        parsed.pack_sources();
+        // An extractor keeps every file of its repository.
+        parsed.symbols.shrink_to_fit();
+        parsed.links.shrink_to_fit();
+        parsed.imports.shrink_to_fit();
+        parsed.marks.shrink_to_fit();
         Ok(parsed)
     }
 
     fn node(
         &mut self,
         path: &str,
-        record: GraphRecord,
+        record: &GraphRecord,
         imports: &mut HashMap<String, usize>,
     ) -> Result<(), ExtractError> {
         let GraphRecord::Node {
@@ -181,7 +215,7 @@ impl Parsed {
             lint_suppression,
             summary,
             ..
-        } = &record
+        } = record
         else {
             return Err(no_place(path, "a record with no name or no place"));
         };
@@ -194,7 +228,6 @@ impl Parsed {
                 self.role = *role;
                 self.cfg = cfg();
                 self.code_hash = blake3::hash(summary.as_bytes()).to_hex().to_string();
-                self.import_records.push(record);
             }
             NodeKind::Symbol | NodeKind::Module => {
                 self.symbols.push(Symbol {
@@ -202,11 +235,9 @@ impl Parsed {
                     span: place,
                     role: *role,
                     cfg: cfg(),
-                    properties: symbol(&record, name),
+                    properties: symbol(record, name),
+                    source: None,
                 });
-                if *kind == NodeKind::Module {
-                    self.import_records.push(record);
-                }
             }
             NodeKind::Import => {
                 imports.insert(id.clone(), self.imports.len());
@@ -217,7 +248,6 @@ impl Parsed {
                     role: *role,
                     doc: doc.clone(),
                 });
-                self.import_records.push(record);
             }
             NodeKind::PanicRiskSite => self.marks.push((
                 place,
@@ -259,10 +289,86 @@ impl Parsed {
         Ok(())
     }
 
+    /// Moves the source texts out of the symbols, each one inside the text of
+    /// the symbol around it where that says the same.
+    fn pack_sources(&mut self) {
+        // The symbols around the current one, with the places of their texts.
+        let mut around: Vec<(Span, Range<usize>)> = Vec::new();
+        for symbol in &mut self.symbols {
+            let Some(Value::Text(text)) = symbol.properties.remove("source") else {
+                continue;
+            };
+            let own = symbol.span;
+            while around
+                .last()
+                .is_some_and(|(outer, _)| outer.end_byte < own.end_byte)
+            {
+                around.pop();
+            }
+            let inside = around.last().and_then(|(outer, place)| {
+                let offset = usize::try_from(own.start_byte.checked_sub(outer.start_byte)?).ok()?;
+                let start = place.start.checked_add(offset)?;
+                let inside = start..start.checked_add(text.len())?;
+                let is_same = inside.end <= place.end
+                    && self.sources.get(inside.clone()) == Some(text.as_str());
+                is_same.then_some(inside)
+            });
+            let place = inside.unwrap_or_else(|| {
+                let start = self.sources.len();
+                self.sources.push_str(&text);
+                start..self.sources.len()
+            });
+            around.push((own, place.clone()));
+            symbol.source = Some(place);
+        }
+        self.sources.shrink_to_fit();
+    }
+
+    /// The source text of one of the symbols.
+    pub fn source(&self, symbol: &Symbol) -> Option<&str> {
+        self.sources.get(symbol.source.clone()?)
+    }
+
     /// Whether a place in the file did not parse, so symbols can be missing.
     pub fn is_broken(&self) -> bool {
         let is_broken = |mark: &Mark| matches!(mark, Mark::Broken { .. });
         self.marks.iter().any(|(_, mark)| is_broken(mark))
+    }
+
+    /// The record IDs of the source and the target of a link.
+    pub fn ends(&self, link: Inside) -> (&str, &str) {
+        let id = |place: u32| self.symbols[place as usize].id.as_str();
+        (link.source.map_or(self.id.as_str(), id), id(link.target))
+    }
+
+    /// What the pass over the imports reads of this file: the file, its modules
+    /// and its imports.
+    pub fn import_nodes<'a>(&'a self, path: &'a str) -> impl Iterator<Item = ImportNode<'a>> {
+        let language = language_of(path);
+        let node = move |id, kind, name, role| ImportNode {
+            id,
+            kind,
+            path,
+            name,
+            language,
+            role,
+        };
+        let modules = self.symbols.iter().filter_map(move |symbol| {
+            let text = |property| match symbol.properties.get(property) {
+                Some(Value::Text(text)) => Some(text.as_str()),
+                _ => None,
+            };
+            (text("kind") == Some("module"))
+                .then(|| node(&symbol.id, NodeKind::Module, text("name"), symbol.role))
+        });
+        // No rule asks for the ID of an import.
+        let imports = self
+            .imports
+            .iter()
+            .map(move |import| node("", NodeKind::Import, Some(&import.text), import.role));
+        std::iter::once(node(&self.id, NodeKind::File, None, self.role))
+            .chain(modules)
+            .chain(imports)
     }
 
     /// The place of the file or of a symbol in it.
@@ -386,6 +492,42 @@ fn no_place(path: &str, what: &str) -> ExtractError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A text inside another one takes no more room, and comes back whole.
+    #[test]
+    fn a_source_text_inside_another_is_kept_once() {
+        let code = "mod a {\n    struct S;\n    impl S {\n        fn größe() {}\n        \
+                    fn two() {}\n    }\n}\nfn last() {}\n";
+        let path = "src/lib.rs";
+        let bytes = code.as_bytes();
+        let read = crate::extract::read_source("repo", path, Some(bytes)).unwrap();
+        let crate::extract::ReadSource::Read { records, .. } = read else {
+            panic!("the file is read");
+        };
+        let said: HashMap<String, String> = records
+            .iter()
+            .filter_map(|record| match record {
+                GraphRecord::Node {
+                    id,
+                    kind: NodeKind::Symbol,
+                    summary,
+                    ..
+                } => {
+                    let (_, source) = summary.split_once("\nSource:\n")?;
+                    Some((id.clone(), source.to_owned()))
+                }
+                _ => None,
+            })
+            .collect();
+        let parsed = Parsed::new(path, bytes, records).unwrap();
+        for symbol in &parsed.symbols {
+            assert!(!symbol.properties.contains_key("source"));
+            let source = parsed.source(symbol);
+            assert_eq!(source, said.get(&symbol.id).map(String::as_str));
+        }
+        assert!(said.len() >= 5, "{said:?}");
+        assert!(parsed.sources.len() <= code.len(), "{}", parsed.sources);
+    }
 
     #[test]
     fn a_short_name_is_what_code_writes() {

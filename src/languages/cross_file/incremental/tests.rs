@@ -4,7 +4,8 @@ use super::super::{
     AliasedTypeFact, BlockLocalDefinitionFact, CallKind, CallPathRoot, CallSiteFact,
     DefinitionFact, FileFacts, ImplTargetFact, ImplTraitRelationFact, ModuleImportFact,
     OutOfLineModFact, PathBinding, SelfForm, Visibility, cross_file_call_records,
-    cross_file_call_records_with_same_file, is_free_function, same_file_call_resolutions,
+    cross_file_call_records_with_same_file, cross_file_implements_records, is_free_function,
+    meanings::tree_meanings, same_file_call_resolutions, settle_crate_roots,
 };
 use super::*;
 use crate::ir::SourceSpan;
@@ -534,4 +535,44 @@ fn a_new_trait_impl_elsewhere_invalidates_dispatch_callers() {
     let after = cross_file_call_records(REPO, &tree);
     assert_ne!(before, after, "the new impl must change the dispatch edge");
     assert_eq!(resolver.call_records(REPO, &tree), after);
+}
+
+/// A caller that keeps the facts of a tree packs them, and settles their crate
+/// roots in place. Each pass must then say what it says of fresh facts, also when the next
+/// tree gives a file another root, or its own one back.
+#[test]
+fn kept_facts_give_the_answers_of_fresh_ones() {
+    let (mut moved, mut moved_back) = (0, 0);
+    for seed in 0..120 {
+        let mut rng = Rng(seed);
+        let mut tree = random_tree(&mut rng);
+        let mut kept: BTreeMap<String, FileFacts> = BTreeMap::new();
+        let mut before = BTreeMap::new();
+        for _ in 0..6 {
+            // As a replay does: only the files that differ are read again.
+            kept.retain(|path, _| tree.contains_key(path));
+            let previous = std::mem::replace(&mut before, tree.clone());
+            for (path, facts) in &tree {
+                if previous.get(path) != Some(facts) {
+                    kept.insert(path.clone(), facts.clone());
+                }
+            }
+            let old = kept.clone();
+            kept.values_mut().for_each(FileFacts::pack);
+            settle_crate_roots(&mut kept);
+            let own = |path: &String| super::super::crate_root_id(path);
+            moved += usize::from(kept.iter().any(|(path, f)| !f.crate_roots_are(&own(path))));
+            moved_back += usize::from(old.iter().any(|(path, f)| {
+                !f.crate_roots_are(&own(path)) && kept[path].crate_roots_are(&own(path))
+            }));
+            assert_eq!(tree_meanings(&kept), tree_meanings(&tree), "seed {seed}");
+            assert_eq!(
+                cross_file_implements_records(REPO, &kept),
+                cross_file_implements_records(REPO, &tree),
+                "seed {seed}"
+            );
+            tree = next_tree(&mut rng, &tree);
+        }
+    }
+    assert!(moved > 0 && moved_back > 0, "{moved} {moved_back}");
 }
